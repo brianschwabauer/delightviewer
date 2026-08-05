@@ -68,6 +68,8 @@ commands! {
     PlayPause,        "play-pause",       "Play / pause",              Transport;
     ShuttleReverse,   "shuttle-reverse",  "Shuttle reverse",           Transport;
     ShuttleForward,   "shuttle-forward",  "Shuttle forward",           Transport;
+    SkipBack,         "skip-back",        "Skip back 10 s",            Transport;
+    SkipForward,      "skip-forward",     "Skip forward 10 s",         Transport;
     PrevEdge,         "prev-edge",        "Previous edge",             Transport;
     NextEdge,         "next-edge",        "Next edge",                 Transport;
     StepBack,         "step-back",        "Step back one frame",       Transport;

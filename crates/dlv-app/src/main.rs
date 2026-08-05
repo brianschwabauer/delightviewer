@@ -11,14 +11,25 @@ mod fileops;
 mod gesture;
 mod graphics;
 mod keymap;
+mod playback;
 mod state;
 mod ui;
+mod video;
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::Instant;
 
 use winit::event_loop::EventLoop;
+
+/// The only thing anyone sends the event loop: "a worker has something".
+///
+/// M1 bounded `about_to_wait` to 2 ms whenever a decode was in flight, because
+/// worker results arrive on an mpsc channel rather than as winit events. With
+/// playback in the picture that poll is no longer acceptable, so the workers
+/// ring this bell instead and the loop goes back to a plain `Wait` (§6 M2).
+#[derive(Debug, Clone, Copy)]
+pub struct Wake;
 
 /// Process start, captured as the very first thing `main` does — every §4.1
 /// timing in the log is relative to it.
@@ -44,6 +55,7 @@ keys:
   q, Esc        quit
   ←/→, gg/G     previous / next file, first / last
   =/-, 0, 1, 2  zoom, fit, 100%, 200%
+  k, Space      play / pause · j / l shuttle · , / . frame step
   i             info panel
   y / Y         copy image / copy path
   d / u         trash / undo
@@ -66,13 +78,17 @@ fn main() {
     // negotiates an adapter (§4.1).
     let library = state::Library::start(&path);
 
-    let event_loop = match EventLoop::new() {
+    let event_loop = match EventLoop::<Wake>::with_user_event().build() {
         Ok(e) => e,
         Err(e) => {
             eprintln!("error: could not start the event loop: {e}");
             std::process::exit(1);
         }
     };
+    let proxy = event_loop.create_proxy();
+    library.set_waker(std::sync::Arc::new(move || {
+        let _ = proxy.send_event(Wake);
+    }));
     let mut app = app::App::new(path, library);
     if let Err(e) = event_loop.run_app(&mut app) {
         eprintln!("error: {e}");

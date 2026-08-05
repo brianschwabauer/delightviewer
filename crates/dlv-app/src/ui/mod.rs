@@ -10,6 +10,8 @@ pub mod help;
 pub mod info;
 pub mod rename;
 pub mod toast;
+pub mod transport;
+pub mod waveform;
 
 use egui::{Color32, CornerRadius, Stroke, StrokeKind};
 

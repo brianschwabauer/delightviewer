@@ -22,6 +22,9 @@ env_logger = "0.11"
 # Shared with delightvideo by path (§2.1). `default-features = false` drops
 # whisper.cpp — the viewer never transcribes (§2.2).
 dv-media = { path = "../delightvideo/crates/dv-media", default-features = false }
+# The playback controller (§4.6, §6 M2): one file in, NV12 frame textures and
+# audio out. Brings wgpu 29 — the same one `egui_wgpu::wgpu` re-exports.
+dv-playback = { path = "../delightvideo/crates/dv-playback" }
 
 # Version lockstep with delightvideo (§2.3). wgpu is reached only through
 # `egui_wgpu::wgpu`, never as a direct dependency.

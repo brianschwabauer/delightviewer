@@ -352,6 +352,33 @@ mod tests {
         assert!(!webp_is_animated(still));
     }
 
+    /// The M2 fixture zoo (§8): every generated file must land in the DocKind
+    /// the viewer routes on. These are real ffmpeg-produced containers, which
+    /// is the point — §7 risk 7 is about builds disagreeing about them.
+    #[test]
+    fn the_fixture_zoo_classifies() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
+        for (name, want) in [
+            ("a-red-800x600.png", DocKind::Still),
+            ("d-testsrc-4000x3000.jpg", DocKind::Still),
+            ("f-anim-10f.gif", DocKind::AnimatedStill),
+            ("g-anim-8f.png", DocKind::AnimatedStill),
+            ("h-anim-12f.webp", DocKind::AnimatedStill),
+            ("i-anim-6f.avif", DocKind::AnimatedStill),
+            ("j-still.avif", DocKind::Still),
+            ("k-clip-3s.mp4", DocKind::Video),
+            ("l-tone-3s.mp3", DocKind::Audio),
+            ("m-tone-2s.wav", DocKind::Audio),
+        ] {
+            let path = dir.join(name);
+            assert_eq!(
+                classify(&path).unwrap_or_else(|e| panic!("{name}: {e}")),
+                want,
+                "{name}"
+            );
+        }
+    }
+
     #[test]
     fn bmff_image_brands_are_avif_not_video() {
         let mut avif = Vec::new();

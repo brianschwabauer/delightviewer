@@ -11,15 +11,19 @@
 //! M0 implemented the still-image slice: classification, still decode, EXIF
 //! orientation and the yazi cache lookup. M1 added the two things the
 //! interaction core needs to know about a *directory* and a *file's
-//! properties* — [`siblings`] and [`meta`]. Animated stills, video, audio, PDF
-//! and SVG are classified but not yet decoded.
+//! properties* — [`siblings`] and [`meta`]. M2 added [`animated`], the looping
+//! decoder for gif/apng/animated-webp/avif-sequence. Video and audio are
+//! classified here and played by the app's dv-playback controller — they never
+//! decode in this crate. PDF and SVG land in M3.
 
+pub mod animated;
 pub mod classify;
 pub mod meta;
 pub mod siblings;
 pub mod still;
 pub mod yazi_cache;
 
+pub use animated::{decode_animation, AnimFrame, Animation};
 pub use classify::{classify, DocKind};
 pub use meta::Meta;
 pub use siblings::Siblings;

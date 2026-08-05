@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dlv_doc::{Meta, Orientation, Siblings};
+use dlv_doc::{Animation, DocKind, Meta, Orientation, Siblings};
 use winit::application::ApplicationHandler;
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow};
@@ -23,7 +23,8 @@ use crate::fileops;
 use crate::gesture::{self, GestureEvent, Gestures, Vec2, View, WheelUnit};
 use crate::graphics::{Gfx, BG};
 use crate::keymap::{Chord, Context, Keymap, Lookup, Mods};
-use crate::state::{Frame, Library, Msg};
+use crate::playback::Player;
+use crate::state::{Doc, Frame, Library, Msg};
 use crate::ui;
 
 /// Fixed floating size, matched by the Hyprland windowrule (§1). Content
@@ -41,8 +42,15 @@ const CROSSFADE: Duration = Duration::from_millis(80);
 const POSITION_LINGER: Duration = Duration::from_millis(1400);
 
 /// One uploaded image plus the display transform it wants.
+///
+/// `_handle` is `Some` for pixels egui owns (a decoded still, an animation
+/// frame) and `None` for a texture registered with the renderer by hand — a
+/// video frame converted by `video.rs`. It is never read: holding it is what
+/// keeps egui's texture alive. Everything downstream draws `id`, so a video
+/// frame and a JPEG are the same thing to the view transform (§6 M2).
 struct Texture {
-    handle: egui::TextureHandle,
+    _handle: Option<egui::TextureHandle>,
+    id: egui::TextureId,
     /// Source pixel size, *before* orientation.
     size: (u32, u32),
     orientation: Orientation,
@@ -167,6 +175,75 @@ impl DebugScript {
     }
 }
 
+/// A looping animated still (§4.2): the decoded frames, the clock they play
+/// against, and the single egui texture they take turns living in.
+///
+/// One texture, updated in place, not one per frame: a 200-frame animation
+/// would otherwise be 200 live GPU textures for a picture that shows one of
+/// them at a time.
+struct AnimState {
+    anim: Arc<Animation>,
+    started: Instant,
+    /// Which frame the texture currently holds.
+    index: Option<usize>,
+    texture: Option<egui::TextureHandle>,
+}
+
+impl AnimState {
+    fn new(anim: Arc<Animation>) -> AnimState {
+        AnimState {
+            anim,
+            started: Instant::now(),
+            index: None,
+            texture: None,
+        }
+    }
+
+    /// The frame due at `now`, uploaded if it is not the one already up.
+    /// `None` means nothing changed and the last texture still stands.
+    fn tick(&mut self, ctx: &egui::Context, now: Instant) -> Option<Texture> {
+        let elapsed = now.saturating_duration_since(self.started).as_micros() as i64;
+        let want = self.anim.frame_at(elapsed);
+        if self.index == Some(want) && self.texture.is_some() {
+            return None;
+        }
+        let frame = self.anim.frames.get(want)?;
+        let size = [self.anim.width as usize, self.anim.height as usize];
+        let image = egui::ColorImage::from_rgba_unmultiplied(size, &frame.rgba);
+        match &mut self.texture {
+            Some(handle) => handle.set(image, egui::TextureOptions::LINEAR),
+            None => {
+                self.texture = Some(ctx.load_texture("animation", image, egui::TextureOptions::LINEAR))
+            }
+        }
+        self.index = Some(want);
+        let handle = self.texture.as_ref()?;
+        Some(Texture {
+            id: handle.id(),
+            _handle: Some(handle.clone()),
+            size: (self.anim.width, self.anim.height),
+            orientation: Orientation::Normal,
+        })
+    }
+
+    /// When the next frame is due — the repaint policy's deadline, so a slow
+    /// animation costs slow repaints.
+    fn next_deadline(&self, now: Instant) -> Instant {
+        let elapsed = now.saturating_duration_since(self.started).as_micros() as i64;
+        let total = self.anim.total_us().max(1);
+        let mut t = elapsed.rem_euclid(total);
+        let mut acc = 0i64;
+        for f in &self.anim.frames {
+            acc += f.delay_us;
+            if t < f.delay_us {
+                return now + Duration::from_micros((acc - elapsed.rem_euclid(total)).max(1) as u64);
+            }
+            t -= f.delay_us;
+        }
+        now + Duration::from_millis(16)
+    }
+}
+
 pub struct App {
     siblings: Siblings,
     library: Library,
@@ -180,7 +257,13 @@ pub struct App {
     outgoing: Option<Texture>,
     /// Frames waiting for the next redraw (textures need an egui context).
     pending_placeholder: Option<(PathBuf, Frame)>,
-    pending_image: Option<(PathBuf, Arc<Frame>)>,
+    pending_doc: Option<(PathBuf, Doc)>,
+
+    /// Video/audio transport (§4.6). Built on the first temporal file and kept
+    /// afterwards — the cpal device and the controller thread cost ~25 ms.
+    player: Option<Player>,
+    /// An animated still, looping (§4.2). No transport, by design.
+    anim: Option<AnimState>,
 
     /// When the real image started fading in.
     swapped_at: Option<Instant>,
@@ -226,7 +309,9 @@ impl App {
             image: None,
             outgoing: None,
             pending_placeholder: None,
-            pending_image: None,
+            pending_doc: None,
+            player: None,
+            anim: None,
             swapped_at: None,
             error: None,
             gestures: Gestures::new(),
@@ -301,11 +386,19 @@ impl App {
                         self.pending_placeholder = Some((path, f));
                     }
                 }
-                Msg::Loaded(path, f) => {
+                Msg::Loaded(path, doc) => {
                     if path == current {
-                        self.pending_image = Some((path, f));
+                        self.pending_doc = Some((path, doc));
                         self.error = None;
                     }
+                }
+                // The waveform is cached in the Library; the redraw picks it up
+                // from there, so there is nothing to do but come back awake.
+                Msg::Waveform(_, _) => {}
+                // A neighbour that turned out to be temporal media: classified,
+                // deliberately not decoded (§6 M2's preload policy).
+                Msg::Deferred(path, kind) => {
+                    log::debug!("preload skipped {kind:?} {}", path.display());
                 }
                 Msg::Failed(path, e) => {
                     log::warn!("{}: {e}", path.display());
@@ -326,16 +419,50 @@ impl App {
                 log::info!("t+{:>6.1}ms  placeholder-drawn", crate::since_start_ms());
             }
         }
-        if let Some((path, f)) = self.pending_image.take() {
-            self.image = Some(upload(ctx, "image", &f));
-            self.swapped_at = Some(Instant::now());
-            self.meta = Some(Meta::read(
-                &path,
-                Some(f.kind),
-                Some(f.display_size()),
-            ));
-            log::info!("t+{:>6.1}ms  real-frame-swapped", crate::since_start_ms());
+        let Some((path, doc)) = self.pending_doc.take() else {
+            return;
+        };
+        match doc {
+            Doc::Still(f) => {
+                self.image = Some(upload(ctx, "image", &f));
+                self.meta = Some(Meta::read(&path, Some(f.kind), Some(f.display_size())));
+            }
+            Doc::Animated(anim) => {
+                self.meta = Some(Meta::read(
+                    &path,
+                    Some(DocKind::AnimatedStill),
+                    Some((anim.width, anim.height)),
+                ));
+                log::info!(
+                    "t+{:>6.1}ms  animation  {} frames, {:.2}s loop",
+                    crate::since_start_ms(),
+                    anim.frames.len(),
+                    anim.total_us() as f32 / 1e6
+                );
+                self.anim = Some(AnimState::new(anim));
+            }
+            Doc::Temporal(info) => {
+                self.meta = Some(Meta::read(
+                    &path,
+                    Some(info.kind),
+                    (info.width > 0).then_some((info.width, info.height)),
+                ));
+                self.open_temporal(&path, &info);
+            }
         }
+        self.swapped_at = Some(Instant::now());
+        log::info!("t+{:>6.1}ms  real-frame-swapped", crate::since_start_ms());
+    }
+
+    /// Hand a video/audio file to the controller, building it on first use
+    /// (§4.1 — cpal is not initialised until something actually plays).
+    fn open_temporal(&mut self, path: &Path, info: &crate::state::TemporalInfo) {
+        let now = Instant::now();
+        let Some(gfx) = &self.gfx else { return };
+        let player = self
+            .player
+            .get_or_insert_with(|| Player::new(&gfx.device, &gfx.queue, now));
+        player.open(path, info, now);
     }
 
     // ── Navigation ─────────────────────────────────────────────────────────
@@ -381,6 +508,18 @@ impl App {
         self.error = None;
         self.swapped_at = None;
         self.meta = None;
+        self.anim = None;
+        self.pending_doc = None;
+        // Leaving a video must stop its audio, not merely stop drawing it. The
+        // controller itself is kept — reopening one is a `set_source`.
+        if let (Some(player), Some(gfx)) = (&mut self.player, &mut self.gfx) {
+            player.close(&mut gfx.renderer);
+            // Closing frees the converted frame's texture, so a video cannot
+            // be the thing that slides away: its pixels are already gone.
+            if self.outgoing.as_ref().is_some_and(|t| t._handle.is_none()) {
+                self.outgoing = None;
+            }
+        }
         self.navigated_at = Some(now);
         self.gestures
             .reset_for_new_item(direction, now, viewport_width);
@@ -389,8 +528,8 @@ impl App {
         // The file being shown is requested first, so the single worker's queue
         // is already a priority queue (state.rs).
         self.library.request(&path);
-        if let Some(frame) = self.library.get(&path).cloned() {
-            self.pending_image = Some((path.clone(), frame));
+        if let Some(doc) = self.library.get(&path).cloned() {
+            self.pending_doc = Some((path.clone(), doc));
         } else if let Some(e) = self.library.error(&path) {
             self.error = Some(e.to_string());
         }
@@ -403,20 +542,26 @@ impl App {
     }
 
     /// Warm the two files on either side, and drop anything further away.
+    ///
+    /// `preload`, not `request`: a neighbour that turns out to be a video or an
+    /// audio file is classified and then left alone (§6 M2). Warming those
+    /// would mean a decoder — and, for audio, a full waveform pass — running
+    /// for a file nobody has asked to see, three of them at a time in a folder
+    /// of clips. Stills stay eagerly warmed; that is what makes `→` instant.
     fn preload_neighbours(&mut self) {
         let keep: Vec<PathBuf> = [0isize, 1, -1]
             .iter()
             .filter_map(|&o| self.siblings.peek(o).map(Path::to_path_buf))
             .collect();
         for path in keep.iter().skip(1) {
-            self.library.request(path);
+            self.library.preload(path);
         }
         self.library.prune(&keep);
     }
 
     // ── Command router ─────────────────────────────────────────────────────
 
-    fn execute(&mut self, cmd: Command, input: &gesture::Input) {
+    fn execute(&mut self, cmd: Command, input: &gesture::Input, held: bool) {
         match cmd {
             Command::Quit => self.quit = true,
             Command::Escape => self.escape(input),
@@ -450,20 +595,62 @@ impl App {
             }
             Command::Undo => self.undo(),
 
-            // M2/M3/M4 own these; the bindings exist so the keys are reserved
-            // and so `?` tells the truth about what the app will do.
+            // M4 owns this; the binding exists so `Tab` is reserved and `?`
+            // tells the truth about what the app will do.
             Command::ToggleEdit => self.toasts.notify("Edit mode lands in M4", false),
+
+            // Transport (§5) — inert unless a temporal file is open, which is
+            // why every arm goes through `transport`.
             Command::PlayPause
             | Command::ShuttleReverse
             | Command::ShuttleForward
+            | Command::SkipBack
+            | Command::SkipForward
             | Command::PrevEdge
             | Command::NextEdge
             | Command::StepBack
             | Command::StepForward
             | Command::Mute
             | Command::VolumeUp
-            | Command::VolumeDown => {}
+            | Command::VolumeDown => self.transport(cmd, input.now, held),
+
             Command::PageUp | Command::PageDown => {}
+        }
+    }
+
+    /// The transport keys (§5, §7.3's ladder). Nothing here has any effect
+    /// unless the controller has a file open: an animated still deliberately
+    /// has no transport, and a photograph has nothing to play.
+    fn transport(&mut self, cmd: Command, now: Instant, held: bool) {
+        let Some(player) = self.player.as_mut().filter(|p| p.kind().is_some()) else {
+            return;
+        };
+        match cmd {
+            Command::PlayPause => player.play_pause(now),
+            Command::ShuttleReverse => player.shuttle(-1.0, held, now),
+            Command::ShuttleForward => player.shuttle(1.0, held, now),
+            Command::SkipBack => player.skip(-crate::playback::SKIP_US, now),
+            Command::SkipForward => player.skip(crate::playback::SKIP_US, now),
+            Command::PrevEdge => player.seek_edge(false, now),
+            Command::NextEdge => player.seek_edge(true, now),
+            Command::StepBack => player.step(-1, now),
+            Command::StepForward => player.step(1, now),
+            Command::Mute => {
+                let muted = player.toggle_mute(now);
+                self.toasts
+                    .notify(if muted { "Muted" } else { "Unmuted" }.to_string(), false);
+            }
+            Command::VolumeUp | Command::VolumeDown => {
+                let step = if cmd == Command::VolumeUp {
+                    crate::playback::VOLUME_STEP
+                } else {
+                    -crate::playback::VOLUME_STEP
+                };
+                let v = player.nudge_volume(step, now);
+                self.toasts
+                    .notify(format!("Volume {}%", (v * 100.0).round() as i32), false);
+            }
+            _ => {}
         }
     }
 
@@ -505,7 +692,7 @@ impl App {
     /// `y` — image data for stills, the path for everything else (§5).
     fn copy_image(&mut self) {
         let path = self.path();
-        let Some(frame) = self.library.get(&path).cloned() else {
+        let Some(frame) = self.library.still(&path).cloned() else {
             // Nothing decoded (a video, a PDF, a failed decode): the path is
             // the useful thing to have on the clipboard.
             self.copy_path();
@@ -667,36 +854,42 @@ impl App {
 
     /// Turn key presses into commands through the keymap (§5). Returns the
     /// commands to run, in order.
-    fn route_keys(&mut self, ctx: &egui::Context) -> Vec<Command> {
+    fn route_keys(&mut self, ctx: &egui::Context) -> Vec<(Command, bool)> {
         let mut out = Vec::new();
         // While the rename field is up the keymap is bypassed entirely, so
         // typing a file name cannot trash the file it names.
         if self.rename.is_some() {
             return out;
         }
-        let presses: Vec<Chord> = ctx.input(|i| {
+        // The repeat flag rides along: it is what paces a *held* `j`/`l` up the
+        // shuttle ladder instead of letting key repeat rocket it to 128×.
+        let presses: Vec<(Chord, bool)> = ctx.input(|i| {
             i.events
                 .iter()
                 .filter_map(|e| match e {
                     egui::Event::Key {
                         key,
                         pressed: true,
+                        repeat,
                         modifiers,
                         ..
-                    } => Some(Chord {
-                        mods: Mods::from_egui(*modifiers),
-                        key: *key,
-                    }),
+                    } => Some((
+                        Chord {
+                            mods: Mods::from_egui(*modifiers),
+                            key: *key,
+                        },
+                        *repeat,
+                    )),
                     _ => None,
                 })
                 .collect()
         });
         let contexts = self.contexts();
-        for chord in presses {
+        for (chord, held) in presses {
             match self.keymap.lookup(&contexts, &self.pending_chords, chord) {
                 Lookup::Match(cmd) => {
                     self.pending_chords.clear();
-                    out.push(cmd);
+                    out.push((cmd, held));
                 }
                 Lookup::Prefix => self.pending_chords.push(chord),
                 Lookup::None => {
@@ -776,6 +969,21 @@ impl App {
             if let Some(deadline) = debug_deadline {
                 next = Some(next.map_or(deadline, |n| n.min(deadline)));
             }
+            // A frame the controller was asked for but has not published yet:
+            // it lands in a few milliseconds and there is no event to carry it.
+            if self
+                .player
+                .as_ref()
+                .is_some_and(crate::playback::Player::awaiting_frame)
+            {
+                let deadline = now + Duration::from_millis(4);
+                next = Some(next.map_or(deadline, |n| n.min(deadline)));
+            }
+            // A looping animation wakes up for its next frame and not before:
+            // a 10 fps gif has no business asking for 60 repaints a second.
+            if let Some(deadline) = self.anim.as_ref().map(|a| a.next_deadline(now)) {
+                next = Some(next.map_or(deadline, |n| n.min(deadline)));
+            }
             self.repaint_at = next;
         }
     }
@@ -786,7 +994,15 @@ impl App {
                 .swapped_at
                 .map(|at| now.duration_since(at) < CROSSFADE)
                 .unwrap_or(false);
+        let playing = self.player.as_ref().is_some_and(Player::is_playing);
+        let strip_awake = self
+            .player
+            .as_ref()
+            .filter(|p| p.kind().is_some())
+            .is_some_and(|p| now < p.strip_deadline());
         fading
+            || playing
+            || strip_awake
             || self.gestures.is_animating(now)
             || self.toasts.next_repaint(now).is_some()
             || self
@@ -810,8 +1026,9 @@ impl App {
 
         // Gestures first: a drag that lands this frame should be reflected in
         // what this frame draws, not in the next one.
-        let mut commands = Vec::new();
-        if self.rename.is_none() && !self.help_open {
+        let mut commands: Vec<(Command, bool)> = Vec::new();
+        self.media_pointer(area, &input);
+        if self.rename.is_none() && !self.help_open && !self.is_audio_view() {
             for event in self.gestures.update(&input) {
                 match event {
                     GestureEvent::Navigate(offset) => self.navigate(offset, input.now),
@@ -832,18 +1049,18 @@ impl App {
         commands.extend(self.route_keys(ui.ctx()));
         let scripted = self.debug.as_mut().and_then(|d| d.due(input.now));
         if let Some((cmd, _)) = &scripted {
-            commands.push(*cmd);
+            commands.push((*cmd, false));
         }
         // A click on the toast's Undo button is the same command the `u` key is.
         if input.pointer_released {
             if let Some(pos) = ui.ctx().input(|i| i.pointer.interact_pos()) {
                 if self.toasts.undo_hit(pos) {
-                    commands.push(Command::Undo);
+                    commands.push((Command::Undo, false));
                 }
             }
         }
-        for cmd in commands {
-            self.execute(cmd, &input);
+        for (cmd, held) in commands {
+            self.execute(cmd, &input, held);
             if self.quit {
                 return;
             }
@@ -856,8 +1073,79 @@ impl App {
             self.commit_rename(name);
         }
 
+        self.tick_media(ui.ctx(), input.now);
         self.draw_content(&painter, area, input.now);
         self.draw_overlays(ui, area, input.now);
+    }
+
+    // ── Temporal media ─────────────────────────────────────────────────────
+
+    fn is_audio_view(&self) -> bool {
+        self.player
+            .as_ref()
+            .is_some_and(|p| p.kind() == Some(DocKind::Audio))
+    }
+
+    /// Does the transport strip belong on screen at all? Video and Audio only
+    /// — an animated still gets no controls, by design (§1).
+    fn has_transport(&self) -> bool {
+        self.player.as_ref().is_some_and(|p| p.kind().is_some())
+    }
+
+    /// Pointer work that belongs to the transport: keeping the strip awake,
+    /// and the click/drag seek on the waveform and the position bar.
+    fn media_pointer(&mut self, area: egui::Rect, input: &gesture::Input) {
+        if !self.has_transport() {
+            return;
+        }
+        let moved = input.pointer_delta.x.abs() + input.pointer_delta.y.abs() > 0.1;
+        let Some(player) = self.player.as_mut() else {
+            return;
+        };
+        if moved || input.pointer_down || input.pointer_pressed {
+            player.note_activity(input.now);
+        }
+        if !input.pointer_down && !input.pointer_pressed {
+            return;
+        }
+        // The pointer arrives centred on the viewport (gesture space); the
+        // seek targets are in screen points.
+        let Some(p) = input.pointer else { return };
+        let pos = area.center() + egui::vec2(p.x, p.y);
+        let audio = player.kind() == Some(DocKind::Audio);
+        let strip = ui::transport::rect(area).expand2(egui::vec2(0.0, 8.0));
+        if strip.contains(pos) {
+            let f = ((pos.x - strip.left()) / strip.width().max(1.0)).clamp(0.0, 1.0);
+            player.seek_fraction(f, input.now);
+        } else if audio {
+            if let Some(f) = ui::waveform::seek_fraction(area, pos) {
+                player.seek_fraction(f, input.now);
+            }
+        }
+    }
+
+    /// Advance whatever is moving — the looping animation's frame, and the
+    /// controller's newest decoded frame — into `self.image`, which is what
+    /// the view transform draws. A video frame and a JPEG are the same thing
+    /// by the time they get there (`video.rs`).
+    fn tick_media(&mut self, ctx: &egui::Context, now: Instant) {
+        if let Some(anim) = &mut self.anim {
+            if let Some(tex) = anim.tick(ctx, now) {
+                self.image = Some(tex);
+            }
+        }
+        let Some(gfx) = &mut self.gfx else { return };
+        let Some(player) = &mut self.player else { return };
+        if let Some(frame) = player.frame(&gfx.device, &gfx.queue, &mut gfx.renderer) {
+            self.image = Some(Texture {
+                _handle: None,
+                id: frame.id,
+                size: (frame.width, frame.height),
+                // A video frame carries no EXIF; rotation metadata in a
+                // container is M5's problem, not the viewer's.
+                orientation: Orientation::Normal,
+            });
+        }
     }
 
     fn draw_content(&mut self, painter: &egui::Painter, area: egui::Rect, now: Instant) {
@@ -891,9 +1179,30 @@ impl App {
             }
             (Some(p), None) => draw_item(painter, area, p, view, x, dismiss, 1.0),
             (None, Some(i)) => draw_item(painter, area, i, view, x, dismiss, 1.0),
+            // An audio file's picture is its waveform (§4.6).
+            (None, None) if self.is_audio_view() => {
+                let path = self.path();
+                match self.library.waveform(&path) {
+                    Some(w) => {
+                        let progress = self
+                            .player
+                            .as_ref()
+                            .map(|p| ui::transport::progress(&p.state()))
+                            .unwrap_or(0.0);
+                        ui::waveform::draw(painter, area, w, progress);
+                    }
+                    None => ui::waveform::draw_pending(painter, area),
+                }
+            }
             // Nothing decoded yet: the file name is the first frame (§4.1).
             (None, None) => {
                 draw_first_frame(painter, area, &self.title(), self.error.as_deref());
+            }
+        }
+
+        if let Some(player) = &self.player {
+            if player.kind().is_some() {
+                ui::transport::draw(painter, area, &player.state(), player.strip_alpha(now));
             }
         }
     }
@@ -951,7 +1260,7 @@ impl App {
     }
 }
 
-impl ApplicationHandler for App {
+impl ApplicationHandler<crate::Wake> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.gfx.is_none() {
             if let Err(e) = self.init_gfx(event_loop) {
@@ -978,15 +1287,23 @@ impl ApplicationHandler for App {
         }
     }
 
-    /// Worker results arrive on a channel, not as winit events, so the wait
-    /// has to be bounded while anything is still in flight.
+    /// A worker finished something. M1 discovered these by polling every 2 ms
+    /// while a decode was in flight; M2 replaced that with this wakeup, so an
+    /// idle viewer really is idle and a playing one is paced by its own frames.
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: crate::Wake) {
+        if self.poll_workers() {
+            if let Some(gfx) = &self.gfx {
+                gfx.window.request_redraw();
+            }
+        }
+    }
+
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if self.poll_workers() {
             if let Some(gfx) = &self.gfx {
                 gfx.window.request_redraw();
             }
         }
-        let loading = self.library.is_loading(&self.path()) && self.image.is_none();
         let now = Instant::now();
         match self.repaint_at {
             Some(at) if at <= now => {
@@ -996,11 +1313,6 @@ impl ApplicationHandler for App {
                 }
             }
             Some(at) => event_loop.set_control_flow(ControlFlow::WaitUntil(at)),
-            None if loading => {
-                // 2 ms is imperceptible and keeps the swap off the critical path.
-                event_loop
-                    .set_control_flow(ControlFlow::WaitUntil(now + Duration::from_millis(2)));
-            }
             None => event_loop.set_control_flow(ControlFlow::Wait),
         }
     }
@@ -1009,6 +1321,15 @@ impl ApplicationHandler for App {
     /// is still alive — egui-winit's clipboard worker must be joined here, not
     /// when `run_app` drops us (the same SIGSEGV-at-quit delightvideo hit).
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        // The controller thread and the cpal stream must go before the device
+        // they were built from.
+        if let Some(mut player) = self.player.take() {
+            if let Some(gfx) = &mut self.gfx {
+                player.close(&mut gfx.renderer);
+            }
+            player.shutdown();
+        }
+        self.anim = None;
         self.placeholder = None;
         self.image = None;
         self.outgoing = None;
@@ -1037,8 +1358,10 @@ fn upload(ctx: &egui::Context, name: &str, f: &Frame) -> Texture {
         None => (f.width, f.height, f.rgba.as_slice()),
     };
     let image = egui::ColorImage::from_rgba_unmultiplied([tw as usize, th as usize], pixels);
+    let handle = ctx.load_texture(name, image, egui::TextureOptions::LINEAR);
     Texture {
-        handle: ctx.load_texture(name, image, egui::TextureOptions::LINEAR),
+        id: handle.id(),
+        _handle: Some(handle),
         size: (f.width, f.height),
         orientation: f.orientation,
     }
@@ -1121,7 +1444,7 @@ fn draw_item(
 
     let a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
     let tint = egui::Color32::from_white_alpha(a);
-    let mut mesh = egui::Mesh::with_texture(tex.handle.id());
+    let mut mesh = egui::Mesh::with_texture(tex.id);
     push_oriented_quad(&mut mesh, placed, tex.orientation, tint);
     // Clip to the window so a zoomed or sliding image cannot paint over the
     // overlays' margins.

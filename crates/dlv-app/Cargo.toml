@@ -16,6 +16,7 @@ log.workspace = true
 env_logger.workspace = true
 dlv-doc = { version = "0.1.0", path = "../dlv-doc" }
 dv-media.workspace = true
+dv-playback.workspace = true
 # Only to decode yazi's cached preview JPEG on the placeholder path (§4.1).
 image.workspace = true
 egui.workspace = true

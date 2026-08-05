@@ -293,6 +293,9 @@ impl Keymap {
         reg(Global, vec![Chord::plain(Key::K)], Command::PlayPause);
         reg(Global, vec![Chord::plain(Key::J)], Command::ShuttleReverse);
         reg(Global, vec![Chord::plain(Key::L)], Command::ShuttleForward);
+        // Shifted j/l skip ten seconds — delightvideo's `J`/`L` (§7.3 there).
+        reg(Global, vec![Chord::shift(Key::J)], Command::SkipBack);
+        reg(Global, vec![Chord::shift(Key::L)], Command::SkipForward);
         reg(Global, vec![Chord::plain(Key::OpenBracket)], Command::PrevEdge);
         reg(Global, vec![Chord::plain(Key::CloseBracket)], Command::NextEdge);
         reg(Global, vec![Chord::plain(Key::Space)], Command::PlayPause);
