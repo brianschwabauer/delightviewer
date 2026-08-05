@@ -642,6 +642,7 @@ dependencies = [
  "image",
  "log",
  "pollster",
+ "tempfile",
  "thiserror 2.0.19",
  "winit",
 ]

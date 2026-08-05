@@ -6,8 +6,13 @@
 //! before pixels, real frame swapped in when it lands.
 
 mod app;
+mod command;
+mod fileops;
+mod gesture;
 mod graphics;
+mod keymap;
 mod state;
+mod ui;
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -35,7 +40,14 @@ usage:
   delightviewer --help | --version
 
 keys:
-  q, Esc    quit
+  ?             show the full keymap
+  q, Esc        quit
+  ←/→, gg/G     previous / next file, first / last
+  =/-, 0, 1, 2  zoom, fit, 100%, 200%
+  i             info panel
+  y / Y         copy image / copy path
+  d / u         trash / undo
+  r             rename
 ";
 
 fn main() {
@@ -52,7 +64,7 @@ fn main() {
 
     // Workers first, window second — the decode is already running while wgpu
     // negotiates an adapter (§4.1).
-    let loader = state::start(&path);
+    let library = state::Library::start(&path);
 
     let event_loop = match EventLoop::new() {
         Ok(e) => e,
@@ -61,7 +73,7 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let mut app = app::App::new(path, loader);
+    let mut app = app::App::new(path, library);
     if let Err(e) = event_loop.run_app(&mut app) {
         eprintln!("error: {e}");
         std::process::exit(1);
@@ -94,7 +106,10 @@ fn parse_args() -> Result<Option<PathBuf>, i32> {
         }
     }
     match file {
-        Some(p) if p.exists() => Ok(Some(p)),
+        // Canonicalized once, here, so that every later comparison — decode
+        // results against the displayed file, the sibling list against its
+        // members — is comparing the same spelling of the same path.
+        Some(p) if p.exists() => Ok(Some(p.canonicalize().unwrap_or(p))),
         Some(p) => {
             eprintln!("error: {} does not exist", p.display());
             Err(1)

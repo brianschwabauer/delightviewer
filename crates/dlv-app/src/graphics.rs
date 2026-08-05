@@ -5,6 +5,7 @@
 //! frames can be drawn as wgpu textures under egui from M2 on, and so the
 //! cold-start path (§4.1) can decide exactly what the first frame contains.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use egui_wgpu::wgpu;
@@ -49,6 +50,11 @@ impl Gfx {
             .get_default_config(&adapter, size.width.max(1), size.height.max(1))
             .ok_or_else(|| GfxError("surface not supported by adapter".into()))?;
         surface_config.present_mode = wgpu::PresentMode::AutoVsync;
+        // COPY_SRC so `DLV_DEBUG_SHOT` (§8) can read back exactly what was
+        // drawn. It costs nothing when nothing reads it, and it is the only
+        // way to screenshot the viewer that does not depend on the compositor
+        // being unlocked and the window being on top.
+        surface_config.usage |= wgpu::TextureUsages::COPY_SRC;
         // egui outputs sRGB-encoded colors; give it a non-sRGB view format.
         let caps = surface.get_capabilities(&adapter);
         if let Some(&fmt) = caps.formats.iter().find(|f| {
@@ -99,7 +105,10 @@ impl Gfx {
 
     /// Tessellate and present one egui frame. Returns false when the surface
     /// was unavailable and the caller should just ask for another redraw.
-    pub fn present(&mut self, full_output: egui::FullOutput) -> bool {
+    ///
+    /// `capture`, when set, writes the frame to that path as a PNG before it
+    /// is presented — the `DLV_DEBUG_SHOT` self-test hook (§8).
+    pub fn present(&mut self, full_output: egui::FullOutput, capture: Option<&Path>) -> bool {
         use wgpu::CurrentSurfaceTexture as Cst;
         let frame = match self.surface.get_current_texture() {
             Cst::Success(f) | Cst::Suboptimal(f) => f,
@@ -165,8 +174,99 @@ impl Gfx {
         }
         self.queue
             .submit(user_buffers.into_iter().chain([encoder.finish()]));
+        if let Some(path) = capture {
+            if let Err(e) = self.capture_frame(&frame.texture, path) {
+                log::warn!("DLV_DEBUG_SHOT: {e}");
+            }
+        }
         frame.present();
         true
+    }
+
+    /// Read the just-rendered surface texture back and write it as a PNG.
+    ///
+    /// Synchronous and slow by design: it exists so a milestone can be driven
+    /// and inspected without an input-injection stack or an unlocked screen,
+    /// and it only ever runs when `DLV_DEBUG_SHOT` is set.
+    fn capture_frame(&self, texture: &wgpu::Texture, path: &Path) -> Result<(), String> {
+        let (w, h) = (self.surface_config.width, self.surface_config.height);
+        // `copy_texture_to_buffer` wants rows aligned to 256 bytes.
+        let unpadded = w as usize * 4;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
+        let padded = unpadded.div_ceil(align) * align;
+
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("capture"),
+            size: (padded * h as usize) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("capture"),
+            });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded as u32),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit([encoder.finish()]);
+
+        let slice = buffer.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        self.device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .map_err(|e| format!("poll: {e}"))?;
+        rx.recv()
+            .map_err(|e| e.to_string())?
+            .map_err(|e| format!("map: {e}"))?;
+
+        let bgra = matches!(
+            self.surface_config.format,
+            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+        );
+        let data = slice.get_mapped_range();
+        let mut rgba = Vec::with_capacity(unpadded * h as usize);
+        for row in 0..h as usize {
+            let start = row * padded;
+            for px in data[start..start + unpadded].chunks_exact(4) {
+                if bgra {
+                    rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
+                } else {
+                    rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+                }
+            }
+        }
+        drop(data);
+        buffer.unmap();
+
+        let image = image::RgbaImage::from_raw(w, h, rgba).ok_or("buffer size mismatch")?;
+        image.save(path).map_err(|e| e.to_string())?;
+        log::info!("DLV_DEBUG_SHOT: wrote {}", path.display());
+        Ok(())
     }
 }
 

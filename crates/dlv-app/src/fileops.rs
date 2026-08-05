@@ -1,0 +1,314 @@
+//! File operations (§5, §6 M1): `y` copy, `Y` copy path, `d` trash with undo,
+//! `r` rename.
+//!
+//! Everything here shells out. `wl-copy` and `gio` are spawned CLIs, not
+//! crates (§Constraints): a Wayland clipboard needs a process that outlives
+//! the copy to serve the data, which is exactly what `wl-copy` is for and
+//! exactly what a library inside a process that is about to quit cannot do.
+//! `gio trash` is the freedesktop trash implementation already installed, and
+//! it puts files where the desktop's own "restore" expects them.
+//!
+//! Nothing here blocks the event loop for longer than a `spawn`: the encode
+//! for a clipboard copy runs on a worker and the pipe write goes with it.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+/// A file operation's outcome, as the toast will phrase it.
+#[derive(Debug, Clone)]
+pub enum OpResult {
+    Ok(String),
+    Failed(String),
+}
+
+impl OpResult {
+    pub fn message(&self) -> &str {
+        match self {
+            OpResult::Ok(m) | OpResult::Failed(m) => m,
+        }
+    }
+
+    pub fn is_error(&self) -> bool {
+        matches!(self, OpResult::Failed(_))
+    }
+}
+
+/// Put `text` on the Wayland clipboard.
+pub fn copy_text(text: &str) -> OpResult {
+    match spawn_wl_copy(&["--type", "text/plain;charset=utf-8"], text.as_bytes()) {
+        Ok(()) => OpResult::Ok(format!("Copied {text}")),
+        Err(e) => OpResult::Failed(format!("Copy failed: {e}")),
+    }
+}
+
+/// Put a still image on the clipboard as PNG (§5 `y`).
+///
+/// PNG rather than the source bytes: it is the one image type every Wayland
+/// consumer accepts, and re-encoding an already-decoded RGBA buffer is a few
+/// tens of milliseconds even for a large photo. Orientation is baked in here —
+/// the clipboard has nowhere to carry an EXIF display transform, so this is
+/// the one place the viewer does rotate pixels.
+pub fn copy_image_png(png: &[u8]) -> OpResult {
+    match spawn_wl_copy(&["--type", "image/png"], png) {
+        Ok(()) => OpResult::Ok("Copied image".to_string()),
+        Err(e) => OpResult::Failed(format!("Copy failed: {e}")),
+    }
+}
+
+fn spawn_wl_copy(args: &[&str], data: &[u8]) -> Result<(), String> {
+    let mut child = Command::new("wl-copy")
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("wl-copy: {e}"))?;
+    {
+        let stdin = child
+            .stdin
+            .as_mut()
+            .ok_or_else(|| "wl-copy: no stdin".to_string())?;
+        stdin.write_all(data).map_err(|e| format!("wl-copy: {e}"))?;
+    }
+    // wl-copy forks a server and the foreground process exits immediately, so
+    // this wait is short and must happen — leaving a zombie behind for the
+    // lifetime of the viewer would be worse.
+    let status = child.wait().map_err(|e| format!("wl-copy: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("wl-copy exited with {status}"))
+    }
+}
+
+/// Encode RGBA to PNG with the display orientation applied.
+pub fn encode_png(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    orientation: dlv_doc::Orientation,
+) -> Result<Vec<u8>, String> {
+    let (w, h, pixels) = orient_pixels(width, height, rgba, orientation);
+    let buf = image::RgbaImage::from_raw(w, h, pixels)
+        .ok_or_else(|| "image buffer size mismatch".to_string())?;
+    let mut out = std::io::Cursor::new(Vec::new());
+    buf.write_to(&mut out, image::ImageFormat::Png)
+        .map_err(|e| e.to_string())?;
+    Ok(out.into_inner())
+}
+
+/// Apply an EXIF orientation to a pixel buffer. The viewer draws orientation
+/// as a UV transform everywhere else (§4.2); this exists only because the
+/// clipboard is a pixel destination with no transform to carry.
+fn orient_pixels(
+    w: u32,
+    h: u32,
+    rgba: &[u8],
+    orientation: dlv_doc::Orientation,
+) -> (u32, u32, Vec<u8>) {
+    use dlv_doc::Orientation as O;
+    if orientation == O::Normal || rgba.len() < (w as usize * h as usize * 4) {
+        return (w, h, rgba.to_vec());
+    }
+    let (dw, dh) = orientation.apply_to_size(w, h);
+    let mut out = vec![0u8; dw as usize * dh as usize * 4];
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            // Where source (x, y) lands in the display image.
+            let (dx, dy) = match orientation {
+                O::Normal => (x, y),
+                O::FlipH => (w as usize - 1 - x, y),
+                O::Rotate180 => (w as usize - 1 - x, h as usize - 1 - y),
+                O::FlipV => (x, h as usize - 1 - y),
+                O::Transpose => (y, x),
+                O::Rotate90 => (h as usize - 1 - y, x),
+                O::Transverse => (h as usize - 1 - y, w as usize - 1 - x),
+                O::Rotate270 => (y, w as usize - 1 - x),
+            };
+            let src = (y * w as usize + x) * 4;
+            let dst = (dy * dw as usize + dx) * 4;
+            out[dst..dst + 4].copy_from_slice(&rgba[src..src + 4]);
+        }
+    }
+    (dw, dh, out)
+}
+
+/// A trash that can be put back (§5 `d` + undo toast).
+#[derive(Debug, Clone)]
+pub struct Trashed {
+    pub original: PathBuf,
+    /// The `trash:///…` URI the entry landed under. `gio trash --restore`
+    /// insists on this, not on the original path — and it is resolved at trash
+    /// time rather than at undo time, so a later trash of the same name cannot
+    /// steer the restore at the wrong file.
+    uri: Option<String>,
+}
+
+/// `gio trash` the file. Returns the handle the undo toast needs.
+pub fn trash(path: &Path) -> Result<Trashed, String> {
+    let output = Command::new("gio")
+        .arg("trash")
+        .arg(path)
+        .output()
+        .map_err(|e| format!("gio: {e}"))?;
+    if !output.status.success() {
+        return Err(stderr_or(&output.stderr, "gio trash failed"));
+    }
+    Ok(Trashed {
+        original: path.to_path_buf(),
+        uri: trash_uri_for(path),
+    })
+}
+
+/// Find the `trash:///…` URI whose recorded original path is `path`.
+///
+/// `gio trash --list` prints `<uri>\t<original path>` per entry. The newest
+/// entry for a path is the one just created, and gio lists newest first.
+fn trash_uri_for(path: &Path) -> Option<String> {
+    let output = Command::new("gio")
+        .arg("trash")
+        .arg("--list")
+        .output()
+        .ok()?;
+    let listing = String::from_utf8_lossy(&output.stdout);
+    let wanted = path.to_string_lossy();
+    listing
+        .lines()
+        .find_map(|line| match line.split_once('\t') {
+            Some((uri, original)) if original.trim() == wanted => Some(uri.trim().to_string()),
+            _ => None,
+        })
+}
+
+/// Put a trashed file back where it came from.
+pub fn untrash(t: &Trashed) -> Result<(), String> {
+    let uri = t
+        .uri
+        .clone()
+        .or_else(|| trash_uri_for(&t.original))
+        .ok_or_else(|| "no trash entry for this file".to_string())?;
+    let output = Command::new("gio")
+        .arg("trash")
+        .arg("--restore")
+        .arg(&uri)
+        .output()
+        .map_err(|e| format!("gio: {e}"))?;
+    if !output.status.success() {
+        return Err(stderr_or(&output.stderr, "restore failed"));
+    }
+    Ok(())
+}
+
+/// Rename in place (§5 `r`). The new name is taken relative to the file's own
+/// directory, so typing a bare name is a rename and typing a path is a move —
+/// both of which are what someone editing the name would expect.
+pub fn rename(path: &Path, new_name: &str) -> Result<PathBuf, String> {
+    let new_name = new_name.trim();
+    if new_name.is_empty() {
+        return Err("name cannot be empty".to_string());
+    }
+    if new_name.contains('/') {
+        return Err("name cannot contain '/'".to_string());
+    }
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let target = dir.join(new_name);
+    if target == path {
+        return Ok(target);
+    }
+    if target.exists() {
+        return Err(format!("{new_name} already exists"));
+    }
+    std::fs::rename(path, &target).map_err(|e| e.to_string())?;
+    Ok(target)
+}
+
+/// `o` — hand the file to the desktop's default application.
+pub fn open_with_default(path: &Path) -> OpResult {
+    match Command::new("xdg-open")
+        .arg(path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(_) => OpResult::Ok("Opened".to_string()),
+        Err(e) => OpResult::Failed(format!("xdg-open: {e}")),
+    }
+}
+
+fn stderr_or(stderr: &[u8], fallback: &str) -> String {
+    let msg = String::from_utf8_lossy(stderr).trim().to_string();
+    if msg.is_empty() {
+        fallback.to_string()
+    } else {
+        msg
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rename_moves_the_file_and_reports_the_new_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let from = dir.path().join("before.png");
+        std::fs::write(&from, b"x").expect("write");
+        let to = rename(&from, "after.png").expect("rename");
+        assert_eq!(to, dir.path().join("after.png"));
+        assert!(to.exists());
+        assert!(!from.exists());
+    }
+
+    #[test]
+    fn rename_refuses_to_clobber_or_escape_the_directory() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let a = dir.path().join("a.png");
+        let b = dir.path().join("b.png");
+        std::fs::write(&a, b"x").expect("write");
+        std::fs::write(&b, b"y").expect("write");
+        assert!(rename(&a, "b.png").is_err(), "must not clobber");
+        assert!(rename(&a, "").is_err(), "must not accept an empty name");
+        assert!(rename(&a, "  ").is_err());
+        assert!(rename(&a, "../escape.png").is_err(), "must not move out");
+        // The original is untouched by every rejection.
+        assert!(a.exists());
+    }
+
+    #[test]
+    fn renaming_to_the_same_name_is_a_no_op() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let a = dir.path().join("a.png");
+        std::fs::write(&a, b"x").expect("write");
+        assert_eq!(rename(&a, "a.png").expect("rename"), a);
+        assert!(a.exists());
+    }
+
+    #[test]
+    fn a_quarter_turn_swaps_the_axes_and_moves_the_corner() {
+        // 2×1, so the rotation is unambiguous: [A B] becomes a column.
+        let rgba: Vec<u8> = vec![1, 1, 1, 255, 2, 2, 2, 255];
+        let (w, h, out) = orient_pixels(2, 1, &rgba, dlv_doc::Orientation::Rotate90);
+        assert_eq!((w, h), (1, 2));
+        // A quarter turn clockwise puts the left pixel on top.
+        assert_eq!(&out[0..4], &[1, 1, 1, 255]);
+        assert_eq!(&out[4..8], &[2, 2, 2, 255]);
+    }
+
+    #[test]
+    fn an_upright_image_is_passed_through_untouched() {
+        let rgba: Vec<u8> = vec![9, 8, 7, 255, 6, 5, 4, 255];
+        let (w, h, out) = orient_pixels(2, 1, &rgba, dlv_doc::Orientation::Normal);
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(out, rgba);
+    }
+
+    #[test]
+    fn png_encoding_round_trips_through_the_image_crate() {
+        let rgba: Vec<u8> = vec![10, 20, 30, 255, 40, 50, 60, 255];
+        let png = encode_png(2, 1, &rgba, dlv_doc::Orientation::Normal).expect("encode");
+        let decoded = image::load_from_memory(&png).expect("decode").to_rgba8();
+        assert_eq!(decoded.dimensions(), (2, 1));
+        assert_eq!(decoded.into_raw(), rgba);
+    }
+}

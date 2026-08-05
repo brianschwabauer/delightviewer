@@ -1,0 +1,718 @@
+//! Keymap engine (§3, §5): one table of `(context, chord-sequence) → Command`,
+//! most-specific-context-wins, chord prefixes (`gg`/`G`), transport keys
+//! `j k l [ ]` hard-reserved, and user overrides from
+//! `~/.config/delightviewer/keymap.toml`.
+//!
+//! **Copied**, not shared, from `delightvideo/crates/dv-app/src/keymap.rs`
+//! (§3 says so explicitly): the engine is a couple of hundred lines and the
+//! two tables have nothing in common, so a shared crate would only couple two
+//! apps' key policy together for no benefit.
+
+use egui::Key;
+
+use crate::command::Command;
+
+/// Binding contexts, most-specific-wins at lookup time (§5).
+///
+/// `Edit` and `Pdf` exist now although only `Global` and `View` bindings are
+/// live in M1 — the enum is what the router's context stack is written
+/// against, and adding a variant later would mean revisiting every `match`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Context {
+    Global,
+    View,
+    /// M4: the `Tab`-toggled markup/crop/grade mode.
+    Edit,
+    /// M3: stacked on top of View while a PDF is open.
+    Pdf,
+}
+
+impl Context {
+    pub fn from_name(s: &str) -> Option<Context> {
+        Some(match s {
+            "global" => Context::Global,
+            "view" => Context::View,
+            "edit" => Context::Edit,
+            "pdf" => Context::Pdf,
+            _ => return None,
+        })
+    }
+
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Mods {
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+}
+
+impl Mods {
+    pub const NONE: Mods = Mods {
+        ctrl: false,
+        shift: false,
+        alt: false,
+    };
+    pub const SHIFT: Mods = Mods {
+        ctrl: false,
+        shift: true,
+        alt: false,
+    };
+    pub fn from_egui(m: egui::Modifiers) -> Mods {
+        Mods {
+            ctrl: m.command,
+            shift: m.shift,
+            alt: m.alt,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Chord {
+    pub mods: Mods,
+    pub key: Key,
+}
+
+impl Chord {
+    pub const fn plain(key: Key) -> Chord {
+        Chord {
+            mods: Mods::NONE,
+            key,
+        }
+    }
+    pub const fn shift(key: Key) -> Chord {
+        Chord {
+            mods: Mods::SHIFT,
+            key,
+        }
+    }
+    /// Human-readable label for the help overlay ("Ctrl+S", "g g", "?").
+    pub fn label(&self) -> String {
+        let mut s = String::new();
+        if self.mods.ctrl {
+            s.push_str("Ctrl+");
+        }
+        if self.mods.alt {
+            s.push_str("Alt+");
+        }
+        // Shifted punctuation gets its shifted symbol instead of "Shift+".
+        if self.mods.shift {
+            if let Some(sym) = shifted_symbol(self.key) {
+                if !self.mods.ctrl && !self.mods.alt {
+                    return sym.to_string();
+                }
+                s.push_str(sym);
+                return s;
+            }
+            s.push_str("Shift+");
+        }
+        s.push_str(key_label(self.key));
+        s
+    }
+}
+
+fn shifted_symbol(key: Key) -> Option<&'static str> {
+    Some(match key {
+        Key::OpenBracket => "{",
+        Key::CloseBracket => "}",
+        Key::Comma => "<",
+        Key::Period => ">",
+        Key::Semicolon => ":",
+        Key::Slash => "?",
+        Key::Num9 => "(",
+        Key::Num0 => ")",
+        _ => return None,
+    })
+}
+
+fn key_label(key: Key) -> &'static str {
+    match key {
+        Key::Space => "Space",
+        Key::Tab => "Tab",
+        Key::Enter => "Enter",
+        Key::Escape => "Esc",
+        Key::ArrowUp => "⏶",
+        Key::ArrowDown => "⏷",
+        Key::ArrowLeft => "⏴",
+        Key::ArrowRight => "⏵",
+        Key::Home => "Home",
+        Key::End => "End",
+        Key::PageUp => "PgUp",
+        Key::PageDown => "PgDn",
+        Key::OpenBracket => "[",
+        Key::CloseBracket => "]",
+        Key::Semicolon => ";",
+        Key::Quote => "'",
+        Key::Comma => ",",
+        Key::Period => ".",
+        Key::Slash => "/",
+        Key::Backslash => "\\",
+        Key::Backtick => "`",
+        Key::Minus => "-",
+        Key::Equals => "=",
+        other => other.name(),
+    }
+}
+
+/// The keys hard-reserved for transport in every context (§5): `j k l [ ]`.
+/// Their shifted forms go with them — `J`/`L` are the skip variants of the
+/// same ladder, so letting a pane steal `{` would be the same mistake as `[`.
+/// Non-`Global` bindings of these are rejected at registration, and so are
+/// user overrides that try it.
+pub const RESERVED_TRANSPORT_KEYS: &[Key] =
+    &[Key::J, Key::K, Key::L, Key::OpenBracket, Key::CloseBracket];
+
+fn is_reserved(key: Key) -> bool {
+    RESERVED_TRANSPORT_KEYS.contains(&key)
+}
+
+#[derive(Debug, Clone, thiserror::Error, PartialEq)]
+pub enum KeymapError {
+    #[error("key '{0}' is hard-reserved for transport and can only be bound globally")]
+    ReservedKey(String),
+    #[error("binding for {0:?} conflicts with an existing binding in the same context")]
+    Conflict(String),
+    #[error("cannot parse key chord '{0}'")]
+    BadChord(String),
+}
+
+#[derive(Debug, Clone)]
+struct Entry {
+    context: Context,
+    seq: Vec<Chord>,
+    cmd: Command,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Lookup {
+    /// A full sequence matched.
+    Match(Command),
+    /// The chords so far are a strict prefix of at least one binding.
+    Prefix,
+    /// Nothing matches.
+    None,
+}
+
+#[derive(Default)]
+pub struct Keymap {
+    entries: Vec<Entry>,
+}
+
+impl Keymap {
+    pub fn register(
+        &mut self,
+        context: Context,
+        seq: Vec<Chord>,
+        cmd: Command,
+    ) -> Result<(), KeymapError> {
+        assert!(!seq.is_empty());
+        if context != Context::Global && seq.iter().any(|c| is_reserved(c.key)) {
+            return Err(KeymapError::ReservedKey(
+                seq.iter().map(|c| c.label()).collect::<Vec<_>>().join(" "),
+            ));
+        }
+        if self
+            .entries
+            .iter()
+            .any(|e| e.context == context && e.seq == seq)
+        {
+            return Err(KeymapError::Conflict(
+                seq.iter().map(|c| c.label()).collect::<Vec<_>>().join(" "),
+            ));
+        }
+        self.entries.push(Entry { context, seq, cmd });
+        Ok(())
+    }
+
+    /// Remove any binding of `seq` in `context` (used by user overrides so a
+    /// rebind replaces the default rather than conflicting with it).
+    fn unregister(&mut self, context: Context, seq: &[Chord]) {
+        self.entries
+            .retain(|e| !(e.context == context && e.seq == seq));
+    }
+
+    /// Look up `pending + [chord]` against the active context stack, most
+    /// specific context first (`contexts` must be ordered specific → general).
+    pub fn lookup(&self, contexts: &[Context], pending: &[Chord], chord: Chord) -> Lookup {
+        let mut seq: Vec<Chord> = pending.to_vec();
+        seq.push(chord);
+        let mut saw_prefix = false;
+        for &ctx in contexts {
+            for e in self.entries.iter().filter(|e| e.context == ctx) {
+                if e.seq == seq {
+                    return Lookup::Match(e.cmd);
+                }
+                if e.seq.len() > seq.len() && e.seq.starts_with(&seq) {
+                    saw_prefix = true;
+                }
+            }
+        }
+        if saw_prefix {
+            Lookup::Prefix
+        } else {
+            Lookup::None
+        }
+    }
+
+    /// First binding for a command (for the help overlay), preferring Global.
+    pub fn binding_label(&self, cmd: Command) -> Option<String> {
+        let fmt = |e: &Entry| {
+            e.seq
+                .iter()
+                .map(|c| c.label())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        self.entries
+            .iter()
+            .filter(|e| e.cmd == cmd)
+            .min_by_key(|e| if e.context == Context::Global { 0 } else { 1 })
+            .map(fmt)
+    }
+
+    /// The default keymap (§5). Panics on registration error — a bad default
+    /// table is a programming bug, caught by the constructor unit test.
+    pub fn default_bindings() -> Keymap {
+        let mut km = Keymap::default();
+        let mut reg = |context: Context, seq: Vec<Chord>, cmd: Command| {
+            #[allow(clippy::unwrap_used)] // the constructor test verifies this table
+            km.register(context, seq, cmd).unwrap();
+        };
+        use Context::{Global, Pdf, View};
+
+        // ── Global (§5) ─────────────────────────────────────────────────────
+        reg(Global, vec![Chord::plain(Key::Q)], Command::Quit);
+        // Esc is layered by the router, not by the keymap: one command, whose
+        // meaning depends on what is on screen (text entry → edit → zoom → quit).
+        reg(Global, vec![Chord::plain(Key::Escape)], Command::Escape);
+        reg(Global, vec![Chord::plain(Key::Tab)], Command::ToggleEdit);
+        reg(Global, vec![Chord::plain(Key::F)], Command::Fullscreen);
+        reg(Global, vec![Chord::shift(Key::Slash)], Command::Help);
+
+        // Transport — reserved keys, so they can only live here (§5).
+        reg(Global, vec![Chord::plain(Key::K)], Command::PlayPause);
+        reg(Global, vec![Chord::plain(Key::J)], Command::ShuttleReverse);
+        reg(Global, vec![Chord::plain(Key::L)], Command::ShuttleForward);
+        reg(Global, vec![Chord::plain(Key::OpenBracket)], Command::PrevEdge);
+        reg(Global, vec![Chord::plain(Key::CloseBracket)], Command::NextEdge);
+        reg(Global, vec![Chord::plain(Key::Space)], Command::PlayPause);
+        reg(Global, vec![Chord::plain(Key::Comma)], Command::StepBack);
+        reg(Global, vec![Chord::plain(Key::Period)], Command::StepForward);
+        reg(Global, vec![Chord::plain(Key::M)], Command::Mute);
+        reg(Global, vec![Chord::shift(Key::ArrowUp)], Command::VolumeUp);
+        reg(Global, vec![Chord::shift(Key::ArrowDown)], Command::VolumeDown);
+
+        // ── View (§5) ───────────────────────────────────────────────────────
+        reg(View, vec![Chord::plain(Key::ArrowLeft)], Command::PrevSibling);
+        reg(View, vec![Chord::plain(Key::ArrowRight)], Command::NextSibling);
+        let g = Chord::plain(Key::G);
+        reg(View, vec![g, g], Command::FirstSibling);
+        reg(View, vec![Chord::shift(Key::G)], Command::LastSibling);
+        reg(View, vec![Chord::plain(Key::Equals)], Command::ZoomIn);
+        // `+` is Shift+= on every layout this runs on, and pressing Shift to
+        // reach it must not be a different command.
+        reg(View, vec![Chord::shift(Key::Equals)], Command::ZoomIn);
+        reg(View, vec![Chord::plain(Key::Minus)], Command::ZoomOut);
+        reg(View, vec![Chord::plain(Key::Num0)], Command::ZoomFit);
+        reg(View, vec![Chord::plain(Key::Num1)], Command::ZoomActual);
+        reg(View, vec![Chord::plain(Key::Num2)], Command::ZoomDouble);
+        reg(View, vec![Chord::plain(Key::I)], Command::ToggleInfo);
+        reg(View, vec![Chord::plain(Key::Y)], Command::CopyImage);
+        reg(View, vec![Chord::shift(Key::Y)], Command::CopyPath);
+        reg(View, vec![Chord::plain(Key::D)], Command::Trash);
+        reg(View, vec![Chord::plain(Key::R)], Command::Rename);
+        reg(View, vec![Chord::plain(Key::O)], Command::OpenWith);
+        reg(View, vec![Chord::plain(Key::U)], Command::Undo);
+
+        // ── Pdf, stacked on View (§5) — M3 gives these behaviour ────────────
+        reg(Pdf, vec![Chord::plain(Key::ArrowUp)], Command::PageUp);
+        reg(Pdf, vec![Chord::plain(Key::ArrowDown)], Command::PageDown);
+        reg(Pdf, vec![Chord::plain(Key::PageUp)], Command::PageUp);
+        reg(Pdf, vec![Chord::plain(Key::PageDown)], Command::PageDown);
+
+        km
+    }
+
+    /// Load `~/.config/delightviewer/keymap.toml` over the defaults. A missing
+    /// file is the normal case and is not a warning.
+    pub fn user_overrides_path() -> Option<std::path::PathBuf> {
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .map(std::path::PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")))?;
+        Some(base.join("delightviewer").join("keymap.toml"))
+    }
+
+    /// Apply user overrides from `keymap.toml`. Each `[context]` table maps a
+    /// chord string ("ctrl+s", "g g") to a command name. Returns
+    /// human-readable warnings for every rejected line; valid lines replace
+    /// the default binding for that sequence in that context.
+    pub fn apply_overrides(&mut self, toml_text: &str) -> Vec<String> {
+        let mut warnings = Vec::new();
+        let doc = match parse_toml_tables(toml_text) {
+            Ok(d) => d,
+            Err(e) => return vec![format!("keymap.toml: {e}")],
+        };
+        for (ctx_name, bindings) in doc {
+            let Some(context) = Context::from_name(&ctx_name) else {
+                warnings.push(format!("keymap.toml: unknown context [{ctx_name}]"));
+                continue;
+            };
+            for (chord_str, cmd_name) in bindings {
+                let Some(cmd) = Command::from_name(&cmd_name) else {
+                    warnings.push(format!("keymap.toml: unknown command '{cmd_name}'"));
+                    continue;
+                };
+                match parse_sequence(&chord_str) {
+                    Ok(seq) => {
+                        self.unregister(context, &seq);
+                        if let Err(e) = self.register(context, seq, cmd) {
+                            warnings.push(format!("keymap.toml: {ctx_name}.{chord_str}: {e}"));
+                        }
+                    }
+                    Err(e) => warnings.push(format!("keymap.toml: {e}")),
+                }
+            }
+        }
+        warnings
+    }
+}
+
+/// A deliberately tiny TOML reader for exactly the shape `keymap.toml` has:
+/// `[context]` headers over `"chord" = "command"` lines, `#` comments.
+///
+/// delightvideo pulls in the `toml` crate for this; the viewer's whole config
+/// surface is this one file with this one shape, and the project rule is the
+/// zero-dependency option unless rewriting is impractical. Anything that is
+/// not a header or a string pair is reported as a warning rather than
+/// silently ignored, so a typo is visible.
+type TomlTables = Vec<(String, Vec<(String, String)>)>;
+
+fn parse_toml_tables(text: &str) -> Result<TomlTables, String> {
+    let mut out: TomlTables = Vec::new();
+    let mut current: Option<usize> = None;
+    for (n, raw) in text.lines().enumerate() {
+        let line = strip_comment(raw).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('[') {
+            let name = rest
+                .strip_suffix(']')
+                .ok_or_else(|| format!("line {}: unterminated [table]", n + 1))?;
+            out.push((name.trim().to_string(), Vec::new()));
+            current = Some(out.len() - 1);
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            return Err(format!("line {}: expected `key = value`", n + 1));
+        };
+        let Some(idx) = current else {
+            return Err(format!("line {}: binding outside any [context]", n + 1));
+        };
+        out[idx].1.push((unquote(key.trim()), unquote(value.trim())));
+    }
+    Ok(out)
+}
+
+/// Strip a trailing `#` comment, respecting double quotes so a chord like
+/// `"#"` survives.
+fn strip_comment(line: &str) -> &str {
+    let mut in_quotes = false;
+    for (i, c) in line.char_indices() {
+        match c {
+            '"' => in_quotes = !in_quotes,
+            '#' if !in_quotes => return &line[..i],
+            _ => {}
+        }
+    }
+    line
+}
+
+fn unquote(s: &str) -> String {
+    s.trim()
+        .trim_matches(|c| c == '"' || c == '\'')
+        .to_string()
+}
+
+/// Parse "ctrl+s" / "g g" style chord sequences.
+pub fn parse_sequence(s: &str) -> Result<Vec<Chord>, KeymapError> {
+    let seq: Result<Vec<Chord>, _> = s.split_whitespace().map(parse_chord).collect();
+    let seq = seq?;
+    if seq.is_empty() {
+        return Err(KeymapError::BadChord(s.to_string()));
+    }
+    Ok(seq)
+}
+
+fn parse_chord(s: &str) -> Result<Chord, KeymapError> {
+    let mut mods = Mods::NONE;
+    let mut key: Option<Key> = None;
+    // `+` is both the modifier separator and a key name. Two empty trailing
+    // fields is the unambiguous signature of the key ("+" → ["", ""],
+    // "ctrl++" → ["ctrl", "", ""]); one is a trailing separator, i.e. a typo.
+    let mut parts: Vec<&str> = s.split('+').collect();
+    if parts.len() >= 2 && parts[parts.len() - 1].is_empty() && parts[parts.len() - 2].is_empty() {
+        parts.truncate(parts.len() - 2);
+        parts.push("+");
+    }
+    for part in parts {
+        // Modifier names are matched case-insensitively; the key itself is
+        // **not**, because `G` has to mean Shift+G (the viewer binds both `g`
+        // and `G`, so folding them together would lose one).
+        match part.to_ascii_lowercase().as_str() {
+            "ctrl" => mods.ctrl = true,
+            "shift" => mods.shift = true,
+            "alt" => mods.alt = true,
+            _ => {
+                if key.is_some() {
+                    return Err(KeymapError::BadChord(s.to_string()));
+                }
+                let (k, implied_shift) =
+                    parse_key(part).ok_or_else(|| KeymapError::BadChord(s.to_string()))?;
+                if implied_shift {
+                    mods.shift = true;
+                }
+                key = Some(k);
+            }
+        }
+    }
+    let key = key.ok_or_else(|| KeymapError::BadChord(s.to_string()))?;
+    Ok(Chord { mods, key })
+}
+
+/// Key-name → key, with `true` when the name implies Shift (e.g. "{" = Shift+[).
+fn parse_key(name: &str) -> Option<(Key, bool)> {
+    let lowered = name.to_ascii_lowercase();
+    let named = match lowered.as_str() {
+        "space" => Key::Space,
+        "tab" => Key::Tab,
+        "enter" => Key::Enter,
+        "esc" | "escape" => Key::Escape,
+        "up" => Key::ArrowUp,
+        "down" => Key::ArrowDown,
+        "left" => Key::ArrowLeft,
+        "right" => Key::ArrowRight,
+        "home" => Key::Home,
+        "end" => Key::End,
+        "pageup" => Key::PageUp,
+        "pagedown" => Key::PageDown,
+        _ => {
+            let mut chars = name.chars();
+            let (c, rest) = (chars.next()?, chars.next());
+            if rest.is_some() {
+                // Multi-char: F-keys ("f11") via egui's own name parser.
+                return Key::from_name(&name.to_ascii_uppercase()).map(|k| (k, false));
+            }
+            return char_to_key(c);
+        }
+    };
+    Some((named, false))
+}
+
+fn char_to_key(c: char) -> Option<(Key, bool)> {
+    let shifted = |k| Some((k, true));
+    let plain = |k| Some((k, false));
+    match c {
+        'a'..='z' => plain(Key::from_name(&c.to_ascii_uppercase().to_string())?),
+        'A'..='Z' => shifted(Key::from_name(&c.to_string())?),
+        '0'..='9' => plain(Key::from_name(&c.to_string())?),
+        '[' => plain(Key::OpenBracket),
+        ']' => plain(Key::CloseBracket),
+        '{' => shifted(Key::OpenBracket),
+        '}' => shifted(Key::CloseBracket),
+        ';' => plain(Key::Semicolon),
+        ':' => shifted(Key::Semicolon),
+        '\'' => plain(Key::Quote),
+        ',' => plain(Key::Comma),
+        '.' => plain(Key::Period),
+        '<' => shifted(Key::Comma),
+        '>' => shifted(Key::Period),
+        '/' => plain(Key::Slash),
+        '?' => shifted(Key::Slash),
+        '\\' => plain(Key::Backslash),
+        '`' => plain(Key::Backtick),
+        '-' => plain(Key::Minus),
+        '=' => plain(Key::Equals),
+        '+' => shifted(Key::Equals),
+        '(' => shifted(Key::Num9),
+        ')' => shifted(Key::Num0),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_table_constructs() {
+        // A panic here means a default binding violates the table's own rules.
+        let km = Keymap::default_bindings();
+        assert!(matches!(
+            km.lookup(&[Context::Global], &[], Chord::plain(Key::Q)),
+            Lookup::Match(Command::Quit)
+        ));
+        assert!(matches!(
+            km.lookup(&[Context::View, Context::Global], &[], Chord::plain(Key::I)),
+            Lookup::Match(Command::ToggleInfo)
+        ));
+    }
+
+    /// §5's hard rule: `j k l [ ]` belong to transport in every context, so a
+    /// View/Edit/Pdf binding of one is a registration error, not a warning.
+    #[test]
+    fn reserved_transport_keys_rejected_outside_global() {
+        let mut km = Keymap::default();
+        for key in RESERVED_TRANSPORT_KEYS {
+            for ctx in [Context::View, Context::Edit, Context::Pdf] {
+                let err = km.register(ctx, vec![Chord::plain(*key)], Command::Undo);
+                assert!(
+                    matches!(err, Err(KeymapError::ReservedKey(_))),
+                    "{ctx:?} {key:?} was allowed to bind a reserved transport key"
+                );
+                // Shifted forms go with them ({ } J K L).
+                let err = km.register(ctx, vec![Chord::shift(*key)], Command::Undo);
+                assert!(matches!(err, Err(KeymapError::ReservedKey(_))));
+                // …and so does a chord that merely *contains* one.
+                let err = km.register(
+                    ctx,
+                    vec![Chord::plain(Key::G), Chord::plain(*key)],
+                    Command::Undo,
+                );
+                assert!(matches!(err, Err(KeymapError::ReservedKey(_))));
+            }
+            // Global is the one place they are allowed.
+            km.register(Context::Global, vec![Chord::plain(*key)], Command::PlayPause)
+                .expect("global transport binding must be allowed");
+        }
+    }
+
+    /// The same rule has to survive the user's config file.
+    #[test]
+    fn user_overrides_cannot_steal_a_transport_key() {
+        let mut km = Keymap::default_bindings();
+        let warnings = km.apply_overrides("[view]\n\"j\" = \"next-sibling\"\n");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("reserved"), "{warnings:?}");
+        assert_eq!(
+            km.lookup(&[Context::View, Context::Global], &[], Chord::plain(Key::J)),
+            Lookup::Match(Command::ShuttleReverse)
+        );
+    }
+
+    #[test]
+    fn chord_prefix_lookup() {
+        let km = Keymap::default_bindings();
+        let g = Chord::plain(Key::G);
+        let ctxs = [Context::View, Context::Global];
+        assert_eq!(km.lookup(&ctxs, &[], g), Lookup::Prefix);
+        assert_eq!(km.lookup(&ctxs, &[g], g), Lookup::Match(Command::FirstSibling));
+        assert_eq!(km.lookup(&ctxs, &[g], Chord::plain(Key::Q)), Lookup::None);
+    }
+
+    #[test]
+    fn specific_context_wins() {
+        let mut km = Keymap::default();
+        km.register(Context::Global, vec![Chord::plain(Key::I)], Command::Quit)
+            .expect("register");
+        km.register(Context::View, vec![Chord::plain(Key::I)], Command::ToggleInfo)
+            .expect("register");
+        assert_eq!(
+            km.lookup(&[Context::View, Context::Global], &[], Chord::plain(Key::I)),
+            Lookup::Match(Command::ToggleInfo)
+        );
+        // …and the general binding is still what a bare Global stack sees.
+        assert_eq!(
+            km.lookup(&[Context::Global], &[], Chord::plain(Key::I)),
+            Lookup::Match(Command::Quit)
+        );
+    }
+
+    #[test]
+    fn overrides_replace_defaults_and_warn_on_junk() {
+        let mut km = Keymap::default_bindings();
+        let warnings = km.apply_overrides(
+            r#"
+            [global]
+            "ctrl+q" = "quit"
+            "x" = "toggle-info"      # a brand-new binding
+            "bogus++" = "quit"
+            "z" = "not-a-command"
+            [nonsense]
+            "a" = "quit"
+            "#,
+        );
+        assert_eq!(warnings.len(), 3, "warnings: {warnings:?}");
+        assert_eq!(
+            km.lookup(&[Context::Global], &[], Chord::plain(Key::X)),
+            Lookup::Match(Command::ToggleInfo)
+        );
+        let seq = parse_sequence("ctrl+q").expect("parse");
+        assert_eq!(
+            km.lookup(&[Context::Global], &[], seq[0]),
+            Lookup::Match(Command::Quit)
+        );
+    }
+
+    /// A rebind must *replace* the default rather than collide with it.
+    #[test]
+    fn a_rebind_replaces_rather_than_conflicts() {
+        let mut km = Keymap::default_bindings();
+        let warnings = km.apply_overrides("[view]\n\"i\" = \"rename\"\n");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(
+            km.lookup(&[Context::View, Context::Global], &[], Chord::plain(Key::I)),
+            Lookup::Match(Command::Rename)
+        );
+    }
+
+    #[test]
+    fn comments_and_quoting_survive_the_toml_reader() {
+        let doc = parse_toml_tables("# top\n[view]\n\"i\" = \"rename\" # why not\n").expect("parse");
+        assert_eq!(doc, vec![("view".into(), vec![("i".into(), "rename".into())])]);
+        assert!(parse_toml_tables("[view\n").is_err());
+        assert!(parse_toml_tables("\"i\" = \"rename\"\n").is_err());
+    }
+
+    #[test]
+    fn chord_labels() {
+        assert_eq!(Chord::shift(Key::Slash).label(), "?");
+        assert_eq!(parse_sequence("ctrl+k").expect("parse")[0].label(), "Ctrl+K");
+        assert_eq!(Chord::plain(Key::ArrowLeft).label(), "⏴");
+        assert_eq!(Chord::plain(Key::Escape).label(), "Esc");
+    }
+
+    #[test]
+    fn parse_chord_strings() {
+        assert_eq!(
+            parse_sequence("g g").expect("parse"),
+            vec![Chord::plain(Key::G), Chord::plain(Key::G)]
+        );
+        assert_eq!(
+            parse_sequence("G").expect("parse"),
+            vec![Chord::shift(Key::G)]
+        );
+        assert_eq!(
+            parse_sequence("+").expect("parse"),
+            vec![Chord::shift(Key::Equals)]
+        );
+        assert!(parse_sequence("").is_err());
+        assert!(parse_sequence("ctrl+").is_err());
+    }
+
+    /// Every command the help would advertise has to be reachable.
+    #[test]
+    fn every_live_command_has_a_binding() {
+        let km = Keymap::default_bindings();
+        for &cmd in Command::ALL {
+            // M3/M4 commands are registered under contexts that are not live
+            // yet, but they are still bound — nothing may be unreachable.
+            assert!(
+                km.binding_label(cmd).is_some(),
+                "{} ({}) has no binding",
+                cmd.name(),
+                cmd.category().label()
+            );
+        }
+    }
+}

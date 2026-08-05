@@ -8,15 +8,21 @@
 //! every rule in it is unit-testable headless. The app layer owns all display
 //! concerns, including *applying* the EXIF orientation this crate only reports.
 //!
-//! M0 implements the still-image slice: classification, still decode, EXIF
-//! orientation and the yazi cache lookup. Animated stills, video, audio, PDF
+//! M0 implemented the still-image slice: classification, still decode, EXIF
+//! orientation and the yazi cache lookup. M1 added the two things the
+//! interaction core needs to know about a *directory* and a *file's
+//! properties* — [`siblings`] and [`meta`]. Animated stills, video, audio, PDF
 //! and SVG are classified but not yet decoded.
 
 pub mod classify;
+pub mod meta;
+pub mod siblings;
 pub mod still;
 pub mod yazi_cache;
 
 pub use classify::{classify, DocKind};
+pub use meta::Meta;
+pub use siblings::Siblings;
 pub use still::{decode_still, Orientation, Still};
 
 use thiserror::Error;

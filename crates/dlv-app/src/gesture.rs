@@ -1,0 +1,1410 @@
+//! The gesture system (§4.3) — a faithful port of the delightstack Carousel's
+//! state machine and physics, from
+//! `~/Work/delightstack/packages/components/src/media/{Carousel.svelte,carousel.ts}`.
+//!
+//! Everything that decides *where the picture goes* is a pure function here,
+//! taking sizes and numbers and returning sizes and numbers, so the physics
+//! can be unit-tested without a window. `app.rs` feeds it egui's input and
+//! draws whatever [`Gestures::view`] says.
+//!
+//! ## Coordinate model
+//!
+//! The Carousel transforms a viewport-sized container about its top-left with
+//! `matrix.e = x · scale`. That is awkward to reason about in a letterboxing
+//! viewer, so this port works in **screen pixels about the viewport centre**:
+//! [`View::pan`] is the offset of the content's centre from the viewport's
+//! centre, in physical screen points. The two are related by
+//! `pan = x·scale + (scale−1)·viewport/2`, and the clamp bounds in
+//! [`clamp_pan`] are that substitution applied to `calcBounds` — same numbers,
+//! same 100 px overshoot, fewer terms.
+//!
+//! ## What is deliberately not ported
+//!
+//! Rotation (the Carousel derives it from multi-touch, which Wayland/winit
+//! never delivers here — §7 risk 2), `pan-y-page` (that is M3's PDF page
+//! navigation), and the Safari animation fallbacks.
+
+use std::time::{Duration, Instant};
+
+use crate::command::Command;
+
+// ── Constants, verbatim from the Carousel (§4.3) ────────────────────────────
+
+/// `CLAMP_PADDING` — how far past the edge a zoomed image may be dragged.
+pub const CLAMP_PADDING: f32 = 100.0;
+/// `DRAG_THRESHOLD` — how far a pointer must travel before the gesture commits.
+pub const DRAG_THRESHOLD: f32 = 10.0;
+/// Zoom ceiling, applied before any spring.
+pub const MAX_SCALE: f32 = 6.0;
+/// Zoom floor, applied before the rubber-band springs back to 1.
+pub const MIN_SCALE: f32 = 0.5;
+/// Double-click target scale.
+pub const DOUBLE_CLICK_SCALE: f32 = 3.0;
+/// Double-click / explicit-zoom animation length.
+pub const ZOOM_DURATION: Duration = Duration::from_millis(200);
+/// Wheel-zoom blend — the wheel writes a target and the view eases toward it.
+pub const WHEEL_DURATION: Duration = Duration::from_millis(300);
+/// The momentum fling, executed as ONE eased animation rather than a physics
+/// loop (§4.3).
+pub const MOMENTUM_DURATION: Duration = Duration::from_millis(600);
+/// Spring-back after a rubber-banded (sub-1) scale is released.
+pub const SPRING_DURATION: Duration = Duration::from_millis(400);
+/// The prev/next slide transition.
+pub const SLIDE_DURATION: Duration = Duration::from_millis(300);
+/// `normalizeWheel` line/page multipliers and clamp.
+const DELTA_LINE_MULTIPLIER: f32 = 8.0;
+const DELTA_PAGE_MULTIPLIER: f32 = 24.0;
+const MAX_WHEEL_DELTA: f32 = 24.0;
+/// Wheel zoom factor: `scrollScale = 1 − dy · 0.03`.
+const WHEEL_ZOOM_RATE: f32 = 0.03;
+/// Keyboard `=`/`-` step, anchored at the viewport centre (§4.3).
+const KEY_ZOOM_STEP: f32 = 1.25;
+/// A double-click is two clicks inside this window (Carousel: 300 ms).
+const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(300);
+/// A press this short with (almost) no velocity is a click, not a drag.
+const TAP_DURATION: Duration = Duration::from_millis(150);
+const TAP_MAX_VELOCITY: f32 = 0.5;
+/// `pan-y-dismiss` commits at this drop, or on a fast enough flick.
+const DISMISS_DISTANCE: f32 = 60.0;
+const DISMISS_VELOCITY: f32 = 2.0;
+/// A pan-x handoff commits past a third of the viewport width, or on a fling.
+const HANDOFF_COMMIT_FRACTION: f32 = 1.0 / 3.0;
+const HANDOFF_FLING_VELOCITY: f32 = 0.5;
+/// Scale below which the view counts as "fitted" (Carousel's 1.01 epsilon).
+pub const FIT_EPSILON: f32 = 0.01;
+
+/// **The by-feel decision (§6 M1, §7 wheel behaviour).** With this off, a plain
+/// wheel at fit zooms in, exactly like the Carousel; with it on, a plain wheel
+/// at fit ticks to the prev/next file and only zooms once you are past fit.
+///
+/// Shipped **off**: §7 risk 2 records that winit 0.30 on Wayland emits no
+/// touchpad-pinch events, so the wheel *is* the zoom gesture here. Spending it
+/// on navigation would leave `Ctrl`+wheel as the only way to zoom a photo,
+/// which is precisely the "wheel/ctrl+wheel zoom must feel first-class" this
+/// plan warns about. Arrow keys and the pan-x flick already navigate.
+pub const WHEEL_AT_FIT_NAVIGATES: bool = false;
+
+/// One wheel tick's worth of navigation, when `WHEEL_AT_FIT_NAVIGATES` is on.
+const WHEEL_NAV_THRESHOLD: f32 = 12.0;
+
+/// What a plain wheel roll should do right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WheelAction {
+    Zoom,
+    Navigate,
+}
+
+/// The wheel-behaviour decision, as a pure function so *both* answers stay
+/// tested however [`WHEEL_AT_FIT_NAVIGATES`] is set.
+pub fn wheel_action(scale: f32, ctrl: bool, navigates_at_fit: bool) -> WheelAction {
+    let fitted = (scale - 1.0).abs() <= FIT_EPSILON;
+    if navigates_at_fit && !ctrl && fitted {
+        WheelAction::Navigate
+    } else {
+        WheelAction::Zoom
+    }
+}
+
+// ── Easing ─────────────────────────────────────────────────────────────────
+
+/// The two curves §4.3 names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Easing {
+    /// `cubic-bezier(0.22, 1, 0.36, 1)` — the Carousel's momentum/slide curve.
+    OutQuint,
+    /// `cubic-bezier(0.34, 1.30, 0.55, 1)` — `BACK_OUT_EASTING`, which
+    /// overshoots and settles. This is the 1.30 variant the component actually
+    /// ships (the 1.56 one is commented out in `carousel.ts`).
+    BackOut,
+}
+
+impl Easing {
+    pub fn apply(self, t: f32) -> f32 {
+        let t = t.clamp(0.0, 1.0);
+        match self {
+            Easing::OutQuint => cubic_bezier(0.22, 1.0, 0.36, 1.0, t),
+            Easing::BackOut => cubic_bezier(0.34, 1.30, 0.55, 1.0, t),
+        }
+    }
+}
+
+/// CSS `cubic-bezier(x1, y1, x2, y2)` evaluated at progress `t`.
+///
+/// The control points define a parametric curve, so the x → parameter solve is
+/// a Newton pass with a bisection fallback — the same approach every browser
+/// uses, at the same precision anyone can perceive.
+pub fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, t: f32) -> f32 {
+    fn bezier(a: f32, b: f32, u: f32) -> f32 {
+        let v = 1.0 - u;
+        3.0 * v * v * u * a + 3.0 * v * u * u * b + u * u * u
+    }
+    fn bezier_slope(a: f32, b: f32, u: f32) -> f32 {
+        let v = 1.0 - u;
+        3.0 * v * v * a + 6.0 * v * u * (b - a) + 3.0 * u * u * (1.0 - b)
+    }
+    if t <= 0.0 {
+        return 0.0;
+    }
+    if t >= 1.0 {
+        return 1.0;
+    }
+    let mut u = t;
+    for _ in 0..8 {
+        let x = bezier(x1, x2, u) - t;
+        if x.abs() < 1e-5 {
+            return bezier(y1, y2, u);
+        }
+        let slope = bezier_slope(x1, x2, u);
+        if slope.abs() < 1e-6 {
+            break;
+        }
+        u -= x / slope;
+    }
+    // Newton wandered out of range (possible with the BackOut control points);
+    // bisect, which cannot.
+    let (mut lo, mut hi) = (0.0f32, 1.0f32);
+    let mut u = t;
+    for _ in 0..24 {
+        let x = bezier(x1, x2, u);
+        if (x - t).abs() < 1e-5 {
+            break;
+        }
+        if x < t {
+            lo = u;
+        } else {
+            hi = u;
+        }
+        u = (lo + hi) * 0.5;
+    }
+    bezier(y1, y2, u)
+}
+
+/// `circIn` from the Carousel's rubber-band: the easing applied to how much
+/// *further* below 1 a shrink is allowed to go.
+pub fn circ_in(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t * t).max(0.0).sqrt()
+}
+
+// ── The view transform ─────────────────────────────────────────────────────
+
+/// Where the content sits. `scale` is relative to the fitted (letterboxed)
+/// size, so 1.0 is always "the whole thing, as large as it goes".
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct View {
+    pub scale: f32,
+    /// Content-centre offset from viewport centre, in screen points.
+    pub pan: Vec2,
+}
+
+impl Default for View {
+    fn default() -> View {
+        View::FIT
+    }
+}
+
+impl View {
+    pub const FIT: View = View {
+        scale: 1.0,
+        pan: Vec2::ZERO,
+    };
+
+    /// Linear interpolation of both components — animations ease `t`, not this.
+    pub fn lerp(self, to: View, t: f32) -> View {
+        View {
+            scale: self.scale + (to.scale - self.scale) * t,
+            pan: Vec2 {
+                x: self.pan.x + (to.pan.x - self.pan.x) * t,
+                y: self.pan.y + (to.pan.y - self.pan.y) * t,
+            },
+        }
+    }
+}
+
+/// A 2-component vector. egui has one, but the physics here is unit-tested
+/// headlessly and must not need a `Context` to exist.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Vec2 {
+    pub x: f32,
+    pub y: f32,
+}
+
+impl Vec2 {
+    pub const ZERO: Vec2 = Vec2 { x: 0.0, y: 0.0 };
+
+    pub fn new(x: f32, y: f32) -> Vec2 {
+        Vec2 { x, y }
+    }
+
+    pub fn length(self) -> f32 {
+        self.x.hypot(self.y)
+    }
+}
+
+impl std::ops::Add for Vec2 {
+    type Output = Vec2;
+    fn add(self, o: Vec2) -> Vec2 {
+        Vec2::new(self.x + o.x, self.y + o.y)
+    }
+}
+
+impl std::ops::Sub for Vec2 {
+    type Output = Vec2;
+    fn sub(self, o: Vec2) -> Vec2 {
+        Vec2::new(self.x - o.x, self.y - o.y)
+    }
+}
+
+impl std::ops::Mul<f32> for Vec2 {
+    type Output = Vec2;
+    fn mul(self, k: f32) -> Vec2 {
+        Vec2::new(self.x * k, self.y * k)
+    }
+}
+
+// ── Pure physics ───────────────────────────────────────────────────────────
+
+/// The letterboxed content size at scale 1 — `imageW`/`imageH` in `calcBounds`.
+pub fn fit_size(content: Vec2, viewport: Vec2) -> Vec2 {
+    if content.x <= 0.0 || content.y <= 0.0 {
+        return Vec2::ZERO;
+    }
+    let k = (viewport.x / content.x).min(viewport.y / content.y);
+    Vec2::new(content.x * k, content.y * k)
+}
+
+/// `clampMatrix`/`calcBounds`, in centre-relative screen points.
+///
+/// Below fit the content is pinned to the centre. Above it, the content may be
+/// dragged until its far edge reaches the viewport edge, plus
+/// [`CLAMP_PADDING`] of overshoot — and an axis whose content is narrower than
+/// the viewport *minus* both paddings is pinned, exactly like the Carousel's
+/// `imageW * scale < viewportW - padding * 2` branch.
+pub fn clamp_pan(pan: Vec2, fitted: Vec2, viewport: Vec2, scale: f32) -> Vec2 {
+    Vec2::new(
+        clamp_axis(pan.x, fitted.x * scale, viewport.x),
+        clamp_axis(pan.y, fitted.y * scale, viewport.y),
+    )
+}
+
+fn clamp_axis(pan: f32, content: f32, viewport: f32) -> f32 {
+    if content < viewport - CLAMP_PADDING * 2.0 {
+        return 0.0;
+    }
+    let limit = (content - viewport) / 2.0 + CLAMP_PADDING;
+    pan.clamp(-limit, limit)
+}
+
+/// The Carousel's rubber band on *scale*: above 1 it is a plain clamp to
+/// [`MAX_SCALE`]; below 1 a shrink is progressively resisted by `circIn`, with
+/// [`MIN_SCALE`] as the hard floor before the spring takes over.
+pub fn rubber_band_scale(scale: f32, factor: f32) -> f32 {
+    let mut target = (scale * factor).min(MAX_SCALE);
+    if factor < 1.0 && scale <= 1.0 {
+        target = scale * (factor + circ_in(1.0 - scale) * (1.0 - factor));
+    }
+    target.max(MIN_SCALE)
+}
+
+/// Zoom to `target_scale` while keeping the content point under `anchor`
+/// (viewport-centre-relative screen coords) under `anchor`.
+pub fn zoom_about(view: View, target_scale: f32, anchor: Vec2) -> View {
+    let k = target_scale / view.scale.max(1e-6);
+    View {
+        scale: target_scale,
+        // The content point under the anchor is (anchor − pan) / scale; keeping
+        // it fixed after scaling by k means pan' = anchor − k·(anchor − pan).
+        pan: anchor - (anchor - view.pan) * k,
+    }
+}
+
+/// `normalizeWheel`: line/page units become points, and one tick is clamped so
+/// a chunky mouse wheel and a smooth trackpad land in the same range.
+pub fn normalize_wheel(delta: Vec2, unit: WheelUnit) -> Vec2 {
+    let k = match unit {
+        WheelUnit::Point => 1.0,
+        WheelUnit::Line => DELTA_LINE_MULTIPLIER,
+        WheelUnit::Page => DELTA_PAGE_MULTIPLIER,
+    };
+    let limit = |v: f32| v.signum() * (MAX_WHEEL_DELTA.min(v.abs()));
+    Vec2::new(limit(delta.x * k), limit(delta.y * k))
+}
+
+/// What a wheel delta's units mean — egui's `MouseWheelUnit`, mirrored so the
+/// physics stays egui-free.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WheelUnit {
+    Point,
+    Line,
+    Page,
+}
+
+/// The wheel's zoom factor for a normalized `dy`.
+pub fn wheel_zoom_factor(dy: f32) -> f32 {
+    1.0 - dy * WHEEL_ZOOM_RATE
+}
+
+/// The momentum fling: `min(3000, |v| · 300) · sign(v)`, in screen points.
+///
+/// The Carousel writes this as `… / scale` and then applies it through a
+/// matrix that multiplies by `scale` again, so the scale cancels and the fling
+/// is the same physical distance whatever the zoom. `v` is points per
+/// millisecond.
+pub fn momentum_offset(velocity: Vec2) -> Vec2 {
+    let axis = |v: f32| 3000.0f32.min((v * 300.0).abs()) * v.signum();
+    Vec2::new(axis(velocity.x), axis(velocity.y))
+}
+
+// ── Animation ──────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Copy)]
+struct Anim {
+    from: View,
+    to: View,
+    t0: Instant,
+    duration: Duration,
+    easing: Easing,
+}
+
+impl Anim {
+    fn sample(&self, now: Instant) -> (View, bool) {
+        let elapsed = now.duration_since(self.t0).as_secs_f32();
+        let total = self.duration.as_secs_f32().max(1e-6);
+        let t = (elapsed / total).clamp(0.0, 1.0);
+        (self.from.lerp(self.to, self.easing.apply(t)), t >= 1.0)
+    }
+}
+
+/// The prev/next slide transition — the outgoing file leaves and the incoming
+/// one arrives, both driven off one progress value.
+#[derive(Debug, Clone, Copy)]
+pub struct Slide {
+    /// −1 when moving to the previous file (content slides right), +1 for next.
+    pub direction: f32,
+    t0: Instant,
+    duration: Duration,
+}
+
+impl Slide {
+    /// 0 → 1, eased. 1 means the transition is over.
+    pub fn progress(&self, now: Instant) -> f32 {
+        let t = now.duration_since(self.t0).as_secs_f32() / self.duration.as_secs_f32().max(1e-6);
+        Easing::OutQuint.apply(t.clamp(0.0, 1.0))
+    }
+
+    pub fn finished(&self, now: Instant) -> bool {
+        now.duration_since(self.t0) >= self.duration
+    }
+}
+
+// ── The state machine ──────────────────────────────────────────────────────
+
+/// The committed gesture. A gesture **never reclassifies after commit**
+/// (§4.3) — that is the whole point of the machine, and it is what stops a
+/// slightly-diagonal swipe from turning into a zoom halfway through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    Idle,
+    /// Pressed, but under the 10 px threshold — nothing decided yet.
+    Indeterminate,
+    /// Horizontal: pans a zoomed image, and hands off to prev/next at the edge.
+    PanX,
+    /// Vertical at fit: the quick-look dismiss.
+    PanYDismiss,
+    /// Two-finger pinch, or its `Ctrl`+drag stand-in.
+    PinchZoom,
+}
+
+/// What the gesture layer wants the app to do, beyond moving the picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GestureEvent {
+    /// A committed edge handoff, or a wheel/keyboard navigation tick.
+    Navigate(i32),
+    /// `pan-y-dismiss` past its threshold at scale 1 — the quick-look dismiss.
+    Dismiss,
+}
+
+/// What the app must feed in each frame.
+pub struct Input {
+    pub viewport: Vec2,
+    /// Source content size (already orientation-corrected).
+    pub content: Vec2,
+    /// Pointer position, viewport-centre-relative, if it is over the window.
+    pub pointer: Option<Vec2>,
+    pub pointer_down: bool,
+    pub pointer_pressed: bool,
+    pub pointer_released: bool,
+    pub pointer_delta: Vec2,
+    /// Points per millisecond, from egui's pointer velocity.
+    pub velocity: Vec2,
+    pub ctrl: bool,
+    /// Raw wheel events this frame, in their own units.
+    pub wheel: Vec<(WheelUnit, Vec2, bool)>,
+    /// egui's normalized pinch factor. Only consulted when there were no wheel
+    /// events, since egui synthesizes this *from* ctrl+wheel and it would
+    /// otherwise double-apply (§4.3 builds on egui's input layer, not instead
+    /// of it).
+    pub zoom_delta: f32,
+    pub now: Instant,
+}
+
+/// The live gesture state for the current item.
+pub struct Gestures {
+    view: View,
+    anim: Option<Anim>,
+    phase: Phase,
+    /// Pointer travel since press, for the 10 px commit threshold.
+    press_travel: Vec2,
+    press_at: Option<Instant>,
+    last_click: Option<Instant>,
+    last_click_pos: Vec2,
+    /// Accumulated pan-x offset past the content edge, in screen points.
+    handoff: f32,
+    /// The current pan-y-dismiss drop, in screen points.
+    dismiss: f32,
+    slide: Option<Slide>,
+    /// Wheel accumulator for the `WHEEL_AT_FIT_NAVIGATES` experiment.
+    wheel_nav: f32,
+    /// Last viewport width seen, so a slide that starts on the frame the file
+    /// changes still knows how far "one screen away" is.
+    last_viewport_width: f32,
+    /// The live value of the by-feel flag. Defaults to
+    /// [`WHEEL_AT_FIT_NAVIGATES`]; `DLV_WHEEL_NAV=1` flips it for a session, so
+    /// both behaviours can be felt without a rebuild.
+    pub wheel_navigates: bool,
+}
+
+impl Default for Gestures {
+    fn default() -> Gestures {
+        Gestures::new()
+    }
+}
+
+impl Gestures {
+    pub fn new() -> Gestures {
+        Gestures {
+            view: View::FIT,
+            anim: None,
+            phase: Phase::Idle,
+            press_travel: Vec2::ZERO,
+            press_at: None,
+            last_click: None,
+            last_click_pos: Vec2::ZERO,
+            handoff: 0.0,
+            dismiss: 0.0,
+            slide: None,
+            wheel_nav: 0.0,
+            last_viewport_width: 875.0,
+            wheel_navigates: match std::env::var("DLV_WHEEL_NAV").as_deref() {
+                Ok("1") | Ok("true") => true,
+                Ok("0") | Ok("false") => false,
+                _ => WHEEL_AT_FIT_NAVIGATES,
+            },
+        }
+    }
+
+    pub fn view(&self) -> View {
+        self.view
+    }
+
+    pub fn phase(&self) -> Phase {
+        self.phase
+    }
+
+    /// The horizontal offset the whole item is drawn at: the live pan-x
+    /// handoff, or the tail of a committed slide.
+    pub fn handoff_offset(&self, now: Instant) -> f32 {
+        match self.slide {
+            Some(s) => {
+                let p = s.progress(now);
+                // Moving to the *next* file (direction +1), the incoming item
+                // starts one viewport to the right and arrives at 0 — the same
+                // way it would have if you had dragged it there yourself.
+                (1.0 - p) * s.direction * self.last_viewport_width
+            }
+            None => self.handoff,
+        }
+    }
+
+    /// The dismiss drop, for the app's fade/shrink feedback.
+    pub fn dismiss_offset(&self) -> f32 {
+        self.dismiss
+    }
+
+    pub fn slide(&self) -> Option<Slide> {
+        self.slide
+    }
+
+    pub fn is_animating(&self, now: Instant) -> bool {
+        self.anim.is_some()
+            || self.slide.map(|s| !s.finished(now)).unwrap_or(false)
+            || self.handoff != 0.0
+            || self.dismiss != 0.0
+    }
+
+    /// Reset for a newly opened file, keeping any slide in flight.
+    pub fn reset_for_new_item(&mut self, direction: Option<i32>, now: Instant, viewport_width: f32) {
+        self.view = View::FIT;
+        self.anim = None;
+        self.phase = Phase::Idle;
+        self.press_at = None;
+        self.handoff = 0.0;
+        self.dismiss = 0.0;
+        self.wheel_nav = 0.0;
+        self.last_viewport_width = viewport_width;
+        self.slide = direction.map(|d| Slide {
+            direction: d as f32,
+            t0: now,
+            duration: SLIDE_DURATION,
+        });
+    }
+
+    /// Run one frame of input. Returns whatever the app has to act on.
+    pub fn update(&mut self, input: &Input) -> Vec<GestureEvent> {
+        let mut events = Vec::new();
+        self.last_viewport_width = input.viewport.x;
+        let fitted = fit_size(input.content, input.viewport);
+        if fitted.x <= 0.0 {
+            return events;
+        }
+
+        if let Some(s) = self.slide {
+            if s.finished(input.now) {
+                self.slide = None;
+            }
+        }
+
+        // A running animation owns the view until a pointer or wheel takes it
+        // back — the Carousel commits styles and cancels for the same reason.
+        if let Some(anim) = self.anim {
+            let (view, done) = anim.sample(input.now);
+            self.view = view;
+            if done {
+                self.anim = None;
+            }
+        }
+
+        self.handle_wheel(input, fitted, &mut events);
+        self.handle_pointer(input, fitted, &mut events);
+        events
+    }
+
+    // ── Wheel ──────────────────────────────────────────────────────────────
+
+    fn handle_wheel(&mut self, input: &Input, fitted: Vec2, events: &mut Vec<GestureEvent>) {
+        let mut dy = 0.0;
+        for (unit, delta, _ctrl) in &input.wheel {
+            dy += normalize_wheel(*delta, *unit).y;
+        }
+        if input.wheel.is_empty() {
+            // No wheel this frame: a real pinch (touchscreen) may still have
+            // produced a zoom factor.
+            if (input.zoom_delta - 1.0).abs() > 1e-3 {
+                let anchor = input.pointer.unwrap_or(Vec2::ZERO);
+                let target = rubber_band_scale(self.view.scale, input.zoom_delta);
+                self.set_zoom(target, anchor, fitted, input, Duration::ZERO);
+            }
+            return;
+        }
+        if dy == 0.0 {
+            return;
+        }
+
+        // The by-feel flag (§6 M1): tick between files instead of zooming, but
+        // only while fitted and only when the wheel is not being used as an
+        // explicit ctrl+wheel zoom.
+        if self.anim.is_none()
+            && wheel_action(self.view.scale, input.ctrl, self.wheel_navigates)
+                == WheelAction::Navigate
+        {
+            self.wheel_nav += dy;
+            while self.wheel_nav.abs() >= WHEEL_NAV_THRESHOLD {
+                let step = self.wheel_nav.signum();
+                self.wheel_nav -= step * WHEEL_NAV_THRESHOLD;
+                events.push(GestureEvent::Navigate(step as i32));
+            }
+            return;
+        }
+        self.wheel_nav = 0.0;
+
+        let anchor = input.pointer.unwrap_or(Vec2::ZERO);
+        let target = rubber_band_scale(self.view.scale, wheel_zoom_factor(dy));
+        self.set_zoom(target, anchor, fitted, input, WHEEL_DURATION);
+    }
+
+    /// Animate toward `target_scale` anchored at `anchor`, then spring back if
+    /// the rubber band left us under 1 (Carousel: the 400 ms back-out chaser).
+    fn set_zoom(
+        &mut self,
+        target_scale: f32,
+        anchor: Vec2,
+        fitted: Vec2,
+        input: &Input,
+        duration: Duration,
+    ) {
+        let mut to = zoom_about(self.view, target_scale, anchor);
+        to.pan = clamp_pan(to.pan, fitted, input.viewport, to.scale);
+        if to.scale < 1.0 {
+            // Under fit: the spring is the animation, and it goes home.
+            self.animate(View::FIT, SPRING_DURATION, Easing::BackOut, input.now);
+            // …but show the rubber-banded state for this frame so the wheel
+            // still reads as resistance rather than as nothing happening.
+            self.view = to;
+            return;
+        }
+        if duration.is_zero() {
+            self.view = to;
+            self.anim = None;
+        } else {
+            self.animate(to, duration, Easing::OutQuint, input.now);
+        }
+    }
+
+    fn animate(&mut self, to: View, duration: Duration, easing: Easing, now: Instant) {
+        self.anim = Some(Anim {
+            from: self.view,
+            to,
+            t0: now,
+            duration,
+            easing,
+        });
+    }
+
+    // ── Pointer ────────────────────────────────────────────────────────────
+
+    fn handle_pointer(&mut self, input: &Input, fitted: Vec2, events: &mut Vec<GestureEvent>) {
+        if input.pointer_pressed {
+            self.phase = Phase::Indeterminate;
+            self.press_travel = Vec2::ZERO;
+            self.press_at = Some(input.now);
+            // Taking the view back from a running animation, at wherever it
+            // had got to — the Carousel's `commitStyles(); cancel()`.
+            self.anim = None;
+        }
+
+        if input.pointer_down && self.phase != Phase::Idle {
+            self.press_travel = self.press_travel + input.pointer_delta;
+            if self.phase == Phase::Indeterminate {
+                self.commit_phase(input);
+            }
+            self.drag(input, fitted);
+        }
+
+        if input.pointer_released {
+            self.release(input, fitted, events);
+        }
+    }
+
+    /// The commit: 10 px of travel, then the dominant axis decides (§4.3).
+    fn commit_phase(&mut self, input: &Input) {
+        // Ctrl+drag is the pinch stand-in — there is no touchpad pinch on
+        // Wayland (§7 risk 2), and vertical drag is the gesture people already
+        // make for "zoom" in every other app that offers this.
+        if input.ctrl {
+            self.phase = Phase::PinchZoom;
+            return;
+        }
+        if self.press_travel.length() < DRAG_THRESHOLD {
+            return;
+        }
+        let horizontal = self.press_travel.x.abs() >= self.press_travel.y.abs();
+        let zoomed = self.view.scale > 1.0 + FIT_EPSILON;
+        self.phase = match (horizontal, zoomed) {
+            // Zoomed in, any direction: pan the picture. Horizontal pans still
+            // hand off once they run out of picture, which `drag` handles.
+            (_, true) => Phase::PinchZoom,
+            (true, false) => Phase::PanX,
+            (false, false) => Phase::PanYDismiss,
+        };
+    }
+
+    fn drag(&mut self, input: &Input, fitted: Vec2) {
+        let d = input.pointer_delta;
+        match self.phase {
+            Phase::Indeterminate | Phase::Idle => {}
+            Phase::PinchZoom => {
+                if input.ctrl {
+                    // Ctrl+drag: vertical travel is a zoom about the press point.
+                    let anchor = input.pointer.unwrap_or(Vec2::ZERO);
+                    let factor = 1.0 - d.y * 0.01;
+                    let target = rubber_band_scale(self.view.scale, factor);
+                    let mut to = zoom_about(self.view, target, anchor);
+                    to.pan = clamp_pan(to.pan, fitted, input.viewport, to.scale);
+                    self.view = to;
+                    return;
+                }
+                // A plain drag while zoomed pans, and any horizontal travel the
+                // clamp refuses becomes handoff — the Carousel's "near the
+                // edge and still moving that way" branch, expressed as the
+                // leftover rather than as a separate edge test.
+                let wanted = self.view.pan + d;
+                let clamped = clamp_pan(wanted, fitted, input.viewport, self.view.scale);
+                let leftover = wanted.x - clamped.x;
+                self.view.pan = clamped;
+                if leftover != 0.0 {
+                    self.handoff += leftover;
+                }
+            }
+            Phase::PanX => {
+                self.handoff += d.x;
+            }
+            Phase::PanYDismiss => {
+                self.dismiss += d.y;
+            }
+        }
+    }
+
+    fn release(&mut self, input: &Input, fitted: Vec2, events: &mut Vec<GestureEvent>) {
+        let phase = self.phase;
+        self.phase = Phase::Idle;
+
+        // A press that neither travelled nor lingered is a click.
+        let held = self
+            .press_at
+            .map(|t| input.now.duration_since(t))
+            .unwrap_or(Duration::MAX);
+        let is_click = held < TAP_DURATION
+            && input.velocity.length() < TAP_MAX_VELOCITY
+            && self.press_travel.length() < DRAG_THRESHOLD;
+        self.press_at = None;
+
+        if is_click {
+            self.handle_click(input, fitted);
+            self.spring_handoff_back();
+            return;
+        }
+
+        match phase {
+            Phase::PanX => {
+                self.settle_handoff(input, events);
+            }
+            Phase::PanYDismiss => {
+                if input.velocity.y.abs() > DISMISS_VELOCITY
+                    || self.dismiss.abs() > DISMISS_DISTANCE
+                {
+                    events.push(GestureEvent::Dismiss);
+                } else {
+                    self.dismiss = 0.0;
+                }
+            }
+            Phase::PinchZoom => {
+                if self.handoff != 0.0 {
+                    self.settle_handoff(input, events);
+                } else if self.view.scale <= 1.0 + FIT_EPSILON {
+                    self.animate(View::FIT, SPRING_DURATION, Easing::BackOut, input.now);
+                } else {
+                    // Momentum: ONE eased animation, not a physics loop (§4.3).
+                    let offset = momentum_offset(input.velocity);
+                    let to = View {
+                        scale: self.view.scale,
+                        pan: clamp_pan(
+                            self.view.pan + offset,
+                            fitted,
+                            input.viewport,
+                            self.view.scale,
+                        ),
+                    };
+                    self.animate(to, MOMENTUM_DURATION, Easing::OutQuint, input.now);
+                }
+            }
+            Phase::Idle | Phase::Indeterminate => self.spring_handoff_back(),
+        }
+    }
+
+    /// Past a third of the width, or a fast enough fling, commits; otherwise
+    /// the handoff springs back.
+    fn settle_handoff(&mut self, input: &Input, events: &mut Vec<GestureEvent>) {
+        let moved_far = self.handoff.abs() > input.viewport.x * HANDOFF_COMMIT_FRACTION;
+        let moved_fast = input.velocity.x.abs() > HANDOFF_FLING_VELOCITY;
+        if (moved_far || moved_fast) && self.handoff != 0.0 {
+            // Dragging the content right reveals what is to its left.
+            events.push(GestureEvent::Navigate(if self.handoff > 0.0 { -1 } else { 1 }));
+        }
+        self.spring_handoff_back();
+    }
+
+    fn spring_handoff_back(&mut self) {
+        self.handoff = 0.0;
+        self.dismiss = 0.0;
+    }
+
+    fn handle_click(&mut self, input: &Input, fitted: Vec2) {
+        let pos = input.pointer.unwrap_or(Vec2::ZERO);
+        let double = self
+            .last_click
+            .map(|t| input.now.duration_since(t) < DOUBLE_CLICK_WINDOW)
+            .unwrap_or(false)
+            // A "double click" whose two halves are 200 px apart is two clicks.
+            && (pos - self.last_click_pos).length() < 32.0;
+        self.last_click = Some(input.now);
+        self.last_click_pos = pos;
+        if !double {
+            return;
+        }
+        self.last_click = None;
+        if (self.view.scale - 1.0).abs() <= FIT_EPSILON {
+            self.zoom_to(DOUBLE_CLICK_SCALE, pos, fitted, input);
+        } else {
+            self.animate(View::FIT, ZOOM_DURATION, Easing::OutQuint, input.now);
+        }
+    }
+
+    // ── Keyboard-driven zoom (§4.3, §5) ────────────────────────────────────
+
+    /// Handle a zoom/fit command. Keyboard zoom is anchored at the viewport
+    /// centre, which is what makes `=` `=` `=` feel like a telescope rather
+    /// than like a drag.
+    pub fn command(&mut self, cmd: Command, input: &Input) -> bool {
+        let fitted = fit_size(input.content, input.viewport);
+        if fitted.x <= 0.0 {
+            return false;
+        }
+        // 100% / 200% are in *source* pixels, so they are only meaningful
+        // relative to how much the fit already scaled the image.
+        let fit_scale = fitted.x / input.content.x.max(1.0);
+        match cmd {
+            Command::ZoomIn => {
+                let target = (self.view.scale * KEY_ZOOM_STEP).min(MAX_SCALE);
+                self.zoom_to(target, Vec2::ZERO, fitted, input);
+            }
+            Command::ZoomOut => {
+                let target = (self.view.scale / KEY_ZOOM_STEP).max(1.0);
+                self.zoom_to(target, Vec2::ZERO, fitted, input);
+            }
+            Command::ZoomFit => {
+                self.animate(View::FIT, ZOOM_DURATION, Easing::OutQuint, input.now);
+            }
+            Command::ZoomActual => {
+                let target = (1.0 / fit_scale).clamp(1.0, MAX_SCALE);
+                self.zoom_to(target, Vec2::ZERO, fitted, input);
+            }
+            Command::ZoomDouble => {
+                let target = (2.0 / fit_scale).clamp(1.0, MAX_SCALE);
+                self.zoom_to(target, Vec2::ZERO, fitted, input);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn zoom_to(&mut self, target_scale: f32, anchor: Vec2, fitted: Vec2, input: &Input) {
+        let mut to = zoom_about(self.view, target_scale, anchor);
+        to.pan = clamp_pan(to.pan, fitted, input.viewport, to.scale);
+        self.animate(to, ZOOM_DURATION, Easing::OutQuint, input.now);
+    }
+
+    /// Is the view zoomed past fit? `Esc`'s layering asks this (§5).
+    pub fn is_zoomed(&self) -> bool {
+        self.view.scale > 1.0 + FIT_EPSILON
+    }
+
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const VIEWPORT: Vec2 = Vec2 { x: 800.0, y: 600.0 };
+
+    #[test]
+    fn easing_curves_start_at_zero_and_end_at_one() {
+        for e in [Easing::OutQuint, Easing::BackOut] {
+            assert!((e.apply(0.0)).abs() < 1e-4, "{e:?} at 0");
+            assert!((e.apply(1.0) - 1.0).abs() < 1e-4, "{e:?} at 1");
+            // Out of range is clamped, never extrapolated.
+            assert_eq!(e.apply(-1.0), 0.0);
+            assert_eq!(e.apply(2.0), 1.0);
+        }
+    }
+
+    /// `cubic-bezier(0.22, 1, 0.36, 1)` is front-loaded: most of the distance
+    /// is covered in the first third. That is what makes the fling read as
+    /// deceleration rather than as a slide.
+    #[test]
+    fn out_quint_is_front_loaded() {
+        let a = Easing::OutQuint.apply(0.25);
+        let b = Easing::OutQuint.apply(0.5);
+        assert!(a > 0.6, "quarter of the time should cover most of it, got {a}");
+        assert!(b > 0.9, "half the time should be nearly done, got {b}");
+        // Monotonic — no wobble on the way.
+        let mut prev = 0.0;
+        for i in 0..=20 {
+            let v = Easing::OutQuint.apply(i as f32 / 20.0);
+            assert!(v >= prev - 1e-4, "not monotonic at {i}");
+            prev = v;
+        }
+    }
+
+    /// back-out(1.30) must actually overshoot — that is the whole reason it is
+    /// the spring curve rather than another ease-out.
+    #[test]
+    fn back_out_overshoots_past_one_then_settles() {
+        let peak = (0..=40)
+            .map(|i| Easing::BackOut.apply(i as f32 / 40.0))
+            .fold(0.0f32, f32::max);
+        assert!(peak > 1.0, "back-out never overshot (peak {peak})");
+        assert!(peak < 1.2, "back-out overshot absurdly (peak {peak})");
+        assert!((Easing::BackOut.apply(1.0) - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn a_wide_image_fits_by_width() {
+        let fitted = fit_size(Vec2::new(4000.0, 1000.0), VIEWPORT);
+        assert!((fitted.x - 800.0).abs() < 1e-3);
+        assert!((fitted.y - 200.0).abs() < 1e-3);
+        // A tall one fits by height.
+        let fitted = fit_size(Vec2::new(1000.0, 4000.0), VIEWPORT);
+        assert!((fitted.y - 600.0).abs() < 1e-3);
+        assert!((fitted.x - 150.0).abs() < 1e-3);
+        // Degenerate input must not divide by zero.
+        assert_eq!(fit_size(Vec2::ZERO, VIEWPORT), Vec2::ZERO);
+    }
+
+    /// The clamp is the ported `calcBounds`: the far edge may pass the viewport
+    /// edge by exactly CLAMP_PADDING, and no further.
+    #[test]
+    fn pan_clamp_allows_exactly_one_hundred_pixels_of_overshoot() {
+        // A full-bleed image at 2×: content 1600×1200 in an 800×600 viewport.
+        let fitted = VIEWPORT;
+        let limit = (1600.0 - 800.0) / 2.0 + CLAMP_PADDING; // 500
+        let p = clamp_pan(Vec2::new(9999.0, 0.0), fitted, VIEWPORT, 2.0);
+        assert!((p.x - limit).abs() < 1e-3, "got {}", p.x);
+        let p = clamp_pan(Vec2::new(-9999.0, 0.0), fitted, VIEWPORT, 2.0);
+        assert!((p.x + limit).abs() < 1e-3);
+        // Inside the bounds, the pan is untouched.
+        let p = clamp_pan(Vec2::new(120.0, -30.0), fitted, VIEWPORT, 2.0);
+        assert_eq!(p, Vec2::new(120.0, -30.0));
+    }
+
+    /// An axis whose content is narrower than the viewport less both paddings
+    /// is pinned dead centre — the Carousel's `imageW*scale < viewportW - 2p`.
+    #[test]
+    fn a_narrow_axis_is_pinned_to_the_centre() {
+        // A 200-wide letterboxed strip in an 800 viewport at scale 1.
+        let fitted = Vec2::new(200.0, 600.0);
+        let p = clamp_pan(Vec2::new(300.0, 0.0), fitted, VIEWPORT, 1.0);
+        assert_eq!(p.x, 0.0);
+        // At scale 4 the content is 800 wide — no longer narrow, so it moves.
+        let p = clamp_pan(Vec2::new(300.0, 0.0), fitted, VIEWPORT, 4.0);
+        assert!(p.x > 0.0);
+    }
+
+    #[test]
+    fn zoom_keeps_the_anchored_point_under_the_cursor() {
+        let view = View::FIT;
+        let anchor = Vec2::new(200.0, -100.0);
+        let zoomed = zoom_about(view, 3.0, anchor);
+        // The content point under the anchor is unchanged by the zoom.
+        let before = (anchor - view.pan) * (1.0 / view.scale);
+        let after = (anchor - zoomed.pan) * (1.0 / zoomed.scale);
+        assert!((before.x - after.x).abs() < 1e-3, "{before:?} vs {after:?}");
+        assert!((before.y - after.y).abs() < 1e-3);
+        // Zooming about the centre never introduces a pan.
+        assert_eq!(zoom_about(View::FIT, 3.0, Vec2::ZERO).pan, Vec2::ZERO);
+    }
+
+    #[test]
+    fn the_rubber_band_resists_below_fit_and_clamps_above_the_ceiling() {
+        // Above 1, it is a plain multiply up to the ceiling.
+        assert!((rubber_band_scale(1.0, 2.0) - 2.0).abs() < 1e-4);
+        assert!((rubber_band_scale(5.0, 4.0) - MAX_SCALE).abs() < 1e-4);
+        // Below 1 the shrink is resisted: the result is *larger* than the
+        // naive product, and increasingly so the further down you go.
+        let naive = 1.0 * 0.5;
+        let banded = rubber_band_scale(1.0, 0.5);
+        assert!(banded >= naive, "{banded} should resist past {naive}");
+        let deep = rubber_band_scale(0.6, 0.5);
+        assert!(deep > 0.6 * 0.5, "resistance must grow with depth");
+        // …and never past the floor.
+        assert!(rubber_band_scale(0.51, 0.1) >= MIN_SCALE - 1e-6);
+    }
+
+    #[test]
+    fn circ_in_is_the_carousel_curve() {
+        assert!((circ_in(0.0)).abs() < 1e-6);
+        assert!((circ_in(1.0) - 1.0).abs() < 1e-6);
+        // 1 - sqrt(1 - 0.5²) = 1 - sqrt(0.75)
+        assert!((circ_in(0.5) - (1.0 - 0.75f32.sqrt())).abs() < 1e-6);
+    }
+
+    #[test]
+    fn wheel_normalization_scales_lines_and_clamps_the_tick() {
+        // Points pass through, up to the clamp.
+        assert_eq!(normalize_wheel(Vec2::new(0.0, 10.0), WheelUnit::Point).y, 10.0);
+        assert_eq!(normalize_wheel(Vec2::new(0.0, 400.0), WheelUnit::Point).y, 24.0);
+        assert_eq!(normalize_wheel(Vec2::new(0.0, -400.0), WheelUnit::Point).y, -24.0);
+        // One line is 8 points; three lines saturate the 24-point clamp.
+        assert_eq!(normalize_wheel(Vec2::new(0.0, 1.0), WheelUnit::Line).y, 8.0);
+        assert_eq!(normalize_wheel(Vec2::new(0.0, 9.0), WheelUnit::Line).y, 24.0);
+        assert_eq!(normalize_wheel(Vec2::new(0.0, 1.0), WheelUnit::Page).y, 24.0);
+    }
+
+    /// Both sides of the by-feel flag, so flipping the const cannot silently
+    /// ship an untested behaviour.
+    #[test]
+    fn the_wheel_behaviour_flag_decides_only_the_fitted_case() {
+        // Flag off (the shipped default): the wheel always zooms.
+        assert_eq!(wheel_action(1.0, false, false), WheelAction::Zoom);
+        assert_eq!(wheel_action(2.5, false, false), WheelAction::Zoom);
+        // Flag on: it navigates *only* at fit, and never when Ctrl is held —
+        // ctrl+wheel stays an explicit zoom either way.
+        assert_eq!(wheel_action(1.0, false, true), WheelAction::Navigate);
+        assert_eq!(wheel_action(1.0, true, true), WheelAction::Zoom);
+        assert_eq!(wheel_action(2.5, false, true), WheelAction::Zoom);
+        // The fit epsilon is the Carousel's, not exact equality.
+        assert_eq!(wheel_action(1.005, false, true), WheelAction::Navigate);
+        assert_eq!(wheel_action(1.05, false, true), WheelAction::Zoom);
+    }
+
+    /// End to end with the flag on: three wheel notches at fit tick forward,
+    /// and once zoomed the same wheel goes back to zooming.
+    #[test]
+    fn with_the_flag_on_a_wheel_at_fit_navigates() {
+        let mut g = Gestures::new();
+        g.wheel_navigates = true;
+        let t0 = Instant::now();
+        let mut i = input(t0);
+        // Two lines = 16 points, past the 12-point notch threshold, once.
+        i.wheel = vec![(WheelUnit::Line, Vec2::new(0.0, 2.0), false)];
+        assert_eq!(g.update(&i), vec![GestureEvent::Navigate(1)]);
+        assert_eq!(g.view().scale, 1.0, "navigating must not also zoom");
+
+        // Ctrl+wheel is still an explicit zoom even with the flag on.
+        let mut i = input(t0 + Duration::from_millis(50));
+        i.ctrl = true;
+        i.wheel = vec![(WheelUnit::Point, Vec2::new(0.0, -10.0), true)];
+        assert!(g.update(&i).is_empty());
+        g.update(&input(t0 + Duration::from_millis(500)));
+        assert!(g.view().scale > 1.0);
+    }
+
+    #[test]
+    fn wheel_up_zooms_in_and_down_zooms_out() {
+        // deltaY is negative when scrolling up on every device here.
+        assert!(wheel_zoom_factor(-8.0) > 1.0);
+        assert!(wheel_zoom_factor(8.0) < 1.0);
+        // The exact Carousel constant: 1 - dy * 0.03.
+        assert!((wheel_zoom_factor(10.0) - 0.7).abs() < 1e-6);
+    }
+
+    #[test]
+    fn momentum_is_three_hundred_milliseconds_of_travel_capped_at_three_thousand() {
+        // 0.5 px/ms → 150 px.
+        let m = momentum_offset(Vec2::new(0.5, 0.0));
+        assert!((m.x - 150.0).abs() < 1e-3, "got {}", m.x);
+        // Sign is preserved.
+        assert!((momentum_offset(Vec2::new(-0.5, 0.0)).x + 150.0).abs() < 1e-3);
+        // …and it saturates rather than launching the image into orbit.
+        assert!((momentum_offset(Vec2::new(50.0, 0.0)).x - 3000.0).abs() < 1e-3);
+        assert!((momentum_offset(Vec2::new(0.0, -50.0)).y + 3000.0).abs() < 1e-3);
+        // A dead stop flings nowhere.
+        assert_eq!(momentum_offset(Vec2::ZERO).x.abs(), 0.0);
+    }
+
+    /// A momentum target is a *clamped* pan, so a hard fling at the edge stops
+    /// at the edge rather than sailing off it.
+    #[test]
+    fn a_momentum_target_still_respects_the_clamp() {
+        let fitted = VIEWPORT;
+        let from = View {
+            scale: 2.0,
+            pan: Vec2::new(400.0, 0.0),
+        };
+        let offset = momentum_offset(Vec2::new(5.0, 0.0)); // 1500 px
+        let to = clamp_pan(from.pan + offset, fitted, VIEWPORT, from.scale);
+        assert!((to.x - 500.0).abs() < 1e-3, "got {}", to.x);
+    }
+
+    fn input(now: Instant) -> Input {
+        Input {
+            viewport: VIEWPORT,
+            content: Vec2::new(1600.0, 1200.0),
+            pointer: Some(Vec2::ZERO),
+            pointer_down: false,
+            pointer_pressed: false,
+            pointer_released: false,
+            pointer_delta: Vec2::ZERO,
+            velocity: Vec2::ZERO,
+            ctrl: false,
+            wheel: Vec::new(),
+            zoom_delta: 1.0,
+            now,
+        }
+    }
+
+    /// The commit-once rule: a gesture that started horizontally stays PanX
+    /// even when the pointer later moves mostly vertically.
+    #[test]
+    fn a_committed_gesture_never_reclassifies() {
+        let mut g = Gestures::new();
+        let t0 = Instant::now();
+        let mut i = input(t0);
+        i.pointer_pressed = true;
+        i.pointer_down = true;
+        g.update(&i);
+        assert_eq!(g.phase(), Phase::Indeterminate);
+
+        let mut i = input(t0 + Duration::from_millis(20));
+        i.pointer_down = true;
+        i.pointer_delta = Vec2::new(20.0, 2.0);
+        g.update(&i);
+        assert_eq!(g.phase(), Phase::PanX);
+
+        // Now drag hard downward — it must still be PanX.
+        let mut i = input(t0 + Duration::from_millis(40));
+        i.pointer_down = true;
+        i.pointer_delta = Vec2::new(0.0, 200.0);
+        g.update(&i);
+        assert_eq!(g.phase(), Phase::PanX);
+    }
+
+    /// Under the 10 px threshold nothing commits at all.
+    #[test]
+    fn a_gesture_under_the_threshold_stays_indeterminate() {
+        let mut g = Gestures::new();
+        let t0 = Instant::now();
+        let mut i = input(t0);
+        i.pointer_pressed = true;
+        i.pointer_down = true;
+        g.update(&i);
+        let mut i = input(t0 + Duration::from_millis(20));
+        i.pointer_down = true;
+        i.pointer_delta = Vec2::new(6.0, 4.0);
+        g.update(&i);
+        assert_eq!(g.phase(), Phase::Indeterminate);
+    }
+
+    #[test]
+    fn a_vertical_drag_at_fit_dismisses() {
+        let mut g = Gestures::new();
+        let t0 = Instant::now();
+        let mut i = input(t0);
+        i.pointer_pressed = true;
+        i.pointer_down = true;
+        g.update(&i);
+
+        let mut i = input(t0 + Duration::from_millis(30));
+        i.pointer_down = true;
+        i.pointer_delta = Vec2::new(2.0, 90.0);
+        g.update(&i);
+        assert_eq!(g.phase(), Phase::PanYDismiss);
+
+        let mut i = input(t0 + Duration::from_millis(60));
+        i.pointer_released = true;
+        let events = g.update(&i);
+        assert_eq!(events, vec![GestureEvent::Dismiss]);
+    }
+
+    /// A short vertical nudge that is released early springs back instead.
+    #[test]
+    fn a_small_vertical_drag_springs_back_without_dismissing() {
+        let mut g = Gestures::new();
+        let t0 = Instant::now();
+        let mut i = input(t0);
+        i.pointer_pressed = true;
+        i.pointer_down = true;
+        g.update(&i);
+        let mut i = input(t0 + Duration::from_millis(200));
+        i.pointer_down = true;
+        i.pointer_delta = Vec2::new(0.0, 20.0);
+        g.update(&i);
+        let mut i = input(t0 + Duration::from_millis(400));
+        i.pointer_released = true;
+        let events = g.update(&i);
+        assert!(events.is_empty(), "{events:?}");
+        assert_eq!(g.dismiss_offset(), 0.0);
+    }
+
+    #[test]
+    fn a_long_horizontal_drag_hands_off_to_the_next_file() {
+        let mut g = Gestures::new();
+        let t0 = Instant::now();
+        let mut i = input(t0);
+        i.pointer_pressed = true;
+        i.pointer_down = true;
+        g.update(&i);
+        // Past a third of 800 px, dragging left → the next file.
+        let mut i = input(t0 + Duration::from_millis(200));
+        i.pointer_down = true;
+        i.pointer_delta = Vec2::new(-400.0, 0.0);
+        g.update(&i);
+        let mut i = input(t0 + Duration::from_millis(400));
+        i.pointer_released = true;
+        assert_eq!(g.update(&i), vec![GestureEvent::Navigate(1)]);
+    }
+
+    /// A short drag with a fast flick commits too, even well under a third.
+    #[test]
+    fn a_flick_commits_the_handoff() {
+        let mut g = Gestures::new();
+        let t0 = Instant::now();
+        let mut i = input(t0);
+        i.pointer_pressed = true;
+        i.pointer_down = true;
+        g.update(&i);
+        let mut i = input(t0 + Duration::from_millis(60));
+        i.pointer_down = true;
+        i.pointer_delta = Vec2::new(40.0, 0.0);
+        g.update(&i);
+        let mut i = input(t0 + Duration::from_millis(200));
+        i.pointer_released = true;
+        i.velocity = Vec2::new(1.5, 0.0);
+        assert_eq!(g.update(&i), vec![GestureEvent::Navigate(-1)]);
+    }
+
+    /// …and a slow, short one does not.
+    #[test]
+    fn a_short_slow_drag_springs_back_without_navigating() {
+        let mut g = Gestures::new();
+        let t0 = Instant::now();
+        let mut i = input(t0);
+        i.pointer_pressed = true;
+        i.pointer_down = true;
+        g.update(&i);
+        let mut i = input(t0 + Duration::from_millis(300));
+        i.pointer_down = true;
+        i.pointer_delta = Vec2::new(50.0, 0.0);
+        g.update(&i);
+        let mut i = input(t0 + Duration::from_millis(600));
+        i.pointer_released = true;
+        assert!(g.update(&i).is_empty());
+        assert_eq!(g.handoff_offset(t0 + Duration::from_millis(600)), 0.0);
+    }
+
+    #[test]
+    fn a_double_click_zooms_to_three_times_and_back() {
+        let mut g = Gestures::new();
+        let t0 = Instant::now();
+        let click = |g: &mut Gestures, at: Instant| {
+            let mut i = input(at);
+            i.pointer_pressed = true;
+            i.pointer_down = true;
+            g.update(&i);
+            let mut i = input(at + Duration::from_millis(30));
+            i.pointer_released = true;
+            g.update(&i);
+        };
+        click(&mut g, t0);
+        click(&mut g, t0 + Duration::from_millis(150));
+        // Let the 200 ms animation finish.
+        let mut i = input(t0 + Duration::from_millis(600));
+        g.update(&i);
+        i.now = t0 + Duration::from_millis(600);
+        assert!(
+            (g.view().scale - DOUBLE_CLICK_SCALE).abs() < 0.01,
+            "got {}",
+            g.view().scale
+        );
+
+        // A second double-click goes back to fit.
+        click(&mut g, t0 + Duration::from_millis(700));
+        click(&mut g, t0 + Duration::from_millis(850));
+        let i = input(t0 + Duration::from_millis(1400));
+        g.update(&i);
+        assert!((g.view().scale - 1.0).abs() < 0.01, "got {}", g.view().scale);
+    }
+
+    /// Two clicks a long way apart in time are two clicks, not a double.
+    #[test]
+    fn slow_clicks_do_not_zoom() {
+        let mut g = Gestures::new();
+        let t0 = Instant::now();
+        for offset in [0u64, 900] {
+            let at = t0 + Duration::from_millis(offset);
+            let mut i = input(at);
+            i.pointer_pressed = true;
+            i.pointer_down = true;
+            g.update(&i);
+            let mut i = input(at + Duration::from_millis(30));
+            i.pointer_released = true;
+            g.update(&i);
+        }
+        let i = input(t0 + Duration::from_millis(1500));
+        g.update(&i);
+        assert!((g.view().scale - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn the_wheel_zooms_about_the_cursor() {
+        let mut g = Gestures::new();
+        let t0 = Instant::now();
+        let mut i = input(t0);
+        i.pointer = Some(Vec2::new(200.0, 0.0));
+        i.wheel = vec![(WheelUnit::Point, Vec2::new(0.0, -10.0), false)];
+        g.update(&i);
+        // The blend is a 300 ms animation; sample past its end.
+        let i = input(t0 + Duration::from_millis(400));
+        g.update(&i);
+        assert!(g.view().scale > 1.0, "got {}", g.view().scale);
+        // Zooming about a point right of centre pushes the content left.
+        assert!(g.view().pan.x < 0.0, "got {}", g.view().pan.x);
+    }
+
+    /// Wheeling *out* from fit rubber-bands and then springs back to exactly 1.
+    #[test]
+    fn wheeling_out_from_fit_springs_back() {
+        let mut g = Gestures::new();
+        let t0 = Instant::now();
+        let mut i = input(t0);
+        i.wheel = vec![(WheelUnit::Point, Vec2::new(0.0, 10.0), false)];
+        g.update(&i);
+        assert!(g.view().scale < 1.0, "the band must give: {}", g.view().scale);
+        let i = input(t0 + Duration::from_millis(500));
+        g.update(&i);
+        assert!((g.view().scale - 1.0).abs() < 1e-3, "got {}", g.view().scale);
+    }
+
+    #[test]
+    fn keyboard_zoom_is_anchored_at_the_centre_and_zero_fits() {
+        let mut g = Gestures::new();
+        let t0 = Instant::now();
+        let i = input(t0);
+        assert!(g.command(Command::ZoomIn, &i));
+        let i2 = input(t0 + Duration::from_millis(300));
+        g.update(&i2);
+        assert!((g.view().scale - KEY_ZOOM_STEP).abs() < 0.01);
+        assert_eq!(g.view().pan, Vec2::ZERO, "centre zoom must not pan");
+
+        assert!(g.command(Command::ZoomFit, &i2));
+        let i3 = input(t0 + Duration::from_millis(700));
+        g.update(&i3);
+        assert!((g.view().scale - 1.0).abs() < 1e-3);
+        assert!(g.view().pan.length() < 0.5);
+        // Zoom out never goes below fit from the keyboard.
+        assert!(g.command(Command::ZoomOut, &i3));
+        let i4 = input(t0 + Duration::from_millis(1100));
+        g.update(&i4);
+        assert!((g.view().scale - 1.0).abs() < 1e-3);
+    }
+
+    /// `1` is 100% of *source* pixels: a 1600-wide image fitted into 800 is at
+    /// half size, so 100% is scale 2.
+    #[test]
+    fn one_and_two_are_source_pixel_zooms() {
+        let mut g = Gestures::new();
+        let t0 = Instant::now();
+        let i = input(t0);
+        g.command(Command::ZoomActual, &i);
+        g.update(&input(t0 + Duration::from_millis(300)));
+        assert!((g.view().scale - 2.0).abs() < 0.01, "got {}", g.view().scale);
+
+        g.command(Command::ZoomDouble, &input(t0 + Duration::from_millis(300)));
+        g.update(&input(t0 + Duration::from_millis(700)));
+        assert!((g.view().scale - 4.0).abs() < 0.01, "got {}", g.view().scale);
+    }
+
+    /// An image already smaller than the window is at 100% when fitted, so `1`
+    /// must not zoom *out* below fit.
+    #[test]
+    fn one_never_shrinks_a_small_image_below_fit() {
+        let mut g = Gestures::new();
+        let t0 = Instant::now();
+        let mut i = input(t0);
+        i.content = Vec2::new(100.0, 100.0);
+        g.command(Command::ZoomActual, &i);
+        let mut i2 = input(t0 + Duration::from_millis(300));
+        i2.content = Vec2::new(100.0, 100.0);
+        g.update(&i2);
+        assert!((g.view().scale - 1.0).abs() < 1e-3, "got {}", g.view().scale);
+    }
+}
