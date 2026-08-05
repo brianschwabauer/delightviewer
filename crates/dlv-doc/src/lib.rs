@@ -1,0 +1,51 @@
+//! `dlv-doc` — delightviewer's document layer (§3).
+//!
+//! Everything the viewer knows about a *file* lives here: what kind of
+//! document it is (§4.2), how to turn it into pixels, and where yazi may have
+//! left a preview thumbnail we can show while the real decode runs (§4.1).
+//!
+//! The crate is deliberately windowless — no `wgpu`, `winit` or `egui` — so
+//! every rule in it is unit-testable headless. The app layer owns all display
+//! concerns, including *applying* the EXIF orientation this crate only reports.
+//!
+//! M0 implements the still-image slice: classification, still decode, EXIF
+//! orientation and the yazi cache lookup. Animated stills, video, audio, PDF
+//! and SVG are classified but not yet decoded.
+
+pub mod classify;
+pub mod still;
+pub mod yazi_cache;
+
+pub use classify::{classify, DocKind};
+pub use still::{decode_still, Orientation, Still};
+
+use thiserror::Error;
+
+/// Errors surfaced by `dlv-doc`.
+#[derive(Debug, Error)]
+pub enum DocError {
+    /// The file exists but is not something the viewer can open.
+    #[error("unsupported file: {0}")]
+    Unsupported(String),
+
+    /// The document kind is recognized but its decoder is not implemented yet
+    /// (M0 ships stills only — §6).
+    #[error("{0} is not supported yet")]
+    NotYetImplemented(&'static str),
+
+    /// The file claimed a still-image format but decoding it failed.
+    #[error("decode failed: {0}")]
+    Decode(String),
+
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("image error: {0}")]
+    Image(#[from] image::ImageError),
+
+    #[error("media error: {0}")]
+    Media(#[from] dv_media::MediaError),
+}
+
+/// Result alias for this crate.
+pub type Result<T> = std::result::Result<T, DocError>;

@@ -1,0 +1,28 @@
+[package]
+name = "dlv-app"
+description = "delightviewer — a native quick-look-style media viewer for Wayland."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "delightviewer"
+path = "src/main.rs"
+
+[dependencies]
+thiserror.workspace = true
+log.workspace = true
+env_logger.workspace = true
+dlv-doc = { version = "0.1.0", path = "../dlv-doc" }
+dv-media.workspace = true
+# Only to decode yazi's cached preview JPEG on the placeholder path (§4.1).
+image.workspace = true
+egui.workspace = true
+egui-wgpu.workspace = true
+egui-winit.workspace = true
+winit.workspace = true
+pollster.workspace = true
+
+[lints]
+workspace = true

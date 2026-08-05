@@ -1,0 +1,47 @@
+[workspace]
+resolver = "2"
+members = ["crates/dlv-doc", "crates/dlv-app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/bschwabauer/delightviewer"
+
+[workspace.lints.rust]
+unsafe_code = "warn"
+
+[workspace.lints.clippy]
+all = "warn"
+unwrap_used = "warn"
+
+[workspace.dependencies]
+thiserror = "2"
+log = "0.4"
+env_logger = "0.11"
+# Shared with delightvideo by path (§2.1). `default-features = false` drops
+# whisper.cpp — the viewer never transcribes (§2.2).
+dv-media = { path = "../delightvideo/crates/dv-media", default-features = false }
+
+# Version lockstep with delightvideo (§2.3). wgpu is reached only through
+# `egui_wgpu::wgpu`, never as a direct dependency.
+egui = "0.35.0"
+egui-wgpu = "0.35.0"
+egui-winit = "0.35.0"
+winit = "0.30.13"
+pollster = "1.0.1"
+image = { version = "0.25", default-features = false, features = [
+    "jpeg",
+    "png",
+    "webp",
+    "gif",
+] }
+
+[profile.dev]
+opt-level = 1 # egui/wgpu are unusable at opt-level 0
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
