@@ -86,7 +86,15 @@ impl Chord {
             key,
         }
     }
-    /// Human-readable label for the help overlay ("Ctrl+S", "g g", "?").
+    /// Human-readable label for the help overlay ("Ctrl+s", "g g", "?").
+    ///
+    /// **The case is the key you press.** egui names every letter key with a
+    /// capital, so the help sheet used to teach `A`, `D`, `S` for keys that are
+    /// pressed unshifted — thirty rows telling you to hold Shift for things
+    /// that do not want it. A letter is printed lowercase unless the binding
+    /// really carries Shift, in which case the capital *is* the "Shift+" and
+    /// the prefix comes off: `S` is what the hand does, and `Shift+S` is the
+    /// same instruction written twice.
     pub fn label(&self) -> String {
         let mut s = String::new();
         if self.mods.ctrl {
@@ -104,10 +112,31 @@ impl Chord {
                 s.push_str(sym);
                 return s;
             }
-            s.push_str("Shift+");
+            match letter(self.key) {
+                Some(c) => {
+                    s.push(c);
+                    return s;
+                }
+                None => s.push_str("Shift+"),
+            }
+        } else if let Some(c) = letter(self.key) {
+            s.push(c.to_ascii_lowercase());
+            return s;
         }
         s.push_str(key_label(self.key));
         s
+    }
+}
+
+/// The single ASCII letter a key is, if it is one. Not `key_label`'s job: that
+/// answers "what is this key called", and `A` is the name of a key whose
+/// unshifted label is `a`.
+fn letter(key: Key) -> Option<char> {
+    let name = key.name();
+    let mut chars = name.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) if c.is_ascii_alphabetic() => Some(c),
+        _ => None,
     }
 }
 
@@ -364,13 +393,28 @@ impl Keymap {
         reg(View, vec![Chord::plain(Key::G)], Command::GradePanel);
         reg(View, vec![Chord::plain(Key::Home)], Command::FirstSibling);
         reg(View, vec![Chord::plain(Key::End)], Command::LastSibling);
+        // PgUp/PgDn are a *page* of the folder — ten files, the step every list
+        // on the machine takes for those keys. A PDF steals them back for its
+        // own pages, which is the same trade Home/End already make.
+        reg(View, vec![Chord::plain(Key::PageUp)], Command::JumpBack);
+        reg(View, vec![Chord::plain(Key::PageDown)], Command::JumpForward);
         reg(View, vec![Chord::shift(Key::G)], Command::LastSibling);
         reg(View, vec![Chord::plain(Key::Equals)], Command::ZoomIn);
         // `+` is Shift+= on every layout this runs on, and pressing Shift to
         // reach it must not be a different command.
         reg(View, vec![Chord::shift(Key::Equals)], Command::ZoomIn);
         reg(View, vec![Chord::plain(Key::Minus)], Command::ZoomOut);
-        reg(View, vec![Chord::plain(Key::Num0)], Command::ZoomFit);
+        // `0` is "put it back the way it was" for whatever is on screen — the
+        // *edits* once there are any, and the *view* when there are not. One
+        // key, one meaning, whichever of the two you are looking at, and the
+        // same key the Edit context binds to the same command.
+        //
+        // It does cost the zoom reset exactly when a picture is most likely to
+        // be both edited and zoomed in, which is why `z` exists: unbound,
+        // under the hand, and *only* ever the zoom. `0` is the one you reach
+        // for by habit; `z` is the one that cannot surprise you.
+        reg(View, vec![Chord::plain(Key::Num0)], Command::ResetEdits);
+        reg(View, vec![Chord::plain(Key::Z)], Command::ZoomFit);
         reg(View, vec![Chord::plain(Key::Num1)], Command::ZoomActual);
         reg(View, vec![Chord::plain(Key::Num2)], Command::ZoomDouble);
         reg(View, vec![Chord::plain(Key::I)], Command::ToggleInfo);
@@ -399,6 +443,10 @@ impl Keymap {
         // View too, and do nothing at all when there is no session behind them.
         reg(View, vec![Chord::plain(Key::S)], Command::Save);
         reg(View, vec![Chord::shift(Key::S)], Command::SaveOverwrite);
+        // The frame you are looking at, as a picture. `Alt`+`s` rather than a
+        // letter of its own: it is a *kind* of save, and the three saves being
+        // `s`, `S` and `Alt`+`s` is one thing to remember instead of three.
+        reg(View, vec![Chord { mods: Mods { ctrl: false, shift: false, alt: true }, key: Key::S }], Command::SaveFrame);
         reg(View, vec![Chord::shift(Key::C)], Command::SaveStreamCopy);
         reg(
             View,
@@ -516,6 +564,11 @@ impl Keymap {
         reg(Edit, vec![Chord::shift(Key::C)], Command::SaveStreamCopy);
         reg(Edit, vec![Chord::plain(Key::S)], Command::Save);
         reg(Edit, vec![Chord::shift(Key::S)], Command::SaveOverwrite);
+        reg(
+            Edit,
+            vec![Chord { mods: Mods { ctrl: false, shift: false, alt: true }, key: Key::S }],
+            Command::SaveFrame,
+        );
         reg(
             Edit,
             vec![Chord {
@@ -987,9 +1040,59 @@ mod tests {
     #[test]
     fn chord_labels() {
         assert_eq!(Chord::shift(Key::Slash).label(), "?");
-        assert_eq!(parse_sequence("ctrl+k").expect("parse")[0].label(), "Ctrl+K");
+        assert_eq!(parse_sequence("ctrl+k").expect("parse")[0].label(), "Ctrl+k");
         assert_eq!(Chord::plain(Key::ArrowLeft).label(), "⏴");
         assert_eq!(Chord::plain(Key::Escape).label(), "Esc");
+    }
+
+    /// The label is the key you press: lowercase unshifted, and the capital is
+    /// itself the Shift rather than a prefix in front of one.
+    #[test]
+    fn letters_are_labelled_in_the_case_they_are_typed() {
+        assert_eq!(Chord::plain(Key::S).label(), "s");
+        assert_eq!(Chord::shift(Key::S).label(), "S");
+        assert_eq!(
+            parse_sequence("alt+s").expect("parse")[0].label(),
+            "Alt+s"
+        );
+        // Named keys keep their names — `Tab` is not a letter.
+        assert_eq!(Chord::plain(Key::Tab).label(), "Tab");
+        assert_eq!(Chord::shift(Key::Tab).label(), "Shift+Tab");
+        assert_eq!(Chord::plain(Key::Num1).label(), "1");
+        // …and the whole help sheet, in the case it teaches.
+        let km = Keymap::default_bindings();
+        assert_eq!(km.binding_label(Command::Save).as_deref(), Some("s"));
+        assert_eq!(
+            km.binding_label(Command::SaveOverwrite).as_deref(),
+            Some("S")
+        );
+        assert_eq!(km.binding_label(Command::SaveFrame).as_deref(), Some("Alt+s"));
+    }
+
+    /// `z` is fit-to-window with no argument about it, whatever `0` is busy
+    /// meaning — and PgUp/PgDn walk the folder ten at a time.
+    #[test]
+    fn the_zoom_reset_and_the_folder_pages_have_keys_of_their_own() {
+        let km = Keymap::default_bindings();
+        let view = [Context::View, Context::Global];
+        assert_eq!(
+            km.lookup(&view, &[], Chord::plain(Key::Z)),
+            Lookup::Match(Command::ZoomFit)
+        );
+        assert_eq!(
+            km.lookup(&view, &[], Chord::plain(Key::PageDown)),
+            Lookup::Match(Command::JumpForward)
+        );
+        assert_eq!(
+            km.lookup(&view, &[], Chord::plain(Key::PageUp)),
+            Lookup::Match(Command::JumpBack)
+        );
+        // …and a document still pages through itself.
+        let pdf = [Context::Pdf, Context::View, Context::Global];
+        assert_eq!(
+            km.lookup(&pdf, &[], Chord::plain(Key::PageDown)),
+            Lookup::Match(Command::PageDown)
+        );
     }
 
     #[test]
@@ -1049,15 +1152,25 @@ mod tests {
             km.lookup(&view, &[], Chord::shift(Key::R)),
             Lookup::Match(Command::RenameFresh)
         );
-        // `0` resets the view in view mode and the edits in edit mode.
-        assert_eq!(
-            km.lookup(&view, &[], Chord::plain(Key::Num0)),
-            Lookup::Match(Command::ZoomFit)
-        );
-        assert_eq!(
-            km.lookup(&edit, &[], Chord::plain(Key::Num0)),
-            Lookup::Match(Command::ResetEdits)
-        );
+        // `0` is one command in both modes — "put back whatever is on screen"
+        // — and the router decides whether that is the edits or the view.
+        for ctxs in [view.as_slice(), edit.as_slice()] {
+            assert_eq!(
+                km.lookup(ctxs, &[], Chord::plain(Key::Num0)),
+                Lookup::Match(Command::ResetEdits),
+                "{ctxs:?}"
+            );
+        }
+        // …and the zoom reset that is *only* the zoom has a key of its own, in
+        // both modes, so it can never be the one that throws work away.
+        for ctxs in [view.as_slice(), edit.as_slice()] {
+            assert_eq!(
+                km.lookup(ctxs, &[], Chord::plain(Key::Z)),
+                Lookup::Match(Command::ZoomFit),
+                "{ctxs:?}"
+            );
+        }
+        assert_eq!(km.binding_label(Command::ZoomFit).as_deref(), Some("z"));
     }
 
     /// Every command the help would advertise has to be reachable.

@@ -39,13 +39,21 @@ const MAX_WIDTH: f32 = 620.0;
 /// *over* the picture.
 const OUTER_MARGIN: f32 = 44.0;
 
-/// The overlay's own state: what has been typed into it, and how far down it
-/// has been scrolled.
+/// The overlay's own state: what has been typed into it, how far down it has
+/// been scrolled, and where it last drew itself.
 #[derive(Default)]
 pub struct Help {
     pub open: bool,
     pub query: String,
     pub scroll: f32,
+    /// The sheet's rect as of the last frame that drew it.
+    ///
+    /// Recorded rather than recomputed because the layout is measured off a
+    /// painter and the caller hit-tests before it has drawn anything. It is at
+    /// most one frame stale, and the only thing that changes it is typing —
+    /// so a click can never land on a sheet that was not there when the mouse
+    /// went down.
+    rect: Option<Rect>,
 }
 
 impl Help {
@@ -59,6 +67,19 @@ impl Help {
         self.open = false;
         self.query.clear();
         self.scroll = 0.0;
+        self.rect = None;
+    }
+
+    /// Is `pos` on the sheet itself, as opposed to the scrim around it?
+    ///
+    /// The sheet is **modal**: while it is up it takes the whole keyboard, and
+    /// it has to take the whole pointer too. A click that went through to the
+    /// picture behind it would seek a video, pick a tool, or start a swipe
+    /// underneath a sheet the eye is reading — every one of which is the app
+    /// acting on a window the user cannot see. So everything outside this rect
+    /// is the scrim, and the scrim is a dismiss.
+    pub fn on_sheet(&self, pos: egui::Pos2) -> bool {
+        self.rect.is_some_and(|r| r.contains(pos))
     }
 }
 
@@ -146,7 +167,7 @@ fn sections(keymap: &Keymap, query: &str) -> Vec<(Category, Vec<Row>)> {
 /// Draw the sheet. Returns the scroll offset it actually used, clamped to the
 /// content — the caller stores it back, so a list that shrank under the filter
 /// cannot leave the view parked past its own end.
-pub fn draw(painter: &Painter, area: Rect, keymap: &Keymap, help: &Help) -> f32 {
+pub fn draw(painter: &Painter, area: Rect, keymap: &Keymap, help: &mut Help) -> f32 {
     let sections = sections(keymap, &help.query);
 
     let content_h: f32 = sections
@@ -169,6 +190,7 @@ pub fn draw(painter: &Painter, area: Rect, keymap: &Keymap, help: &Help) -> f32 
     let chrome = CARD_PADDING + FIELD_H + FIELD_GAP + FOOTER_H;
     let height = (content_h + chrome).min(area.height() - OUTER_MARGIN * 2.0);
     let rect = Rect::from_center_size(area.center(), Vec2::new(width, height));
+    help.rect = Some(rect);
 
     // A scrim. This is modal — it takes the whole keyboard while it is up — and
     // the picture behind it is not what the eye should be working on.
@@ -305,7 +327,7 @@ pub fn draw(painter: &Painter, area: Rect, keymap: &Keymap, help: &Help) -> f32 
     painter.text(
         egui::pos2(rect.center().x, rect.bottom() - 8.0),
         Align2::CENTER_BOTTOM,
-        "Esc closes · type to filter · ⏶ ⏷ or the wheel scrolls",
+        "Esc or a click outside closes · type to filter · ⏶ ⏷ or the wheel scrolls",
         FontId::proportional(11.0),
         Color32::from_rgb(96, 96, 108),
     );
@@ -367,6 +389,34 @@ mod tests {
         assert!(cats.contains(&Category::Edit));
     }
 
+    /// The sheet is modal: it knows its own rect, everything outside it is
+    /// scrim, and a closed sheet claims nothing at all.
+    #[test]
+    fn the_sheet_owns_its_rect_and_calls_everything_else_scrim() {
+        let ctx = egui::Context::default();
+        let km = Keymap::default_bindings();
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            let area = Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(875.0, 600.0));
+            let mut help = Help {
+                open: true,
+                ..Default::default()
+            };
+            // Nothing is on the sheet until it has drawn itself once.
+            assert!(!help.on_sheet(area.center()));
+            draw(ui.painter(), area, &km, &mut help);
+            assert!(help.on_sheet(area.center()), "the centre is the sheet");
+            for corner in [area.left_top(), area.right_top(), area.left_bottom()] {
+                assert!(
+                    !help.on_sheet(corner + Vec2::new(2.0, 2.0)),
+                    "{corner:?} is scrim, and a click there dismisses"
+                );
+            }
+            // Closing forgets it, so a stale rect cannot swallow a later click.
+            help.close();
+            assert!(!help.on_sheet(area.center()));
+        });
+    }
+
     /// It draws, at every size, filtered and not — including the degenerate
     /// window where the list is taller than the screen.
     #[test]
@@ -380,14 +430,15 @@ mod tests {
                 query: String::new(),
                 // Further than the list is long.
                 scroll: 100_000.0,
+                rect: None,
             };
-            let clamped = draw(ui.painter(), area, &km, &help);
+            let clamped = draw(ui.painter(), area, &km, &mut help);
             assert!(clamped < 100_000.0, "scroll was not clamped: {clamped}");
             assert!(clamped > 0.0, "a full list has somewhere to scroll");
             help.query = "crop".to_string();
             help.scroll = clamped;
             // A filter that shrinks the list below one screen scrolls to zero.
-            assert_eq!(draw(ui.painter(), area, &km, &help), 0.0);
+            assert_eq!(draw(ui.painter(), area, &km, &mut help), 0.0);
         });
     }
 }

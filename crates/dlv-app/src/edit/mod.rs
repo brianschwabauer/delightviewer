@@ -476,6 +476,10 @@ pub struct Pointer {
     pub down: bool,
     pub pressed: bool,
     pub released: bool,
+    /// The second click of a double, as egui counts them. Only the chrome
+    /// reads it — a double-click on a *slider* is "put it back", which is the
+    /// idiom every mixer and every colour panel already has.
+    pub double: bool,
 }
 
 // ── The UV permutation, generalized ────────────────────────────────────────

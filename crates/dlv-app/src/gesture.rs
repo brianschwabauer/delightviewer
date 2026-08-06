@@ -556,6 +556,11 @@ pub struct Input {
     pub pointer_down: bool,
     pub pointer_pressed: bool,
     pub pointer_released: bool,
+    /// A second click inside egui's double-click window, on the same spot.
+    /// The gesture layer has its own double-tap detection for zoom (which is
+    /// tuned to touch); this is egui's, and it is what the *chrome* uses —
+    /// double-clicking a slider is a mouse idiom and wants the mouse's timing.
+    pub pointer_double: bool,
     pub pointer_delta: Vec2,
     /// Points per millisecond, from egui's pointer velocity.
     pub velocity: Vec2,
@@ -1532,6 +1537,7 @@ mod tests {
             pointer_down: false,
             pointer_pressed: false,
             pointer_released: false,
+            pointer_double: false,
             pointer_delta: Vec2::ZERO,
             velocity: Vec2::ZERO,
             ctrl: false,

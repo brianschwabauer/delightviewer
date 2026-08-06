@@ -553,6 +553,17 @@ impl Slider {
         (self.set)(g, snapped.clamp(self.min, self.max));
     }
 
+    /// Put this one slider back where it started. `false` when it was already
+    /// there, so a double-click on an untouched row costs no undo step.
+    pub fn reset(&self, g: &mut GradeParams) -> bool {
+        let neutral = (self.get)(&GradeParams::default());
+        if (self.get)(g) == neutral {
+            return false;
+        }
+        (self.set)(g, neutral);
+        true
+    }
+
     pub fn set_fraction(&self, g: &mut GradeParams, f: f32) {
         let v = self.min + (self.max - self.min) * f.clamp(0.0, 1.0) as f64;
         let snapped = (v / self.step).round() * self.step;

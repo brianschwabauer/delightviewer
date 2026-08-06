@@ -1,10 +1,15 @@
-//! The egui overlays: info panel, toasts, the rename field, the keymap help.
+//! The egui overlays: the info bar, toasts, the rename field, the keymap help.
 //!
-//! All four are drawn as **overlays over the image** rather than as egui side
-//! panels. A quick look is a picture in a small fixed window (§1, 875×600);
-//! reserving a column of it for a panel would letterbox the image smaller the
-//! moment `i` is pressed, which is the opposite of what the key is for. They
-//! paint into the same `Ui` the image is drawn in, after it.
+//! All of them are drawn as **overlays over the image** rather than as egui
+//! side panels. A quick look is a picture in a small fixed window (§1,
+//! 875×600); reserving a column of it for a panel would letterbox the image
+//! smaller the moment `i` is pressed, which is the opposite of what the key is
+//! for. They paint into the same `Ui` the image is drawn in, after it.
+//!
+//! Two of them go further and give up their plate as well: the transport strip
+//! along the bottom and the info bar along the top are scrims — a gradient off
+//! the window edge under white type — so they read as chrome the picture is
+//! *under* rather than as boxes sitting on it.
 
 pub mod dismiss;
 pub mod editbar;
@@ -36,6 +41,10 @@ pub const CARD_PADDING: f32 = 14.0;
 pub const MARGIN: f32 = 16.0;
 /// Body text size across the overlays.
 pub const FONT_SIZE: f32 = 12.0;
+/// A row of a stacked key/value list. Nothing lays one out at the moment — the
+/// info card that did became a single-line bar — but it is the number the
+/// overlays' vertical rhythm is built on and the next one will want it.
+#[allow(dead_code)]
 pub const LINE_HEIGHT: f32 = 18.0;
 
 /// Paint a card background with its hairline edge.

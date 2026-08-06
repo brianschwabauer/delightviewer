@@ -394,13 +394,13 @@ mod tests {
     }
 
     fn press(x: f32, y: f32) -> Pointer {
-        Pointer { pos: Some(egui::pos2(x, y)), down: true, pressed: true, released: false }
+        Pointer { pos: Some(egui::pos2(x, y)), down: true, pressed: true, released: false, double: false }
     }
     fn hold(x: f32, y: f32) -> Pointer {
-        Pointer { pos: Some(egui::pos2(x, y)), down: true, pressed: false, released: false }
+        Pointer { pos: Some(egui::pos2(x, y)), down: true, pressed: false, released: false, double: false }
     }
     fn release(x: f32, y: f32) -> Pointer {
-        Pointer { pos: Some(egui::pos2(x, y)), down: false, pressed: false, released: true }
+        Pointer { pos: Some(egui::pos2(x, y)), down: false, pressed: false, released: true, double: false }
     }
 
     #[test]

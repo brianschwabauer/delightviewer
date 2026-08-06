@@ -53,6 +53,23 @@ const CARET_W: f32 = 8.0;
 const SIZE_SLOT: f32 = 24.0;
 /// A slot that carries a dropdown caret as well as an icon.
 const MENU_SLOT_W: f32 = SLOT_W + CARET_W + 4.0;
+/// The save control is a **split button**: a save half and a menu half, two
+/// separate targets rather than one slot with a caret parked in the corner of
+/// it. `CARET_SLOT_W` is the menu half — narrower than a full button, because
+/// it is attached to the save rather than standing beside it — and `SPLIT_GAP`
+/// is the hairline between them.
+///
+/// They used to share one plate and one hover, so there was no way to tell
+/// from the screen which of the two a click would land on: the whole thing lit
+/// up either way, and the only feedback that you had hit the wrong half was
+/// the wrong thing happening. Two plates, two hovers, and the rounding on the
+/// outside corners alone — so the pair still reads as one control that has
+/// been divided, not as two buttons that happen to be adjacent.
+const CARET_SLOT_W: f32 = 18.0;
+const SPLIT_GAP: f32 = 2.0;
+const SAVE_W: f32 = SLOT_W + SPLIT_GAP + CARET_SLOT_W;
+/// The corner rounding every plate on the strip wears.
+const PLATE_ROUND: u8 = 6;
 /// Between buttons in the same group, and between groups either side of a
 /// divider.
 const GAP: f32 = 4.0;
@@ -97,6 +114,9 @@ pub enum Action {
 pub enum SaveItem {
     Save,
     Overwrite,
+    /// The frame on screen, as a picture — the one save whose output is a
+    /// different *kind* of file from its input.
+    Frame,
     Export,
     Discard,
     CopyImage,
@@ -108,6 +128,7 @@ impl SaveItem {
         match self {
             SaveItem::Save => "Save a new version",
             SaveItem::Overwrite => "Overwrite in place",
+            SaveItem::Frame => "Save this frame as a still",
             SaveItem::Export => "Export…",
             SaveItem::Discard => "Discard changes",
             SaveItem::CopyImage => "Copy image",
@@ -119,6 +140,7 @@ impl SaveItem {
         match self {
             SaveItem::Save => "s",
             SaveItem::Overwrite => "S",
+            SaveItem::Frame => "Alt+s",
             SaveItem::Export => "Ctrl+E",
             SaveItem::Discard => "0",
             SaveItem::CopyImage => "y",
@@ -130,7 +152,10 @@ impl SaveItem {
     /// clipboard, so it does not offer to.
     pub fn all_for(media: Media) -> &'static [SaveItem] {
         match media {
-            Media::Still | Media::Animated => &[
+            // A photograph's "this frame" is the file itself, which `Save`
+            // already is — offering both would be one row saying the other
+            // one twice.
+            Media::Still => &[
                 SaveItem::Save,
                 SaveItem::Overwrite,
                 SaveItem::Export,
@@ -138,7 +163,25 @@ impl SaveItem {
                 SaveItem::CopyImage,
                 SaveItem::Trash,
             ],
-            Media::Video | Media::Audio => &[
+            Media::Animated => &[
+                SaveItem::Save,
+                SaveItem::Overwrite,
+                SaveItem::Frame,
+                SaveItem::Export,
+                SaveItem::Discard,
+                SaveItem::CopyImage,
+                SaveItem::Trash,
+            ],
+            Media::Video => &[
+                SaveItem::Save,
+                SaveItem::Overwrite,
+                SaveItem::Frame,
+                SaveItem::Export,
+                SaveItem::Discard,
+                SaveItem::Trash,
+            ],
+            // No picture in a sound file to take a frame out of.
+            Media::Audio => &[
                 SaveItem::Save,
                 SaveItem::Overwrite,
                 SaveItem::Export,
@@ -206,7 +249,7 @@ pub struct Layout {
     pub sizes: Vec<(StrokeSize, Rect)>,
     /// The grade mode and the one-shot trim keys, as buttons.
     pub actions: Vec<(Action, Rect)>,
-    /// The save button, and the caret inside it.
+    /// The save half of the split button, and the menu half beside it.
     pub save: Option<(Rect, Rect)>,
     pub save_menu: Vec<(SaveItem, Rect)>,
     pub save_menu_rect: Option<Rect>,
@@ -294,7 +337,7 @@ pub fn layout(area: Rect, state: &EditState, painter: &Painter) -> Layout {
     } else {
         0.0
     };
-    let save_w = MENU_SLOT_W;
+    let save_w = SAVE_W;
     let chip_w = SLOT_W;
 
     // Every group but the first is preceded by a divider, which costs a group
@@ -416,14 +459,9 @@ pub fn layout(area: Rect, state: &EditState, painter: &Painter) -> Layout {
 
     // ── Save, at the far end and on its own ─────────────────────────────────
     divider(&mut x);
-    let save_button = slot(x, MENU_SLOT_W);
-    let save = Some((
-        save_button,
-        Rect::from_min_max(
-            egui::pos2(save_button.right() - PAD - CARET_W, save_button.top()),
-            save_button.right_bottom(),
-        ),
-    ));
+    let save_button = slot(x, SLOT_W);
+    let save_caret = slot(x + SLOT_W + SPLIT_GAP, CARET_SLOT_W);
+    let save = Some((save_button, save_caret));
 
     // ── The two list-shaped dropdowns ───────────────────────────────────────
     let mut shape_menu = Vec::new();
@@ -450,7 +488,8 @@ pub fn layout(area: Rect, state: &EditState, painter: &Painter) -> Layout {
     if state.save_menu_open {
         let items = SaveItem::all_for(state.media);
         let rows: Vec<(&str, &str)> = items.iter().map(|i| (i.label(), i.key())).collect();
-        let plate = dropdown(area, save_button, rect, rows_width(painter, &rows), items.len());
+        let pair = save_button.union(save_caret);
+        let plate = dropdown(area, pair, rect, rows_width(painter, &rows), items.len());
         for (n, &item) in items.iter().enumerate() {
             save_menu.push((item, row_rect(plate, n)));
         }
@@ -694,22 +733,41 @@ pub fn draw(painter: &Painter, layout: &Layout, state: &EditState, hovers: &Hove
         );
     }
 
-    // Save, at the far end: the one control that is not about *making* an edit.
-    if let Some((button, _)) = layout.save {
-        let face = button_face(
+    // Save, at the far end: the one control that is not about *making* an edit
+    // — and the one that is really two, which is why each half lights on its
+    // own and is rounded only on the side that faces out.
+    if let Some((button, caret_button)) = layout.save {
+        let left = CornerRadius {
+            nw: PLATE_ROUND,
+            sw: PLATE_ROUND,
+            ne: 0,
+            se: 0,
+        };
+        let right = CornerRadius {
+            nw: 0,
+            sw: 0,
+            ne: PLATE_ROUND,
+            se: PLATE_ROUND,
+        };
+        split_half(
             painter,
             button,
-            false,
-            hovers.hover(Hit::Save).max(hovers.hover(Hit::SaveMenu)),
-            hovers.press(Hit::Save).max(hovers.press(Hit::SaveMenu)),
-            CARET_W + 4.0,
-            save_icon,
+            hovers.hover(Hit::Save),
+            hovers.press(Hit::Save),
+            left,
+            |p, r, ink| {
+                save_icon(p, Rect::from_center_size(r.center(), Vec2::splat(ICON)), ink)
+            },
         );
-        caret(
+        let face = split_half(
             painter,
-            egui::pos2(face.right() - PAD - CARET_W / 2.0, face.center().y),
-            state.save_menu_open,
+            caret_button,
+            hovers.hover(Hit::SaveMenu),
+            hovers.press(Hit::SaveMenu),
+            right,
+            |_, _, _| {},
         );
+        caret(painter, face.center(), state.save_menu_open);
     }
 
     // The tooltip and the caption want the same strip of air under the bar, and
@@ -726,40 +784,13 @@ pub fn draw(painter: &Painter, layout: &Layout, state: &EditState, hovers: &Hove
         }),
     };
 
-    // The tool's name and its stroke size, under the strip — the one place the
-    // letters are spelled out, and it disappears with the strip.
-    if !layout.tools.is_empty() && tip.is_none() {
-        let mut caption = if state.grade_open {
-            "grade".to_string()
-        } else {
-            state.tool.label().to_string()
-        };
-        if state.media.has_annotations() && !state.grade_open {
-            caption.push_str(&format!(" · {} stroke", state.size.name()));
-        }
-        // The one key an animated still has that a photograph does not.
-        if state.media == Media::Animated {
-            caption.push_str(" · Space freezes a frame");
-        }
-        // Drawn twice — a near-black copy one pixel down, then the real one.
-        // The caption is the one bit of chrome with no plate under it, and on
-        // a bright frame a flat grey 10 px line simply vanished.
-        let at = egui::pos2(layout.rect.center().x, layout.rect.bottom() + 6.0);
-        for (offset, ink) in [
-            (1.0, Color32::from_rgba_unmultiplied(0, 0, 0, 170)),
-            (0.0, Color32::from_rgb(154, 154, 168)),
-        ] {
-            painter.text(
-                at + Vec2::new(0.0, offset),
-                Align2::CENTER_TOP,
-                &caption,
-                FontId::proportional(10.0),
-                ink,
-            );
-        }
-    }
+    // There is no caption under the strip. It named the active tool and its
+    // stroke size — both of which are the *lit button* and the *lit dot* two
+    // pixels above it, in a strip whose whole design is that you recognize it
+    // rather than read it. A line of type restating what the highlight already
+    // says is a line of type that has to be read to be dismissed.
 
-    // The dropdowns, last, so they land over the caption they cover.
+    // The dropdowns, over whatever they hang across.
     if let Some(plate_rect) = layout.menu_rect {
         card(painter, plate_rect);
         for (i, r) in &layout.menu {
@@ -889,7 +920,8 @@ fn anchor_of(layout: &Layout, hit: Hit) -> Option<Rect> {
         Hit::Chip => Some(layout.chip),
         Hit::Palette => layout.palette,
         Hit::Size(size) => layout.sizes.iter().find(|(s, _)| *s == size).map(|(_, r)| *r),
-        Hit::Save | Hit::SaveMenu => layout.save.map(|(r, _)| r),
+        Hit::Save => layout.save.map(|(r, _)| r),
+        Hit::SaveMenu => layout.save.map(|(_, r)| r),
         _ => None,
     }
 }
@@ -953,19 +985,54 @@ fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
 /// A button's backing: the accent box when it is on, a wash of white under the
 /// pointer, and nothing at all at rest.
 fn plate(painter: &Painter, r: Rect, active: bool, hover: f32) {
+    plate_rounded(painter, r, active, hover, CornerRadius::same(PLATE_ROUND));
+}
+
+/// The same, with the corners named — for the split save button, whose two
+/// halves are each rounded on the outside and square where they meet.
+fn plate_rounded(painter: &Painter, r: Rect, active: bool, hover: f32, round: CornerRadius) {
     if active {
         painter.rect_filled(
             r,
-            CornerRadius::same(6),
+            round,
             Color32::from_rgba_unmultiplied(126, 178, 255, 46 + (26.0 * hover) as u8),
         );
     } else if hover > 0.0 {
         painter.rect_filled(
             r,
-            CornerRadius::same(6),
+            round,
             Color32::from_rgba_unmultiplied(255, 255, 255, (20.0 * hover) as u8),
         );
     }
+}
+
+/// One half of the split save button: its own plate, its own hover, its own
+/// picture, and rounding only on the side that faces out.
+///
+/// Unlike every other button on the strip this one has a plate **at rest**.
+/// The rest of the toolbar can go plateless because its buttons are evenly
+/// spaced icons and the eye reads the rhythm; this is two targets 2 px apart
+/// that do completely different things, and a hover-only plate answers "which
+/// one am I about to hit" only *after* the pointer has already committed to
+/// somewhere. The resting fill is what makes the seam visible from across the
+/// window; the hover is still what says which side is live.
+fn split_half(
+    painter: &Painter,
+    r: Rect,
+    hover: f32,
+    press: f32,
+    round: CornerRadius,
+    draw: impl FnOnce(&Painter, Rect, Color32),
+) -> Rect {
+    let r = pressed_rect(r, press);
+    painter.rect_filled(
+        r,
+        round,
+        Color32::from_rgba_unmultiplied(255, 255, 255, 14),
+    );
+    plate_rounded(painter, r, false, hover, round);
+    draw(painter, r, mix(TEXT_DIM, TEXT, hover));
+    r
 }
 
 /// One button on the strip: its box and its picture, centred in whatever the
@@ -1320,6 +1387,18 @@ pub fn save_icon(painter: &Painter, r: Rect, ink: Color32) {
 pub fn save_item_icon(painter: &Painter, item: SaveItem, r: Rect, ink: Color32) {
     match item {
         SaveItem::Save => save_icon(painter, r, ink),
+        // A picture coming out of a strip of film: the frame, taken out of the
+        // thing it was a frame of.
+        SaveItem::Frame => {
+            let n = Nib::new(painter, r, 0.94, ink);
+            n.rect((0.0, 0.16), (1.0, 0.84), false);
+            for x in [0.0f32, 0.84] {
+                for y in [0.16f32, 0.46, 0.68] {
+                    n.rect((x, y), (x + 0.16, y + 0.16), true);
+                }
+            }
+            n.rect((0.26, 0.32), (0.74, 0.68), true);
+        }
         // The same arrow, landing on a line that is already there.
         SaveItem::Overwrite => {
             let n = Nib::new(painter, r, 0.96, ink);
@@ -1403,7 +1482,7 @@ mod tests {
         let palette = layout.palette.expect("palette button");
         assert_eq!(hit(&layout, palette.center()), Some(Hit::Palette));
         let (save, save_caret) = layout.save.expect("save button");
-        assert_eq!(hit(&layout, save.left_center() + Vec2::new(6.0, 0.0)), Some(Hit::Save));
+        assert_eq!(hit(&layout, save.center()), Some(Hit::Save));
         assert_eq!(hit(&layout, save_caret.center()), Some(Hit::SaveMenu));
         // The label is the way out of edit mode with the pointer.
         assert_eq!(hit(&layout, layout.chip.center()), Some(Hit::Chip));
@@ -1426,6 +1505,7 @@ mod tests {
             boxes.extend(layout.sizes.iter().map(|(_, r)| *r));
             boxes.extend(layout.actions.iter().map(|(_, r)| *r));
             boxes.extend(layout.save.map(|(r, _)| r));
+            boxes.extend(layout.save.map(|(_, r)| r));
             for (i, a) in boxes.iter().enumerate() {
                 assert!(
                     layout.rect.contains_rect(*a),
@@ -1517,6 +1597,44 @@ mod tests {
         let items: Vec<SaveItem> = open.save_menu.iter().map(|(i, _)| *i).collect();
         assert!(!items.contains(&SaveItem::CopyImage), "a clip has no image");
         assert!(items.contains(&SaveItem::Save));
+        // A clip and an animation both have a frame worth taking out of them;
+        // a photograph's frame is the file, and a sound file has none.
+        assert!(items.contains(&SaveItem::Frame));
+        for (media, wants) in [
+            (Media::Animated, true),
+            (Media::Video, true),
+            (Media::Still, false),
+            (Media::Audio, false),
+        ] {
+            assert_eq!(
+                SaveItem::all_for(media).contains(&SaveItem::Frame),
+                wants,
+                "{media:?}"
+            );
+        }
+    }
+
+    /// The save control is two targets, not one: a click can only land on the
+    /// half it is over, and the halves do not overlap.
+    #[test]
+    fn the_save_button_and_its_menu_are_separately_hittable() {
+        let state = EditState::new(Path::new("/tmp/x.png"), Media::Still);
+        let layout = laid_out(&state);
+        let (save, caret) = layout.save.expect("save button");
+        assert!(!save.intersects(caret), "the halves share pixels");
+        // Attached, not merely adjacent — a gap you could park a pointer in
+        // would be a dead strip between two halves of one control.
+        assert!((caret.left() - save.right() - SPLIT_GAP).abs() < 0.01);
+        assert!(caret.width() < save.width(), "the menu half is the smaller one");
+        for (r, want) in [(save, Hit::Save), (caret, Hit::SaveMenu)] {
+            for x in [r.left() + 1.0, r.center().x, r.right() - 1.0] {
+                assert_eq!(hit(&layout, egui::pos2(x, r.center().y)), Some(want), "{want:?}");
+            }
+        }
+        // Each half's tooltip points at itself, so the label lands under the
+        // thing it is describing.
+        assert_eq!(anchor_of(&layout, Hit::Save), Some(save));
+        assert_eq!(anchor_of(&layout, Hit::SaveMenu), Some(caret));
     }
 
     /// A clip's toolbar is two tools and no palette, and an audio file's is

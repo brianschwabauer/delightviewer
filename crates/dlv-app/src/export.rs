@@ -38,6 +38,11 @@ pub enum Job {
     /// the source's own animated format.
     Animated(Box<AnimJob>),
     Video(Box<VideoJob>),
+    /// One frame of a clip, as a still (`Alt`+`s`). The decode is the only
+    /// part that is not [`StillJob`]'s: the frame has to be pulled out of the
+    /// file before there are any pixels to bake, and that is seconds of
+    /// seeking on a long source — squarely worker work.
+    VideoFrame(Box<VideoFrameJob>),
 }
 
 impl Job {
@@ -46,6 +51,7 @@ impl Job {
             Job::Still(j) => &j.dest,
             Job::Animated(j) => &j.dest,
             Job::Video(j) => &j.plan.dest,
+            Job::VideoFrame(j) => &j.dest,
         }
     }
 
@@ -54,8 +60,28 @@ impl Job {
             Job::Still(j) => j.overwrite,
             Job::Animated(j) => j.overwrite,
             Job::Video(j) => j.overwrite,
+            // Always a new file: the frame is not the clip, so there is
+            // nothing it could sensibly overwrite.
+            Job::VideoFrame(_) => false,
         }
     }
+}
+
+/// One frame of a clip, saved as a picture.
+pub struct VideoFrameJob {
+    pub dest: PathBuf,
+    pub format: Format,
+    /// The clip to pull the frame out of, and where in it.
+    pub src: PathBuf,
+    pub at_us: i64,
+    /// A snapshot of the document, applied by the still bake exactly as it is
+    /// for a photograph — which is what makes `Alt`+`s` save the frame *with*
+    /// the crop, grade and annotations that are on screen.
+    pub edit: EditDoc,
+    /// The app's own wgpu device, cloned: the NV12→RGBA conversion is the
+    /// preview's own shader, so the saved pixel is the previewed pixel.
+    pub device: egui_wgpu::wgpu::Device,
+    pub queue: egui_wgpu::wgpu::Queue,
 }
 
 /// One animated-still save (§6 M6). Like [`StillJob`] it shares the library's
@@ -246,6 +272,28 @@ impl Saver {
                         .map(|_| None)
                         .map_err(|e| e.to_string())
                     }
+                    Job::VideoFrame(j) => crate::videoexport::grab_frame(
+                        &j.src,
+                        j.at_us,
+                        &j.device,
+                        &j.queue,
+                    )
+                    .and_then(|(w, h, rgba)| {
+                        save::save(
+                            &j.dest,
+                            j.format,
+                            w,
+                            h,
+                            &rgba,
+                            // A decoded video frame is upright: rotation
+                            // metadata in a container is M5's problem, and the
+                            // preview does not apply one either.
+                            dlv_doc::Orientation::Normal,
+                            &j.edit,
+                        )
+                        .map_err(|e| e.to_string())
+                    })
+                    .map(|_| None),
                     Job::Video(j) => {
                         // A long job reports in as it goes; the toast is the
                         // only place a five-second encode is visible.

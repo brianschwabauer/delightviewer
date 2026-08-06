@@ -57,12 +57,14 @@ usage:
 keys:
   ?             show the full keymap
   q, Esc        quit
-  ←/→, gg/G     previous / next file, first / last
+  ←/→, Home/End previous / next file, first / last
+  PgUp/PgDn     back / forward 10 files
   ↑/↓           volume — in edit mode, the clip's own gain
-  =/-, 0, 1, 2  zoom, fit, 100%, 200%
+  =/-, z, 1, 2  zoom, fit to window, 100%, 200%
+                (0 also fits — until something is edited, when it resets)
   k, Space      play / pause · j / l shuttle · , / . frame step
   [ / ]         jump to the previous / next mark (in, out, cut edges)
-  i             info panel
+  i             info bar — name, format, size and dates along the top
   y / Y         copy image / copy path
   d / u         trash / undo · D delete permanently
   r / R         rename · rename from scratch (keeps the extension)
@@ -73,7 +75,8 @@ keys:
                 1-9 colour · +/- stroke size · 0 reset all edits
                 u / Ctrl+r undo / redo
                 video: i/o trim in/out · X cut range
-                s save -vN · S overwrite · C stream-copy · Ctrl+e export
+                s save -vN · S overwrite · Alt+s save this frame as a
+                still · C stream-copy · Ctrl+e export
 ";
 
 fn main() {

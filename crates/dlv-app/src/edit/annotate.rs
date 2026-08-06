@@ -292,6 +292,7 @@ mod tests {
             down: true,
             pressed: true,
             released: false,
+            double: false,
         }
     }
     fn hold(x: f32, y: f32) -> Pointer {
@@ -300,6 +301,7 @@ mod tests {
             down: true,
             pressed: false,
             released: false,
+            double: false,
         }
     }
     fn release(x: f32, y: f32) -> Pointer {
@@ -308,6 +310,7 @@ mod tests {
             down: false,
             pressed: false,
             released: true,
+            double: false,
         }
     }
 

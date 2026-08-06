@@ -43,7 +43,27 @@ const APP_ID: &str = "delightviewer";
 const CROSSFADE: Duration = Duration::from_millis(80);
 
 /// How long the `n / total` position indicator lingers after a navigation.
-const POSITION_LINGER: Duration = Duration::from_millis(1400);
+///
+/// Long enough to be *read* rather than glimpsed: arrowing through a folder
+/// four files a second, 1.4 s meant the number was on its way out before the
+/// eye had left the picture. Three seconds still clears itself well before it
+/// starts feeling like chrome, and `i` pins it up permanently when it should
+/// be (`ui::info`).
+const POSITION_LINGER: Duration = Duration::from_millis(3000);
+
+/// How many files PgUp/PgDn move. A page of a folder, in the absence of a grid
+/// to count rows off — enough that it is a jump and not a stutter.
+const JUMP_STEP: i32 = 10;
+
+/// The play/pause flash: how long the glyph that confirms a click on the video
+/// stays on screen, growing and fading as it goes.
+///
+/// A click on a screen recording of a mostly-static window changes nothing
+/// visible for a second or more, so the only feedback the press had was the
+/// video eventually starting — which reads as "did that register?" every time.
+/// This is the answer every video player on the machine gives, and it is worth
+/// exactly as much here.
+const PLAY_FLASH: Duration = Duration::from_millis(420);
 
 /// How long the seek handle takes to spring back after a drag has stretched it
 /// past the end of the track (delightstack `Range`'s release).
@@ -121,6 +141,10 @@ enum Step {
     /// would accept (a synthetic `drag=` is consumed by edit mode), and its
     /// whole job is a picture, so a script has to be able to hold it still.
     Dismiss(f32),
+    /// `tap` — a click on the picture, which on a clip is play/pause *and*
+    /// the flash that confirms it. `play-pause` is the keystroke and does not
+    /// flash, on purpose, so there is no command spelling of this either.
+    Tap,
 }
 
 impl Step {
@@ -129,6 +153,7 @@ impl Step {
             Step::Cmd(cmd, _) => cmd.name(),
             Step::Drag(..) => "drag",
             Step::Dismiss(..) => "dismiss",
+            Step::Tap => "tap",
         }
     }
 }
@@ -170,6 +195,10 @@ impl DebugScript {
                     Some(drop) => steps.push(Step::Dismiss(drop)),
                     None => log::warn!("DLV_DEBUG_CMDS: dismiss wants a drop in points"),
                 }
+                continue;
+            }
+            if canonical == "tap" {
+                steps.push(Step::Tap);
                 continue;
             }
             if canonical == "drag" {
@@ -298,24 +327,28 @@ impl SynthDrag {
                 down: true,
                 pressed: true,
                 released: false,
+                double: false,
             },
             1 => crate::edit::Pointer {
                 pos: Some(mid),
                 down: true,
                 pressed: false,
                 released: false,
+                double: false,
             },
             2 => crate::edit::Pointer {
                 pos: Some(self.to),
                 down: true,
                 pressed: false,
                 released: false,
+                double: false,
             },
             _ => crate::edit::Pointer {
                 pos: Some(self.to),
                 down: false,
                 pressed: false,
                 released: true,
+                double: false,
             },
         };
         self.phase += 1;
@@ -632,7 +665,25 @@ pub struct App {
     /// whose *step* is the modifier, so the router has to be able to see it.
     key_mods: Mods,
 
+    /// Is the info bar switched on? A *setting*, not a mode: it survives
+    /// navigation and it survives a trip through edit mode, where it is hidden
+    /// rather than turned off (the toolbar wants the top of the window, and
+    /// coming back from edit mode to a bar you did not put away would be the
+    /// app changing your mind for you).
     info_open: bool,
+    /// Where the pointer was this frame, in screen points — what the info
+    /// bar's date tooltip is hit-tested against, and the one thing
+    /// `draw_overlays` needs that it does not otherwise have.
+    pointer_pos: Option<egui::Pos2>,
+    /// A click that toggled playback: when, and what it turned it into. The
+    /// flash drawn over the middle of the picture (`PLAY_FLASH`).
+    play_flash: Option<(Instant, bool)>,
+    /// Set when a press dismissed a modal, cleared when that press is let go.
+    ///
+    /// The press is spent on the dismissal; without this the *release* lands
+    /// on whatever the modal was covering, so clicking a help sheet away could
+    /// also press the button that happened to be under the scrim.
+    swallow_press: bool,
     help: ui::help::Help,
     rename: Option<ui::rename::Rename>,
     toasts: ui::toast::Toasts,
@@ -715,6 +766,9 @@ impl App {
             keymap,
             pending_chords: Vec::new(),
             info_open: false,
+            pointer_pos: None,
+            play_flash: None,
+            swallow_press: false,
             help: ui::help::Help::default(),
             rename: None,
             hovers: ui::hover::Hovers::new(),
@@ -975,6 +1029,25 @@ impl App {
         self.after_file_change(animate.then(|| offset.signum()), now);
     }
 
+    /// PgUp/PgDn: `delta` files, **clamped to the ends of the folder** rather
+    /// than wrapped.
+    ///
+    /// The arrows wrap, and should: one past the last file is the first, which
+    /// is how you keep going round a folder. Ten past it is not — a jump that
+    /// lands somewhere the eye cannot predict is a jump you have to undo, and
+    /// in a folder of six files a wrapping ten would go nowhere at all.
+    fn jump_files(&mut self, delta: i32, now: Instant) {
+        let len = self.siblings.len();
+        if len <= 1 {
+            return;
+        }
+        let target = (self.siblings.index() as i32 + delta).clamp(0, len as i32 - 1);
+        let step = target - self.siblings.index() as i32;
+        if step != 0 {
+            self.navigate(step, now, false);
+        }
+    }
+
     fn jump(&mut self, to_first: bool, now: Instant) {
         if self.guard_navigation(if to_first { i32::MIN } else { i32::MAX }) {
             return;
@@ -1178,6 +1251,11 @@ impl App {
             Command::NextSibling => self.navigate(1, input.now, false),
             Command::FirstSibling => self.jump(true, input.now),
             Command::LastSibling => self.jump(false, input.now),
+            // Ten files, not one — and not animated: a slide transition of ten
+            // files is a slide transition of the two on either end of a jump
+            // nobody watched happen.
+            Command::JumpBack => self.jump_files(-JUMP_STEP, input.now),
+            Command::JumpForward => self.jump_files(JUMP_STEP, input.now),
 
             // ── Edit mode (§4.5, §6 M4) ─────────────────────────────────────
             Command::ToolPan => self.set_tool(Tool::Pan),
@@ -1253,10 +1331,21 @@ impl App {
                     }
                 }
             }
-            // `0` in edit mode: back to the file as it is on disk, in one undo
-            // step — annotations, crop, grade, trim and cuts together, because
+            // `0`: back to the file as it is on disk, in one undo step —
+            // annotations, crop, grade, trim and cuts together, because a
             // "reset" that left one of them behind would be a trap.
-            Command::ResetEdits => self.reset_edits(),
+            //
+            // With nothing edited there is nothing to put back, and the key
+            // means what the rest of the number row means: the view. That is
+            // the whole of the old `0` reading, kept — `z` is the fit that is
+            // *only* ever the fit (§the keymap's note on the pair).
+            Command::ResetEdits => {
+                if self.edit.as_ref().is_some_and(EditState::is_dirty) {
+                    self.reset_edits();
+                } else {
+                    self.gestures.command(Command::ZoomFit, input);
+                }
+            }
             Command::Redo => {
                 if let Some(state) = &mut self.edit {
                     if !state.redo() {
@@ -1301,18 +1390,10 @@ impl App {
             Command::CutRange => self.cut_range(),
             Command::Save => self.save_edits(false, None),
             Command::SaveOverwrite => self.save_edits(true, None),
+            Command::SaveFrame => self.save_frame(),
             Command::SaveStreamCopy => self.save_stream_copy(),
             Command::Export => self.open_export_dialog(),
 
-            // `0` is "put it back the way it was" everywhere. In edit mode
-            // that is the edits (`ResetEdits`, which is what the Edit context
-            // binds `0` to); in preview mode it is the edits too, when there
-            // are any on screen to put back — the same picture is showing, so
-            // the same key has to mean the same thing. Only with nothing
-            // edited does it fall back to the view.
-            Command::ZoomFit if self.edit.as_ref().is_some_and(EditState::is_dirty) => {
-                self.reset_edits()
-            }
             Command::ZoomIn
             | Command::ZoomOut
             | Command::ZoomFit
@@ -2034,6 +2115,7 @@ impl App {
                 down: input.pointer_down,
                 pressed: input.pointer_pressed,
                 released: input.pointer_released,
+                double: input.pointer_double,
             },
         };
         let Some(pos) = pointer.pos else { return false };
@@ -2183,6 +2265,28 @@ impl App {
             } else {
                 self.cursor = Some(egui::CursorIcon::Default);
             }
+            // A double-click puts one slider back — anywhere on its row, name
+            // and number included (`gradepanel::row_at`). Checked before the
+            // drag below, because the second click of a double is also a press
+            // and would otherwise set the value to wherever the pointer landed
+            // a frame before putting it back.
+            if pointer.double {
+                if let Some(row) = ui::gradepanel::row_at(area, pos) {
+                    if let Some(state) = &mut self.edit {
+                        state.grade_row = row;
+                        // Tried on a copy first: a double-click on a slider
+                        // that is already neutral is a miss, and a miss must
+                        // not cost an undo step that puts nothing back.
+                        let mut next = state.doc.grade;
+                        if crate::edit::grade::SLIDERS[row].reset(&mut next) {
+                            state.checkpoint();
+                            state.doc.grade = next;
+                            state.saved = false;
+                        }
+                    }
+                    return true;
+                }
+            }
             if pointer.down || pointer.pressed {
                 if let Some((row, f)) = ui::gradepanel::hit(area, pos) {
                     if let Some(state) = &mut self.edit {
@@ -2305,6 +2409,7 @@ impl App {
                 match item {
                     SaveItem::Save => self.save_edits(false, None),
                     SaveItem::Overwrite => self.save_edits(true, None),
+                    SaveItem::Frame => self.save_frame(),
                     SaveItem::Export => self.open_export_dialog(),
                     SaveItem::Discard => self.reset_edits(),
                     SaveItem::CopyImage => self.copy_image(),
@@ -2425,7 +2530,12 @@ impl App {
         match trim::press_cut(state.pending_cut, at) {
             trim::CutPress::Mark(t) => {
                 state.pending_cut = Some(t);
-                self.toasts.notify(
+                // Sticky: the cut is *half typed*, and it stays half typed
+                // until X or Esc says otherwise. A notice that expired after
+                // two seconds left the app in a state with nothing on screen
+                // to say so — the next X would do something the user had been
+                // given no reason to expect.
+                self.toasts.notify_sticky(
                     format!(
                         "Cut from {} — X again to end, Esc to cancel",
                         ui::transport::timecode(t)
@@ -2633,6 +2743,70 @@ impl App {
             .notify(format!("Saving frame {} as {name}…", index + 1), false);
     }
 
+    /// `Alt`+`s`: the frame on screen, as a picture, edits and all.
+    ///
+    /// One command over four kinds of document, because "the frame I am
+    /// looking at" is a sentence that means something for all of them: for a
+    /// clip it is a decode at the playhead, for an animated still it is
+    /// whichever frame the loop is on, and for a photograph it is simply the
+    /// file — `s` already saves that, so this is `s` with a shorter name
+    /// rather than an error about pressing the wrong key.
+    fn save_frame(&mut self) {
+        match self.edit_kind() {
+            Some(DocKind::Video) => self.save_video_frame(dlv_doc::save::Format::Png),
+            Some(DocKind::AnimatedStill) => {
+                self.save_current_frame(dlv_doc::save::Format::Png)
+            }
+            Some(DocKind::Still) => self.save_edits(false, None),
+            Some(DocKind::Audio) => self
+                .toasts
+                .notify("A sound file has no frame to save".to_string(), false),
+            Some(DocKind::Pdf) | Some(DocKind::Svg) | None => {}
+        }
+    }
+
+    /// The clip's current frame, queued as a decode-then-bake on the save
+    /// worker. The playhead is read *here*, on the event loop, so the frame
+    /// that is saved is the frame that was showing when the key was pressed
+    /// and not wherever playback has run on to by the time the worker starts.
+    fn save_video_frame(&mut self, format: dlv_doc::save::Format) {
+        let Some((_, at)) = self.edit_clip() else {
+            self.toasts.notify("Nothing to save".to_string(), true);
+            return;
+        };
+        let Some(state) = &self.edit else { return };
+        let (src, edit) = (state.path.clone(), state.doc.clone());
+        let Some((device, queue)) = self
+            .gfx
+            .as_ref()
+            .map(|g| (g.device.clone(), g.queue.clone()))
+        else {
+            return;
+        };
+        self.ensure_saver();
+        let Some(saver) = &mut self.saver else { return };
+        let dest = saver.reserve_versioned(&src, format);
+        let name = dest
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        saver.submit(crate::export::Job::VideoFrame(Box::new(
+            crate::export::VideoFrameJob {
+                dest,
+                format,
+                src,
+                at_us: at,
+                edit,
+                device,
+                queue,
+            },
+        )));
+        self.toasts.notify(
+            format!("Saving frame at {} as {name}…", ui::transport::timecode(at)),
+            false,
+        );
+    }
+
     /// `C`: the keyframe-snapped stream copy (§4.5). Video only — an audio
     /// file has no keyframes to snap to and its exact save is already fast.
     fn save_stream_copy(&mut self) {
@@ -2755,10 +2929,16 @@ impl App {
     /// the decoded pixels and the edits, because the file on disk now *is* the
     /// edit and applying it twice would double it.
     fn finish_save(&mut self, done: crate::export::Done) {
-        self.toasts.notify(done.message(), done.is_error());
         if matches!(done, crate::export::Done::Progress { .. }) {
+            // A running encode is a state: it is still running, and it will go
+            // on running. The percentage used to expire two seconds after the
+            // last update, so a minute-long video export spent most of its
+            // life looking like nothing was happening. The next `Progress`
+            // replaces this, and the `Ok` at the end retires it.
+            self.toasts.notify_sticky(done.message(), false);
             return;
         }
+        self.toasts.notify(done.message(), done.is_error());
         let crate::export::Done::Ok {
             dest, overwrite, ..
         } = &done
@@ -2805,7 +2985,11 @@ impl App {
             .map(|s| s.doc.summary())
             .unwrap_or_default();
         self.nav_confirm = Some((offset, Instant::now()));
-        self.toasts.notify(
+        // Sticky, for the same reason the pending cut is: while this is up,
+        // `s`, `d` and `Esc` mean something they do not otherwise mean, and a
+        // question that fades out while it is still swallowing keys is a
+        // window that has quietly stopped responding.
+        self.toasts.notify_sticky(
             format!("Unsaved {summary} — s to save, d to discard, Esc to stay"),
             false,
         );
@@ -2979,6 +3163,11 @@ impl App {
         // rectangle, the grade panel), then edit mode itself (§5's layering).
         if self.edit_mode {
             if self.edit.as_mut().is_some_and(EditState::cancel) {
+                // Whatever was cancelled may have been the thing a sticky
+                // toast was describing (the half-typed cut is the one that
+                // matters). A message about a state that no longer exists is
+                // worse than no message, and it would never leave on its own.
+                self.toasts.clear_sticky();
                 return;
             }
             self.leave_edit();
@@ -3207,6 +3396,7 @@ impl App {
                 pointer_down: i.pointer.primary_down(),
                 pointer_pressed: i.pointer.primary_pressed(),
                 pointer_released: i.pointer.primary_released(),
+                pointer_double: i.pointer.button_double_clicked(egui::PointerButton::Primary),
                 pointer_delta: Vec2::new(i.pointer.delta().x, i.pointer.delta().y),
                 // egui reports points per second; the Carousel's momentum
                 // constant is in points per millisecond.
@@ -3508,6 +3698,11 @@ impl App {
             // events of its own; without this the trail freezes half-lit.
             || self.hovers.animating()
             || self.toasts.next_repaint(now).is_some()
+            // The click-landed flash, which is the one animation that exists
+            // precisely because nothing else on screen is moving yet.
+            || self
+                .play_flash
+                .is_some_and(|(at, _)| now.saturating_duration_since(at) < PLAY_FLASH)
             || self
                 .navigated_at
                 .map(|at| now.duration_since(at) < POSITION_LINGER)
@@ -3535,13 +3730,45 @@ impl App {
         // Gestures first: a drag that lands this frame should be reflected in
         // what this frame draws, not in the next one.
         let mut commands: Vec<(Command, bool, Mods)> = Vec::new();
+
+        // ── The help sheet is modal, for the pointer as well as the keyboard ─
+        //
+        // It already took every keystroke (`route_help`), and it draws a scrim
+        // over the whole window — but the pointer went straight through both.
+        // A click meant for a sheet you are reading would seek the video, pick
+        // a tool, or start a swipe on a picture you cannot see, which is the
+        // app acting on a window nobody is looking at. So while it is up
+        // nothing below it sees the pointer at all, and a press on the scrim
+        // means what a press outside any modal means: dismiss.
+        if self.help.open {
+            if input.pointer_pressed {
+                let on_sheet = input
+                    .pointer
+                    .map(|p| area.center() + egui::vec2(p.x, p.y))
+                    .is_some_and(|pos| self.help.on_sheet(pos));
+                if !on_sheet {
+                    self.help.close();
+                }
+                // Spent either way: a press on the sheet is not a press on the
+                // picture, and a press that dismissed it is not one either.
+                self.swallow_press = true;
+            }
+            self.scrub = None;
+            self.bar_press = None;
+            self.press_started = None;
+        }
+        if !input.pointer_down && !input.pointer_pressed {
+            self.swallow_press = false;
+        }
+        let modal = self.help.open || self.swallow_press;
+
         // A press on a scrubber claims the pointer for the whole drag: a seek
         // is never also a swipe.
-        let scrubbing = self.media_pointer(area, &input);
+        let scrubbing = !modal && self.media_pointer(area, &input);
         // The edit layer gets first refusal on the pointer: a drag with a tool
         // in hand is an annotation, not a pan (`edit/mod.rs`). The `Pan` tool
         // is what hands it back.
-        let claimed = self.edit_pointer(area, &input);
+        let claimed = !modal && self.edit_pointer(area, &input);
         // The toolbar press is over once the button is up — including the case
         // where the click that ended it also left edit mode, and `edit_pointer`
         // will not run again to notice.
@@ -3550,14 +3777,10 @@ impl App {
         }
         // A hold on the picture peels the edits off, in either mode. Decided
         // before the gesture machine runs so a bypassing hold is not also a
-        // pan, and after `edit_pointer` so a tool's drag is never one.
-        self.tick_bypass(&input, claimed, scrubbing);
-        if !claimed
-            && !scrubbing
-            && self.rename.is_none()
-            && !self.help.open
-            && !self.is_audio_view()
-        {
+        // pan, and after `edit_pointer` so a tool's drag is never one. A hold
+        // on a modal is not a hold on the picture.
+        self.tick_bypass(&input, claimed || modal, scrubbing);
+        if !claimed && !scrubbing && self.rename.is_none() && !modal && !self.is_audio_view() {
             for event in self.gestures.update(&input) {
                 match event {
                     GestureEvent::Navigate(offset) => self.navigate(offset, input.now, true),
@@ -3575,6 +3798,7 @@ impl App {
                     GestureEvent::Tap => {
                         if self.has_transport() {
                             self.execute(Command::PlayPause, &input, false, Mods::NONE);
+                            self.flash_play(input.now);
                         }
                     }
                 }
@@ -3585,6 +3809,14 @@ impl App {
         // zoomed image advertises that it can be dragged and says so harder
         // while it is being dragged.
         let pointer_pos = input.pointer.map(|p| area.center() + egui::vec2(p.x, p.y));
+        // Kept for `draw_overlays`, which hit-tests the info bar's dates
+        // against it and has no `Input` of its own.
+        self.pointer_pos = pointer_pos;
+        if modal {
+            // Nothing under the sheet may advertise itself: a grab cursor over
+            // a scrim promises a drag that cannot happen.
+            self.cursor = Some(egui::CursorIcon::Default);
+        }
         if self.cursor.is_none() {
             if let Some(pos) = pointer_pos {
                 // The rest of the chrome: a button is a button wherever it is.
@@ -3650,10 +3882,19 @@ impl App {
                 });
             }
             Some(Step::Dismiss(drop)) => self.gestures.hold_dismiss(*drop),
+            // Exactly what `GestureEvent::Tap` does above, which is the point:
+            // a script that reproduced the flash some other way would not be
+            // testing the flash.
+            Some(Step::Tap) if self.has_transport() => {
+                self.execute(Command::PlayPause, &input, false, Mods::NONE);
+                self.flash_play(input.now);
+            }
+            Some(Step::Tap) => {}
             None => {}
         }
-        // A click on the toast's Undo button is the same command the `u` key is.
-        if input.pointer_released {
+        // A click on the toast's Undo button is the same command the `u` key is
+        // — and, like every other target, it is unreachable behind the sheet.
+        if input.pointer_released && !modal {
             if let Some(pos) = ui.ctx().input(|i| i.pointer.interact_pos()) {
                 if self.toasts.undo_hit(pos) {
                     commands.push((Command::Undo, false, Mods::NONE));
@@ -3761,6 +4002,8 @@ impl App {
             {
                 if input.pointer_pressed {
                     player.play_pause(input.now);
+                    let playing = player.is_playing();
+                    self.play_flash = Some((input.now, playing));
                 }
                 self.scrub = None;
                 return true;
@@ -4145,6 +4388,78 @@ impl App {
         }
     }
 
+    /// Arm the click-landed flash for whatever state playback is in *now* —
+    /// called after the toggle, so it reports rather than predicts.
+    fn flash_play(&mut self, now: Instant) {
+        let playing = self.player.as_ref().is_some_and(Player::is_playing);
+        self.play_flash = Some((now, playing));
+    }
+
+    /// Is the info bar on screen right now?
+    ///
+    /// `info_open` is the *switch* and this is the *sight of it*: edit mode
+    /// puts the toolbar where the bar goes, so the bar is hidden for as long
+    /// as that lasts and comes back on its own afterwards. The same is true of
+    /// the rename field and the help sheet, both of which are modal and would
+    /// be reading a caption over a dialog.
+    fn info_bar_visible(&self) -> bool {
+        self.info_open && !self.edit_mode && !self.help.open && self.rename.is_none()
+    }
+
+    /// The flash a click on a video leaves behind: the glyph of what the click
+    /// *did*, in the middle of the picture, growing and fading out.
+    ///
+    /// It says "play" when the click started it, because that is the state it
+    /// put the clip into — the opposite of the transport button, which wears
+    /// what pressing it *would* do. A confirmation reports; a control offers.
+    fn draw_play_flash(&mut self, painter: &egui::Painter, area: egui::Rect, now: Instant) {
+        let Some((at, playing)) = self.play_flash else {
+            return;
+        };
+        let t = now.saturating_duration_since(at).as_secs_f32() / PLAY_FLASH.as_secs_f32();
+        if t >= 1.0 {
+            self.play_flash = None;
+            return;
+        }
+        // Out-quad on both: the flash arrives at full size and leaves by
+        // growing, which is what makes it read as expanding away from the
+        // click rather than as a badge that faded.
+        let ease = 1.0 - (1.0 - t) * (1.0 - t);
+        let alpha = (1.0 - ease).clamp(0.0, 1.0);
+        let radius = 30.0 + 16.0 * ease;
+        let centre = area.center();
+        painter.circle_filled(
+            centre,
+            radius,
+            egui::Color32::from_rgba_unmultiplied(0, 0, 0, (alpha * 120.0) as u8),
+        );
+        let ink = egui::Color32::from_rgba_unmultiplied(255, 255, 255, (alpha * 235.0) as u8);
+        let r = radius * 0.36;
+        if playing {
+            // A play triangle, pointing the way it always does.
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    egui::pos2(centre.x - r * 0.62, centre.y - r),
+                    egui::pos2(centre.x + r * 0.86, centre.y),
+                    egui::pos2(centre.x - r * 0.62, centre.y + r),
+                ],
+                ink,
+                egui::Stroke::NONE,
+            ));
+        } else {
+            for dx in [-r * 0.62, r * 0.16] {
+                painter.rect_filled(
+                    egui::Rect::from_min_size(
+                        egui::pos2(centre.x + dx, centre.y - r),
+                        egui::vec2(r * 0.46, r * 2.0),
+                    ),
+                    egui::CornerRadius::same(1),
+                    ink,
+                );
+            }
+        }
+    }
+
     fn draw_overlays(&mut self, ui: &mut egui::Ui, area: egui::Rect, now: Instant) {
         let painter = ui.painter().clone();
 
@@ -4158,7 +4473,17 @@ impl App {
             gesture::dismiss_distance(Vec2::new(area.width(), area.height())),
         );
 
-        if self.info_open {
+        // The play/pause flash: proof the click landed, before the picture has
+        // had time to be proof of anything.
+        self.draw_play_flash(&painter, area, now);
+
+        // The info bar, when `i` is on and there is room for it. Edit mode
+        // takes the top of the window for the toolbar, so the bar stands down
+        // there rather than switching itself off: coming back to preview mode
+        // brings it back, because it was never turned off.
+        let bar_up = self.info_bar_visible();
+        if bar_up {
+            let (index, total) = (self.siblings.index(), self.siblings.len());
             let meta = self.meta.get_or_insert_with(|| {
                 Meta::read(
                     self.siblings.current().unwrap_or(Path::new("")),
@@ -4166,30 +4491,37 @@ impl App {
                     None,
                 )
             });
-            ui::info::draw(&painter, area, meta);
+            let dates = ui::info::draw_bar(&painter, area, meta, index, total);
+            // The raw stamp, for the pointer that went looking for it.
+            if let (Some(rect), Some(pos)) = (dates, self.pointer_pos) {
+                if rect.contains(pos) {
+                    if let Some((_, raw)) = meta.dates() {
+                        ui::info::draw_date_tooltip(&painter, rect, &raw);
+                    }
+                }
+            }
         }
 
-        // The position indicator fades out after a navigation, and stays up
-        // while the info panel is open (where it is part of the answer).
-        let alpha = if self.info_open {
-            1.0
-        } else {
-            match self.navigated_at {
+        // The bare position indicator, for when the bar is not up: it fades
+        // out after a navigation. With the bar up it would be the same number
+        // printed over itself.
+        if !bar_up {
+            let alpha = match self.navigated_at {
                 Some(at) => {
                     let age = now.duration_since(at).as_secs_f32();
                     let life = POSITION_LINGER.as_secs_f32();
                     (1.0 - (age / life)).clamp(0.0, 1.0)
                 }
                 None => 0.0,
-            }
-        };
-        ui::info::draw_position(
-            &painter,
-            area,
-            self.siblings.index(),
-            self.siblings.len(),
-            alpha,
-        );
+            };
+            ui::info::draw_position(
+                &painter,
+                area,
+                self.siblings.index(),
+                self.siblings.len(),
+                alpha,
+            );
+        }
         if let Some(v) = &self.vector {
             ui::info::draw_page_position(&painter, area, v.page, v.page_count());
         }
@@ -4234,7 +4566,8 @@ impl App {
         }
 
         if self.help.open {
-            self.help.scroll = ui::help::draw(&painter, area, &self.keymap, &self.help);
+            self.help.scroll =
+                ui::help::draw(&painter, area, &self.keymap, &mut self.help);
         }
 
         if let Some(rename) = &mut self.rename {

@@ -14,6 +14,24 @@ use crate::classify::{sniff, DocKind, Family};
 /// One labelled row of the info panel.
 pub type Row = (String, String);
 
+/// The mark on a **modification** time, when a file's two stamps differ: a
+/// clockwise open-circle arrow, which already means "revised" wherever it
+/// appears.
+///
+/// **One mark, not two.** The creation date is left bare, because it is the
+/// same thing the single-stamp case already prints — *the file's date* — and
+/// this says "…and it was changed again here". Marking both would mean picking
+/// a second symbol that sits beside this one at the same weight, and egui has
+/// no such pair: the handful of marks its font can draw at all come from an
+/// icon fallback face whose rings and asterisks are far heavier than its
+/// arrows, so any pairing reads as one bold blob next to one hairline. One
+/// mark also means one thing to learn.
+///
+/// Public so the app layer's glyph-coverage test can check it against the font
+/// it will be drawn in — a missing glyph here is a tofu box on the info bar,
+/// which is what this replaced.
+pub const EDITED_MARK: &str = "\u{21BB}";
+
 /// A file's metadata, ready to render.
 #[derive(Debug, Clone, Default)]
 pub struct Meta {
@@ -58,7 +76,6 @@ impl Meta {
         rows.push(("Format".into(), self.format.clone()));
         if let Some((w, h)) = self.dimensions {
             rows.push(("Dimensions".into(), format!("{w} × {h}")));
-            rows.push(("Pixels".into(), format!("{} MP", megapixels(w, h))));
         }
         rows.push(("Size".into(), human_size(self.size_bytes)));
         if let Some(t) = self.modified {
@@ -70,14 +87,38 @@ impl Meta {
         rows.extend(self.exif.iter().cloned());
         rows
     }
-}
 
-fn megapixels(w: u32, h: u32) -> String {
-    let mp = (w as f64 * h as f64) / 1_000_000.0;
-    if mp < 10.0 {
-        format!("{mp:.1}")
-    } else {
-        format!("{}", mp.round() as u64)
+    /// The dates, the way the info bar says them: a short human line, and the
+    /// raw timestamps behind it for the tooltip.
+    ///
+    /// Created and modified are usually the same moment, and printing one
+    /// instant twice is the info panel's oldest piece of noise — so when they
+    /// agree to the minute there is **one bare date and no mark at all**, and
+    /// when they do not the second one wears [`EDITED_MARK`]. A lone date
+    /// carrying a symbol would be asking the reader to decode something that
+    /// had nothing to distinguish it from.
+    pub fn dates(&self) -> Option<(String, String)> {
+        let (c, m) = (self.created, self.modified);
+        match (c, m) {
+            (None, None) => None,
+            (Some(t), None) | (None, Some(t)) => Some((friendly_time(t), format_time(t))),
+            (Some(c), Some(m)) => {
+                if format_time(c) == format_time(m) {
+                    Some((friendly_time(m), format_time(m)))
+                } else {
+                    // Marked, not spelled out. `created`/`edited` in words was
+                    // twelve characters of label on a bar whose whole job is
+                    // to be glanceable, and it made the uncommon case the
+                    // longest thing on the line. The mark is the same bargain
+                    // the toolbar makes — a picture on the thing, its name in
+                    // the tooltip — and the tooltip is the second string here.
+                    Some((
+                        format!("{} · {EDITED_MARK} {}", friendly_time(c), friendly_time(m)),
+                        format!("Created {}  ·  Modified {}", format_time(c), format_time(m)),
+                    ))
+                }
+            }
+        }
     }
 }
 
@@ -203,6 +244,52 @@ pub fn format_time(t: SystemTime) -> String {
     format_unix_secs(dur.as_secs() as i64 + local_offset_secs())
 }
 
+/// The same instant, the way a person would say it: today is a time of day,
+/// and anything older is a date with no time on it at all.
+///
+/// A screenshot taken four minutes ago and one taken last September are two
+/// different questions — "when today" and "which day" — and a fixed
+/// `2026-08-05 14:32` answers neither without being read character by
+/// character. The raw stamp is still one hover away (`Meta::dates`).
+pub fn friendly_time(t: SystemTime) -> String {
+    let Ok(dur) = t.duration_since(SystemTime::UNIX_EPOCH) else {
+        return "—".to_string();
+    };
+    let local = dur.as_secs() as i64 + local_offset_secs();
+    let now_local = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64 + local_offset_secs())
+        .unwrap_or(local);
+    if local.div_euclid(86_400) == now_local.div_euclid(86_400) {
+        clock_time(local)
+    } else {
+        civil_date(local)
+    }
+}
+
+/// `4:21pm`, in local time — no leading zero, no seconds, no space.
+fn clock_time(local_secs: i64) -> String {
+    let rem = local_secs.rem_euclid(86_400);
+    let (h24, minute) = (rem / 3600, (rem % 3600) / 60);
+    let suffix = if h24 < 12 { "am" } else { "pm" };
+    let h12 = match h24 % 12 {
+        0 => 12,
+        h => h,
+    };
+    format!("{h12}:{minute:02}{suffix}")
+}
+
+/// `Sept 15, 2025` — AP-style month abbreviations, which is how the months
+/// with short names are written out in full and the long ones are not.
+fn civil_date(local_secs: i64) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "June", "July", "Aug", "Sept", "Oct", "Nov", "Dec",
+    ];
+    let (y, m, d) = civil_from_secs(local_secs);
+    let name = MONTHS[(m as usize).clamp(1, 12) - 1];
+    format!("{name} {d}, {y}")
+}
+
 /// The machine's UTC offset in seconds, resolved once by asking `date`.
 ///
 /// Zero-dependency is a project rule and time zones are not something to
@@ -239,10 +326,15 @@ fn parse_utc_offset(s: &str) -> Option<i64> {
 /// Civil date from a Unix timestamp — Howard Hinnant's `civil_from_days`,
 /// which is exact for every date this will ever see and is about fifteen lines.
 fn format_unix_secs(secs: i64) -> String {
-    let days = secs.div_euclid(86_400);
     let rem = secs.rem_euclid(86_400);
     let (hour, minute) = (rem / 3600, (rem % 3600) / 60);
+    let (y, m, d) = civil_from_secs(secs);
+    format!("{y:04}-{m:02}-{d:02} {hour:02}:{minute:02}")
+}
 
+/// `(year, month, day)` for a Unix timestamp.
+fn civil_from_secs(secs: i64) -> (i64, i64, i64) {
+    let days = secs.div_euclid(86_400);
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);
@@ -253,8 +345,7 @@ fn format_unix_secs(secs: i64) -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = if m <= 2 { y + 1 } else { y };
-
-    format!("{y:04}-{m:02}-{d:02} {hour:02}:{minute:02}")
+    (y, m, d)
 }
 
 #[cfg(test)]
@@ -277,6 +368,60 @@ mod tests {
         assert_eq!(format_unix_secs(0), "1970-01-01 00:00");
         // A leap day, to exercise the era math.
         assert_eq!(format_unix_secs(1_709_164_800), "2024-02-29 00:00");
+    }
+
+    /// The bar's reading of the same instants: a clock for today, a date for
+    /// anything else, and no time on the date at all.
+    #[test]
+    fn friendly_times_are_a_clock_today_and_a_date_otherwise() {
+        assert_eq!(clock_time(16 * 3600 + 21 * 60), "4:21pm");
+        assert_eq!(clock_time(0), "12:00am");
+        assert_eq!(clock_time(12 * 3600), "12:00pm");
+        assert_eq!(clock_time(9 * 3600 + 5 * 60), "9:05am");
+        // 2025-09-15, and a month whose abbreviation is the whole word.
+        assert_eq!(civil_date(1_757_894_400), "Sept 15, 2025");
+        assert_eq!(civil_date(1_785_940_320), "Aug 5, 2026");
+    }
+
+    /// One instant, one date — the panel's oldest piece of noise was printing
+    /// the same minute twice under two labels.
+    #[test]
+    fn identical_created_and_modified_collapse_to_one_date() {
+        let t = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_757_894_400);
+        let later = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_785_940_320);
+        let same = Meta {
+            created: Some(t),
+            modified: Some(t),
+            ..Default::default()
+        };
+        let (friendly, raw) = same.dates().expect("dates");
+        assert!(!friendly.contains(EDITED_MARK), "{friendly}");
+        assert_eq!(friendly, friendly_time(t), "one stamp is one bare date");
+        assert_eq!(raw, format_time(t));
+
+        let differing = Meta {
+            created: Some(t),
+            modified: Some(later),
+            ..Default::default()
+        };
+        let (friendly, raw) = differing.dates().expect("dates");
+        assert!(friendly.contains(EDITED_MARK), "{friendly}");
+        // The creation half stays bare — it is the same thing the one-stamp
+        // case prints, and the mark is what the *change* wears.
+        assert!(friendly.starts_with(&friendly_time(t)), "{friendly}");
+        assert!(raw.contains("Created") && raw.contains("Modified"), "{raw}");
+
+        assert!(Meta::default().dates().is_none());
+
+        // One stamp, from a filesystem that does not record creation: still a
+        // bare date, because there is nothing for a mark to distinguish it
+        // from.
+        let one = Meta {
+            modified: Some(t),
+            ..Default::default()
+        };
+        let (friendly, _) = one.dates().expect("dates");
+        assert_eq!(friendly, friendly_time(t));
     }
 
     #[test]
@@ -303,6 +448,9 @@ mod tests {
         let rows = meta.rows();
         assert!(rows.iter().any(|(k, v)| k == "Dimensions" && v == "4 × 2"));
         assert!(rows.iter().any(|(k, _)| k == "Modified"));
+        // Megapixels was a number nobody acts on, computed from the dimensions
+        // printed directly above it.
+        assert!(!rows.iter().any(|(k, _)| k == "Pixels"));
     }
 
     #[test]

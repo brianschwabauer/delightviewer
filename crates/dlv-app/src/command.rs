@@ -87,6 +87,10 @@ commands! {
     LastSibling,      "last-sibling",     "Last file in folder",       Navigation;
     PageUp,           "page-up",          "Previous page",             Navigation;
     PageDown,         "page-down",        "Next page",                 Navigation;
+    // A *folder* page: ten files at a time, which is what PgUp/PgDn mean
+    // everywhere there is a list and no document to page through.
+    JumpBack,         "jump-back",        "Back 10 files",             Navigation;
+    JumpForward,      "jump-forward",     "Forward 10 files",          Navigation;
     PageFirst,        "page-first",       "First page",                Navigation;
     PageLast,         "page-last",        "Last page",                 Navigation;
 
@@ -141,6 +145,7 @@ commands! {
     SetOut,           "set-out",          "Set out point",             Edit;
     CutRange,         "cut-range",        "Cut a middle range",        Edit;
     Save,             "save",             "Save a new version",        Edit;
+    SaveFrame,        "save-frame",       "Save this frame as a still", Edit;
     SaveOverwrite,    "save-overwrite",   "Overwrite in place",        Edit;
     SaveStreamCopy,   "save-stream-copy", "Save, snapped to keyframes", Edit;
     Export,           "export",           "Export…",                   Edit;

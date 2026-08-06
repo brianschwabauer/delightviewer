@@ -491,6 +491,50 @@ impl Drop for Scratch {
     }
 }
 
+/// **One** frame out of a clip, as RGBA at the source's own size (`Alt`+`s`).
+///
+/// Deliberately *ungraded and uncropped*: the caller hands the pixels to the
+/// same still bake a photograph goes through, and that bake applies the whole
+/// document — crop, grade, annotations — in source coordinates. Applying the
+/// crop here as well would move every annotation, and applying the grade twice
+/// would be visible.
+///
+/// The decode is a seek to the keyframe at or before `at_us` and a walk
+/// forward, because a seek does not land on a frame: it lands on the last
+/// keyframe you can decode from. Whichever frame the walk is holding when it
+/// reaches the target is the frame that was on screen.
+pub fn grab_frame(
+    src: &Path,
+    at_us: i64,
+    device: &egui_wgpu::wgpu::Device,
+    queue: &egui_wgpu::wgpu::Queue,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    let mut dec = dv_media::VideoDecoder::open(src)
+        .map_err(|e| format!("opening {}: {e}", src.display()))?;
+    dec.seek(at_us.max(0))
+        .map_err(|e| format!("seeking to {at_us} µs: {e}"))?;
+    let mut held: Option<dv_media::Nv12Frame> = None;
+    loop {
+        match dec.next_frame() {
+            Ok(Some(frame)) => {
+                let reached = frame.pts_us >= at_us;
+                held = Some(frame);
+                if reached {
+                    break;
+                }
+            }
+            // Past the end: the last frame decoded is the one showing.
+            Ok(None) => break,
+            Err(e) => return Err(format!("decoding: {e}")),
+        }
+    }
+    let frame = held.ok_or("no frame at that point in the clip")?;
+    let (w, h) = (frame.width, frame.height);
+    let mut renderer = render::FrameRenderer::new(device, queue, w, h)?;
+    let rgba = renderer.render(&frame, [0.0, 0.0, 1.0, 1.0], &GradeParams::default())?;
+    Ok((w, h, rgba.to_vec()))
+}
+
 /// Run one save to completion. Blocking — the export worker calls it.
 ///
 /// `device`/`queue` are the app's own, cloned; they are only touched on the

@@ -5,8 +5,13 @@
 //! move the focused one, which is what makes a grade adjustable without ever
 //! taking the pointer off the image; dragging a track works too.
 //!
-//! It sits on the **left**, opposite `i`'s info card, so the two can be up at
-//! once and neither has to move.
+//! It sits on the **left**, clear of the edit toolbar above it, so it and the
+//! info bar can be up at once and neither has to move.
+//!
+//! Double-clicking a row puts that one slider back — anywhere on the row, name
+//! and number included ([`row_at`]). It is the idiom every mixer and colour
+//! panel already has, and it is the only way to undo one slider without
+//! undoing the eight moves you made after it.
 
 use egui::{Align2, Color32, CornerRadius, FontId, Painter, Rect, Stroke, StrokeKind, Vec2};
 
@@ -55,6 +60,27 @@ pub fn hit(area: Rect, pos: egui::Pos2) -> Option<(usize, f32)> {
         }
     }
     None
+}
+
+/// Which row `pos` is on, anywhere across the panel's width.
+///
+/// Wider than [`hit`] on purpose. `hit` answers "is this a grab on the track",
+/// which is a question about a three-pixel line; this answers "which slider is
+/// the pointer talking about", which for a double-click is the whole row —
+/// the word `exposure`, the track, and the number on the right are three parts
+/// of one control, and a reset that only worked on the middle third would be a
+/// reset you had to aim.
+pub fn row_at(area: Rect, pos: egui::Pos2) -> Option<usize> {
+    let panel = rect(area);
+    if !panel.contains(pos) {
+        return None;
+    }
+    let first = panel.top() + CARD_PADDING + HEADER_H;
+    if pos.y < first {
+        return None;
+    }
+    let row = ((pos.y - first) / ROW_H) as usize;
+    (row < SLIDERS.len()).then_some(row)
 }
 
 /// Does the panel cover `pos`? A drag that starts on it is not a drag on the
@@ -195,6 +221,43 @@ mod tests {
         let panel = rect(small);
         assert!(panel.top() >= 0.0 && panel.bottom() <= 600.0, "{panel:?}");
         assert!(panel.right() < small.width() / 2.0, "it covers the picture");
+    }
+
+    /// A double-click resets the row it lands on, and the row is the whole
+    /// row: the word on the left, the track, and the number on the right.
+    #[test]
+    fn every_part_of_a_row_names_the_same_slider() {
+        let panel = rect(area());
+        for i in 0..SLIDERS.len() {
+            let t = track(panel, i);
+            for x in [
+                panel.left() + CARD_PADDING + 2.0, // the label
+                t.center().x,                      // the track
+                panel.right() - CARD_PADDING - 2.0, // the value
+            ] {
+                assert_eq!(
+                    row_at(area(), egui::pos2(x, t.center().y)),
+                    Some(i),
+                    "row {i} at x={x}"
+                );
+            }
+        }
+        // The header is not a row, and neither is anything off the panel.
+        assert_eq!(row_at(area(), panel.left_top() + Vec2::new(4.0, 4.0)), None);
+        assert_eq!(row_at(area(), egui::pos2(700.0, 300.0)), None);
+    }
+
+    /// …and resetting one puts it back exactly, without touching the others.
+    #[test]
+    fn resetting_a_row_restores_its_identity_alone() {
+        let mut g = dlv_doc::grade::GradeParams::default();
+        SLIDERS[0].nudge(&mut g, 20.0);
+        SLIDERS[1].nudge(&mut g, 20.0);
+        assert!(SLIDERS[0].reset(&mut g), "a moved slider reports the change");
+        assert_eq!(SLIDERS[0].value(&g), SLIDERS[0].value(&Default::default()));
+        assert_ne!(SLIDERS[1].value(&g), SLIDERS[1].value(&Default::default()));
+        // An untouched slider is not a change, so it is not an undo step.
+        assert!(!SLIDERS[0].reset(&mut g));
     }
 
     #[test]
