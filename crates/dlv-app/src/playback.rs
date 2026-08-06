@@ -210,6 +210,7 @@ impl Player {
         device: &egui_wgpu::wgpu::Device,
         queue: &egui_wgpu::wgpu::Queue,
         renderer: &mut egui_wgpu::Renderer,
+        grade: &dlv_doc::grade::GradeParams,
     ) -> Option<FrameTex> {
         if !self.has_video() {
             return None;
@@ -220,8 +221,9 @@ impl Player {
             self.shown = Some(key);
             self.awaiting = false;
         }
-        Some(self.converter.convert(device, queue, renderer, &frame))
+        Some(self.converter.convert(device, queue, renderer, &frame, grade))
     }
+
 
     // ── Transport commands ─────────────────────────────────────────────────
 

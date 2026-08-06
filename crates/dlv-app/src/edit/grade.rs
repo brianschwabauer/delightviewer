@@ -604,7 +604,7 @@ mod tests {
     #[test]
     fn a_slider_walked_up_and_back_is_the_identity_again() {
         for (i, s) in SLIDERS.iter().enumerate() {
-            let mut state = EditState::new(Path::new("/tmp/x.png"));
+            let mut state = EditState::new(Path::new("/tmp/x.png"), crate::edit::Media::Still);
             state.grade_row = i;
             for _ in 0..5 {
                 nudge(&mut state, 1.0);
@@ -624,7 +624,7 @@ mod tests {
 
     #[test]
     fn a_slider_clamps_at_both_ends_and_stops_reporting_change() {
-        let mut state = EditState::new(Path::new("/tmp/x.png"));
+        let mut state = EditState::new(Path::new("/tmp/x.png"), crate::edit::Media::Still);
         state.grade_row = 0; // exposure, ±3
         for _ in 0..200 {
             nudge(&mut state, 1.0);
@@ -635,7 +635,7 @@ mod tests {
 
     #[test]
     fn focus_wraps_in_both_directions() {
-        let mut state = EditState::new(Path::new("/tmp/x.png"));
+        let mut state = EditState::new(Path::new("/tmp/x.png"), crate::edit::Media::Still);
         focus(&mut state, -1);
         assert_eq!(state.grade_row, SLIDERS.len() - 1);
         focus(&mut state, 1);

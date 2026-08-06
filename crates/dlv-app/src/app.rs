@@ -20,7 +20,7 @@ use winit::window::{Window, WindowId};
 
 use crate::command::Command;
 use crate::edit::grade::GradePreview;
-use crate::edit::{annotate, crop, EditState, Mapping, Tool};
+use crate::edit::{annotate, crop, trim, EditState, Mapping, Tool};
 use crate::export::Saver;
 use crate::fileops;
 use crate::gesture::{self, GestureEvent, Gestures, Vec2, View, WheelUnit};
@@ -375,6 +375,9 @@ pub struct App {
     /// The save worker, built on the first save (§6 M4's job pattern).
     saver: Option<Saver>,
     export_dialog: Option<ui::export::ExportDialog>,
+    /// The container the export dialog picked, for the one save it applies
+    /// to. `None` means "the same container the source is".
+    export_container: Option<crate::videoexport::Container>,
     /// A navigation held up by unsaved edits, waiting for `s` / `d` / `Esc`.
     nav_confirm: Option<i32>,
     /// A scripted drag in flight (`DLV_DEBUG_CMDS` `drag=`, §8).
@@ -442,6 +445,7 @@ impl App {
             grade_preview: None,
             saver: None,
             export_dialog: None,
+            export_container: None,
             nav_confirm: None,
             synth: None,
             swapped_at: None,
@@ -873,8 +877,12 @@ impl App {
                     state.color = index.min(dlv_doc::edit::PALETTE.len() - 1);
                 }
             }
+            Command::SetIn => self.set_mark(true),
+            Command::SetOut => self.set_mark(false),
+            Command::CutRange => self.cut_range(),
             Command::Save => self.save_edits(false, None),
             Command::SaveOverwrite => self.save_edits(true, None),
+            Command::SaveStreamCopy => self.save_stream_copy(),
             Command::Export => self.open_export_dialog(),
 
             Command::ZoomIn
@@ -1055,11 +1063,10 @@ impl App {
         let path = self.path();
         let reason = match self.library.get(&path) {
             Some(Doc::Still(_)) => None,
+            // A clip and a sound file both have a *duration* to edit (§6 M5);
+            // an audio file has only that, and the toolbar says so.
+            Some(Doc::Temporal(_)) => None,
             Some(Doc::Animated(_)) => Some("Animated stills cannot be edited"),
-            Some(Doc::Temporal(info)) => Some(match info.kind {
-                DocKind::Audio => "Audio has nothing to edit",
-                _ => "Video editing lands in M5",
-            }),
             Some(Doc::Vector(_)) => Some("Documents cannot be edited"),
             None => Some("Nothing to edit yet"),
         };
@@ -1069,8 +1076,12 @@ impl App {
         }
         // The session survives a trip out to view mode and back — §6 M4's
         // "keep the edits in memory for the session".
+        let media = crate::edit::Media::from_kind(match self.library.get(&path) {
+            Some(Doc::Temporal(info)) => info.kind,
+            _ => DocKind::Still,
+        });
         if !matches!(&self.edit, Some(state) if state.path == path) {
-            self.edit = Some(EditState::new(&path));
+            self.edit = Some(EditState::new(&path, media));
         }
         self.edit_mode = true;
         self.help_open = false;
@@ -1092,6 +1103,16 @@ impl App {
     }
 
     fn set_tool(&mut self, tool: Tool) {
+        // A tool this document does not have is not a mis-press to complain
+        // about, it is a key that means nothing here — the toolbar already
+        // says which ones exist.
+        if !self
+            .edit
+            .as_ref()
+            .is_some_and(|s| s.media.tools().contains(&tool))
+        {
+            return;
+        }
         let Some(state) = &mut self.edit else { return };
         // Switching tools commits whatever was being typed, rather than
         // silently dropping it.
@@ -1114,9 +1135,16 @@ impl App {
     /// `Enter`: apply the crop, or commit the text field.
     fn confirm(&mut self) {
         if let Some(dialog) = &self.export_dialog {
-            let format = dialog.format();
+            let (format, container) = match dialog.media {
+                ui::export::Media::Still => (Some(dialog.format()), None),
+                _ => (None, Some(dialog.container())),
+            };
             self.export_dialog = None;
-            self.save_edits(false, Some(format));
+            // `Ctrl+e`'s choice overrides "same container as the source" for
+            // this one save, and only for this one save.
+            self.export_container = container;
+            self.save_edits(false, format);
+            self.export_container = None;
             return;
         }
         let Some(bounds) = self.edit_bounds() else { return };
@@ -1127,16 +1155,54 @@ impl App {
         }
         if state.crop.is_some() {
             crop::apply(state, bounds);
-            state.tool = Tool::Arrow;
+            // Back to the document's own first tool — a clip has no arrow.
+            state.tool = *state.media.tools().first().unwrap_or(&Tool::Pan);
         }
     }
 
     /// The picture's full extent in display-oriented source pixels — the
     /// coordinate space every annotation and the crop live in.
     fn edit_bounds(&self) -> Option<dlv_doc::edit::Rect> {
-        let frame = self.library.still(&self.edit.as_ref()?.path)?;
-        let (w, h) = frame.display_size();
-        Some(dlv_doc::edit::Rect::from_size(w as f32, h as f32))
+        let path = &self.edit.as_ref()?.path;
+        if let Some(frame) = self.library.still(path) {
+            let (w, h) = frame.display_size();
+            return Some(dlv_doc::edit::Rect::from_size(w as f32, h as f32));
+        }
+        // A video frame carries no EXIF, so its display grid and its source
+        // grid are the same one (M4's handoff note) — the crop rectangle *is*
+        // the source rectangle, which is why the export needs no conversion.
+        match self.library.get(path) {
+            Some(Doc::Temporal(info)) if info.has_video && info.width > 0 => Some(
+                dlv_doc::edit::Rect::from_size(info.width as f32, info.height as f32),
+            ),
+            _ => None,
+        }
+    }
+
+    /// What kind of document edit mode is open on. `None` when it is not.
+    fn edit_kind(&self) -> Option<DocKind> {
+        let path = &self.edit.as_ref()?.path;
+        match self.library.get(path) {
+            Some(Doc::Still(_)) => Some(DocKind::Still),
+            Some(Doc::Temporal(info)) => Some(info.kind),
+            _ => None,
+        }
+    }
+
+    /// The clip being edited, when there is one: its probe and where the
+    /// playhead is. Everything trim-related asks this one question first.
+    fn edit_clip(&self) -> Option<(crate::state::TemporalInfo, i64)> {
+        let path = &self.edit.as_ref()?.path;
+        let Some(Doc::Temporal(info)) = self.library.get(path) else {
+            return None;
+        };
+        let at = self
+            .player
+            .as_ref()
+            .filter(|p| p.kind().is_some())
+            .map(|p| p.state().position_us)
+            .unwrap_or(0);
+        Some((*info, at.clamp(0, info.duration_us.max(0))))
     }
 
     /// Where the picture is on screen this frame, and which part of it is
@@ -1195,9 +1261,11 @@ impl App {
         let Some(pos) = pointer.pos else { return false };
 
         // The export dialog is modal: clicks pick a row and nothing else.
-        if self.export_dialog.is_some() {
+        if let Some(dialog) = &self.export_dialog {
             if pointer.pressed {
-                match ui::export::hit(area, pos) {
+                let row = ui::export::hit(area, dialog, pos);
+                let covers = ui::export::covers(area, dialog, pos);
+                match row {
                     Some(row) => {
                         if let Some(d) = &mut self.export_dialog {
                             d.row = row;
@@ -1205,7 +1273,7 @@ impl App {
                     }
                     // Clicking off a modal dismisses it — the same thing Esc
                     // does, reached with the hand that is already on the mouse.
-                    None if !ui::export::covers(area, pos) => self.export_dialog = None,
+                    None if !covers => self.export_dialog = None,
                     None => {}
                 }
             }
@@ -1295,6 +1363,15 @@ impl App {
         if !self.edit_mode {
             return;
         }
+        // A clip grades through `FRAME_WGSL` in `video.rs`, per decoded frame
+        // — there is nothing for the still pipeline to do, and running it
+        // would be a second answer to the same question.
+        if self.edit_kind().is_some_and(|k| k != DocKind::Still) {
+            if self.graded.is_some() {
+                self.close_grade();
+            }
+            return;
+        }
         let Some(state) = &self.edit else { return };
         if state.doc.grade.is_identity() {
             // Free it *once* on the way back to neutral, not on every frame
@@ -1345,18 +1422,110 @@ impl App {
         }
     }
 
+    // ── Trim and cuts (§6 M5) ──────────────────────────────────────────────
+
+    /// `i` / `o`: the in and out points, at the playhead.
+    fn set_mark(&mut self, is_in: bool) {
+        let Some((info, at)) = self.edit_clip() else {
+            self.toasts
+                .notify("Only a clip has an in and an out".to_string(), false);
+            return;
+        };
+        let Some(state) = &mut self.edit else { return };
+        let next = trim::set_mark(state.doc.trim, info.duration_us, at, is_in);
+        if state.doc.trim == Some(next) {
+            return;
+        }
+        state.checkpoint();
+        state.doc.trim = Some(next);
+        let doc = state.doc.clone();
+        self.toasts.notify(
+            format!(
+                "{} at {} · {}",
+                if is_in { "In" } else { "Out" },
+                ui::transport::timecode(at),
+                trim::caption(&doc, info.duration_us, None)
+            ),
+            false,
+        );
+    }
+
+    /// `X`: two presses make a cut — the first marks, the second commits.
+    fn cut_range(&mut self) {
+        let Some((info, at)) = self.edit_clip() else {
+            self.toasts
+                .notify("Only a clip has a range to cut".to_string(), false);
+            return;
+        };
+        let Some(state) = &mut self.edit else { return };
+        match trim::press_cut(state.pending_cut, at) {
+            trim::CutPress::Mark(t) => {
+                state.pending_cut = Some(t);
+                self.toasts.notify(
+                    format!(
+                        "Cut from {} — X again to end, Esc to cancel",
+                        ui::transport::timecode(t)
+                    ),
+                    false,
+                );
+            }
+            trim::CutPress::Cancel => {
+                state.pending_cut = None;
+                self.toasts.notify("Cut cancelled".to_string(), false);
+            }
+            trim::CutPress::Commit(range) => {
+                state.pending_cut = None;
+                state.checkpoint();
+                state.doc.cuts.push(range);
+                let doc = state.doc.clone();
+                self.toasts.notify(
+                    format!(
+                        "Cut {} - {} · {}",
+                        ui::transport::timecode(range.0),
+                        ui::transport::timecode(range.1),
+                        trim::caption(&doc, info.duration_us, None)
+                    ),
+                    false,
+                );
+            }
+        }
+    }
+
     // ── Saving (§4.5, §6 M4) ───────────────────────────────────────────────
 
     fn open_export_dialog(&mut self) {
         let path = self.path();
-        self.export_dialog = Some(ui::export::ExportDialog::new(
-            dlv_doc::save::Format::same_as(&path),
-        ));
+        self.export_dialog = Some(match self.edit_kind() {
+            Some(DocKind::Video) => ui::export::ExportDialog::for_container(
+                ui::export::Media::Video,
+                crate::videoexport::Container::same_as(&path),
+            ),
+            Some(DocKind::Audio) => ui::export::ExportDialog::for_container(
+                ui::export::Media::Audio,
+                crate::videoexport::Container::Audio(
+                    crate::videoexport::AudioOnly::same_as(&path),
+                ),
+            ),
+            _ => ui::export::ExportDialog::new(dlv_doc::save::Format::same_as(&path)),
+        });
     }
 
     /// `s` (versioned), `S` (overwrite in place) and the export dialog's
     /// Enter, which is the same job with a format attached.
     fn save_edits(&mut self, overwrite: bool, format: Option<dlv_doc::save::Format>) {
+        // A clip is a different job entirely — a frame walk and an encode,
+        // not a bake — but it is the same key and the same worker.
+        if self.edit_kind().is_some_and(|k| k != DocKind::Still) {
+            let container = match (&self.export_container, self.edit_kind()) {
+                (Some(c), _) => *c,
+                (None, Some(DocKind::Audio)) => crate::videoexport::Container::Audio(
+                    crate::videoexport::AudioOnly::same_as(&self.path()),
+                ),
+                _ => crate::videoexport::Container::same_as(&self.path()),
+            };
+            self.save_clip(overwrite, container, crate::videoexport::Mode::Exact);
+            return;
+        }
         let Some(state) = &self.edit else { return };
         let path = state.path.clone();
         let edit = state.doc.clone();
@@ -1365,14 +1534,7 @@ impl App {
             return;
         };
         let format = format.unwrap_or_else(|| dlv_doc::save::Format::same_as(&path));
-        if self.saver.is_none() {
-            let waker = self.library.waker_handle();
-            self.saver = Some(Saver::new(std::sync::Arc::new(move || {
-                if let Some(w) = waker.get() {
-                    w();
-                }
-            })));
-        }
+        self.ensure_saver();
         let Some(saver) = &mut self.saver else { return };
         let dest = if overwrite {
             path.clone()
@@ -1383,13 +1545,13 @@ impl App {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        saver.submit(crate::export::Job {
+        saver.submit(crate::export::Job::Still(crate::export::StillJob {
             dest,
             format,
             frame,
             edit,
             overwrite,
-        });
+        }));
         // avif is seconds, not milliseconds — say something immediately, and
         // replace it when the file lands.
         self.toasts
@@ -1399,11 +1561,128 @@ impl App {
         }
     }
 
+    /// `C`: the keyframe-snapped stream copy (§4.5). Video only — an audio
+    /// file has no keyframes to snap to and its exact save is already fast.
+    fn save_stream_copy(&mut self) {
+        if self.edit_kind() != Some(DocKind::Video) {
+            self.toasts.notify(
+                "Stream copy is for video — s saves this".to_string(),
+                false,
+            );
+            return;
+        }
+        if self.edit.as_ref().is_some_and(|s| !s.doc.annots.is_empty())
+            || self.edit.as_ref().is_some_and(|s| s.doc.crop.is_some())
+            || self.edit.as_ref().is_some_and(|s| !s.doc.grade.is_identity())
+        {
+            // A copy copies; anything that changes a pixel has to be encoded.
+            self.toasts.notify(
+                "Stream copy cannot apply a grade or a crop — use s".to_string(),
+                true,
+            );
+            return;
+        }
+        let container = crate::videoexport::Container::same_as(&self.path());
+        self.save_clip(false, container, crate::videoexport::Mode::StreamCopy);
+    }
+
+    /// Queue a video or audio save. One place builds the [`Plan`], so `s`,
+    /// `S`, `C` and the export dialog cannot disagree about what a save is.
+    ///
+    /// [`Plan`]: crate::videoexport::Plan
+    fn save_clip(
+        &mut self,
+        overwrite: bool,
+        container: crate::videoexport::Container,
+        mode: crate::videoexport::Mode,
+    ) {
+        use crate::videoexport::{Container, Plan};
+
+        let Some((info, _)) = self.edit_clip() else {
+            self.toasts.notify("Nothing to save".to_string(), true);
+            return;
+        };
+        let Some(state) = &self.edit else { return };
+        let path = state.path.clone();
+        let doc = state.doc.clone();
+        if !doc.annots.is_empty() {
+            self.toasts.notify(
+                "Annotations on a clip are not saved (§6 M5)".to_string(),
+                true,
+            );
+        }
+        let segments = dlv_doc::trim::kept_segments(info.duration_us, doc.trim, &doc.cuts);
+        if segments.is_empty() {
+            self.toasts
+                .notify("Nothing to save: every frame is cut".to_string(), true);
+            return;
+        }
+        let has_video = info.has_video && !matches!(container, Container::Audio(_));
+        self.ensure_saver();
+        let Some(saver) = &mut self.saver else { return };
+        let dest = if overwrite {
+            path.clone()
+        } else {
+            saver.reserve_ext(&path, container.ext())
+        };
+        let name = dest
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let plan = Plan {
+            src: path.clone(),
+            dest,
+            segments,
+            duration_us: info.duration_us,
+            crop: doc.crop,
+            grade: doc.grade,
+            source_size: (info.width.max(2), info.height.max(2)),
+            fps: info.fps,
+            has_video,
+            has_audio: info.has_audio,
+            container,
+            mode,
+        };
+        // The device is only cloned for the walk that needs it — the stream
+        // copy and an audio save never touch the GPU.
+        let (device, queue) = match (has_video && mode == crate::videoexport::Mode::Exact, &self.gfx)
+        {
+            (true, Some(gfx)) => (Some(gfx.device.clone()), Some(gfx.queue.clone())),
+            _ => (None, None),
+        };
+        saver.submit(crate::export::Job::Video(Box::new(crate::export::VideoJob {
+            plan,
+            overwrite,
+            device,
+            queue,
+        })));
+        self.toasts.notify(format!("Saving {name}…"), false);
+        if let Some(state) = &mut self.edit {
+            state.saved = true;
+        }
+    }
+
+    /// The save worker, built on the first save of the session.
+    fn ensure_saver(&mut self) {
+        if self.saver.is_some() {
+            return;
+        }
+        let waker = self.library.waker_handle();
+        self.saver = Some(Saver::new(std::sync::Arc::new(move || {
+            if let Some(w) = waker.get() {
+                w();
+            }
+        })));
+    }
+
     /// A finished save: the toast, and — for an overwrite — throwing away both
     /// the decoded pixels and the edits, because the file on disk now *is* the
     /// edit and applying it twice would double it.
     fn finish_save(&mut self, done: crate::export::Done) {
         self.toasts.notify(done.message(), done.is_error());
+        if matches!(done, crate::export::Done::Progress { .. }) {
+            return;
+        }
         let crate::export::Done::Ok {
             dest, overwrite, ..
         } = &done
@@ -2097,6 +2376,7 @@ impl App {
         if !self.has_transport() {
             return;
         }
+        let edit_mode = self.edit_mode;
         let moved = input.pointer_delta.x.abs() + input.pointer_delta.y.abs() > 0.1;
         let Some(player) = self.player.as_mut() else {
             return;
@@ -2112,6 +2392,14 @@ impl App {
         let Some(p) = input.pointer else { return };
         let pos = area.center() + egui::vec2(p.x, p.y);
         let audio = player.kind() == Some(DocKind::Audio);
+        // The trim strip is a scrubber too, and it is above the transport
+        // strip — check it first so the two never fight over a pixel.
+        if edit_mode {
+            if let Some(f) = crate::edit::trim::seek_fraction(area, pos) {
+                player.seek_fraction(f, input.now);
+                return;
+            }
+        }
         let strip = ui::transport::rect(area).expand2(egui::vec2(0.0, 8.0));
         if strip.contains(pos) {
             let f = ((pos.x - strip.left()) / strip.width().max(1.0)).clamp(0.0, 1.0);
@@ -2133,9 +2421,21 @@ impl App {
                 self.image = Some(tex);
             }
         }
+        // In edit mode the frame that plays is the *graded* frame: the grade
+        // rides in the frame shader's own uniforms (`video.rs`), so grading a
+        // clip is WYSIWYG at full playback rate and by construction — the
+        // export walks the file through the same call.
+        let grade = match self.edit_mode {
+            true => self
+                .edit
+                .as_ref()
+                .map(|s| s.doc.grade)
+                .unwrap_or_default(),
+            false => Default::default(),
+        };
         let Some(gfx) = &mut self.gfx else { return };
         let Some(player) = &mut self.player else { return };
-        if let Some(frame) = player.frame(&gfx.device, &gfx.queue, &mut gfx.renderer) {
+        if let Some(frame) = player.frame(&gfx.device, &gfx.queue, &mut gfx.renderer, &grade) {
             self.image = Some(Texture {
                 _handle: None,
                 id: frame.id,
@@ -2236,6 +2536,23 @@ impl App {
         if let Some(player) = &self.player {
             if player.kind().is_some() {
                 ui::transport::draw(painter, area, &player.state(), player.strip_alpha(now));
+            }
+        }
+
+        // The timeline strip, above the transport strip and only in edit mode
+        // — view mode's transport is exactly what M2 shipped.
+        if self.edit_mode {
+            if let (Some((info, at)), Some(state)) = (self.edit_clip(), &self.edit) {
+                trim::draw(
+                    painter,
+                    area,
+                    &trim::Strip {
+                        doc: &state.doc,
+                        duration_us: info.duration_us,
+                        position_us: at,
+                        pending_cut: state.pending_cut,
+                    },
+                );
             }
         }
     }
@@ -2346,24 +2663,18 @@ impl App {
 
         self.toasts.draw(&painter, area, now);
 
-        if let (Some(dialog), Some(saver)) = (&self.export_dialog, &self.saver) {
-            let name = saver
-                .peek_versioned(&self.path(), dialog.format())
+        if let Some(dialog) = &self.export_dialog {
+            // The name the dialog shows is exactly the file Enter would
+            // create, reservations included — so with no saver yet (nothing
+            // saved this session) it is `next_versioned` with nothing pending.
+            let dest = match &self.saver {
+                Some(saver) => saver.peek_ext(&self.path(), dialog.ext()),
+                None => dlv_doc::naming::next_versioned_for(&self.path(), dialog.ext(), &[]),
+            };
+            let name = dest
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            ui::export::draw(&painter, area, dialog, &name);
-        } else if let Some(dialog) = &self.export_dialog {
-            // No saver yet — nothing has been saved this session, so the name
-            // is whatever `next_versioned` says with nothing pending.
-            let name = dlv_doc::naming::next_versioned_for(
-                &self.path(),
-                dialog.format().ext(),
-                &[],
-            )
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
             ui::export::draw(&painter, area, dialog, &name);
         }
 

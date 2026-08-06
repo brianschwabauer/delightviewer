@@ -399,6 +399,14 @@ impl Keymap {
         reg(Edit, vec![Chord::plain(Key::ArrowDown)], Command::GradeNext);
         reg(Edit, vec![Chord::plain(Key::ArrowLeft)], Command::GradeLess);
         reg(Edit, vec![Chord::plain(Key::ArrowRight)], Command::GradeMore);
+        // Video trim (§5, §6 M5). `i` shadows the info panel and `X`/`C` are
+        // the shifted forms of the pixelate and crop tools — all three only
+        // exist while edit mode is on, which is exactly what §5's "shadows
+        // info panel — context wins" note means.
+        reg(Edit, vec![Chord::plain(Key::I)], Command::SetIn);
+        reg(Edit, vec![Chord::plain(Key::O)], Command::SetOut);
+        reg(Edit, vec![Chord::shift(Key::X)], Command::CutRange);
+        reg(Edit, vec![Chord::shift(Key::C)], Command::SaveStreamCopy);
         reg(Edit, vec![Chord::plain(Key::S)], Command::Save);
         reg(Edit, vec![Chord::shift(Key::S)], Command::SaveOverwrite);
         reg(

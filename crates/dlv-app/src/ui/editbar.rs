@@ -44,16 +44,29 @@ pub struct Layout {
 }
 
 pub fn layout(area: Rect, state: &EditState, painter: &Painter) -> Layout {
+    let tool_list = state.media.tools();
+    let annots = state.media.has_annotations();
     let width_label = format!("{:.0} px", state.width);
-    let width_w = text_width(painter, &width_label, super::FONT_SIZE).max(34.0);
-    let tools_w = Tool::ALL.len() as f32 * SLOT + (Tool::ALL.len() - 1) as f32 * 2.0;
-    let colors_w = PALETTE.len() as f32 * (SWATCH + GAP) - GAP;
+    let hint = hint_for(state);
+    let width_w = if annots {
+        text_width(painter, &width_label, super::FONT_SIZE).max(34.0)
+    } else {
+        text_width(painter, hint, super::FONT_SIZE)
+    };
+    let tools_w = match tool_list.len() {
+        0 => 0.0,
+        n => n as f32 * SLOT + (n - 1) as f32 * 2.0,
+    };
+    let colors_w = if annots {
+        PALETTE.len() as f32 * (SWATCH + GAP) - GAP
+    } else {
+        0.0
+    };
     let total = CARD_PADDING * 2.0
         + CHIP_W
         + GROUP_GAP
         + tools_w
-        + GROUP_GAP
-        + colors_w
+        + if colors_w > 0.0 { GROUP_GAP + colors_w } else { 0.0 }
         + GROUP_GAP
         + width_w;
     let rect = Rect::from_center_size(
@@ -68,8 +81,8 @@ pub fn layout(area: Rect, state: &EditState, painter: &Painter) -> Layout {
     );
     x += CHIP_W + GROUP_GAP;
 
-    let mut tools = Vec::with_capacity(Tool::ALL.len());
-    for &tool in Tool::ALL {
+    let mut tools = Vec::with_capacity(tool_list.len());
+    for &tool in tool_list {
         tools.push((
             tool,
             Rect::from_min_size(
@@ -79,20 +92,24 @@ pub fn layout(area: Rect, state: &EditState, painter: &Painter) -> Layout {
         ));
         x += SLOT + 2.0;
     }
-    x += GROUP_GAP - 2.0;
-
-    let mut colors = Vec::with_capacity(PALETTE.len());
-    for i in 0..PALETTE.len() {
-        colors.push((
-            i,
-            Rect::from_min_size(
-                egui::pos2(x, rect.center().y - SWATCH / 2.0),
-                Vec2::splat(SWATCH),
-            ),
-        ));
-        x += SWATCH + GAP;
+    if !tools.is_empty() {
+        x += GROUP_GAP - 2.0;
     }
-    x += GROUP_GAP - GAP;
+
+    let mut colors = Vec::new();
+    if annots {
+        for i in 0..PALETTE.len() {
+            colors.push((
+                i,
+                Rect::from_min_size(
+                    egui::pos2(x, rect.center().y - SWATCH / 2.0),
+                    Vec2::splat(SWATCH),
+                ),
+            ));
+            x += SWATCH + GAP;
+        }
+        x += GROUP_GAP - GAP;
+    }
 
     let width_at = Rect::from_min_size(
         egui::pos2(x, rect.center().y - 8.0),
@@ -199,23 +216,41 @@ pub fn draw(painter: &Painter, layout: &Layout, state: &EditState) {
         }
     }
 
+    // The last slot is the stroke width on a still, and on a clip the two
+    // keys that only exist there — a toolbar with a gap where its controls
+    // would be should say what it does have instead.
     painter.text(
         layout.width_at.left_center(),
         Align2::LEFT_CENTER,
-        format!("{:.0} px", state.width),
+        if state.media.has_annotations() {
+            format!("{:.0} px", state.width)
+        } else {
+            hint_for(state).to_string()
+        },
         FontId::proportional(super::FONT_SIZE),
         TEXT_DIM,
     );
 
     // The tool's name, under the strip — the one place the letters are spelled
     // out, and it disappears with the strip.
-    painter.text(
-        egui::pos2(layout.rect.center().x, layout.rect.bottom() + 6.0),
-        Align2::CENTER_TOP,
-        state.tool.label(),
-        FontId::proportional(10.0),
-        Color32::from_rgb(104, 104, 116),
-    );
+    if !layout.tools.is_empty() {
+        painter.text(
+            egui::pos2(layout.rect.center().x, layout.rect.bottom() + 6.0),
+            Align2::CENTER_TOP,
+            state.tool.label(),
+            FontId::proportional(10.0),
+            Color32::from_rgb(104, 104, 116),
+        );
+    }
+}
+
+/// The caption a clip's toolbar wears where a still's stroke width goes.
+fn hint_for(state: &EditState) -> &'static str {
+    match state.media {
+        crate::edit::Media::Still => "",
+        crate::edit::Media::Video => "i o  in / out · X  cut · g  grade",
+        crate::edit::Media::Audio => "i o  in / out · s  save",
+    }
 }
 
 #[cfg(test)]
@@ -232,7 +267,7 @@ mod tests {
         let mut layout = None;
         let _ = ctx.run_ui(Default::default(), |ui| {
             let area = Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(1200.0, 700.0));
-            let state = EditState::new(Path::new("/tmp/x.png"));
+            let state = EditState::new(Path::new("/tmp/x.png"), crate::edit::Media::Still);
             layout = Some(super::layout(area, &state, ui.painter()));
         });
         let layout = layout.expect("layout");
@@ -248,5 +283,33 @@ mod tests {
         assert_eq!(hit(&layout, egui::pos2(600.0, 400.0)), None);
         assert!(covers(&layout, layout.rect.center()));
         assert!(!covers(&layout, egui::pos2(600.0, 400.0)));
+    }
+
+    /// A clip's toolbar is two tools and no palette, and an audio file's is
+    /// neither — but both still lay out and still hit-test cleanly.
+    #[test]
+    fn a_clip_gets_a_shorter_toolbar() {
+        let ctx = egui::Context::default();
+        let area = Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(1200.0, 700.0));
+        for (media, tools, colors) in [
+            (crate::edit::Media::Video, 2, 0),
+            (crate::edit::Media::Audio, 0, 0),
+            (crate::edit::Media::Still, Tool::ALL.len(), PALETTE.len()),
+        ] {
+            let mut layout = None;
+            let _ = ctx.run_ui(Default::default(), |ui| {
+                let state = EditState::new(Path::new("/tmp/x.mp4"), media);
+                layout = Some(super::layout(area, &state, ui.painter()));
+            });
+            let layout = layout.expect("layout");
+            assert_eq!(layout.tools.len(), tools, "{media:?}");
+            assert_eq!(layout.colors.len(), colors, "{media:?}");
+            for (tool, r) in &layout.tools {
+                assert_eq!(hit(&layout, r.center()), Some(Hit::Tool(*tool)), "{tool:?}");
+            }
+            // The strip still fits inside the window it is centred in.
+            assert!(layout.rect.width() <= area.width());
+            assert!(layout.width_at.right() <= layout.rect.right() + 1.0);
+        }
     }
 }

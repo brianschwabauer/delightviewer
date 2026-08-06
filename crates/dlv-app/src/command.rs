@@ -132,8 +132,12 @@ commands! {
     Color7,           "color-7",          "Colour 7 (black)",          Edit;
     Color8,           "color-8",          "Colour 8 (white)",          Edit;
     Color9,           "color-9",          "Colour 9 (accent)",         Edit;
+    SetIn,            "set-in",           "Set in point",              Edit;
+    SetOut,           "set-out",          "Set out point",             Edit;
+    CutRange,         "cut-range",        "Cut a middle range",        Edit;
     Save,             "save",             "Save a new version",        Edit;
     SaveOverwrite,    "save-overwrite",   "Overwrite in place",        Edit;
+    SaveStreamCopy,   "save-stream-copy", "Save, snapped to keyframes", Edit;
     Export,           "export",           "Export…",                   Edit;
 
     // File operations (§5, §6 M1).

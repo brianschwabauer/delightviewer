@@ -1,0 +1,1165 @@
+//! Video and audio saves (§4.5, §6 M5) — the frame walk, the ffmpeg argument
+//! builders, and the keyframe-snapped stream copy.
+//!
+//! **The M5 spike, decided: the fallback.** §4.5 opens M5 on "can `dv-export`
+//! be driven with a minimal in-memory project?" — and the answer is *yes, and
+//! it still is not the right tool*. `dv_export::run_export` takes
+//! `ExportInput { segments, mix, graphics }` and an `ExportPlan`, all plain
+//! in-memory structs; there is no `.dv` SQLite file anywhere in its path, and
+//! trim + cuts fall straight out of a `Vec<dv_playback::Segment>` with the
+//! grade in `SegmentFx.grade` (M4's handoff was right about that part). What
+//! kills it for a *viewer* is three things the engine has frozen:
+//!
+//! 1. **It only writes mp4.** `Preset` is `{H264, H265, Av1, AudioM4a}` and
+//!    the muxer is a literal `-f mp4` / `-f ipod`. §6 M5 wants webm out of a
+//!    webm, and adding a preset means changing delightvideo's §10 contract for
+//!    the viewer's benefit.
+//! 2. **It rewrites the audio.** Every job renders the §5 mix offline —
+//!    ebur128 loudness normalization to −14 LUFS, a limiter, micro-fades —
+//!    then re-encodes to AAC. Trimming a clip in a quick look must not
+//!    silently change how it sounds.
+//! 3. **It costs five dependencies** (anyhow, crossbeam-channel, parking_lot,
+//!    ebur128 and a direct `wgpu`) to reach a frame walk the viewer already
+//!    has half of.
+//!
+//! The fallback §4.5 specifies is also the *more* WYSIWYG of the two, and
+//! that is the deciding argument. `video.rs` already runs
+//! `dv_playback::frame_shader::FRAME_WGSL` with `FrameUniforms` to make the
+//! frame that is on screen; this module runs the same shader with the same
+//! uniform values — grade from `set_grade`, crop from `set_window` — on the
+//! **same wgpu device**, cloned out of `Gfx`. The exported pixels are not
+//! "computed the same way" as the preview's; they come out of the same
+//! pipeline object on the same adapter.
+//!
+//! **Audio is ffmpeg's.** Rather than decoding and re-rendering it, the source
+//! file goes in as a second input and an `atrim`/`concat` filter chain keeps
+//! exactly the segments the video walk kept. One re-encode, no resampling
+//! decisions, and the audio of a trim-only save is the audio of the source.
+
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+
+use dlv_doc::edit::Rect;
+use dlv_doc::grade::GradeParams;
+use dlv_doc::trim::{self, Range};
+
+pub mod render;
+
+/// What the file is being written as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Container {
+    Mp4,
+    Webm,
+    /// Audio-only output; the codec decides the extension.
+    Audio(AudioOnly),
+}
+
+/// The audio-only containers a trimmed audio file can come back as (§6 M5).
+/// Each one keeps the source's own format where the source has one this build
+/// of ffmpeg can write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioOnly {
+    M4a,
+    Mp3,
+    Opus,
+    Flac,
+    Wav,
+}
+
+impl AudioOnly {
+    pub fn ext(self) -> &'static str {
+        match self {
+            AudioOnly::M4a => "m4a",
+            AudioOnly::Mp3 => "mp3",
+            AudioOnly::Opus => "opus",
+            AudioOnly::Flac => "flac",
+            AudioOnly::Wav => "wav",
+        }
+    }
+
+    /// `-c:a` plus its quality flags.
+    fn codec_args(self) -> &'static [&'static str] {
+        match self {
+            AudioOnly::M4a => &["-c:a", "aac", "-b:a", "192k"],
+            // LAME V2: transparent to most ears, and half the size of V0.
+            AudioOnly::Mp3 => &["-c:a", "libmp3lame", "-q:a", "2"],
+            AudioOnly::Opus => &["-c:a", "libopus", "-b:a", "128k"],
+            AudioOnly::Flac => &["-c:a", "flac"],
+            AudioOnly::Wav => &["-c:a", "pcm_s16le"],
+        }
+    }
+
+    /// The explicit muxer — the engine writes to a `.part` path, so ffmpeg
+    /// cannot infer the format from the extension.
+    fn muxer(self) -> &'static str {
+        match self {
+            AudioOnly::M4a => "ipod",
+            AudioOnly::Mp3 => "mp3",
+            AudioOnly::Opus => "opus",
+            AudioOnly::Flac => "flac",
+            AudioOnly::Wav => "wav",
+        }
+    }
+
+    /// The output format that keeps `source`'s own kind. Anything exotic
+    /// lands on m4a, which every player opens.
+    pub fn same_as(source: &Path) -> AudioOnly {
+        match source
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("mp3") => AudioOnly::Mp3,
+            Some("opus") | Some("ogg") | Some("oga") => AudioOnly::Opus,
+            Some("flac") => AudioOnly::Flac,
+            Some("wav") => AudioOnly::Wav,
+            _ => AudioOnly::M4a,
+        }
+    }
+}
+
+impl Container {
+    pub fn ext(self) -> &'static str {
+        match self {
+            Container::Mp4 => "mp4",
+            Container::Webm => "webm",
+            Container::Audio(a) => a.ext(),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Container::Mp4 => "mp4",
+            Container::Webm => "webm",
+            Container::Audio(a) => a.ext(),
+        }
+    }
+
+    /// The container that keeps `source`'s own kind (§4.5: `s` saves as what
+    /// it opened). webm stays webm; everything else a viewer opens is written
+    /// as mp4, which is what "same container, exact cut" means in practice.
+    pub fn same_as(source: &Path) -> Container {
+        match source
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("webm") => Container::Webm,
+            _ => Container::Mp4,
+        }
+    }
+
+    fn muxer(self) -> &'static str {
+        match self {
+            Container::Mp4 => "mp4",
+            Container::Webm => "webm",
+            Container::Audio(a) => a.muxer(),
+        }
+    }
+
+    /// `-c:v` and quality. **crf 18, preset medium** for H.264: `crf` is what
+    /// decides how it looks and 18 is delightvideo's own number, while
+    /// `preset` only trades encode time for file size. `slow` is the right
+    /// call for a finished cut and the wrong one for a quick look, where the
+    /// save is something you are waiting on — `medium` is ~2.5× faster for a
+    /// few per cent of size at identical quality.
+    fn video_codec_args(self) -> &'static [&'static str] {
+        match self {
+            Container::Mp4 => &[
+                "-c:v", "libx264", "-crf", "18", "-preset", "medium", "-pix_fmt", "yuv420p",
+            ],
+            // VP9's crf runs on a different scale; 31 is libvpx's own
+            // "visually lossless-ish" recommendation for constant quality,
+            // and `-b:v 0` is what makes `-crf` mean constant quality at all.
+            Container::Webm => &[
+                "-c:v",
+                "libvpx-vp9",
+                "-crf",
+                "31",
+                "-b:v",
+                "0",
+                "-row-mt",
+                "1",
+                "-deadline",
+                "good",
+                "-cpu-used",
+                "2",
+                "-pix_fmt",
+                "yuv420p",
+            ],
+            Container::Audio(_) => &[],
+        }
+    }
+
+    fn audio_codec_args(self) -> &'static [&'static str] {
+        match self {
+            Container::Mp4 => &["-c:a", "aac", "-b:a", "192k"],
+            Container::Webm => &["-c:a", "libopus", "-b:a", "128k"],
+            Container::Audio(a) => a.codec_args(),
+        }
+    }
+}
+
+/// Exact re-encode (`s`/`S`) or keyframe-snapped stream copy (`C`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Exact,
+    StreamCopy,
+}
+
+/// One video or audio save, fully described. Built on the event loop from the
+/// [`EditDoc`](dlv_doc::edit::EditDoc) and handed to the worker as a value, so
+/// editing on while a save runs cannot change what is being written.
+pub struct Plan {
+    pub src: PathBuf,
+    pub dest: PathBuf,
+    /// Kept ranges in source microseconds, from `dlv_doc::trim::kept_segments`.
+    pub segments: Vec<Range>,
+    pub duration_us: i64,
+    pub crop: Option<Rect>,
+    pub grade: GradeParams,
+    /// Source frame size, in pixels.
+    pub source_size: (u32, u32),
+    /// Source frame rate as a rational, for the rawvideo input.
+    pub fps: (u32, u32),
+    pub has_video: bool,
+    pub has_audio: bool,
+    pub container: Container,
+    pub mode: Mode,
+}
+
+impl Plan {
+    /// The integer pixel rect the crop selects, or the whole frame.
+    pub fn crop_pixels(&self) -> (u32, u32, u32, u32) {
+        let (w, h) = self.source_size;
+        match self.crop {
+            Some(r) => r.to_pixels(w, h),
+            None => (0, 0, w, h),
+        }
+    }
+
+    /// The output frame size: the crop, rounded **down** to even in both axes
+    /// because yuv420p has no odd dimensions and a filter that silently pads
+    /// one would put a green line down the edge of the picture.
+    pub fn output_size(&self) -> (u32, u32) {
+        let (_, _, w, h) = self.crop_pixels();
+        (w.max(2) & !1, h.max(2) & !1)
+    }
+
+    /// The source-UV window the frame shader samples — `set_window`'s
+    /// `[off_x, off_y, scale_x, scale_y]`, straight off the crop rect. This
+    /// is the one line M4's handoff predicted, and it is why the exported
+    /// frame is the previewed frame.
+    pub fn window(&self) -> [f32; 4] {
+        let (sw, sh) = self.source_size;
+        let (x, y, _, _) = self.crop_pixels();
+        let (w, h) = self.output_size();
+        [
+            x as f32 / sw.max(1) as f32,
+            y as f32 / sh.max(1) as f32,
+            w as f32 / sw.max(1) as f32,
+            h as f32 / sh.max(1) as f32,
+        ]
+    }
+
+    pub fn kept_us(&self) -> i64 {
+        self.segments.iter().map(|(a, b)| b - a).sum()
+    }
+
+    /// Frames the walk expects to write — the progress denominator.
+    pub fn expected_frames(&self) -> u64 {
+        let (num, den) = self.fps;
+        let fps = num.max(1) as f64 / den.max(1) as f64;
+        ((self.kept_us() as f64 / 1e6) * fps).round().max(1.0) as u64
+    }
+
+    /// Does the whole source survive? Then there is nothing to filter and the
+    /// audio can be mapped straight through.
+    fn is_whole(&self) -> bool {
+        matches!(self.segments.as_slice(), [(0, b)] if *b >= self.duration_us)
+    }
+}
+
+/// Microseconds as ffmpeg wants them on a filter or an `-ss`: seconds with
+/// six decimal places, never scientific notation.
+pub fn secs(us: i64) -> String {
+    format!("{:.6}", us.max(0) as f64 / 1e6)
+}
+
+/// The `atrim`/`concat` chain that keeps `segments` of input stream `input`,
+/// producing `[aout]`. `None` when there is nothing to trim away.
+///
+/// `asetpts=N/SR/TB` after each `atrim` is what makes `concat` join them: an
+/// `atrim`ed stream keeps its original timestamps, and concatenating two
+/// streams that both start at 2 s produces two seconds of silence.
+pub fn audio_filter(segments: &[Range], input: usize) -> Option<String> {
+    if segments.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::with_capacity(segments.len() + 1);
+    for (i, (a, b)) in segments.iter().enumerate() {
+        parts.push(format!(
+            "[{input}:a]atrim=start={}:end={},asetpts=N/SR/TB[a{i}]",
+            secs(*a),
+            secs(*b)
+        ));
+    }
+    if segments.len() == 1 {
+        // One segment needs no concat — rename its pad instead of building a
+        // one-input concat filter that does nothing.
+        parts[0] = parts[0].replace("[a0]", "[aout]");
+    } else {
+        let inputs: String = (0..segments.len()).map(|i| format!("[a{i}]")).collect();
+        parts.push(format!(
+            "{inputs}concat=n={}:v=0:a=1[aout]",
+            segments.len()
+        ));
+    }
+    Some(parts.join(";"))
+}
+
+fn push(a: &mut Vec<String>, parts: &[&str]) {
+    a.extend(parts.iter().map(|s| s.to_string()));
+}
+
+/// The ffmpeg argument list for an **exact** save: RGBA rawvideo on stdin at
+/// the source frame rate for the picture (already graded and cropped by the
+/// frame walk), the source file as a second input for the sound.
+pub fn exact_args(plan: &Plan, dest: &Path) -> Vec<String> {
+    let mut a: Vec<String> = Vec::new();
+    push(&mut a, &["-y", "-v", "error", "-nostats", "-progress", "pipe:1"]);
+
+    let audio_input = if plan.has_video {
+        let (w, h) = plan.output_size();
+        push(&mut a, &["-f", "rawvideo", "-pix_fmt", "rgba"]);
+        a.push("-s".into());
+        a.push(format!("{w}x{h}"));
+        a.push("-framerate".into());
+        a.push(format!("{}/{}", plan.fps.0.max(1), plan.fps.1.max(1)));
+        push(&mut a, &["-i", "pipe:0"]);
+        1
+    } else {
+        0
+    };
+
+    if plan.has_audio {
+        a.push("-i".into());
+        a.push(plan.src.to_string_lossy().into_owned());
+    }
+
+    let filter = if plan.has_audio && !plan.is_whole() {
+        audio_filter(&plan.segments, audio_input)
+    } else {
+        None
+    };
+    if let Some(f) = &filter {
+        a.push("-filter_complex".into());
+        a.push(f.clone());
+    }
+
+    if plan.has_video {
+        push(&mut a, &["-map", "0:v"]);
+    }
+    if plan.has_audio {
+        a.push("-map".into());
+        a.push(match &filter {
+            Some(_) => "[aout]".into(),
+            None => format!("{audio_input}:a"),
+        });
+    }
+
+    a.extend(plan.container.video_codec_args().iter().map(|s| s.to_string()));
+    if plan.has_audio {
+        a.extend(plan.container.audio_codec_args().iter().map(|s| s.to_string()));
+    }
+    if plan.container == Container::Mp4 || matches!(plan.container, Container::Audio(AudioOnly::M4a))
+    {
+        push(&mut a, &["-movflags", "+faststart"]);
+    }
+    push(&mut a, &["-f", plan.container.muxer()]);
+    a.push(dest.to_string_lossy().into_owned());
+    a
+}
+
+/// The ffmpeg argument list for **one** stream-copied segment: `-ss` before
+/// `-i` so the demuxer seeks rather than the decoder, and `-c copy` so nothing
+/// is re-encoded at all. The range must already be keyframe-snapped.
+pub fn copy_args(src: &Path, range: Range, dest: &Path, muxer: &str) -> Vec<String> {
+    let mut a: Vec<String> = Vec::new();
+    push(&mut a, &["-y", "-v", "error", "-nostats", "-progress", "pipe:1"]);
+    a.push("-ss".into());
+    a.push(secs(range.0));
+    a.push("-to".into());
+    a.push(secs(range.1));
+    a.push("-i".into());
+    a.push(src.to_string_lossy().into_owned());
+    push(&mut a, &["-c", "copy", "-avoid_negative_ts", "make_zero"]);
+    push(&mut a, &["-f", muxer]);
+    a.push(dest.to_string_lossy().into_owned());
+    a
+}
+
+/// The concat-demuxer pass that joins the stream-copied pieces, still without
+/// re-encoding. `list` is the `.txt` written beside them.
+pub fn concat_args(list: &Path, dest: &Path, muxer: &str) -> Vec<String> {
+    let mut a: Vec<String> = Vec::new();
+    push(&mut a, &["-y", "-v", "error", "-nostats", "-progress", "pipe:1"]);
+    push(&mut a, &["-f", "concat", "-safe", "0", "-i"]);
+    a.push(list.to_string_lossy().into_owned());
+    push(&mut a, &["-c", "copy"]);
+    push(&mut a, &["-f", muxer]);
+    a.push(dest.to_string_lossy().into_owned());
+    a
+}
+
+// ── Running one ────────────────────────────────────────────────────────────
+
+/// What a save reports back as it goes. `progress` is 0..=1.
+pub type Progress<'a> = &'a mut dyn FnMut(f32);
+
+#[derive(Debug)]
+pub struct Outcome {
+    /// The largest distance any cut edge had to move to reach a keyframe, for
+    /// the stream-copy toast. `None` for an exact save, `Some(0)` when a
+    /// stream copy happened to land on keyframes already.
+    pub snap_us: Option<i64>,
+}
+
+/// Files a job creates besides its output; removed on every exit path.
+struct Scratch {
+    dir: PathBuf,
+    part: PathBuf,
+    pieces: Vec<PathBuf>,
+    list: Option<PathBuf>,
+}
+
+impl Scratch {
+    fn new(dest: &Path) -> Scratch {
+        let mut part = dest.as_os_str().to_os_string();
+        part.push(".part");
+        Scratch {
+            dir: dest.parent().unwrap_or(Path::new(".")).to_path_buf(),
+            part: PathBuf::from(part),
+            pieces: Vec::new(),
+            list: None,
+        }
+    }
+
+    fn piece(&mut self, n: usize, ext: &str) -> PathBuf {
+        let p = self.dir.join(format!(
+            ".dlv-copy-{}-{n}.{ext}",
+            std::process::id()
+        ));
+        self.pieces.push(p.clone());
+        p
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.part);
+        for p in &self.pieces {
+            let _ = std::fs::remove_file(p);
+        }
+        if let Some(l) = &self.list {
+            let _ = std::fs::remove_file(l);
+        }
+    }
+}
+
+/// Run one save to completion. Blocking — the export worker calls it.
+///
+/// `device`/`queue` are the app's own, cloned; they are only touched on the
+/// exact video path.
+pub fn run(
+    plan: &Plan,
+    device: Option<&egui_wgpu::wgpu::Device>,
+    queue: Option<&egui_wgpu::wgpu::Queue>,
+    progress: Progress,
+) -> Result<Outcome, String> {
+    if plan.segments.is_empty() {
+        return Err("nothing to save: every frame has been cut".into());
+    }
+    let mut scratch = Scratch::new(&plan.dest);
+    let outcome = match plan.mode {
+        Mode::StreamCopy => run_stream_copy(plan, &mut scratch, progress)?,
+        Mode::Exact => {
+            run_exact(plan, &mut scratch, device, queue, progress)?;
+            Outcome { snap_us: None }
+        }
+    };
+    // Rename last: an interrupted save never replaces a good file with half
+    // of one (M4's rule, kept).
+    std::fs::rename(&scratch.part, &plan.dest).map_err(|e| format!("renaming into place: {e}"))?;
+    Ok(outcome)
+}
+
+fn run_exact(
+    plan: &Plan,
+    scratch: &mut Scratch,
+    device: Option<&egui_wgpu::wgpu::Device>,
+    queue: Option<&egui_wgpu::wgpu::Queue>,
+    progress: Progress,
+) -> Result<(), String> {
+    let args = exact_args(plan, &scratch.part);
+    log::info!("export: ffmpeg {}", args.join(" "));
+    let mut child = spawn(&args, plan.has_video)?;
+
+    if !plan.has_video {
+        // Audio only: ffmpeg does all of it, and `-progress` is the only
+        // clock there is.
+        return wait_with_progress(child, plan.kept_us(), progress);
+    }
+
+    let (Some(device), Some(queue)) = (device, queue) else {
+        let _ = child.kill();
+        return Err("no GPU device for the frame walk".into());
+    };
+    let (w, h) = plan.output_size();
+    let mut renderer = render::FrameRenderer::new(device, queue, w, h)?;
+
+    let mut stdin = child.stdin.take().ok_or("ffmpeg stdin")?;
+    // ffmpeg's stdout must be drained or the pipe fills and the encode
+    // deadlocks behind our frame writes.
+    let stdout = child.stdout.take();
+    let drain = std::thread::spawn(move || {
+        if let Some(out) = stdout {
+            for _ in BufReader::new(out).lines() {}
+        }
+    });
+
+    let walk = walk(plan, &mut renderer, &mut stdin, progress);
+    drop(stdin); // EOF → ffmpeg finalizes
+    let status = child.wait().map_err(|e| format!("waiting for ffmpeg: {e}"))?;
+    let _ = drain.join();
+    walk?;
+    if !status.success() {
+        return Err(format!("ffmpeg exited {status}"));
+    }
+    Ok(())
+}
+
+/// Decode every kept segment, render each frame through the preview's own
+/// shader with the grade and crop applied, and pipe the RGBA out.
+fn walk(
+    plan: &Plan,
+    renderer: &mut render::FrameRenderer,
+    stdin: &mut impl Write,
+    progress: Progress,
+) -> Result<(), String> {
+    let mut dec = dv_media::VideoDecoder::open(&plan.src)
+        .map_err(|e| format!("opening {}: {e}", plan.src.display()))?;
+    let window = plan.window();
+    let expected = plan.expected_frames().max(1);
+    let mut written = 0u64;
+    let mut last_reported = -1.0f32;
+
+    for &(a, b) in &plan.segments {
+        // A seek lands on the keyframe at or before the target, so the frames
+        // between it and the in point are decoded and thrown away — that is
+        // what "exact cut" costs, and it is the whole difference from `C`.
+        dec.seek(a).map_err(|e| format!("seeking to {a} µs: {e}"))?;
+        loop {
+            let frame = match dec.next_frame() {
+                Ok(Some(f)) => f,
+                Ok(None) => break,
+                Err(e) => return Err(format!("decoding: {e}")),
+            };
+            if frame.pts_us < a {
+                continue;
+            }
+            if frame.pts_us >= b {
+                break;
+            }
+            let rgba = renderer.render(&frame, window, &plan.grade)?;
+            stdin
+                .write_all(rgba)
+                .map_err(|e| format!("piping a frame to ffmpeg: {e}"))?;
+            written += 1;
+            let p = (written as f32 / expected as f32).clamp(0.0, 1.0);
+            if p - last_reported >= 0.01 {
+                last_reported = p;
+                progress(p);
+            }
+        }
+    }
+    stdin.flush().ok();
+    if written == 0 {
+        return Err("nothing to save: no frames in the kept range".into());
+    }
+    log::info!("export: wrote {written} frames (expected ~{expected})");
+    Ok(())
+}
+
+fn run_stream_copy(
+    plan: &Plan,
+    scratch: &mut Scratch,
+    progress: Progress,
+) -> Result<Outcome, String> {
+    let index = dv_media::KeyframeIndex::build(&plan.src)
+        .map_err(|e| format!("building the keyframe index: {e}"))?;
+    let keyframes = trim::keyframe_times(&index);
+    let snapped = trim::snap_segments(&keyframes, &plan.segments, plan.duration_us);
+    if snapped.is_empty() {
+        return Err("nothing to copy: the range snapped away to nothing".into());
+    }
+    let snap_us = snapped.iter().map(|s| s.max_shift_us()).max().unwrap_or(0);
+    let muxer = plan.container.muxer();
+    let ext = plan.container.ext();
+
+    if snapped.len() == 1 {
+        let args = copy_args(&plan.src, snapped[0].range, &scratch.part, muxer);
+        log::info!("export: ffmpeg {}", args.join(" "));
+        let child = spawn(&args, false)?;
+        wait_with_progress(child, plan.kept_us(), progress)?;
+        return Ok(Outcome {
+            snap_us: Some(snap_us),
+        });
+    }
+
+    // Several kept ranges: copy each, then join them with the concat demuxer
+    // — still without re-encoding a single frame.
+    let mut lines = String::new();
+    for (n, s) in snapped.iter().enumerate() {
+        let piece = scratch.piece(n, ext);
+        let args = copy_args(&plan.src, s.range, &piece, muxer);
+        let child = spawn(&args, false)?;
+        wait_with_progress(child, (s.range.1 - s.range.0).max(1), &mut |p| {
+            progress((n as f32 + p) / snapped.len() as f32)
+        })?;
+        // The concat demuxer's own quoting: a literal path in single quotes,
+        // with any embedded quote escaped.
+        lines.push_str(&format!(
+            "file '{}'\n",
+            piece.to_string_lossy().replace('\'', "'\\''")
+        ));
+    }
+    let list = scratch.dir.join(format!(".dlv-copy-{}.txt", std::process::id()));
+    std::fs::write(&list, lines).map_err(|e| format!("writing the concat list: {e}"))?;
+    scratch.list = Some(list.clone());
+    let args = concat_args(&list, &scratch.part, muxer);
+    log::info!("export: ffmpeg {}", args.join(" "));
+    let child = spawn(&args, false)?;
+    wait_with_progress(child, plan.kept_us(), progress)?;
+    Ok(Outcome {
+        snap_us: Some(snap_us),
+    })
+}
+
+fn spawn(args: &[String], pipe_stdin: bool) -> Result<Child, String> {
+    let mut cmd = Command::new("ffmpeg");
+    if !pipe_stdin {
+        cmd.arg("-nostdin");
+    }
+    cmd.args(args)
+        .stdin(if pipe_stdin {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    cmd.spawn()
+        .map_err(|e| format!("spawning ffmpeg (is it on PATH?): {e}"))
+}
+
+/// Drive a child that does all its own work, turning `-progress`'s
+/// `out_time_us` into a fraction of `total_us`.
+fn wait_with_progress(mut child: Child, total_us: i64, progress: Progress) -> Result<(), String> {
+    let stderr = child.stderr.take();
+    let tail = std::thread::spawn(move || {
+        let mut lines: Vec<String> = Vec::new();
+        if let Some(err) = stderr {
+            for line in BufReader::new(err).lines().map_while(Result::ok) {
+                lines.push(line);
+                if lines.len() > 12 {
+                    lines.remove(0);
+                }
+            }
+        }
+        lines.join("\n")
+    });
+    if let Some(out) = child.stdout.take() {
+        for line in BufReader::new(out).lines().map_while(Result::ok) {
+            if let Some(us) = line.strip_prefix("out_time_us=").and_then(|v| v.trim().parse::<i64>().ok()) {
+                progress((us as f32 / total_us.max(1) as f32).clamp(0.0, 1.0));
+            }
+        }
+    }
+    let status = child.wait().map_err(|e| format!("waiting for ffmpeg: {e}"))?;
+    let tail = tail.join().unwrap_or_default();
+    if !status.success() {
+        return Err(if tail.is_empty() {
+            format!("ffmpeg exited {status}")
+        } else {
+            format!("ffmpeg: {tail}")
+        });
+    }
+    Ok(())
+}
+
+/// A snap distance as the toast says it: milliseconds under a second,
+/// otherwise seconds to one decimal.
+pub fn snap_label(us: i64) -> String {
+    if us < 1_000_000 {
+        format!("{} ms", (us as f64 / 1000.0).round() as i64)
+    } else {
+        format!("{:.1} s", us as f64 / 1e6)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plan() -> Plan {
+        Plan {
+            src: PathBuf::from("/f/clip.mp4"),
+            dest: PathBuf::from("/f/clip-v1.mp4"),
+            segments: vec![(500_000, 2_500_000)],
+            duration_us: 3_000_000,
+            crop: None,
+            grade: GradeParams::default(),
+            source_size: (320, 240),
+            fps: (25, 1),
+            has_video: true,
+            has_audio: true,
+            container: Container::Mp4,
+            mode: Mode::Exact,
+        }
+    }
+
+    fn joined(a: &[String]) -> String {
+        a.join(" ")
+    }
+
+    #[test]
+    fn seconds_never_go_scientific() {
+        assert_eq!(secs(0), "0.000000");
+        assert_eq!(secs(1), "0.000001");
+        assert_eq!(secs(2_500_000), "2.500000");
+        assert_eq!(secs(-5), "0.000000");
+    }
+
+    #[test]
+    fn one_kept_range_needs_no_concat() {
+        let f = audio_filter(&[(500_000, 2_500_000)], 1).expect("filter");
+        assert_eq!(
+            f,
+            "[1:a]atrim=start=0.500000:end=2.500000,asetpts=N/SR/TB[aout]"
+        );
+        assert!(!f.contains("concat"));
+    }
+
+    #[test]
+    fn several_kept_ranges_concat_in_order() {
+        let f = audio_filter(&[(0, 1_000_000), (2_000_000, 3_000_000)], 1).expect("filter");
+        assert!(f.contains("[1:a]atrim=start=0.000000:end=1.000000,asetpts=N/SR/TB[a0]"));
+        assert!(f.contains("[1:a]atrim=start=2.000000:end=3.000000,asetpts=N/SR/TB[a1]"));
+        assert!(f.ends_with("[a0][a1]concat=n=2:v=0:a=1[aout]"));
+    }
+
+    #[test]
+    fn no_segments_means_no_filter() {
+        assert!(audio_filter(&[], 1).is_none());
+    }
+
+    #[test]
+    fn the_exact_args_pipe_rawvideo_and_take_audio_from_the_source() {
+        let s = joined(&exact_args(&plan(), Path::new("/f/clip-v1.mp4.part")));
+        assert!(s.contains("-f rawvideo -pix_fmt rgba -s 320x240 -framerate 25/1 -i pipe:0"));
+        assert!(s.contains("-i /f/clip.mp4"));
+        assert!(s.contains("-filter_complex [1:a]atrim=start=0.500000:end=2.500000"));
+        assert!(s.contains("-map 0:v -map [aout]"));
+        assert!(s.contains("-c:v libx264 -crf 18 -preset medium -pix_fmt yuv420p"));
+        assert!(s.contains("-c:a aac -b:a 192k"));
+        assert!(s.contains("-movflags +faststart -f mp4"));
+        assert!(s.ends_with("/f/clip-v1.mp4.part"));
+        assert!(s.contains("-progress pipe:1"));
+    }
+
+    /// An untrimmed save has nothing to filter — the audio is mapped straight
+    /// across rather than being run through a no-op `atrim`.
+    #[test]
+    fn an_untrimmed_save_maps_the_audio_directly() {
+        let mut p = plan();
+        p.segments = vec![(0, 3_000_000)];
+        let s = joined(&exact_args(&p, Path::new("/f/out.part")));
+        assert!(!s.contains("-filter_complex"));
+        assert!(s.contains("-map 0:v -map 1:a"));
+    }
+
+    #[test]
+    fn a_silent_source_gets_no_audio_stream() {
+        let mut p = plan();
+        p.has_audio = false;
+        let s = joined(&exact_args(&p, Path::new("/f/out.part")));
+        assert!(!s.contains("-c:a"));
+        assert!(!s.contains("-map 1:a"));
+        assert!(!s.contains("/f/clip.mp4")); // the source is not even an input
+        assert!(s.contains("-map 0:v"));
+    }
+
+    #[test]
+    fn webm_stays_webm_all_the_way_down() {
+        let mut p = plan();
+        p.container = Container::Webm;
+        let s = joined(&exact_args(&p, Path::new("/f/out.part")));
+        assert!(s.contains("-c:v libvpx-vp9 -crf 31 -b:v 0"));
+        assert!(s.contains("-c:a libopus -b:a 128k"));
+        assert!(s.contains("-f webm"));
+        assert!(!s.contains("faststart")); // an mp4-only flag
+        assert_eq!(Container::same_as(Path::new("/f/a.webm")), Container::Webm);
+        assert_eq!(Container::same_as(Path::new("/f/a.mkv")), Container::Mp4);
+    }
+
+    #[test]
+    fn an_audio_document_has_one_input_and_no_video() {
+        let mut p = plan();
+        p.has_video = false;
+        p.container = Container::Audio(AudioOnly::Mp3);
+        p.dest = PathBuf::from("/f/tone-v1.mp3");
+        let s = joined(&exact_args(&p, Path::new("/f/tone-v1.mp3.part")));
+        assert!(!s.contains("rawvideo"));
+        // The source is input 0 now, so the filter reads [0:a].
+        assert!(s.contains("-filter_complex [0:a]atrim="));
+        assert!(s.contains("-map [aout]"));
+        assert!(!s.contains("-map 0:v"));
+        assert!(s.contains("-c:a libmp3lame -q:a 2"));
+        assert!(s.contains("-f mp3"));
+    }
+
+    #[test]
+    fn audio_outputs_keep_the_source_kind() {
+        for (name, want) in [
+            ("a.mp3", AudioOnly::Mp3),
+            ("a.MP3", AudioOnly::Mp3),
+            ("a.wav", AudioOnly::Wav),
+            ("a.flac", AudioOnly::Flac),
+            ("a.opus", AudioOnly::Opus),
+            ("a.ogg", AudioOnly::Opus),
+            ("a.m4a", AudioOnly::M4a),
+            ("a.aac", AudioOnly::M4a),
+        ] {
+            assert_eq!(AudioOnly::same_as(Path::new(name)), want, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_stream_copy_seeks_before_the_input_and_copies() {
+        let s = joined(&copy_args(
+            Path::new("/f/clip.mp4"),
+            (1_000_000, 2_000_000),
+            Path::new("/f/out.part"),
+            "mp4",
+        ));
+        // `-ss` must precede `-i`, or ffmpeg decodes up to the point instead.
+        let ss = s.find("-ss").expect("-ss");
+        let i = s.find("-i /f/clip.mp4").expect("-i");
+        assert!(ss < i);
+        assert!(s.contains("-ss 1.000000 -to 2.000000"));
+        assert!(s.contains("-c copy -avoid_negative_ts make_zero"));
+        assert!(s.contains("-f mp4"));
+    }
+
+    #[test]
+    fn the_concat_pass_re_encodes_nothing() {
+        let s = joined(&concat_args(
+            Path::new("/f/list.txt"),
+            Path::new("/f/out.part"),
+            "mp4",
+        ));
+        assert!(s.contains("-f concat -safe 0 -i /f/list.txt"));
+        assert!(s.contains("-c copy"));
+    }
+
+    #[test]
+    fn the_crop_becomes_an_even_output_and_a_uv_window() {
+        let mut p = plan();
+        // An odd-sized crop off the middle of a 320×240 frame.
+        p.crop = Some(Rect {
+            x0: 80.0,
+            y0: 60.0,
+            x1: 241.0,
+            y1: 181.0,
+        });
+        assert_eq!(p.crop_pixels(), (80, 60, 161, 121));
+        // Rounded *down* to even: yuv420p has no odd dimensions.
+        assert_eq!(p.output_size(), (160, 120));
+        let w = p.window();
+        assert!((w[0] - 0.25).abs() < 1e-6);
+        assert!((w[1] - 0.25).abs() < 1e-6);
+        assert!((w[2] - 0.5).abs() < 1e-6);
+        assert!((w[3] - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn no_crop_is_the_whole_frame_and_the_identity_window() {
+        let p = plan();
+        assert_eq!(p.output_size(), (320, 240));
+        assert_eq!(p.window(), [0.0, 0.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn the_frame_estimate_follows_the_kept_length() {
+        let p = plan();
+        assert_eq!(p.kept_us(), 2_000_000);
+        assert_eq!(p.expected_frames(), 50); // 2 s at 25 fps
+    }
+
+    #[test]
+    fn snap_distances_read_like_durations() {
+        assert_eq!(snap_label(0), "0 ms");
+        assert_eq!(snap_label(400_000), "400 ms");
+        assert_eq!(snap_label(1_500_000), "1.5 s");
+    }
+
+    // ── The end-to-end run (§8) ────────────────────────────────────────────
+    //
+    // These build a real fixture with ffmpeg, walk it through the real
+    // pipeline on a real GPU, and read the answer back with ffprobe. They skip
+    // themselves — loudly — where there is no ffmpeg or no adapter, because
+    // the thing under test is the pipeline, not CI's hardware.
+
+    fn have_ffmpeg() -> bool {
+        Command::new("ffmpeg")
+            .arg("-version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+
+    fn headless() -> Option<(egui_wgpu::wgpu::Device, egui_wgpu::wgpu::Queue)> {
+        use egui_wgpu::wgpu;
+        let instance = wgpu::Instance::new(
+            wgpu::InstanceDescriptor::new_without_display_handle_from_env(),
+        );
+        let adapter =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+                .ok()?;
+        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()
+    }
+
+    /// A 3 s 320×240 25 fps `testsrc` with a tone, keyframed every second.
+    fn fixture(dir: &Path) -> PathBuf {
+        let dest = dir.join("clip.mp4");
+        let ok = Command::new("ffmpeg")
+            .args([
+                "-hide_banner", "-v", "error", "-y",
+                "-f", "lavfi", "-i", "color=c=0x909090:size=320x240:rate=25:duration=3",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=3",
+                "-c:v", "libx264", "-crf", "12", "-pix_fmt", "yuv420p", "-g", "25",
+                "-c:a", "aac", "-shortest",
+            ])
+            .arg(&dest)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        assert!(ok, "building the fixture");
+        dest
+    }
+
+    fn probe(path: &Path, entries: &str) -> String {
+        let out = Command::new("ffprobe")
+            .args(["-v", "error", "-show_entries", entries, "-of", "default=nw=1"])
+            .arg(path)
+            .output()
+            .expect("ffprobe");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn field(text: &str, key: &str) -> f64 {
+        text.lines()
+            .find_map(|l| l.strip_prefix(key)?.parse::<f64>().ok())
+            .unwrap_or_else(|| panic!("no {key} in {text:?}"))
+    }
+
+    /// One decoded RGB frame of `path` at `at` seconds, as raw bytes.
+    fn frame_rgb(path: &Path, at: f64, dir: &Path) -> Vec<u8> {
+        let raw = dir.join(format!("probe-{}.rgb", (at * 1000.0) as i64));
+        let ok = Command::new("ffmpeg")
+            .args(["-hide_banner", "-v", "error", "-y", "-ss"])
+            .arg(format!("{at}"))
+            .arg("-i")
+            .arg(path)
+            .args(["-frames:v", "1", "-pix_fmt", "rgb24", "-f", "rawvideo"])
+            .arg(&raw)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        assert!(ok, "decoding a frame of {}", path.display());
+        std::fs::read(&raw).expect("reading the decoded frame")
+    }
+
+    fn mean_luma(rgb: &[u8]) -> f64 {
+        let n = (rgb.len() / 3).max(1) as f64;
+        rgb.chunks_exact(3)
+            .map(|p| 0.2126 * p[0] as f64 + 0.7152 * p[1] as f64 + 0.0722 * p[2] as f64)
+            .sum::<f64>()
+            / n
+    }
+
+    fn base_plan(src: &Path, dest: PathBuf, segments: Vec<Range>) -> Plan {
+        Plan {
+            src: src.to_path_buf(),
+            dest,
+            segments,
+            duration_us: 3_000_000,
+            crop: None,
+            grade: GradeParams::default(),
+            source_size: (320, 240),
+            fps: (25, 1),
+            has_video: true,
+            has_audio: true,
+            container: Container::Mp4,
+            mode: Mode::Exact,
+        }
+    }
+
+    /// §6 M5's headline: trim to one second, export exactly, and the file that
+    /// comes out is one second of 320×240 — and a graded one is visibly
+    /// brighter, through the same pipeline the preview draws with.
+    #[test]
+    fn an_exact_export_lands_the_right_length_and_the_grade() {
+        if !have_ffmpeg() {
+            eprintln!("an_exact_export: no ffmpeg — skipped");
+            return;
+        }
+        let Some((device, queue)) = headless() else {
+            eprintln!("an_exact_export: no wgpu adapter — skipped");
+            return;
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src = fixture(dir.path());
+
+        // 1 s – 2 s, exact.
+        let dest = dir.path().join("clip-v1.mp4");
+        let plan = base_plan(&src, dest.clone(), vec![(1_000_000, 2_000_000)]);
+        let mut seen = 0.0f32;
+        run(&plan, Some(&device), Some(&queue), &mut |p| seen = seen.max(p))
+            .expect("the exact export");
+        assert!(dest.exists());
+        assert!(seen > 0.9, "progress only reached {seen}");
+
+        let info = probe(&dest, "format=duration:stream=width,height,nb_frames");
+        assert_eq!(field(&info, "width="), 320.0);
+        assert_eq!(field(&info, "height="), 240.0);
+        // One second at 25 fps, ±1 frame.
+        let frames = field(&info, "nb_frames=");
+        assert!((frames - 25.0).abs() <= 1.0, "{frames} frames, wanted 25 ±1");
+        let dur = field(&info, "duration=");
+        assert!((dur - 1.0).abs() <= 0.04, "{dur} s, wanted 1.0 ±1 frame");
+
+        // The same cut, one stop brighter. sRGB 144 doubled in linear light is
+        // 197 — M4's number, from the same shader.
+        let graded_dest = dir.path().join("clip-graded.mp4");
+        let mut graded = base_plan(&src, graded_dest.clone(), vec![(1_000_000, 2_000_000)]);
+        graded.grade.exposure = 1.0;
+        run(&graded, Some(&device), Some(&queue), &mut |_| {}).expect("the graded export");
+
+        let plain = mean_luma(&frame_rgb(&dest, 0.2, dir.path()));
+        let bright = mean_luma(&frame_rgb(&graded_dest, 0.2, dir.path()));
+        assert!(
+            (plain - 144.0).abs() < 3.0,
+            "the ungraded export should still be the source's 144, got {plain:.1}"
+        );
+        assert!(
+            (bright - 197.0).abs() < 4.0,
+            "+1 stop of exposure on 144 should be ~197, got {bright:.1}"
+        );
+    }
+
+    /// A crop changes the output's dimensions and nothing else about it.
+    #[test]
+    fn a_cropped_export_comes_out_the_size_of_the_crop() {
+        if !have_ffmpeg() {
+            eprintln!("a_cropped_export: no ffmpeg — skipped");
+            return;
+        }
+        let Some((device, queue)) = headless() else {
+            eprintln!("a_cropped_export: no wgpu adapter — skipped");
+            return;
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src = fixture(dir.path());
+        let dest = dir.path().join("clip-crop.mp4");
+        let mut plan = base_plan(&src, dest.clone(), vec![(0, 1_000_000)]);
+        plan.crop = Some(Rect {
+            x0: 40.0,
+            y0: 30.0,
+            x1: 200.0,
+            y1: 150.0,
+        });
+        run(&plan, Some(&device), Some(&queue), &mut |_| {}).expect("the cropped export");
+        let info = probe(&dest, "stream=width,height");
+        assert_eq!(field(&info, "width="), 160.0);
+        assert_eq!(field(&info, "height="), 120.0);
+    }
+
+    /// `C`: the copy snaps to keyframes (one per second in the fixture) and is
+    /// fast, because it never decodes a frame.
+    #[test]
+    fn a_stream_copy_snaps_to_keyframes_and_is_quick() {
+        if !have_ffmpeg() {
+            eprintln!("a_stream_copy: no ffmpeg — skipped");
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src = fixture(dir.path());
+        let dest = dir.path().join("clip-copy.mp4");
+        // 1.2 s – 1.7 s asks for half a second inside one GOP; the copy has to
+        // grow it to the whole GOP, 1.0 – 2.0.
+        let mut plan = base_plan(&src, dest.clone(), vec![(1_200_000, 1_700_000)]);
+        plan.mode = Mode::StreamCopy;
+        let t = std::time::Instant::now();
+        let outcome = run(&plan, None, None, &mut |_| {}).expect("the stream copy");
+        let elapsed = t.elapsed();
+        // 300 ms out and 200 ms in; the toast reports the worse of the two.
+        assert_eq!(outcome.snap_us, Some(300_000));
+        assert!(dest.exists());
+        // A copy is I/O, not an encode — the §6 M5 target is under a second.
+        assert!(elapsed.as_secs_f32() < 1.0, "the copy took {elapsed:?}");
+        let dur = field(&probe(&dest, "stream=duration"), "duration=");
+        assert!((dur - 1.0).abs() < 0.25, "{dur} s, wanted about one GOP");
+    }
+
+    /// An audio-only save never opens a GPU and keeps the source's format.
+    #[test]
+    fn an_audio_trim_needs_no_gpu() {
+        if !have_ffmpeg() {
+            eprintln!("an_audio_trim: no ffmpeg — skipped");
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src = fixture(dir.path());
+        let dest = dir.path().join("tone-v1.m4a");
+        let mut plan = base_plan(&src, dest.clone(), vec![(500_000, 2_000_000)]);
+        plan.has_video = false;
+        plan.container = Container::Audio(AudioOnly::M4a);
+        run(&plan, None, None, &mut |_| {}).expect("the audio trim");
+        let info = probe(&dest, "format=duration:stream=codec_type,codec_name");
+        assert!(info.contains("codec_type=audio"));
+        assert!(!info.contains("codec_type=video"));
+        let dur = field(&info, "duration=");
+        assert!((dur - 1.5).abs() < 0.1, "{dur} s, wanted 1.5");
+    }
+
+    /// Every frame cut away is an error, not an empty file.
+    #[test]
+    fn cutting_everything_refuses_rather_than_writing_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let plan = base_plan(
+            Path::new("/nonexistent.mp4"),
+            dir.path().join("out.mp4"),
+            Vec::new(),
+        );
+        let err = run(&plan, None, None, &mut |_| {}).expect_err("should refuse");
+        assert!(err.contains("every frame has been cut"), "{err}");
+        assert!(!dir.path().join("out.mp4").exists());
+    }
+}

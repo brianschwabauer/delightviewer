@@ -275,21 +275,35 @@ pub fn arrow_geometry(from: Point, to: Point, width: f32) -> ArrowGeometry {
     }
 }
 
-/// Everything an edit session holds for one still (§4.5). `trim`/`cuts` are
-/// M5's and are deliberately absent until there is code that reads them.
+/// Everything an edit session holds for one document (§4.5).
+///
+/// The first three fields describe a *picture*; the last two describe a
+/// *duration*, and a still simply never sets them. One document type covers
+/// both because everything downstream — the undo stack, the dirty check, the
+/// save worker — asks the same questions of an edit whatever it is an edit of.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct EditDoc {
     pub annots: Vec<AnnotOp>,
     /// In display-oriented source pixels. `None` = the whole picture.
     pub crop: Option<Rect>,
     pub grade: GradeParams,
+    /// In/out points in source microseconds (§6 M5's `i`/`o`). `None` = the
+    /// whole clip. Stored as marked, not normalized: `crate::trim` sorts and
+    /// clamps them against the real duration, which the document does not know.
+    pub trim: Option<(i64, i64)>,
+    /// Ranges removed from the middle (§6 M5's `X`), in source microseconds.
+    pub cuts: Vec<(i64, i64)>,
 }
 
 impl EditDoc {
     /// Nothing has been changed — the file on disk is already what is on
     /// screen, so there is nothing to warn about on the way out.
     pub fn is_clean(&self) -> bool {
-        self.annots.is_empty() && self.crop.is_none() && self.grade.is_identity()
+        self.annots.is_empty()
+            && self.crop.is_none()
+            && self.grade.is_identity()
+            && self.trim.is_none()
+            && self.cuts.is_empty()
     }
 
     /// A one-line summary for the "unsaved edits" toast.
@@ -305,6 +319,14 @@ impl EditDoc {
         }
         if !self.grade.is_identity() {
             parts.push("grade".to_string());
+        }
+        if self.trim.is_some() {
+            parts.push("trim".to_string());
+        }
+        match self.cuts.len() {
+            0 => {}
+            1 => parts.push("1 cut".to_string()),
+            n => parts.push(format!("{n} cuts")),
         }
         parts.join(", ")
     }

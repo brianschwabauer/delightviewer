@@ -342,7 +342,7 @@ mod tests {
     }
 
     fn state() -> EditState {
-        let mut s = EditState::new(Path::new("/tmp/x.png"));
+        let mut s = EditState::new(Path::new("/tmp/x.png"), crate::edit::Media::Still);
         s.tool = super::super::Tool::Crop;
         s.crop = Some(CropState::start(None, bounds()));
         s

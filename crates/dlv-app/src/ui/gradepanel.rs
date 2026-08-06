@@ -199,7 +199,7 @@ mod tests {
 
     #[test]
     fn dragging_a_track_sets_the_value_it_points_at() {
-        let mut state = EditState::new(Path::new("/tmp/x.png"));
+        let mut state = EditState::new(Path::new("/tmp/x.png"), crate::edit::Media::Still);
         let panel = rect(area());
         let t = track(panel, 0); // exposure, −3…3
         let (row, f) = hit(area(), t.right_center()).expect("hit");

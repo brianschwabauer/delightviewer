@@ -56,6 +56,9 @@ pub struct TemporalInfo {
     pub has_audio: bool,
     pub width: u32,
     pub height: u32,
+    /// The video frame rate as a rational — what M5's rawvideo export pipe
+    /// has to be told, and the only place the source's timing is known.
+    pub fps: (u32, u32),
 }
 
 /// A decoded document, whatever kind it turned out to be.
@@ -630,6 +633,10 @@ fn probe_temporal(path: &Path, kind: DocKind) -> Result<TemporalInfo, String> {
         has_audio: info.audio_codec.is_some(),
         width: info.width.unwrap_or(0),
         height: info.height.unwrap_or(0),
+        fps: match (info.fps_num, info.fps_den) {
+            (Some(n), Some(d)) if n > 0 && d > 0 => (n, d),
+            _ => (25, 1),
+        },
     })
 }
 

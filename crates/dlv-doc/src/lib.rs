@@ -22,6 +22,11 @@
 //! [`save`] bakes the three of them into a file; [`naming`] picks the `-vN` it
 //! goes to. All four are windowless and unit-tested headless, which is the
 //! whole reason saves are baked here rather than read back off the GPU (§2.6).
+//!
+//! M5 added [`trim`]: the interval arithmetic behind a video edit — kept
+//! segments from a trim and a set of middle cuts, and the keyframe chooser a
+//! stream-copy save snaps them to. Same rule as the rest of the crate: it is
+//! pure, so the timeline strip and the exported file are one computation.
 
 pub mod animated;
 pub mod classify;
@@ -32,6 +37,7 @@ pub mod naming;
 pub mod save;
 pub mod siblings;
 pub mod still;
+pub mod trim;
 pub mod vector;
 pub mod yazi_cache;
 
@@ -42,6 +48,7 @@ pub use grade::GradeParams;
 pub use meta::Meta;
 pub use siblings::Siblings;
 pub use still::{decode_still, Orientation, Still};
+pub use trim::kept_segments;
 pub use vector::{PageImage, VectorDoc, VectorInfo};
 
 use thiserror::Error;

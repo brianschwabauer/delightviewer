@@ -18,6 +18,7 @@ mod rerender;
 mod state;
 mod ui;
 mod video;
+mod videoexport;
 
 use std::path::PathBuf;
 use std::sync::OnceLock;

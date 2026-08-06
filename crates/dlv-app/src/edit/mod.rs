@@ -14,13 +14,17 @@
 //! the region is the *crop* when there is one, a cropped picture needs no
 //! special case anywhere: the crop simply changes what "the content" is.
 //!
-//! Edit mode targets **stills** (§6 M4). `Tab` on anything else says so and
-//! stays in view mode; annotating a video frame or a PDF page is M5's and
-//! M3's-handoff's problem respectively.
+//! Edit mode targets **stills** and, since M5, **video and audio**. `Tab` on
+//! an animated still or a document still says so and stays in view mode
+//! (annotating a PDF page is M3's-handoff's problem, and an animated still has
+//! no single frame to be the source of truth). On a clip the tools that make
+//! sense make sense: the grade and the crop preview live through the frame
+//! shader, and `i`/`o`/`X` cut it down — see [`trim`].
 
 pub mod annotate;
 pub mod crop;
 pub mod grade;
+pub mod trim;
 
 use std::path::{Path, PathBuf};
 
@@ -99,6 +103,45 @@ impl Tool {
     }
 }
 
+/// What edit mode is open on — which decides which tools exist (§6 M5).
+///
+/// A clip gets the crop and the grade and the trim keys, and **not** the
+/// annotation tools: an arrow drawn on frame 40 is a question this viewer does
+/// not answer (does it stay for the whole clip? follow the subject?), and
+/// offering a tool whose result is silently dropped at save time would be
+/// worse than not offering it. An audio file has no picture at all, so it gets
+/// the trim keys and nothing else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Media {
+    Still,
+    Video,
+    Audio,
+}
+
+impl Media {
+    /// The toolbar, for this kind of document.
+    pub fn tools(self) -> &'static [Tool] {
+        match self {
+            Media::Still => Tool::ALL,
+            Media::Video => &[Tool::Pan, Tool::Crop],
+            Media::Audio => &[],
+        }
+    }
+
+    /// Does the palette and the stroke width mean anything here?
+    pub fn has_annotations(self) -> bool {
+        self == Media::Still
+    }
+
+    pub fn from_kind(kind: dlv_doc::DocKind) -> Media {
+        match kind {
+            dlv_doc::DocKind::Video => Media::Video,
+            dlv_doc::DocKind::Audio => Media::Audio,
+            _ => Media::Still,
+        }
+    }
+}
+
 /// A live text field, anchored where it was clicked.
 pub struct TextEntry {
     /// Where the text starts, in display-oriented source pixels.
@@ -115,6 +158,9 @@ pub struct EditState {
     /// The file these edits belong to. Edits do not follow the viewer to the
     /// next picture.
     pub path: PathBuf,
+    /// Which kind of document this is an edit of — the toolbar and the keys
+    /// that do anything both follow from it.
+    pub media: Media,
     pub doc: EditDoc,
     pub history: History,
     pub tool: Tool,
@@ -129,20 +175,29 @@ pub struct EditState {
     /// The crop tool's live rectangle and handle drag (`c`).
     pub crop: Option<crop::CropState>,
     pub text: Option<TextEntry>,
+    /// The first `X` press, waiting for the second that commits the cut
+    /// (§6 M5). Not part of the document: it is a half-typed gesture, and it
+    /// must not land on the undo stack.
+    pub pending_cut: Option<i64>,
     /// True once the current document has been written to a file, so leaving
     /// does not nag about edits that are already on disk.
     pub saved: bool,
 }
 
 impl EditState {
-    pub fn new(path: &Path) -> EditState {
+    pub fn new(path: &Path, media: Media) -> EditState {
         EditState {
             path: path.to_path_buf(),
+            media,
             doc: EditDoc::default(),
             history: History::new(),
             // Arrow is the tool a screenshot annotator reaches for first, and
-            // it is satty's default too.
-            tool: Tool::Arrow,
+            // it is satty's default too — but a clip has no arrow, and lands
+            // on the hand instead.
+            tool: match media {
+                Media::Still => Tool::Arrow,
+                _ => Tool::Pan,
+            },
             color: 0,
             width: dlv_doc::edit::WIDTH_DEFAULT,
             grade_open: false,
@@ -150,6 +205,7 @@ impl EditState {
             drag: None,
             crop: None,
             text: None,
+            pending_cut: None,
             saved: true,
         }
     }
@@ -222,6 +278,11 @@ impl EditState {
     /// through to leaving edit mode.
     pub fn cancel(&mut self) -> bool {
         if self.text.take().is_some() {
+            return true;
+        }
+        // A half-typed `X` is the innermost thing of all: it is one keystroke
+        // from removing a range, and Esc has to be able to take it back.
+        if self.pending_cut.take().is_some() {
             return true;
         }
         if self.drag.take().is_some() {
@@ -433,7 +494,7 @@ mod tests {
 
     #[test]
     fn width_steps_multiplicatively_and_stays_in_range() {
-        let mut s = EditState::new(Path::new("/tmp/x.png"));
+        let mut s = EditState::new(Path::new("/tmp/x.png"), Media::Still);
         s.width = WIDTH_MIN;
         for _ in 0..40 {
             s.set_width(-1.0);
@@ -452,7 +513,7 @@ mod tests {
 
     #[test]
     fn escape_cancels_innermost_first() {
-        let mut s = EditState::new(Path::new("/tmp/x.png"));
+        let mut s = EditState::new(Path::new("/tmp/x.png"), Media::Still);
         s.grade_open = true;
         s.text = Some(TextEntry {
             at: Point::default(),
@@ -471,7 +532,7 @@ mod tests {
 
     #[test]
     fn a_degenerate_op_is_not_pushed_and_costs_no_undo_step() {
-        let mut s = EditState::new(Path::new("/tmp/x.png"));
+        let mut s = EditState::new(Path::new("/tmp/x.png"), Media::Still);
         s.push(AnnotOp::Rect {
             rect: Rect::from_size(0.5, 0.5),
             style: s.style(),
@@ -483,7 +544,7 @@ mod tests {
 
     #[test]
     fn pushing_an_op_makes_the_session_dirty_and_undoable() {
-        let mut s = EditState::new(Path::new("/tmp/x.png"));
+        let mut s = EditState::new(Path::new("/tmp/x.png"), Media::Still);
         s.push(AnnotOp::Rect {
             rect: Rect::from_size(50.0, 40.0),
             style: s.style(),

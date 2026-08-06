@@ -20,9 +20,18 @@
 //! The shader is dv-playback's own `FRAME_WGSL` with dv-playback's own
 //! `FrameUniforms` packing, so the viewer's colour handling — limited range,
 //! BT.601/709 — cannot drift from delightvideo's (§4.2).
+//!
+//! **M5: the grade rides along.** `FRAME_WGSL`'s grade block is right there in
+//! the pass that is already running, so grading a video in edit mode costs one
+//! `set_grade` call and nothing else — no second pipeline, no second texture,
+//! no per-frame CPU work. The graded frame is what plays, at full rate, and it
+//! is *literally* the same code `videoexport::render` walks the file with. A
+//! still needs `edit/grade.rs`'s separate RGBA pipeline because it has no NV12
+//! planes to feed this one; a video does not.
 
 use egui_wgpu::wgpu;
 
+use dlv_doc::grade::GradeParams;
 use dv_playback::frame_shader::{FrameUniforms, FRAME_WGSL};
 use dv_playback::VideoFrameTex;
 
@@ -53,6 +62,10 @@ pub struct FrameConverter {
     /// pts + serial of the frame already in `target`, so a redraw that the
     /// decoder has not overtaken costs nothing.
     current: Option<(i64, u64)>,
+    /// The grade the converted frame was rendered with. A grade change has to
+    /// re-run the pass on a frame the decoder has *not* overtaken, which is
+    /// the whole reason it is part of the cache key rather than beside it.
+    current_grade: GradeParams,
 }
 
 /// egui samples user textures as sRGB-encoded ("gamma") values, and the frame
@@ -141,6 +154,7 @@ impl FrameConverter {
             sampler,
             target: None,
             current: None,
+            current_grade: GradeParams::default(),
         }
     }
 
@@ -163,9 +177,10 @@ impl FrameConverter {
         queue: &wgpu::Queue,
         renderer: &mut egui_wgpu::Renderer,
         frame: &VideoFrameTex,
+        grade: &GradeParams,
     ) -> FrameTex {
         let key = (frame.pts_us, frame.source_serial);
-        if self.current == Some(key) {
+        if self.current == Some(key) && self.current_grade == *grade {
             if let Some(t) = self.current() {
                 return t;
             }
@@ -182,12 +197,15 @@ impl FrameConverter {
         };
 
         // Identity placement: the target IS the source frame, at source size,
-        // and the app's view transform does the framing.
-        let uniforms = FrameUniforms::new(
+        // and the app's view transform does the framing. The grade is the one
+        // thing that is *not* left to the view transform — it is a colour
+        // operation and belongs in the shader that is already decoding colour.
+        let mut uniforms = FrameUniforms::new(
             frame.limited_range,
             1.0,
             matches!(frame.matrix, dv_playback::ColorMatrix::Bt709),
         );
+        uniforms.set_grade(grade);
         let bytes = uniforms.to_bytes();
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("dlv-frame-uniforms"),
@@ -244,6 +262,7 @@ impl FrameConverter {
         queue.submit([encoder.finish()]);
 
         self.current = Some(key);
+        self.current_grade = *grade;
         FrameTex {
             id: target.id,
             width: target.width,

@@ -10,6 +10,13 @@
 //! The pixels are handed over as the library's own `Arc<Frame>` — not a copy;
 //! a 4000×3000 still is 48 MB — and the job owns a *clone* of the document, so
 //! editing on while a save runs cannot change what is being written.
+//!
+//! M5 gave the same worker a second kind of job. A video save is minutes, not
+//! milliseconds, so [`Done`] grew a `Progress` variant (M4's handoff note
+//! asked for exactly that rather than a second worker) and the toast counts up
+//! while it runs. Video jobs carry a clone of the app's `Device`/`Queue`,
+//! because the frame walk renders through the preview's own shader — see
+//! `videoexport.rs`.
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -21,8 +28,40 @@ use dlv_doc::save::{self, Format};
 
 use crate::state::{Frame, Waker};
 
-/// One save.
-pub struct Job {
+/// One save: a baked still, or a re-encoded/stream-copied clip.
+pub enum Job {
+    Still(StillJob),
+    Video(Box<VideoJob>),
+}
+
+impl Job {
+    fn dest(&self) -> &Path {
+        match self {
+            Job::Still(j) => &j.dest,
+            Job::Video(j) => &j.plan.dest,
+        }
+    }
+
+    fn overwrite(&self) -> bool {
+        match self {
+            Job::Still(j) => j.overwrite,
+            Job::Video(j) => j.overwrite,
+        }
+    }
+}
+
+/// A video or audio save (§6 M5).
+pub struct VideoJob {
+    pub plan: crate::videoexport::Plan,
+    pub overwrite: bool,
+    /// The app's own wgpu device, cloned. `None` for an audio-only save, and
+    /// for the stream copy — neither renders a frame.
+    pub device: Option<egui_wgpu::wgpu::Device>,
+    pub queue: Option<egui_wgpu::wgpu::Queue>,
+}
+
+/// One still save.
+pub struct StillJob {
     pub dest: PathBuf,
     pub format: Format,
     /// The decoded picture — the library's own buffer, shared rather than
@@ -43,7 +82,11 @@ pub enum Done {
         bytes: u64,
         millis: u64,
         overwrite: bool,
+        /// A stream copy's worst keyframe snap, when there was one (§6 M5).
+        snap_us: Option<i64>,
     },
+    /// A long job reporting in: 0..=1 through the file it is writing.
+    Progress { name: String, fraction: f32 },
     Failed(String),
 }
 
@@ -56,13 +99,32 @@ impl Done {
                 bytes,
                 millis,
                 overwrite,
+                snap_us,
             } => {
                 let name = dest
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 let verb = if *overwrite { "Overwrote" } else { "Saved" };
-                format!("{verb} {name} · {} · {millis} ms", human_size(*bytes))
+                // A stream copy that moved a cut has to say so — the file is
+                // not the cut that was asked for, and silence about that is
+                // the one thing a keyframe-snapped save must not do.
+                let snap = match snap_us {
+                    Some(us) if *us > 0 => format!(
+                        " · snapped {} to a keyframe",
+                        crate::videoexport::snap_label(*us)
+                    ),
+                    Some(_) => " · on keyframes, exact".to_string(),
+                    None => String::new(),
+                };
+                format!(
+                    "{verb} {name} · {} · {}{snap}",
+                    human_size(*bytes),
+                    human_time(*millis)
+                )
+            }
+            Done::Progress { name, fraction } => {
+                format!("Saving {name}… {}%", (fraction * 100.0).round() as i32)
             }
             Done::Failed(e) => format!("Save failed: {e}"),
         }
@@ -71,6 +133,21 @@ impl Done {
     pub fn is_error(&self) -> bool {
         matches!(self, Done::Failed(_))
     }
+}
+
+/// Durations as a person reads them: milliseconds until it is worth a second.
+pub fn human_time(millis: u64) -> String {
+    if millis < 1000 {
+        format!("{millis} ms")
+    } else {
+        format!("{:.1} s", millis as f64 / 1000.0)
+    }
+}
+
+fn file_name(p: &Path) -> String {
+    p.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
 }
 
 /// Sizes as a person reads them: three significant figures, never more.
@@ -102,34 +179,63 @@ impl Saver {
         std::thread::spawn(move || {
             for job in job_rx {
                 let t = Instant::now();
-                let result = save::save(
-                    &job.dest,
-                    job.format,
-                    job.frame.width,
-                    job.frame.height,
-                    &job.frame.rgba,
-                    job.frame.orientation,
-                    &job.edit,
-                );
+                let dest = job.dest().to_path_buf();
+                let overwrite = job.overwrite();
+                let name = file_name(&dest);
+                let result: Result<Option<i64>, String> = match job {
+                    Job::Still(j) => save::save(
+                        &j.dest,
+                        j.format,
+                        j.frame.width,
+                        j.frame.height,
+                        &j.frame.rgba,
+                        j.frame.orientation,
+                        &j.edit,
+                    )
+                    .map(|_| None)
+                    .map_err(|e| e.to_string()),
+                    Job::Video(j) => {
+                        // A long job reports in as it goes; the toast is the
+                        // only place a five-second encode is visible.
+                        let tx = done_tx.clone();
+                        let waker = waker.clone();
+                        let name = name.clone();
+                        let mut report = move |f: f32| {
+                            let _ = tx.send(Done::Progress {
+                                name: name.clone(),
+                                fraction: f,
+                            });
+                            waker();
+                        };
+                        crate::videoexport::run(
+                            &j.plan,
+                            j.device.as_ref(),
+                            j.queue.as_ref(),
+                            &mut report,
+                        )
+                        .map(|o| o.snap_us)
+                    }
+                };
                 let done = match result {
-                    Ok(bytes) => {
+                    Ok(snap_us) => {
+                        let bytes = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
                         log::info!(
-                            "t+{:>6.1}ms  saved  {} ({} bytes) in {:.0}ms",
+                            "t+{:>6.1}ms  saved  {} ({bytes} bytes) in {:.0}ms",
                             crate::since_start_ms(),
-                            job.dest.display(),
-                            bytes,
+                            dest.display(),
                             t.elapsed().as_secs_f32() * 1e3
                         );
                         Done::Ok {
-                            dest: job.dest,
+                            dest,
                             bytes,
                             millis: t.elapsed().as_millis() as u64,
-                            overwrite: job.overwrite,
+                            overwrite,
+                            snap_us,
                         }
                     }
                     Err(e) => {
-                        log::warn!("save {}: {e}", job.dest.display());
-                        Done::Failed(e.to_string())
+                        log::warn!("save {}: {e}", dest.display());
+                        Done::Failed(e)
                     }
                 };
                 if done_tx.send(done).is_err() {
@@ -145,6 +251,14 @@ impl Saver {
         }
     }
 
+    /// The path `s` would write for `source` with extension `ext`, reserving
+    /// it so a second `s` before the first finishes lands on `-v2`.
+    pub fn reserve_ext(&mut self, source: &Path, ext: &str) -> PathBuf {
+        let dest = dlv_doc::naming::next_versioned_for(source, ext, &self.pending);
+        self.pending.push(dest.clone());
+        dest
+    }
+
     /// The path `s` would write for `source` in `format`, reserving it so a
     /// second `s` before the first finishes lands on `-v2`.
     pub fn reserve_versioned(&mut self, source: &Path, format: Format) -> PathBuf {
@@ -155,9 +269,10 @@ impl Saver {
 
     /// The path `s` *would* write, without reserving it — for the export
     /// dialog's preview line, which must not consume a version number every
-    /// time an arrow key is pressed.
-    pub fn peek_versioned(&self, source: &Path, format: Format) -> PathBuf {
-        dlv_doc::naming::next_versioned_for(source, format.ext(), &self.pending)
+    /// time an arrow key is pressed. By extension rather than by `Format`,
+    /// because the containers a clip is written as are not `Format`s.
+    pub fn peek_ext(&self, source: &Path, ext: &str) -> PathBuf {
+        dlv_doc::naming::next_versioned_for(source, ext, &self.pending)
     }
 
     pub fn submit(&mut self, job: Job) {
@@ -170,6 +285,10 @@ impl Saver {
     pub fn poll(&mut self) -> Vec<Done> {
         let mut out = Vec::new();
         while let Ok(done) = self.rx.try_recv() {
+            if let Done::Progress { .. } = &done {
+                out.push(done);
+                continue;
+            }
             if let Done::Ok { dest, .. } = &done {
                 self.pending.retain(|p| p != dest);
             } else {
@@ -202,6 +321,7 @@ mod tests {
             bytes: 4096,
             millis: 12,
             overwrite: false,
+            snap_us: None,
         };
         assert_eq!(done.message(), "Saved shot-v1.png · 4 kB · 12 ms");
         assert!(!done.is_error());
@@ -210,9 +330,44 @@ mod tests {
             bytes: 4096,
             millis: 12,
             overwrite: true,
+            snap_us: None,
         };
         assert!(done.message().starts_with("Overwrote shot.png"));
         assert!(Done::Failed("no disk".into()).is_error());
+    }
+
+    /// A stream copy has to admit it moved the cut.
+    #[test]
+    fn a_snapped_save_says_how_far_it_snapped() {
+        let done = Done::Ok {
+            dest: PathBuf::from("/tmp/clip-v1.mp4"),
+            bytes: 2048,
+            millis: 1500,
+            overwrite: false,
+            snap_us: Some(400_000),
+        };
+        assert_eq!(
+            done.message(),
+            "Saved clip-v1.mp4 · 2 kB · 1.5 s · snapped 400 ms to a keyframe"
+        );
+        let done = Done::Ok {
+            dest: PathBuf::from("/tmp/clip-v1.mp4"),
+            bytes: 2048,
+            millis: 90,
+            overwrite: false,
+            snap_us: Some(0),
+        };
+        assert!(done.message().ends_with("· on keyframes, exact"));
+    }
+
+    #[test]
+    fn a_running_job_counts_up() {
+        let done = Done::Progress {
+            name: "clip-v1.mp4".into(),
+            fraction: 0.427,
+        };
+        assert_eq!(done.message(), "Saving clip-v1.mp4… 43%");
+        assert!(!done.is_error());
     }
 
     /// Two saves in a row, before either finishes, must not both be `-v1`.
@@ -226,8 +381,8 @@ mod tests {
         assert_eq!(first, dir.path().join("shot-v1.png"));
         assert_eq!(second, dir.path().join("shot-v2.png"));
         // Peeking does not consume one.
-        assert_eq!(saver.peek_versioned(&source, Format::Png), dir.path().join("shot-v3.png"));
-        assert_eq!(saver.peek_versioned(&source, Format::Png), dir.path().join("shot-v3.png"));
+        assert_eq!(saver.peek_ext(&source, "png"), dir.path().join("shot-v3.png"));
+        assert_eq!(saver.peek_ext(&source, "png"), dir.path().join("shot-v3.png"));
     }
 
     /// The end-to-end path: a real job, through the real worker, onto disk.
@@ -245,7 +400,7 @@ mod tests {
             rect: Rect { x0: 4.0, y0: 4.0, x1: 28.0, y1: 20.0 },
             style: Style::default(),
         });
-        saver.submit(Job {
+        saver.submit(Job::Still(StillJob {
             dest: dest.clone(),
             format: Format::Png,
             frame: Arc::new(Frame {
@@ -257,7 +412,7 @@ mod tests {
             }),
             edit,
             overwrite: false,
-        });
+        }));
 
         // The worker is a thread; wait for it the way the event loop does not
         // have to (it gets a wakeup).
@@ -272,7 +427,7 @@ mod tests {
         assert!(dest.exists());
         // The reservation was released, so the next save is -v2 and not -v3.
         assert_eq!(
-            saver.peek_versioned(&source, Format::Png),
+            saver.peek_ext(&source, "png"),
             dir.path().join("shot-v2.png")
         );
 
