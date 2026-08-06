@@ -30,9 +30,7 @@ pub mod trim;
 
 use std::path::{Path, PathBuf};
 
-use dlv_doc::edit::{
-    AnnotOp, EditDoc, History, Point, Rect, Style, PALETTE, WIDTH_MAX, WIDTH_MIN,
-};
+use dlv_doc::edit::{AnnotOp, EditDoc, History, Point, Rect, Style, StrokeSize, PALETTE};
 use dlv_doc::Orientation;
 
 use crate::gesture::{fit_size, Vec2, View};
@@ -175,7 +173,13 @@ pub struct EditState {
     pub tool: Tool,
     /// Index into [`PALETTE`].
     pub color: usize,
-    pub width: f32,
+    /// Is the palette dropdown showing? The toolbar wears one swatch — the one
+    /// you are drawing with — because in practice one colour does almost every
+    /// job; the other eight are a click or a number key away.
+    pub palette_open: bool,
+    /// How thick the stroke is, as a preset. The width in source pixels falls
+    /// out of it and the frame's size ([`EditState::stroke_width`]).
+    pub size: StrokeSize,
     /// The grade panel (`g`), and which of its rows the arrow keys move.
     pub grade_open: bool,
     pub grade_row: usize,
@@ -208,7 +212,8 @@ impl EditState {
                 _ => Tool::Pan,
             },
             color: 0,
-            width: dlv_doc::edit::WIDTH_DEFAULT,
+            palette_open: false,
+            size: StrokeSize::default(),
             grade_open: false,
             grade_row: 0,
             drag: None,
@@ -219,10 +224,17 @@ impl EditState {
         }
     }
 
-    pub fn style(&self) -> Style {
+    /// The stroke width, in source pixels, for a picture of this size — see
+    /// [`StrokeSize`]. Every op is stored with the width it resolved to, so a
+    /// picture is never re-measured after the fact.
+    pub fn stroke_width(&self, bounds: Rect) -> f32 {
+        self.size.width_for(bounds.width(), bounds.height())
+    }
+
+    pub fn style(&self, bounds: Rect) -> Style {
         Style {
             color: PALETTE[self.color.min(PALETTE.len() - 1)].1,
-            width: self.width,
+            width: self.stroke_width(bounds),
         }
     }
 
@@ -271,21 +283,19 @@ impl EditState {
         !self.saved && !self.doc.is_clean()
     }
 
-    pub fn set_width(&mut self, delta: f32) {
-        // A multiplicative step, so thin strokes move in ones and fat ones in
-        // fives — the same reason zoom is a factor and not an addition.
-        let next = if delta > 0.0 {
-            (self.width * 1.35).max(self.width + 1.0)
-        } else {
-            (self.width / 1.35).min(self.width - 1.0)
-        };
-        self.width = next.clamp(WIDTH_MIN, WIDTH_MAX);
+    /// `+`/`-` — one step along small → medium → large.
+    pub fn set_size(&mut self, delta: i32) {
+        self.size = self.size.step(delta);
     }
 
     /// Cancel whatever is in progress, innermost first (§5's layered Esc).
     /// Returns false when there was nothing to cancel and Esc should fall
     /// through to leaving edit mode.
     pub fn cancel(&mut self) -> bool {
+        if self.palette_open {
+            self.palette_open = false;
+            return true;
+        }
         if self.text.take().is_some() {
             return true;
         }
@@ -519,23 +529,28 @@ mod tests {
         assert!(!Media::Video.has_annotations());
     }
 
+    /// The stroke is three presets, and it is measured against the picture —
+    /// so the same preset on a photograph four times the size draws an arrow
+    /// that *looks* the same.
     #[test]
-    fn width_steps_multiplicatively_and_stays_in_range() {
+    fn the_stroke_is_a_preset_measured_against_the_frame() {
         let mut s = EditState::new(Path::new("/tmp/x.png"), Media::Still);
-        s.width = WIDTH_MIN;
-        for _ in 0..40 {
-            s.set_width(-1.0);
+        assert_eq!(s.size, StrokeSize::Medium);
+        let hd = Rect::from_size(1920.0, 1080.0);
+        let uhd = Rect::from_size(3840.0, 2160.0);
+        assert!((s.stroke_width(uhd) / s.stroke_width(hd) - 2.0).abs() < 1e-3);
+        assert_eq!(s.style(hd).width, s.stroke_width(hd));
+
+        for _ in 0..5 {
+            s.set_size(-1);
         }
-        assert_eq!(s.width, WIDTH_MIN);
-        for _ in 0..40 {
-            s.set_width(1.0);
+        assert_eq!(s.size, StrokeSize::Small);
+        let small = s.stroke_width(hd);
+        for _ in 0..5 {
+            s.set_size(1);
         }
-        assert_eq!(s.width, WIDTH_MAX);
-        // Every step actually moves, even at the thin end where 1.35× rounds
-        // to nothing.
-        s.width = 1.0;
-        s.set_width(1.0);
-        assert!(s.width >= 2.0);
+        assert_eq!(s.size, StrokeSize::Large);
+        assert!(s.stroke_width(hd) > small);
     }
 
     #[test]
@@ -562,7 +577,7 @@ mod tests {
         let mut s = EditState::new(Path::new("/tmp/x.png"), Media::Still);
         s.push(AnnotOp::Rect {
             rect: Rect::from_size(0.5, 0.5),
-            style: s.style(),
+            style: s.style(Rect::from_size(400.0, 300.0)),
         });
         assert!(s.doc.annots.is_empty());
         assert!(!s.history.can_undo());
@@ -574,7 +589,7 @@ mod tests {
         let mut s = EditState::new(Path::new("/tmp/x.png"), Media::Still);
         s.push(AnnotOp::Rect {
             rect: Rect::from_size(50.0, 40.0),
-            style: s.style(),
+            style: s.style(Rect::from_size(400.0, 300.0)),
         });
         assert!(s.is_dirty());
         assert!(s.undo());

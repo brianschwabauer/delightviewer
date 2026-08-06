@@ -200,6 +200,16 @@ pub fn untrash(t: &Trashed) -> Result<(), String> {
     Ok(())
 }
 
+/// Delete outright (§5 `D`) — no trash, no undo.
+///
+/// The deliberate twin of [`trash`]: `d` is the one you press without thinking
+/// because it can be taken back, and `D` is the one you press when you have
+/// looked at the file and are sure. Nothing here is recoverable, which is why
+/// it is on the shifted key and why the toast that follows says so.
+pub fn delete(path: &Path) -> Result<(), String> {
+    std::fs::remove_file(path).map_err(|e| e.to_string())
+}
+
 /// Rename in place (§5 `r`). The new name is taken relative to the file's own
 /// directory, so typing a bare name is a rename and typing a path is a move —
 /// both of which are what someone editing the name would expect.

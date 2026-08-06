@@ -92,7 +92,7 @@ pub fn update(state: &mut EditState, mapping: &Mapping, pointer: &Pointer, bound
             state.text = Some(TextEntry {
                 at,
                 text: String::new(),
-                size: text_size_for(state.width),
+                size: text_size_for(state.stroke_width(bounds)),
                 color: state.color(),
                 fresh: true,
             });
@@ -103,7 +103,7 @@ pub fn update(state: &mut EditState, mapping: &Mapping, pointer: &Pointer, bound
             start: at,
             current: at,
             points: vec![at],
-            style: state.style(),
+            style: state.style(bounds),
         });
         return true;
     }
@@ -267,7 +267,7 @@ pub fn draw_op(painter: &egui::Painter, op: &AnnotOp, m: &Mapping) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dlv_doc::edit::WIDTH_DEFAULT;
+    use dlv_doc::edit::StrokeSize;
     use std::path::Path;
 
     fn state(tool: Tool) -> EditState {
@@ -328,7 +328,7 @@ mod tests {
             AnnotOp::Arrow { from, to, style } => {
                 assert_eq!(*from, Point::new(20.0, 30.0));
                 assert_eq!(*to, Point::new(200.0, 130.0));
-                assert_eq!(style.width, WIDTH_DEFAULT);
+                assert_eq!(style.width, StrokeSize::Medium.width_for(400.0, 300.0));
             }
             other => panic!("{other:?}"),
         }
@@ -410,7 +410,10 @@ mod tests {
             AnnotOp::Text { at, text, size, .. } => {
                 assert_eq!(*at, Point::new(60.0, 40.0));
                 assert_eq!(text, "note");
-                assert_eq!(*size, text_size_for(WIDTH_DEFAULT));
+                assert_eq!(
+                    *size,
+                    text_size_for(StrokeSize::Medium.width_for(400.0, 300.0))
+                );
             }
             other => panic!("{other:?}"),
         }

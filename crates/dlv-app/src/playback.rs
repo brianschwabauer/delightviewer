@@ -95,6 +95,77 @@ pub struct Player {
     /// this is what tells the event loop to stay awake for the next few
     /// milliseconds instead of sleeping through the frame it just asked for.
     awaiting: bool,
+    /// The playhead's smoothing, so the position bar glides (see [`Playhead`]).
+    playhead: Playhead,
+}
+
+/// The playhead, interpolated between the controller's updates.
+///
+/// A video-only clip's position advances one *frame* at a time — 40 ms at
+/// 25 fps — so a handle driven straight off it visibly hops, and the shorter
+/// the clip the bigger each hop is as a fraction of the track. This carries
+/// the last reported position and when it arrived, and hands the strip a
+/// wall-clock interpolation between the two, capped at one observed step so a
+/// stall shows as a stall rather than as a handle that keeps sailing on.
+///
+/// It is a *display* smoothing and nothing else: every seek, every mark and
+/// every save reads [`Player::position_us`], which is the controller's own
+/// answer, unsmoothed.
+#[derive(Debug, Clone, Copy)]
+struct Playhead {
+    /// The last position the controller reported, and when it did.
+    raw: i64,
+    at: Instant,
+    /// What was last shown, so the handle never walks backwards mid-play.
+    shown: i64,
+    /// The observed gap between updates — one frame, in practice.
+    step_us: i64,
+}
+
+/// A jump larger than this is a seek, not playback: the smoothing restarts
+/// rather than gliding across it.
+const PLAYHEAD_JUMP_US: i64 = 500_000;
+
+impl Playhead {
+    fn new(now: Instant) -> Playhead {
+        Playhead {
+            raw: 0,
+            at: now,
+            shown: 0,
+            step_us: 40_000,
+        }
+    }
+
+    /// Fold in the controller's current position and report what to draw.
+    fn update(&mut self, raw: i64, now: Instant, playing: bool, rate: f64) -> i64 {
+        if raw != self.raw {
+            let delta = raw - self.raw;
+            if delta.abs() < PLAYHEAD_JUMP_US {
+                // A slow average, so one late frame does not widen the cap.
+                self.step_us = ((self.step_us * 3 + delta.abs()) / 4).clamp(1_000, 200_000);
+            } else {
+                // A seek: land on it exactly, and start again from there.
+                self.shown = raw;
+            }
+            self.raw = raw;
+            self.at = now;
+        }
+        if !playing || rate == 0.0 {
+            self.shown = raw;
+            return raw;
+        }
+        let elapsed_us = now.saturating_duration_since(self.at).as_micros() as f64;
+        let target = raw + (elapsed_us * rate) as i64;
+        // Never more than one frame ahead of what has actually been decoded,
+        // and never backwards while running forwards (nor forwards while
+        // running back) — an interpolation that reverses reads as a glitch.
+        self.shown = if rate > 0.0 {
+            target.clamp(self.shown, raw + self.step_us)
+        } else {
+            target.clamp(raw - self.step_us, self.shown)
+        };
+        self.shown
+    }
 }
 
 impl Player {
@@ -121,6 +192,7 @@ impl Player {
             activity_at: now,
             shown: None,
             awaiting: false,
+            playhead: Playhead::new(now),
         }
     }
 
@@ -163,6 +235,7 @@ impl Player {
         self.activity_at = now;
         self.shown = None;
         self.awaiting = info.has_video;
+        self.playhead = Playhead::new(now);
         log::info!(
             "t+{:>6.1}ms  playback-source  {} ({:?}, {} µs)",
             crate::since_start_ms(),
@@ -184,6 +257,12 @@ impl Player {
         self.converter.clear(renderer);
     }
 
+    /// The controller's own answer, unsmoothed — what every seek, mark and
+    /// save is computed from.
+    pub fn position_us(&self) -> i64 {
+        self.pb.position_us()
+    }
+
     pub fn state(&self) -> TransportState {
         TransportState {
             position_us: self.pb.position_us(),
@@ -193,6 +272,17 @@ impl Player {
             muted: self.muted,
             volume: self.volume,
         }
+    }
+
+    /// The state to *draw*: the same thing, with the playhead interpolated
+    /// between decoded frames so the handle glides instead of hopping.
+    pub fn state_at(&mut self, now: Instant) -> TransportState {
+        let mut state = self.state();
+        state.position_us = self
+            .playhead
+            .update(state.position_us, now, state.playing, state.rate)
+            .clamp(0, state.duration_us.max(0));
+        state
     }
 
     pub fn is_playing(&self) -> bool {
@@ -401,6 +491,53 @@ mod tests {
             shuttle_step(rate, 1.0, true, &mut last, t0 + SHUTTLE_HOLD_STEP),
             Some(2.0)
         );
+    }
+
+    /// The playhead glides between the frames the controller publishes — the
+    /// whole point, since a 25 fps clip only moves its position four times in
+    /// the ten frames the strip draws in the same interval.
+    #[test]
+    fn the_playhead_interpolates_between_decoded_frames() {
+        let t0 = Instant::now();
+        let mut p = Playhead::new(t0);
+        // Two frames 40 ms apart, so the step is learned.
+        p.update(0, t0, true, 1.0);
+        p.update(40_000, t0 + Duration::from_millis(40), true, 1.0);
+        // Half a frame later the handle is *between* the two, not on either.
+        let mid = p.update(
+            40_000,
+            t0 + Duration::from_millis(60),
+            true,
+            1.0,
+        );
+        assert!(mid > 40_000 && mid < 80_000, "{mid}");
+        // …and it never runs more than one frame past what has been decoded,
+        // however long the next one takes to arrive.
+        let stalled = p.update(40_000, t0 + Duration::from_secs(2), true, 1.0);
+        assert!(stalled <= 40_000 + p.step_us, "{stalled}");
+    }
+
+    /// Paused, it is exactly the controller's answer; seeking lands on the
+    /// target rather than sliding to it; and it never walks backwards.
+    #[test]
+    fn the_playhead_is_exact_when_it_matters() {
+        let t0 = Instant::now();
+        let mut p = Playhead::new(t0);
+        assert_eq!(p.update(1_234_567, t0, false, 1.0), 1_234_567);
+        // A seek is a jump, not playback: no interpolation across it.
+        p.update(0, t0, true, 1.0);
+        p.update(20_000, t0 + Duration::from_millis(20), true, 1.0);
+        let after_seek = p.update(9_000_000, t0 + Duration::from_millis(21), true, 1.0);
+        assert!(after_seek >= 9_000_000, "{after_seek}");
+        assert!(after_seek < 9_100_000, "{after_seek}");
+        // Running forwards, the shown position is monotonic.
+        let mut last = after_seek;
+        for ms in 22..40 {
+            let now = t0 + Duration::from_millis(ms);
+            let shown = p.update(9_000_000, now, true, 1.0);
+            assert!(shown >= last, "{shown} < {last}");
+            last = shown;
+        }
     }
 
     /// A discrete press is never paced — that is the whole difference.

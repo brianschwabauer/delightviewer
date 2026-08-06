@@ -62,11 +62,13 @@ keys:
   k, Space      play / pause · j / l shuttle · , / . frame step
   i             info panel
   y / Y         copy image / copy path
-  d / u         trash / undo
-  r             rename
-  Tab           edit mode: a b e h p t x arrow/box/ellipse/
-                highlight/pen/text/pixelate · c crop · g grade
-                1-9 colour · +/- width · u/Ctrl+r undo/redo
+  d / u         trash / undo · D delete permanently
+  r / R         rename · rename from scratch (keeps the extension)
+  Tab, a b e …  edit mode — Tab toggles it, and any tool key enters it:
+                a b e h p t x arrow/box/ellipse/highlight/pen/text/
+                pixelate · c crop · v pan · g grade
+                1-9 colour · +/- stroke size · 0 reset all edits
+                u / Ctrl+r undo / redo
                 video: i/o trim in/out · X cut range
                 s save -vN · S overwrite · C stream-copy · Ctrl+e export
 ";

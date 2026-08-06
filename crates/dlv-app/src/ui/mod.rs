@@ -6,6 +6,7 @@
 //! moment `i` is pressed, which is the opposite of what the key is for. They
 //! paint into the same `Ui` the image is drawn in, after it.
 
+pub mod dismiss;
 pub mod editbar;
 pub mod export;
 pub mod gradepanel;

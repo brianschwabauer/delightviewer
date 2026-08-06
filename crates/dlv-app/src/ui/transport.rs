@@ -49,32 +49,72 @@ pub fn rate_label(rate: f64) -> String {
     }
 }
 
-/// The play/pause indicator, drawn rather than typed.
-fn draw_state_glyph(painter: &Painter, centre: egui::Pos2, playing: bool, color: Color32) {
-    const R: f32 = 5.0;
+/// The play/pause **button**, drawn rather than typed.
+///
+/// It wears the icon of what pressing it *does*, not of what the player is
+/// currently doing — a paused clip offers a play triangle, a playing one
+/// offers the pause bars. That is what every video player people already use
+/// does, and the state is legible from the picture moving anyway.
+///
+/// `k` scales the glyph, which is how the press reads: the delightstack
+/// Video's `.btn:active { scale: 0.88 }`, painted.
+fn draw_state_glyph(painter: &Painter, centre: egui::Pos2, playing: bool, color: Color32, k: f32) {
+    let r = 5.0 * k;
     if playing {
-        painter.add(Shape::convex_polygon(
-            vec![
-                egui::pos2(centre.x - R * 0.7, centre.y - R),
-                egui::pos2(centre.x + R * 0.8, centre.y),
-                egui::pos2(centre.x - R * 0.7, centre.y + R),
-            ],
-            color,
-            egui::Stroke::NONE,
-        ));
-    } else {
-        for dx in [-R * 0.65, R * 0.15] {
+        // Pause: two bars — "press to stop".
+        for dx in [-r * 0.65, r * 0.15] {
             painter.rect_filled(
                 Rect::from_min_size(
-                    egui::pos2(centre.x + dx, centre.y - R),
-                    egui::vec2(R * 0.5, R * 2.0),
+                    egui::pos2(centre.x + dx, centre.y - r),
+                    egui::vec2(r * 0.5, r * 2.0),
                 ),
                 0,
                 color,
             );
         }
+    } else {
+        // Play: the triangle — "press to go".
+        painter.add(Shape::convex_polygon(
+            vec![
+                egui::pos2(centre.x - r * 0.7, centre.y - r),
+                egui::pos2(centre.x + r * 0.8, centre.y),
+                egui::pos2(centre.x - r * 0.7, centre.y + r),
+            ],
+            color,
+            egui::Stroke::NONE,
+        ));
     }
 }
+
+/// How the position bar is being handled this frame — the delightstack
+/// `Range`'s three states, plus the elastic overshoot it gives you when a drag
+/// runs off the end of the track.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Grab {
+    /// A drag is in progress on the handle.
+    pub scrubbing: bool,
+    /// The primary button is down (anywhere) — what makes the play button read
+    /// as pressed while it is held.
+    pub down: bool,
+    /// Signed pixels the handle is displaced by, past the end of the track.
+    /// Live while dragging, springing back to zero on release.
+    pub overshoot: f32,
+}
+
+/// The Range's edge rubber band: `24 · tanh(overflow / 100)`, verbatim from
+/// `Range.svelte`'s `updateOvershoot`. Past the end of the track the handle
+/// keeps following the pointer, but less and less — which is what says "this
+/// is as far as it goes" without the handle simply sticking.
+pub const MAX_OVERSHOOT: f32 = 24.0;
+
+pub fn overshoot_for(overflow_px: f32) -> f32 {
+    MAX_OVERSHOOT * (overflow_px / 100.0).tanh()
+}
+
+/// Slack left at each end of the track so the rubber band has somewhere to
+/// stretch into — [`MAX_OVERSHOOT`] would otherwise push the handle over the
+/// timecode beside it.
+const OVERSHOOT_ROOM: f32 = 18.0;
 
 /// Draw the strip and report where the seek bar landed, so the pointer layer
 /// can claim exactly the bar — and nothing else — as a scrubber.
@@ -89,8 +129,9 @@ pub fn draw(
     state: &TransportState,
     alpha: f32,
     pointer: Option<egui::Pos2>,
-    scrubbing: bool,
+    grab: Grab,
 ) -> Option<Rect> {
+    let scrubbing = grab.scrubbing;
     if alpha <= 0.01 {
         return None;
     }
@@ -128,15 +169,23 @@ pub fn draw(
     // the pointer, exactly like the Video's `.btn:hover`.
     let glyph_centre = egui::pos2(strip.left() + 8.0, mid);
     let glyph_rect = Rect::from_center_size(glyph_centre, egui::vec2(26.0, 26.0));
-    if pointer.is_some_and(|p| glyph_rect.contains(p)) {
+    let glyph_hover = pointer.is_some_and(|p| glyph_rect.contains(p));
+    // `.btn:active` — the whole button, backdrop and glyph together, shrinks
+    // under the finger. Held, not toggled: it springs back on release because
+    // the pointer is no longer down, which is what makes it feel physical.
+    let press = if glyph_hover && grab.down { 0.88 } else { 1.0 };
+    if glyph_hover {
         painter.rect_filled(
-            glyph_rect,
+            Rect::from_center_size(glyph_centre, glyph_rect.size() * press),
             CornerRadius::same(6),
-            a(Color32::from_rgb(255, 255, 255), 0.14),
+            a(
+                Color32::from_rgb(255, 255, 255),
+                if press < 1.0 { 0.22 } else { 0.14 },
+            ),
         );
     }
     // Painted, not typed: egui's default font has no ▶ or ❙❙ and draws tofu.
-    draw_state_glyph(painter, glyph_centre, state.playing, a(TEXT, 1.0));
+    draw_state_glyph(painter, glyph_centre, state.playing, a(TEXT, 1.0), press);
 
     let elapsed = timecode(state.position_us);
     let total = timecode(state.duration_us);
@@ -190,10 +239,12 @@ pub fn draw(
     );
     right -= crate::ui::text_width(painter, &total, FONT_SIZE) + GAP;
 
-    // The position bar fills whatever is left between the two label groups.
+    // The position bar fills whatever is left between the two label groups,
+    // minus the room the rubber band needs to stretch into at either end
+    // without shoving the handle through a label.
     let bar = Rect::from_min_max(
-        egui::pos2(left_x + elapsed_w + GAP, mid - BAR_HEIGHT / 2.0),
-        egui::pos2(right, mid + BAR_HEIGHT / 2.0),
+        egui::pos2(left_x + elapsed_w + GAP + OVERSHOOT_ROOM, mid - BAR_HEIGHT / 2.0),
+        egui::pos2(right - OVERSHOOT_ROOM, mid + BAR_HEIGHT / 2.0),
     );
     if bar.width() < 20.0 {
         return None;
@@ -202,7 +253,13 @@ pub fn draw(
     // ── The Range, painted (delightstack `Range.svelte`) ───────────────────
     let hovered = scrubbing || pointer.is_some_and(|p| bar.expand2(egui::vec2(4.0, 10.0)).contains(p));
     let f = progress(state);
-    let fx = bar.left() + bar.width() * f;
+    // The handle's *visual* position, which is the value's position plus the
+    // rubber band when a drag has run off the end of the track. The track
+    // segments ride the same offset — in `Range.svelte` that is
+    // `lower_visual_offset`, applied to the fill and the handle alike, and it
+    // is what makes the overshoot read as the whole control stretching rather
+    // than as the handle coming loose from it.
+    let fx = bar.left() + bar.width() * f + grab.overshoot;
     // Track heights: the played (active) segment runs thicker than the rest,
     // and both grow 2 px under the pointer.
     let grow = if hovered { 2.0 } else { 0.0 };
@@ -303,6 +360,27 @@ mod tests {
         assert_eq!(rate_label(128.0), "128×");
         assert_eq!(rate_label(-4.0), "−4×");
         assert_eq!(rate_label(0.5), "0.5×");
+    }
+
+    /// The Range's rubber band: it follows the pointer past the end of the
+    /// track, but less and less, and it never runs away.
+    #[test]
+    fn the_overshoot_is_elastic_and_bounded() {
+        assert_eq!(overshoot_for(0.0), 0.0);
+        // Symmetric, and signed the way the overflow is.
+        assert!((overshoot_for(-40.0) + overshoot_for(40.0)).abs() < 1e-6);
+        assert!(overshoot_for(-40.0) < 0.0);
+        // Monotonic, and with diminishing returns — 20 px more of drag past
+        // the end buys less the further out you already are.
+        let (a, b, c) = (overshoot_for(20.0), overshoot_for(40.0), overshoot_for(60.0));
+        assert!(a < b && b < c);
+        assert!(b - a > c - b, "{a} {b} {c}");
+        // …and it stops, however hard the drag pulls.
+        assert!(overshoot_for(100_000.0) <= MAX_OVERSHOOT);
+        assert!(overshoot_for(100_000.0) > MAX_OVERSHOOT * 0.99);
+        // The track leaves room at each end for the handle to stretch into,
+        // rather than pushing it over the timecode beside it.
+        const { assert!(OVERSHOOT_ROOM + 7.5 / 2.0 >= MAX_OVERSHOOT * 0.8) };
     }
 
     #[test]

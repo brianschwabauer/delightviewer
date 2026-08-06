@@ -130,7 +130,18 @@ pub fn update(state: &mut EditState, mapping: &Mapping, pointer: &Pointer, bound
     let at = clamp(mapping.to_image(pos), bounds);
 
     if pointer.pressed {
+        // Nothing is cropped yet, so there is no "inside" to drag: the whole
+        // picture is the rectangle, moving it is a no-op against its own
+        // bounds, and a press in the middle can only sensibly mean "start a
+        // new rectangle here". Once something *is* cropped, the middle goes
+        // back to meaning move — which is when moving does something.
+        let uncropped = crop.rect == bounds;
         match hit(crop.rect, mapping, pos) {
+            Some(Handle::Inside) if uncropped => {
+                crop.rect = Rect::from_corners(at, at);
+                crop.drag = Some((Handle::BottomRight, Point::default()));
+                crop.sweeping = true;
+            }
             Some(handle) => {
                 let anchor = handle.position(crop.rect);
                 crop.drag = Some((handle, Point::new(at.x - anchor.x, at.y - anchor.y)));
@@ -404,6 +415,26 @@ mod tests {
             s.crop.as_ref().expect("crop").rect,
             Rect { x0: 210.0, y0: 30.0, x1: 380.0, y1: 120.0 }
         );
+    }
+
+    /// The first drag on a fresh crop sweeps a rectangle, because there is
+    /// nothing to move yet — the whole picture cannot be dragged off itself.
+    #[test]
+    fn the_first_drag_sweeps_rather_than_moving_the_whole_picture() {
+        let mut s = state();
+        let m = mapping();
+        update(&mut s, &m, &press(120.0, 100.0), bounds());
+        assert!(s.crop.as_ref().expect("crop").sweeping);
+        update(&mut s, &m, &hold(300.0, 220.0), bounds());
+        update(&mut s, &m, &release(300.0, 220.0), bounds());
+        assert_eq!(
+            s.crop.as_ref().expect("crop").rect,
+            Rect { x0: 120.0, y0: 100.0, x1: 300.0, y1: 220.0 }
+        );
+        // …and once there *is* a crop, the middle moves it again.
+        let centre = s.crop.as_ref().expect("crop").rect.center();
+        update(&mut s, &m, &press(centre.x, centre.y), bounds());
+        assert!(!s.crop.as_ref().expect("crop").sweeping);
     }
 
     #[test]

@@ -120,6 +120,7 @@ commands! {
     GradeLess,        "grade-less",       "Decrease grade slider",     Edit;
     GradeMore,        "grade-more",       "Increase grade slider",     Edit;
     Redo,             "redo",             "Redo",                      Edit;
+    ResetEdits,       "reset-edits",      "Reset all edits",           Edit;
     WidthUp,          "width-up",         "Thicker stroke",            Edit;
     WidthDown,        "width-down",       "Thinner stroke",            Edit;
     Confirm,          "confirm",          "Apply / commit",            Edit;
@@ -144,7 +145,9 @@ commands! {
     CopyImage,        "copy-image",       "Copy image to clipboard",   File;
     CopyPath,         "copy-path",        "Copy file path",            File;
     Trash,            "trash",            "Move to trash",             File;
+    Delete,           "delete",           "Delete permanently",        File;
     Rename,           "rename",           "Rename",                    File;
+    RenameFresh,      "rename-fresh",     "Rename from scratch",       File;
     OpenWith,         "open-with",        "Open with default app",     File;
     Undo,             "undo",             "Undo",                      File;
 

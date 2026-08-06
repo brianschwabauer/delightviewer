@@ -166,6 +166,22 @@ fn is_reserved(key: Key) -> bool {
     RESERVED_TRANSPORT_KEYS.contains(&key)
 }
 
+/// The tool keys (§5), bound in **both** View and Edit: pressing one from view
+/// mode enters edit mode with that tool in hand, and pressing it in edit mode
+/// just switches tools. Registering the same command twice is what keeps those
+/// two readings a single table entry rather than two that can drift.
+const TOOL_KEYS: &[(Key, Command)] = &[
+    (Key::V, Command::ToolPan),
+    (Key::A, Command::ToolArrow),
+    (Key::B, Command::ToolBox),
+    (Key::E, Command::ToolEllipse),
+    (Key::H, Command::ToolHighlight),
+    (Key::P, Command::ToolPen),
+    (Key::T, Command::ToolText),
+    (Key::X, Command::ToolPixelate),
+    (Key::C, Command::ToolCrop),
+];
+
 #[derive(Debug, Clone, thiserror::Error, PartialEq)]
 pub enum KeymapError {
     #[error("key '{0}' is hard-reserved for transport and can only be bound globally")]
@@ -323,22 +339,28 @@ impl Keymap {
         reg(View, vec![Chord::plain(Key::Y)], Command::CopyImage);
         reg(View, vec![Chord::shift(Key::Y)], Command::CopyPath);
         reg(View, vec![Chord::plain(Key::D)], Command::Trash);
+        // The shifted twin of the shifted-is-more-of-the-same pattern the rest
+        // of this table follows: `d` is reversible, `D` is not.
+        reg(View, vec![Chord::shift(Key::D)], Command::Delete);
         reg(View, vec![Chord::plain(Key::R)], Command::Rename);
+        reg(View, vec![Chord::shift(Key::R)], Command::RenameFresh);
         reg(View, vec![Chord::plain(Key::O)], Command::OpenWith);
         reg(View, vec![Chord::plain(Key::U)], Command::Undo);
+
+        // The annotation tools also live in View, and picking one from there is
+        // what turns edit mode *on* — `Tab` is the toggle, not the only door.
+        // Everything they shadow (`a`, `b`, `e`, `h`, `p`, `t`, `x`, `c`, `v`)
+        // is unbound in view mode, so nothing is lost by it.
+        for (key, cmd) in TOOL_KEYS {
+            reg(View, vec![Chord::plain(*key)], *cmd);
+        }
 
         // ── Edit, stacked on View (§5, §6 M4) ───────────────────────────────
         // Pushed only while edit mode is on, so every one of these shadows a
         // View binding for exactly as long as `Tab` says it should.
-        reg(Edit, vec![Chord::plain(Key::V)], Command::ToolPan);
-        reg(Edit, vec![Chord::plain(Key::A)], Command::ToolArrow);
-        reg(Edit, vec![Chord::plain(Key::B)], Command::ToolBox);
-        reg(Edit, vec![Chord::plain(Key::E)], Command::ToolEllipse);
-        reg(Edit, vec![Chord::plain(Key::H)], Command::ToolHighlight);
-        reg(Edit, vec![Chord::plain(Key::P)], Command::ToolPen);
-        reg(Edit, vec![Chord::plain(Key::T)], Command::ToolText);
-        reg(Edit, vec![Chord::plain(Key::X)], Command::ToolPixelate);
-        reg(Edit, vec![Chord::plain(Key::C)], Command::ToolCrop);
+        for (key, cmd) in TOOL_KEYS {
+            reg(Edit, vec![Chord::plain(*key)], *cmd);
+        }
         reg(Edit, vec![Chord::plain(Key::G)], Command::GradePanel);
         // `u` is Undo in both contexts — one command whose meaning is "undo
         // the thing that is on screen", which in edit mode is an edit.
@@ -387,8 +409,12 @@ impl Keymap {
                 ][i],
             );
         }
-        // Stroke width on `+`/`-`. §5 reserves `[`/`]` for transport, and §6
-        // M4 says so explicitly; zoom keeps the wheel, `0` and double-click.
+        // `0` is the row's zero: in view mode it resets the *view*, and in edit
+        // mode it resets the *edits*. One key, one meaning — "put this back the
+        // way it was" — applied to whichever of the two you are looking at.
+        reg(Edit, vec![Chord::plain(Key::Num0)], Command::ResetEdits);
+        // Stroke size on `+`/`-`. §5 reserves `[`/`]` for transport, and §6
+        // M4 says so explicitly; zoom keeps the wheel and double-click.
         reg(Edit, vec![Chord::plain(Key::Equals)], Command::WidthUp);
         reg(Edit, vec![Chord::shift(Key::Equals)], Command::WidthUp);
         reg(Edit, vec![Chord::plain(Key::Minus)], Command::WidthDown);
@@ -800,6 +826,56 @@ mod tests {
         );
         assert!(parse_sequence("").is_err());
         assert!(parse_sequence("ctrl+").is_err());
+    }
+
+    /// A tool key works from view mode as well as from edit mode — that is
+    /// what lets `a` be the way *into* edit mode rather than something you can
+    /// only press once you are already there.
+    #[test]
+    fn a_tool_key_is_bound_in_both_view_and_edit() {
+        let km = Keymap::default_bindings();
+        for (key, cmd) in TOOL_KEYS {
+            for ctxs in [
+                vec![Context::View, Context::Global],
+                vec![Context::Edit, Context::View, Context::Global],
+            ] {
+                assert_eq!(
+                    km.lookup(&ctxs, &[], Chord::plain(*key)),
+                    Lookup::Match(*cmd),
+                    "{key:?} in {ctxs:?}"
+                );
+            }
+        }
+    }
+
+    /// The shifted keys the destructive/fresh variants live on, and the one
+    /// key whose meaning changes with the mode.
+    #[test]
+    fn the_shifted_file_keys_and_the_zero_key_mean_what_they_should() {
+        let km = Keymap::default_bindings();
+        let view = [Context::View, Context::Global];
+        let edit = [Context::Edit, Context::View, Context::Global];
+        assert_eq!(
+            km.lookup(&view, &[], Chord::plain(Key::D)),
+            Lookup::Match(Command::Trash)
+        );
+        assert_eq!(
+            km.lookup(&view, &[], Chord::shift(Key::D)),
+            Lookup::Match(Command::Delete)
+        );
+        assert_eq!(
+            km.lookup(&view, &[], Chord::shift(Key::R)),
+            Lookup::Match(Command::RenameFresh)
+        );
+        // `0` resets the view in view mode and the edits in edit mode.
+        assert_eq!(
+            km.lookup(&view, &[], Chord::plain(Key::Num0)),
+            Lookup::Match(Command::ZoomFit)
+        );
+        assert_eq!(
+            km.lookup(&edit, &[], Chord::plain(Key::Num0)),
+            Lookup::Match(Command::ResetEdits)
+        );
     }
 
     /// Every command the help would advertise has to be reachable.

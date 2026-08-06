@@ -136,10 +136,79 @@ pub const PALETTE: [(&str, Color); 9] = [
 /// highlight that hides what it marks is a redaction.
 pub const HIGHLIGHT_ALPHA: u8 = 92;
 
-/// Stroke width in source pixels, and the range `+`/`-` walks.
+/// Stroke width in source pixels, and the range the size presets are held to.
 pub const WIDTH_MIN: f32 = 1.0;
-pub const WIDTH_MAX: f32 = 40.0;
-pub const WIDTH_DEFAULT: f32 = 4.0;
+pub const WIDTH_MAX: f32 = 120.0;
+/// The width [`StrokeSize::Medium`] resolves to on a 1080p picture — the size
+/// [`Style::default`] carries when nothing has told it how big the frame is.
+pub const WIDTH_DEFAULT: f32 = 7.0;
+
+/// How thick a stroke is, as one of three choices rather than a number.
+///
+/// **Relative to the frame, not to the resolution.** A 4 px arrow is bold on a
+/// 640×480 screenshot and invisible on a 6000×4000 photograph, which makes an
+/// absolute width the wrong control: what you actually mean by "medium" is a
+/// fraction of the picture you are looking at. Each preset is a fraction of
+/// the frame's **diagonal**, so the same choice looks the same on any picture
+/// of the same shape whatever its pixel count — and three choices is the whole
+/// control, because a number nobody can predict the look of is worse than a
+/// default that is right almost every time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StrokeSize {
+    Small,
+    #[default]
+    Medium,
+    Large,
+}
+
+impl StrokeSize {
+    pub const ALL: &'static [StrokeSize] = &[StrokeSize::Small, StrokeSize::Medium, StrokeSize::Large];
+
+    /// The one-letter label the toolbar wears.
+    pub fn label(self) -> &'static str {
+        match self {
+            StrokeSize::Small => "S",
+            StrokeSize::Medium => "M",
+            StrokeSize::Large => "L",
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            StrokeSize::Small => "small",
+            StrokeSize::Medium => "medium",
+            StrokeSize::Large => "large",
+        }
+    }
+
+    /// Fraction of the frame diagonal. Medium is calibrated against the
+    /// 4 px-on-1080p that M4 shipped, scaled up to where a screenshot arrow
+    /// actually wants to be: 0.0032 × 2202 px ≈ 7 px on 1080p, ≈ 14 px on 4K.
+    fn fraction(self) -> f32 {
+        match self {
+            StrokeSize::Small => 0.0018,
+            StrokeSize::Medium => 0.0032,
+            StrokeSize::Large => 0.0056,
+        }
+    }
+
+    /// The stroke width in source pixels for a `w × h` frame.
+    pub fn width_for(self, w: f32, h: f32) -> f32 {
+        let diagonal = (w.max(1.0).powi(2) + h.max(1.0).powi(2)).sqrt();
+        (self.fraction() * diagonal).clamp(WIDTH_MIN, WIDTH_MAX)
+    }
+
+    /// One step along the ladder, saturating at both ends — there is no wrap,
+    /// because pressing `-` at "small" should leave you at small.
+    pub fn step(self, delta: i32) -> StrokeSize {
+        let i = StrokeSize::ALL
+            .iter()
+            .position(|s| *s == self)
+            .unwrap_or(1) as i32;
+        let i = (i + delta).clamp(0, StrokeSize::ALL.len() as i32 - 1) as usize;
+        StrokeSize::ALL[i]
+    }
+}
 
 /// Text size is tied to the stroke width so one control governs "how big is
 /// what I am drawing" for every tool.
@@ -545,6 +614,35 @@ mod tests {
             doc.grade.exposure = i as f64 / 100.0;
         }
         assert_eq!(history.past.len(), HISTORY_LIMIT);
+    }
+
+    /// The point of the whole preset: two pictures of the same shape get the
+    /// same *visual* stroke however many pixels they are made of.
+    #[test]
+    fn a_size_is_a_fraction_of_the_frame_not_of_the_resolution() {
+        let hd = StrokeSize::Medium.width_for(1920.0, 1080.0);
+        let uhd = StrokeSize::Medium.width_for(3840.0, 2160.0);
+        assert!((uhd / hd - 2.0).abs() < 1e-3, "{hd} vs {uhd}");
+        // …and the same picture at the same size gets a bigger stroke for a
+        // bigger preset, in order.
+        let small = StrokeSize::Small.width_for(1920.0, 1080.0);
+        let large = StrokeSize::Large.width_for(1920.0, 1080.0);
+        assert!(small < hd && hd < large, "{small} {hd} {large}");
+        // Medium on 1080p is the width `Style::default` carries.
+        assert!((hd - WIDTH_DEFAULT).abs() < 0.5, "{hd}");
+        // A tiny picture still gets a stroke you can see, and an enormous one
+        // does not get one you cannot draw with.
+        assert!(StrokeSize::Small.width_for(16.0, 16.0) >= WIDTH_MIN);
+        assert!(StrokeSize::Large.width_for(60000.0, 40000.0) <= WIDTH_MAX);
+    }
+
+    #[test]
+    fn stepping_the_size_saturates_at_both_ends() {
+        assert_eq!(StrokeSize::Medium.step(-1), StrokeSize::Small);
+        assert_eq!(StrokeSize::Small.step(-1), StrokeSize::Small);
+        assert_eq!(StrokeSize::Medium.step(1), StrokeSize::Large);
+        assert_eq!(StrokeSize::Large.step(1), StrokeSize::Large);
+        assert_eq!(StrokeSize::default(), StrokeSize::Medium);
     }
 
     #[test]

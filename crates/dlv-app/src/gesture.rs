@@ -68,7 +68,7 @@ const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(300);
 const TAP_DURATION: Duration = Duration::from_millis(150);
 const TAP_MAX_VELOCITY: f32 = 0.5;
 /// `pan-y-dismiss` commits at this drop, or on a fast enough flick.
-const DISMISS_DISTANCE: f32 = 60.0;
+pub const DISMISS_DISTANCE: f32 = 60.0;
 const DISMISS_VELOCITY: f32 = 2.0;
 /// The Carousel's `DISMISS_THRESHOLD`: the drop over which the dismiss's
 /// push-back-in-Z reaches full depth.
@@ -660,6 +660,14 @@ impl Gestures {
             Some(s) => s.value(now),
             None => self.dismiss,
         }
+    }
+
+    /// Hold the dismiss at a given drop, for the `DLV_DEBUG_CMDS` `dismiss=`
+    /// step (§8). A drag is the only thing that normally sets this, and there
+    /// is no way to synthesize one that the edit layer will not eat first.
+    pub fn hold_dismiss(&mut self, drop: f32) {
+        self.dismiss_settle = None;
+        self.dismiss = drop;
     }
 
     /// The vertical offset the item is drawn at: a live page handoff, or the

@@ -45,6 +45,10 @@ const CROSSFADE: Duration = Duration::from_millis(80);
 /// How long the `n / total` position indicator lingers after a navigation.
 const POSITION_LINGER: Duration = Duration::from_millis(1400);
 
+/// How long the seek handle takes to spring back after a drag has stretched it
+/// past the end of the track (delightstack `Range`'s release).
+const SCRUB_SPRING: Duration = Duration::from_millis(420);
+
 /// One uploaded image plus the display transform it wants.
 ///
 /// `_handle` is `Some` for pixels egui owns (a decoded still, an animation
@@ -80,6 +84,12 @@ enum Step {
     Cmd(Command, Option<String>),
     /// `drag=x1,y1,x2,y2` in window points.
     Drag(egui::Pos2, egui::Pos2),
+    /// `dismiss=<points>` — hold the pan-y dismiss at this drop, positive
+    /// downwards, so the affordance it draws can be captured. It is the one
+    /// gesture with no keyboard spelling *and* no pointer path the edit layer
+    /// would accept (a synthetic `drag=` is consumed by edit mode), and its
+    /// whole job is a picture, so a script has to be able to hold it still.
+    Dismiss(f32),
 }
 
 impl Step {
@@ -87,6 +97,7 @@ impl Step {
         match self {
             Step::Cmd(cmd, _) => cmd.name(),
             Step::Drag(..) => "drag",
+            Step::Dismiss(..) => "dismiss",
         }
     }
 }
@@ -123,6 +134,13 @@ impl DebugScript {
             // Both spellings work: the shell-friendly `zoom_in` and the
             // canonical `zoom-in` that `keymap.toml` uses.
             let canonical = name.replace('_', "-");
+            if canonical == "dismiss" {
+                match arg.as_deref().and_then(|a| a.trim().parse::<f32>().ok()) {
+                    Some(drop) => steps.push(Step::Dismiss(drop)),
+                    None => log::warn!("DLV_DEBUG_CMDS: dismiss wants a drop in points"),
+                }
+                continue;
+            }
             if canonical == "drag" {
                 match parse_drag(arg.as_deref()) {
                     Some(step) => steps.push(step),
@@ -490,6 +508,11 @@ pub struct App {
     /// Where the transport's seek bar landed last frame — the only part of the
     /// strip that scrubs, so the play glyph and labels stay clickable.
     transport_bar: Option<egui::Rect>,
+    /// The Range's rubber band on the seek handle: how far past the end of the
+    /// track the drag has pulled it, and — once let go — the spring that puts
+    /// it back (`ui::transport::Grab`).
+    scrub_overshoot: f32,
+    scrub_spring: Option<(f32, Instant)>,
 
     /// When the real image started fading in.
     swapped_at: Option<Instant>,
@@ -560,6 +583,8 @@ impl App {
             synth: None,
             scrub: None,
             transport_bar: None,
+            scrub_overshoot: 0.0,
+            scrub_spring: None,
             swapped_at: None,
             error: None,
             gestures: Gestures::new(),
@@ -1058,6 +1083,10 @@ impl App {
                     self.navigate(if steps < 0.0 { -1 } else { 1 }, input.now, false);
                 }
             }
+            // `0` in edit mode: back to the file as it is on disk, in one undo
+            // step — annotations, crop, grade, trim and cuts together, because
+            // "reset" that left one of them behind would be a trap.
+            Command::ResetEdits => self.reset_edits(),
             Command::Redo => {
                 if let Some(state) = &mut self.edit {
                     if !state.redo() {
@@ -1066,9 +1095,9 @@ impl App {
                 }
             }
             Command::WidthUp | Command::WidthDown => {
-                let delta = if cmd == Command::WidthUp { 1.0 } else { -1.0 };
+                let delta = if cmd == Command::WidthUp { 1 } else { -1 };
                 if let Some(state) = &mut self.edit {
-                    state.set_width(delta);
+                    state.set_size(delta);
                 }
             }
             Command::Confirm => self.confirm(),
@@ -1092,6 +1121,9 @@ impl App {
                     .saturating_sub(1);
                 if let Some(state) = &mut self.edit {
                     state.color = index.min(dlv_doc::edit::PALETTE.len() - 1);
+                    // Reaching a colour by its number is also how you find out
+                    // the dropdown was not needed — so it goes away.
+                    state.palette_open = false;
                 }
             }
             Command::SetIn => self.set_mark(true),
@@ -1124,7 +1156,11 @@ impl App {
                     self.trash(input.now);
                 }
             }
+            Command::Delete => self.delete(input.now),
             Command::Rename => self.rename = Some(ui::rename::Rename::start(&self.path())),
+            Command::RenameFresh => {
+                self.rename = Some(ui::rename::Rename::start_fresh(&self.path()))
+            }
             Command::OpenWith => {
                 let result = fileops::open_with_default(&self.path());
                 if result.is_error() {
@@ -1310,11 +1346,17 @@ impl App {
     /// annotation, a crop rectangle nobody applied, the graded texture — do
     /// not, because view mode shows the file, not a preview of an edit.
     fn leave_edit(&mut self) {
+        let bounds = self.edit_bounds().unwrap_or_default();
         if let Some(state) = &mut self.edit {
             annotate::commit_text(state);
             state.drag = None;
+            // A rectangle the crop tool was still holding is applied on the
+            // way out, like it is when the tool changes — `Tab` is not a
+            // cancel, `Esc` is (`EditState::cancel`).
+            crop::apply(state, bounds);
             state.crop = None;
             state.grade_open = false;
+            state.palette_open = false;
         }
         self.export_dialog = None;
         self.edit_mode = false;
@@ -1329,6 +1371,17 @@ impl App {
     }
 
     fn set_tool(&mut self, tool: Tool) {
+        // Reaching for a tool is itself a request to edit: `Tab` toggles edit
+        // mode, but it is not the only way in, and having to press it before
+        // `a` does anything is a step that never carries information. If the
+        // document cannot be edited at all, `toggle_edit` says so and this
+        // stops here.
+        if !self.edit_mode {
+            self.toggle_edit();
+            if !self.edit_mode {
+                return;
+            }
+        }
         // A tool this document does not have is not a mis-press to complain
         // about, it is a key that means nothing here — the toolbar already
         // says which ones exist.
@@ -1339,23 +1392,49 @@ impl App {
         {
             return;
         }
+        let bounds = self.edit_bounds().unwrap_or_default();
         let Some(state) = &mut self.edit else { return };
         // Switching tools commits whatever was being typed, rather than
         // silently dropping it.
         annotate::commit_text(state);
         state.drag = None;
+        state.palette_open = false;
         if tool == Tool::Crop {
-            let bounds = self.edit_bounds().unwrap_or_default();
-            if let Some(state) = &mut self.edit {
-                state.crop = Some(crop::CropState::start(state.doc.crop, bounds));
-                state.tool = Tool::Crop;
-            }
+            state.crop = Some(crop::CropState::start(state.doc.crop, bounds));
+            state.tool = Tool::Crop;
             return;
         }
-        if let Some(state) = &mut self.edit {
-            state.crop = None;
-            state.tool = tool;
+        // Leaving the crop tool **applies** what the rectangle says rather
+        // than throwing it away: the crop is a rectangle on the document until
+        // the file is written, so picking up the arrow to draw on the cropped
+        // picture is not "cancel the crop", it is "show me the crop".
+        crop::apply(state, bounds);
+        state.crop = None;
+        state.tool = tool;
+    }
+
+    /// `0` in edit mode — throw every edit away, in one undoable step.
+    fn reset_edits(&mut self) {
+        let bounds = self.edit_bounds();
+        let Some(state) = &mut self.edit else { return };
+        // A live crop rectangle nobody applied goes too, and the crop tool is
+        // handed a fresh full-picture rectangle rather than being put away:
+        // `0` resets the edits, it does not change which tool is in hand.
+        let cropping = state.crop.is_some();
+        if state.doc == dlv_doc::edit::EditDoc::default() && !cropping {
+            self.toasts.notify("Nothing to reset", false);
+            return;
         }
+        state.checkpoint();
+        state.doc = dlv_doc::edit::EditDoc::default();
+        state.text = None;
+        state.drag = None;
+        state.pending_cut = None;
+        if cropping {
+            state.crop = Some(crop::CropState::start(None, bounds.unwrap_or_default()));
+        }
+        self.close_grade();
+        self.toasts.notify("Edits reset", false);
     }
 
     /// `Enter`: apply the crop, or commit the text field.
@@ -1447,20 +1526,33 @@ impl App {
             .player
             .as_ref()
             .filter(|p| p.kind().is_some())
-            .map(|p| p.state().position_us)
+            .map(Player::position_us)
             .unwrap_or(0);
         Some((*info, at.clamp(0, info.duration_us.max(0))))
     }
 
     /// Where the picture is on screen this frame, and which part of it is
     /// showing — see `edit/mod.rs`. `None` when there is nothing to map onto.
+    /// The crop the *preview* is showing through, which is the document's crop
+    /// except while the crop tool is in hand.
+    ///
+    /// The crop is non-destructive until save, and that has to be visible:
+    /// with the crop tool out you see the **whole source** with the rectangle
+    /// drawn on it, so a crop can be pulled back open however many times you
+    /// come back to it; with any other tool you see the cropped picture, which
+    /// is what the file will look like. Nothing about the document changes
+    /// between the two — only which rectangle the viewer calls "the content".
+    fn preview_crop(&self) -> Option<dlv_doc::edit::Rect> {
+        let state = self.edit.as_ref()?;
+        if !self.edit_mode || state.crop.is_some() {
+            return None;
+        }
+        state.doc.crop
+    }
+
     fn mapping(&self, area: egui::Rect, now: Instant) -> Option<Mapping> {
         let bounds = self.edit_bounds()?;
-        let content = self
-            .edit
-            .as_ref()
-            .and_then(|s| s.doc.crop)
-            .unwrap_or(bounds);
+        let content = self.preview_crop().unwrap_or(bounds);
         let offset = egui::vec2(
             self.gestures.handoff_offset(now),
             self.gestures.dismiss_offset(now) + self.gestures.page_offset(now),
@@ -1543,15 +1635,37 @@ impl App {
                 if pointer.pressed {
                     match ui::editbar::hit(bar, pos) {
                         Some(ui::editbar::Hit::Tool(tool)) => self.set_tool(tool),
+                        // Picking a colour closes the menu: a dropdown that
+                        // stays open after it has been used is a dropdown you
+                        // have to dismiss.
                         Some(ui::editbar::Hit::Color(i)) => {
                             if let Some(state) = &mut self.edit {
                                 state.color = i;
+                                state.palette_open = false;
+                            }
+                        }
+                        Some(ui::editbar::Hit::Palette) => {
+                            if let Some(state) = &mut self.edit {
+                                state.palette_open = !state.palette_open;
+                            }
+                        }
+                        Some(ui::editbar::Hit::Size(size)) => {
+                            if let Some(state) = &mut self.edit {
+                                state.size = size;
                             }
                         }
                         None => {}
                     }
                 }
                 return true;
+            }
+            // A press anywhere else puts the palette away — the same thing
+            // clicking off any menu does, and the reason it needs no close
+            // button of its own.
+            if pointer.pressed {
+                if let Some(state) = &mut self.edit {
+                    state.palette_open = false;
+                }
             }
         }
         if self.edit.as_ref().is_some_and(|s| s.grade_open)
@@ -2285,6 +2399,32 @@ impl App {
         }
     }
 
+    /// `D` — delete the file outright. Same bookkeeping as [`Self::trash`],
+    /// minus the one thing that makes trashing safe: there is no undo toast,
+    /// because there is nothing to undo it with.
+    fn delete(&mut self, now: Instant) {
+        let path = self.path();
+        match fileops::delete(&path) {
+            Ok(()) => {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                self.library.forget(&path);
+                if self.siblings.remove_current().is_some() {
+                    self.after_file_change(None, now);
+                } else {
+                    self.quit = true;
+                }
+                self.toasts.notify(format!("Deleted {name} — permanently"), false);
+            }
+            Err(e) => {
+                log::warn!("delete {}: {e}", path.display());
+                self.toasts.notify(format!("Delete failed: {e}"), true);
+            }
+        }
+    }
+
     fn undo(&mut self) {
         let Some(undoable) = self.toasts.take_undo() else {
             return;
@@ -2351,7 +2491,7 @@ impl App {
         // An applied crop *is* the content as far as fit, zoom and the pan
         // clamp are concerned — which is the whole reason the crop preview
         // needs no special case in the gesture layer.
-        let content = match self.edit_mode.then(|| self.edit.as_ref()?.doc.crop).flatten() {
+        let content = match self.preview_crop() {
             Some(crop) => Vec2::new(crop.width(), crop.height()),
             None => content,
         };
@@ -2606,9 +2746,13 @@ impl App {
             .as_ref()
             .filter(|p| p.kind().is_some())
             .is_some_and(|p| now < p.strip_deadline());
+        let springing = self
+            .scrub_spring
+            .is_some_and(|(_, at)| now.saturating_duration_since(at) < SCRUB_SPRING);
         fading
             || playing
             || strip_awake
+            || springing
             // A scripted drag is played one phase per frame and there is no
             // input event to carry it (§8).
             || self.synth.is_some()
@@ -2708,6 +2852,7 @@ impl App {
                     phase: 0,
                 });
             }
+            Some(Step::Dismiss(drop)) => self.gestures.hold_dismiss(*drop),
             None => {}
         }
         // A click on the toast's Undo button is the same command the `u` key is.
@@ -2754,7 +2899,7 @@ impl App {
         let pointer_pos = input
             .pointer
             .map(|p| area.center() + egui::vec2(p.x, p.y));
-        self.draw_content(&painter, area, input.now, pointer_pos);
+        self.draw_content(&painter, area, input.now, pointer_pos, input.pointer_down);
         self.draw_overlays(ui, area, input.now);
     }
 
@@ -2806,6 +2951,7 @@ impl App {
         let audio = player.kind() == Some(DocKind::Audio);
 
         if input.pointer_pressed {
+            self.scrub_spring = None;
             // The trim strip sits above the transport strip — checked first so
             // the two never fight over a pixel. Only the seek *bar* scrubs:
             // the play glyph and the labels are clicks like any other.
@@ -2846,11 +2992,56 @@ impl App {
             if let Some(f) = f {
                 player.seek_fraction(f, input.now);
             }
+            // The Range's rubber band. Past either end of the track the handle
+            // keeps following the pointer, but asymptotically — so the drag
+            // says "this is the end" by going elastic rather than by going
+            // dead. Only the seek bar has it: the trim strip and the waveform
+            // are not handles.
+            self.scrub_overshoot = match (target, self.transport_bar) {
+                (Scrub::Transport, Some(b)) => {
+                    let overflow = if pos.x < b.left() {
+                        pos.x - b.left()
+                    } else if pos.x > b.right() {
+                        pos.x - b.right()
+                    } else {
+                        0.0
+                    };
+                    ui::transport::overshoot_for(overflow)
+                }
+                _ => 0.0,
+            };
         }
         if input.pointer_released {
             self.scrub = None;
+            // Let go and it snaps back — `back-out(1.30)`, the same curve the
+            // sub-fit zoom spring uses, so every spring in the app is one
+            // spring.
+            if self.scrub_overshoot != 0.0 {
+                self.scrub_spring = Some((self.scrub_overshoot, input.now));
+                self.scrub_overshoot = 0.0;
+            }
         }
         true
+    }
+
+    /// How far the seek handle is displaced right now: the live drag's rubber
+    /// band, or the tail of the spring that is putting it back.
+    fn scrub_overshoot_at(&self, now: Instant) -> f32 {
+        if self.scrub == Some(Scrub::Transport) {
+            return self.scrub_overshoot;
+        }
+        match self.scrub_spring {
+            Some((from, at)) => {
+                let t = now.saturating_duration_since(at).as_secs_f32()
+                    / SCRUB_SPRING.as_secs_f32();
+                if t >= 1.0 {
+                    0.0
+                } else {
+                    from * (1.0 - gesture::Easing::BackOut.apply(t))
+                }
+            }
+            None => 0.0,
+        }
     }
 
     /// Advance whatever is moving — the looping animation's frame, and the
@@ -2895,6 +3086,7 @@ impl App {
         area: egui::Rect,
         now: Instant,
         pointer: Option<egui::Pos2>,
+        pointer_down: bool,
     ) {
         let mut view = self.gestures.view();
         let x = self.gestures.handoff_offset(now);
@@ -2976,13 +3168,11 @@ impl App {
         // copy when the grade is live (`tick_grade`), through the crop when
         // one is applied. Both are `None` at the identity, and then this is
         // M1's draw exactly (§4.5's "free when untouched").
-        let (main, crop) = if self.edit_mode {
-            (
-                self.graded.as_ref().or(self.image.as_ref()),
-                self.edit.as_ref().and_then(|s| s.doc.crop),
-            )
+        let crop = self.preview_crop();
+        let main = if self.edit_mode {
+            self.graded.as_ref().or(self.image.as_ref())
         } else {
-            (self.image.as_ref(), None)
+            self.image.as_ref()
         };
 
         match (self.placeholder.as_ref(), main) {
@@ -2999,8 +3189,8 @@ impl App {
                     Some(w) => {
                         let progress = self
                             .player
-                            .as_ref()
-                            .map(|p| ui::transport::progress(&p.state()))
+                            .as_mut()
+                            .map(|p| ui::transport::progress(&p.state_at(now)))
                             .unwrap_or(0.0);
                         ui::waveform::draw(painter, area, w, progress);
                     }
@@ -3042,16 +3232,17 @@ impl App {
             }
         }
 
-        if let Some(player) = &self.player {
-            if player.kind().is_some() {
-                self.transport_bar = ui::transport::draw(
-                    painter,
-                    area,
-                    &player.state(),
-                    player.strip_alpha(now),
-                    pointer,
-                    self.scrub == Some(Scrub::Transport),
-                );
+        if self.player.as_ref().is_some_and(|p| p.kind().is_some()) {
+            let grab = ui::transport::Grab {
+                scrubbing: self.scrub == Some(Scrub::Transport),
+                down: pointer_down,
+                overshoot: self.scrub_overshoot_at(now),
+            };
+            if let Some(player) = &mut self.player {
+                let state = player.state_at(now);
+                let alpha = player.strip_alpha(now);
+                self.transport_bar =
+                    ui::transport::draw(painter, area, &state, alpha, pointer, grab);
             }
         }
 
@@ -3126,6 +3317,16 @@ impl App {
 
     fn draw_overlays(&mut self, ui: &mut egui::Ui, area: egui::Rect, now: Instant) {
         let painter = ui.painter().clone();
+
+        // The dismiss hint, drawn straight off the live drop — so it arrives
+        // with the drag, arms itself at the commit distance, and leaves with
+        // the spring-back without needing any state of its own.
+        ui::dismiss::draw(
+            &painter,
+            area,
+            self.gestures.dismiss_offset(now),
+            gesture::DISMISS_DISTANCE,
+        );
 
         if self.info_open {
             let meta = self.meta.get_or_insert_with(|| {
