@@ -116,6 +116,34 @@ pub fn overshoot_for(overflow_px: f32) -> f32 {
 /// timecode beside it.
 const OVERSHOOT_ROOM: f32 = 18.0;
 
+/// The edit marks drawn **on** the position bar (§6 M5, revised).
+///
+/// M5 gave the trim its own strip above this one, which meant a clip being
+/// edited had two timelines: one you scrub and one you cut, at different
+/// widths, with the playhead drawn twice. The information was right and the
+/// instrument was wrong. There is one timeline now — this one, the Range with
+/// its grabbable handle — and the trim is drawn *into* it: the ends that will
+/// not be written dimmed, the cut ranges struck through, brackets at the in
+/// and out points.
+pub struct Marks<'a> {
+    pub doc: &'a dlv_doc::edit::EditDoc,
+    /// The first `X` press, waiting for its second.
+    pub pending_cut: Option<i64>,
+}
+
+/// How tall the edit bands are: enough to read as a region of the clip rather
+/// than as a thicker bit of track, and short enough to sit under the handle.
+const BAND_H: f32 = 14.0;
+const CUT_COLOR: Color32 = Color32::from_rgb(146, 52, 52);
+
+/// Where the strip's controls landed, so the pointer layer can claim exactly
+/// the bar as a scrubber and exactly the glyph as a button.
+#[derive(Debug, Clone, Copy)]
+pub struct Hits {
+    pub bar: Rect,
+    pub glyph: Rect,
+}
+
 /// Draw the strip and report where the seek bar landed, so the pointer layer
 /// can claim exactly the bar — and nothing else — as a scrubber.
 ///
@@ -130,7 +158,8 @@ pub fn draw(
     alpha: f32,
     pointer: Option<egui::Pos2>,
     grab: Grab,
-) -> Option<Rect> {
+    marks: Option<Marks>,
+) -> Option<Hits> {
     let scrubbing = grab.scrubbing;
     if alpha <= 0.01 {
         return None;
@@ -218,26 +247,26 @@ pub fn draw(
         );
         right -= w + GAP;
     }
-    if (state.rate - 1.0).abs() > 0.01 && state.playing {
-        let label = rate_label(state.rate);
-        let w = crate::ui::text_width(painter, &label, FONT_SIZE);
-        painter.text(
-            egui::pos2(right, mid),
-            Align2::RIGHT_CENTER,
-            &label,
-            font.clone(),
-            a(ACCENT, 1.0),
-        );
-        right -= w + GAP;
-    }
+    // The shuttle rate **replaces** the duration rather than sitting beside
+    // it, and the slot keeps the duration's width either way. It used to be an
+    // extra label, which meant every `l` press shoved the whole position bar
+    // sideways — the one part of the strip that must never move, since the
+    // hand is on it.
+    let total_w = crate::ui::text_width(painter, &total, FONT_SIZE);
+    let shuttling = (state.rate - 1.0).abs() > 0.01 && state.playing;
+    let (label, ink) = if shuttling {
+        (rate_label(state.rate), ACCENT)
+    } else {
+        (total.clone(), TEXT_DIM)
+    };
     painter.text(
         egui::pos2(right, mid),
         Align2::RIGHT_CENTER,
-        &total,
+        &label,
         font,
-        a(TEXT_DIM, 1.0),
+        a(ink, 1.0),
     );
-    right -= crate::ui::text_width(painter, &total, FONT_SIZE) + GAP;
+    right -= total_w.max(crate::ui::text_width(painter, &label, FONT_SIZE)) + GAP;
 
     // The position bar fills whatever is left between the two label groups,
     // minus the room the rubber band needs to stretch into at either end
@@ -249,6 +278,7 @@ pub fn draw(
     if bar.width() < 20.0 {
         return None;
     }
+    let hits = Hits { bar, glyph: glyph_rect };
 
     // ── The Range, painted (delightstack `Range.svelte`) ───────────────────
     let hovered = scrubbing || pointer.is_some_and(|p| bar.expand2(egui::vec2(4.0, 10.0)).contains(p));
@@ -289,6 +319,73 @@ pub fn draw(
             a(Color32::from_rgb(255, 255, 255), 0.26),
         );
     }
+    // ── The edits, over the track (§6 M5's strip, folded in here) ──────────
+    //
+    // Over, not under: the played segment is near-white and 5 px thick, and a
+    // band drawn behind it lost its middle to exactly the part a person is
+    // looking at.
+    if let Some(marks) = &marks {
+        let duration = state.duration_us.max(1);
+        let at = |us: i64| {
+            bar.left() + bar.width() * (us.clamp(0, duration) as f32 / duration as f32)
+        };
+        let band = |from: i64, to: i64| {
+            Rect::from_min_max(
+                egui::pos2(at(from), mid - BAND_H / 2.0),
+                egui::pos2(at(to).max(at(from) + 1.5), mid + BAND_H / 2.0),
+            )
+        };
+        let (in_us, out_us) = marks
+            .doc
+            .trim
+            .map_or((0, duration), |(x, y)| (x.min(y), x.max(y)));
+        // The ends that will not be written: darkened, so what survives is
+        // what is *lit*.
+        for (from, to) in [(0, in_us), (out_us, duration)] {
+            if to > from {
+                painter.rect_filled(band(from, to), CornerRadius::same(2), a(Color32::BLACK, 0.62));
+            }
+        }
+        // Cuts on top, so an explicit removal reads as a removal rather than
+        // as an absence. Only the part inside the trim bites, so only that
+        // part is drawn.
+        for (x, y) in &marks.doc.cuts {
+            let (from, to) = ((*x.min(y)).max(in_us), (*y.max(x)).min(out_us));
+            if to > from {
+                painter.rect_filled(band(from, to), CornerRadius::same(2), a(CUT_COLOR, 1.0));
+            }
+        }
+        // The in/out brackets, only once they have been moved off the file's
+        // own edges.
+        if marks.doc.trim.is_some() {
+            for (x, dir) in [(at(in_us), 1.0f32), (at(out_us), -1.0)] {
+                let stroke = egui::Stroke::new(2.0, a(ACCENT, 1.0));
+                let (top, bottom) = (mid - BAND_H / 2.0, mid + BAND_H / 2.0);
+                painter.line_segment([egui::pos2(x, top), egui::pos2(x, bottom)], stroke);
+                for y in [top + 1.0, bottom - 1.0] {
+                    painter.line_segment(
+                        [egui::pos2(x, y), egui::pos2(x + dir * 5.0, y)],
+                        stroke,
+                    );
+                }
+            }
+        }
+        // The pending `X` mark, dashed so it does not read as a committed edge.
+        if let Some(mark) = marks.pending_cut {
+            let x = at(mark);
+            let mut y = mid - BAND_H / 2.0;
+            while y < mid + BAND_H / 2.0 {
+                let end = (y + 3.0).min(mid + BAND_H / 2.0);
+                painter.line_segment(
+                    [egui::pos2(x, y), egui::pos2(x, end)],
+                    egui::Stroke::new(2.0, a(crate::ui::DANGER, 1.0)),
+                );
+                y += 6.0;
+            }
+        }
+    }
+
+
     // The handle: a pill that widens under the pointer and squashes slightly
     // while held, with a halo saying how engaged it is.
     let (hw, hh, halo, halo_a) = if scrubbing {
@@ -329,7 +426,7 @@ pub fn draw(
             );
         }
     }
-    Some(bar)
+    Some(hits)
 }
 
 /// How far through the file the playhead is, 0..=1.

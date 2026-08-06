@@ -159,10 +159,19 @@ impl Playhead {
         // Never more than one frame ahead of what has actually been decoded,
         // and never backwards while running forwards (nor forwards while
         // running back) — an interpolation that reverses reads as a glitch.
+        //
+        // Written as two independent bounds rather than one `clamp`, because
+        // the two can genuinely cross: the controller's position can step
+        // *back* a little — a small correction, or the first frames after a
+        // resume — while `shown` is still out ahead of it, and `clamp` panics
+        // on `min > max`. The cap wins when they disagree, which lands the
+        // playhead on the truth instead of killing the process.
         self.shown = if rate > 0.0 {
-            target.clamp(self.shown, raw + self.step_us)
+            let cap = raw + self.step_us;
+            target.min(cap).max(self.shown.min(cap))
         } else {
-            target.clamp(raw - self.step_us, self.shown)
+            let floor = raw - self.step_us;
+            target.max(floor).min(self.shown.max(floor))
         };
         self.shown
     }
@@ -538,6 +547,33 @@ mod tests {
             assert!(shown >= last, "{shown} < {last}");
             last = shown;
         }
+    }
+
+    /// The controller's position can step **back** a little without that being
+    /// a seek — a correction, or the first frames after a resume — while the
+    /// interpolation is still out ahead of it. That crossed the two bounds of
+    /// what used to be one `clamp`, and `clamp` panics on `min > max`: playing
+    /// a clip killed the process. The cap wins now.
+    #[test]
+    fn a_small_backwards_correction_does_not_panic() {
+        let t0 = Instant::now();
+        let mut p = Playhead::new(t0);
+        p.update(0, t0, true, 1.0);
+        p.update(40_000, t0 + Duration::from_millis(40), true, 1.0);
+        // Glide out ahead of the decoded frame…
+        let ahead = p.update(40_000, t0 + Duration::from_millis(70), true, 1.0);
+        assert!(ahead > 40_000, "{ahead}");
+        // …then have the controller answer with something *earlier*, by less
+        // than a seek's worth.
+        let back = p.update(20_000, t0 + Duration::from_millis(71), true, 1.0);
+        assert!(back <= 20_000 + p.step_us, "{back}");
+        // The same, running backwards under a reverse shuttle.
+        let mut p = Playhead::new(t0);
+        p.update(1_000_000, t0, true, -2.0);
+        p.update(960_000, t0 + Duration::from_millis(40), true, -2.0);
+        let behind = p.update(960_000, t0 + Duration::from_millis(70), true, -2.0);
+        let forward = p.update(1_000_000, t0 + Duration::from_millis(71), true, -2.0);
+        assert!(forward >= 1_000_000 - p.step_us, "{behind} then {forward}");
     }
 
     /// A discrete press is never paced — that is the whole difference.

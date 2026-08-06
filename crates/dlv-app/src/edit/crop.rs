@@ -78,6 +78,40 @@ impl Handle {
     }
 }
 
+/// One side of the rectangle, for the keyboard nudge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Edge {
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+
+/// delightvideo's frame-mode step (§7.3 there): 10 px, `Shift` 1, `Ctrl` 100.
+pub fn nudge_step(shift: bool, ctrl: bool) -> f32 {
+    if shift {
+        1.0
+    } else if ctrl {
+        100.0
+    } else {
+        10.0
+    }
+}
+
+/// Cut `edge` in by `delta` pixels — negative grows it back out, which is what
+/// `Alt` does. Never inverts, never leaves `bounds`, and never shrinks a side
+/// below [`MIN_SIDE`]: a crop you cannot see is a crop you cannot get back.
+pub fn nudge(r: Rect, edge: Edge, delta: f32, bounds: Rect) -> Rect {
+    let mut out = r;
+    match edge {
+        Edge::Top => out.y0 = (r.y0 + delta).clamp(bounds.y0, r.y1 - MIN_SIDE),
+        Edge::Bottom => out.y1 = (r.y1 - delta).clamp(r.y0 + MIN_SIDE, bounds.y1),
+        Edge::Left => out.x0 = (r.x0 + delta).clamp(bounds.x0, r.x1 - MIN_SIDE),
+        Edge::Right => out.x1 = (r.x1 - delta).clamp(r.x0 + MIN_SIDE, bounds.x1),
+    }
+    out
+}
+
 /// The live crop rectangle. Absent when the crop tool is not in hand.
 pub struct CropState {
     pub rect: Rect,
@@ -510,6 +544,32 @@ mod tests {
         assert!(s.crop.is_none());
         assert!(s.doc.crop.is_none());
         assert!(!s.is_dirty());
+    }
+
+    /// The keyboard crop, delightvideo's frame mode: an arrow cuts that edge,
+    /// Alt grows it back, Shift is 1 px and Ctrl is 100.
+    #[test]
+    fn arrow_keys_cut_the_edge_they_point_at() {
+        let b = bounds();
+        assert_eq!(nudge_step(false, false), 10.0);
+        assert_eq!(nudge_step(true, false), 1.0);
+        assert_eq!(nudge_step(false, true), 100.0);
+
+        let r = nudge(b, Edge::Top, 10.0, b);
+        assert_eq!((r.y0, r.y1, r.x0, r.x1), (10.0, 300.0, 0.0, 400.0));
+        let r = nudge(r, Edge::Bottom, 40.0, b);
+        assert_eq!(r.y1, 260.0);
+        let r = nudge(r, Edge::Left, 25.0, b);
+        assert_eq!(r.x0, 25.0);
+        let r = nudge(r, Edge::Right, 25.0, b);
+        assert_eq!(r.x1, 375.0);
+        // Alt is a negative delta, and it stops at the source's own edge.
+        let r = nudge(r, Edge::Right, -1000.0, b);
+        assert_eq!(r.x1, 400.0);
+        // …and a side can never be cut past its opposite.
+        let r = nudge(r, Edge::Top, 10_000.0, b);
+        assert!(r.y1 - r.y0 >= MIN_SIDE, "{r:?}");
+        assert!(r.y0 < r.y1);
     }
 
     #[test]

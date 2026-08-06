@@ -303,7 +303,14 @@ impl Keymap {
         reg(Global, vec![Chord::plain(Key::Escape)], Command::Escape);
         reg(Global, vec![Chord::plain(Key::Tab)], Command::ToggleEdit);
         reg(Global, vec![Chord::plain(Key::F)], Command::Fullscreen);
+        // `?` arrives as one of two things depending on how the compositor
+        // reports the logical key: `Shift`+`/`, or the character key egui calls
+        // `Questionmark` (with or without the shift flag still attached). All
+        // three are the same keystroke to the hand, so all three are bound —
+        // binding only the first is why `?` did nothing on Wayland.
         reg(Global, vec![Chord::shift(Key::Slash)], Command::Help);
+        reg(Global, vec![Chord::plain(Key::Questionmark)], Command::Help);
+        reg(Global, vec![Chord::shift(Key::Questionmark)], Command::Help);
 
         // Transport — reserved keys, so they can only live here (§5).
         reg(Global, vec![Chord::plain(Key::K)], Command::PlayPause);
@@ -324,8 +331,15 @@ impl Keymap {
         // ── View (§5) ───────────────────────────────────────────────────────
         reg(View, vec![Chord::plain(Key::ArrowLeft)], Command::PrevSibling);
         reg(View, vec![Chord::plain(Key::ArrowRight)], Command::NextSibling);
-        let g = Chord::plain(Key::G);
-        reg(View, vec![g, g], Command::FirstSibling);
+        // `g` opens the grade panel from view mode, the same way `c` opens the
+        // crop from view mode — reaching for a control *is* the request to
+        // edit, and having to press Tab first is a step that carries no
+        // information. That costs the `gg` chord, since a bound `g` can never
+        // be a prefix of one: first/last in the folder move to Home/End, which
+        // is where a reader would look for them anyway, and `G` is unchanged.
+        reg(View, vec![Chord::plain(Key::G)], Command::GradePanel);
+        reg(View, vec![Chord::plain(Key::Home)], Command::FirstSibling);
+        reg(View, vec![Chord::plain(Key::End)], Command::LastSibling);
         reg(View, vec![Chord::shift(Key::G)], Command::LastSibling);
         reg(View, vec![Chord::plain(Key::Equals)], Command::ZoomIn);
         // `+` is Shift+= on every layout this runs on, and pressing Shift to
@@ -354,6 +368,26 @@ impl Keymap {
         for (key, cmd) in TOOL_KEYS {
             reg(View, vec![Chord::plain(*key)], *cmd);
         }
+
+        // Saving is not a *mode*, it is what you do with the edits — and the
+        // edits are just as visible in preview mode, which is the whole point
+        // of preview mode showing them. So `s`, `S`, `C` and `Ctrl+e` live in
+        // View too, and do nothing at all when there is no session behind them.
+        reg(View, vec![Chord::plain(Key::S)], Command::Save);
+        reg(View, vec![Chord::shift(Key::S)], Command::SaveOverwrite);
+        reg(View, vec![Chord::shift(Key::C)], Command::SaveStreamCopy);
+        reg(
+            View,
+            vec![Chord {
+                mods: Mods {
+                    ctrl: true,
+                    shift: false,
+                    alt: false,
+                },
+                key: Key::E,
+            }],
+            Command::Export,
+        );
 
         // ── Edit, stacked on View (§5, §6 M4) ───────────────────────────────
         // Pushed only while edit mode is on, so every one of these shadows a
@@ -425,6 +459,29 @@ impl Keymap {
         reg(Edit, vec![Chord::plain(Key::ArrowDown)], Command::GradeNext);
         reg(Edit, vec![Chord::plain(Key::ArrowLeft)], Command::GradeLess);
         reg(Edit, vec![Chord::plain(Key::ArrowRight)], Command::GradeMore);
+        // Crop by keyboard, delightvideo's frame mode verbatim (§7.3 there):
+        // an arrow cuts that edge, `Alt` grows it back out, `Shift` makes the
+        // step 1 px and `Ctrl` 100 px. The plain arrows carry the 10 px step
+        // through the grade commands above — with the crop tool in hand those
+        // four route here first, and with it put away they mean what they
+        // always meant. The modified forms need bindings of their own, and
+        // fall back to their old meanings the same way (`router::execute`).
+        for (key, cmd) in [
+            (Key::ArrowUp, Command::CropTop),
+            (Key::ArrowDown, Command::CropBottom),
+            (Key::ArrowLeft, Command::CropLeft),
+            (Key::ArrowRight, Command::CropRight),
+        ] {
+            for mods in [
+                Mods { ctrl: false, shift: true, alt: false },
+                Mods { ctrl: true, shift: false, alt: false },
+                Mods { ctrl: false, shift: false, alt: true },
+                Mods { ctrl: false, shift: true, alt: true },
+                Mods { ctrl: true, shift: false, alt: true },
+            ] {
+                reg(Edit, vec![Chord { mods, key }], cmd);
+            }
+        }
         // Video trim (§5, §6 M5). `i` shadows the info panel and `X`/`C` are
         // the shifted forms of the pixelate and crop tools — all three only
         // exist while edit mode is on, which is exactly what §5's "shadows
@@ -730,12 +787,83 @@ mod tests {
 
     #[test]
     fn chord_prefix_lookup() {
-        let km = Keymap::default_bindings();
+        let mut km = Keymap::default();
         let g = Chord::plain(Key::G);
+        km.register(Context::View, vec![g, g], Command::FirstSibling)
+            .expect("register");
         let ctxs = [Context::View, Context::Global];
         assert_eq!(km.lookup(&ctxs, &[], g), Lookup::Prefix);
         assert_eq!(km.lookup(&ctxs, &[g], g), Lookup::Match(Command::FirstSibling));
         assert_eq!(km.lookup(&ctxs, &[g], Chord::plain(Key::Q)), Lookup::None);
+    }
+
+    /// `g` reaches the grade panel from view mode — the door `c` already is
+    /// for the crop — and the folder's ends moved to Home/End to pay for it.
+    #[test]
+    fn g_grades_from_view_mode_and_home_end_take_over_the_folder_ends() {
+        let km = Keymap::default_bindings();
+        let view = [Context::View, Context::Global];
+        assert_eq!(
+            km.lookup(&view, &[], Chord::plain(Key::G)),
+            Lookup::Match(Command::GradePanel)
+        );
+        assert_eq!(
+            km.lookup(&view, &[], Chord::plain(Key::Home)),
+            Lookup::Match(Command::FirstSibling)
+        );
+        assert_eq!(
+            km.lookup(&view, &[], Chord::plain(Key::End)),
+            Lookup::Match(Command::LastSibling)
+        );
+        // …and a PDF still steals Home/End for its own pages.
+        let pdf = [Context::Pdf, Context::View, Context::Global];
+        assert_eq!(
+            km.lookup(&pdf, &[], Chord::plain(Key::Home)),
+            Lookup::Match(Command::PageFirst)
+        );
+    }
+
+    /// `?` is bound however the compositor spells it.
+    #[test]
+    fn every_spelling_of_question_mark_opens_the_help() {
+        let km = Keymap::default_bindings();
+        for chord in [
+            Chord::shift(Key::Slash),
+            Chord::plain(Key::Questionmark),
+            Chord::shift(Key::Questionmark),
+        ] {
+            assert_eq!(
+                km.lookup(&[Context::Global], &[], chord),
+                Lookup::Match(Command::Help),
+                "{chord:?}"
+            );
+        }
+    }
+
+    /// The crop nudge: an arrow with any of the three modifiers is a crop
+    /// command in edit mode, and untouched everywhere else.
+    #[test]
+    fn modified_arrows_crop_in_edit_mode_only() {
+        let km = Keymap::default_bindings();
+        let edit = [Context::Edit, Context::View, Context::Global];
+        let view = [Context::View, Context::Global];
+        assert_eq!(
+            km.lookup(&edit, &[], Chord::shift(Key::ArrowUp)),
+            Lookup::Match(Command::CropTop)
+        );
+        assert_eq!(
+            km.lookup(
+                &edit,
+                &[],
+                Chord { mods: Mods { ctrl: false, shift: false, alt: true }, key: Key::ArrowRight }
+            ),
+            Lookup::Match(Command::CropRight)
+        );
+        // Outside edit mode Shift+↑ is still the volume.
+        assert_eq!(
+            km.lookup(&view, &[], Chord::shift(Key::ArrowUp)),
+            Lookup::Match(Command::VolumeUp)
+        );
     }
 
     #[test]

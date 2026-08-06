@@ -106,7 +106,11 @@ impl Toasts {
     }
 
     /// Draw the toast and retire it once its life is over.
-    pub fn draw(&mut self, painter: &Painter, area: Rect, now: Instant) {
+    /// `lift` is how far up to move the toast so it does not land on top of
+    /// something else — the transport strip, whose position bar is now also
+    /// the trim timeline, and covering a timeline with a message *about* the
+    /// timeline is the one place a bottom-centre toast cannot go.
+    pub fn draw(&mut self, painter: &Painter, area: Rect, now: Instant, lift: f32) {
         let Some(toast) = &mut self.current else {
             return;
         };
@@ -134,7 +138,7 @@ impl Toasts {
         };
         let width = text_w + undo_w + CARD_PADDING * 2.0;
         let rect = Rect::from_center_size(
-            egui::pos2(area.center().x, area.bottom() - MARGIN - HEIGHT / 2.0),
+            egui::pos2(area.center().x, area.bottom() - MARGIN - HEIGHT / 2.0 - lift),
             Vec2::new(width, HEIGHT),
         );
 

@@ -49,6 +49,15 @@ const POSITION_LINGER: Duration = Duration::from_millis(1400);
 /// past the end of the track (delightstack `Range`'s release).
 const SCRUB_SPRING: Duration = Duration::from_millis(420);
 
+/// How long the pointer has to stay down before it means "show me the file the
+/// way it is on disk" rather than a click.
+///
+/// Comfortably past `gesture::TAP_DURATION` (150 ms), which is what keeps the
+/// two readings of the same press apart: a click on a video plays or pauses
+/// it, and a *hold* on anything peels the edits off so the before and the
+/// after can be compared without saving either.
+const BYPASS_HOLD: Duration = Duration::from_millis(220);
+
 /// One uploaded image plus the display transform it wants.
 ///
 /// `_handle` is `Some` for pixels egui owns (a decoded still, an animation
@@ -242,7 +251,6 @@ fn parse_drag(arg: Option<&str>) -> Option<Step> {
 /// bar, or the audio waveform.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Scrub {
-    Trim,
     Transport,
     Waveform,
 }
@@ -302,10 +310,11 @@ impl SynthDrag {
 struct AnimState {
     anim: Arc<Animation>,
     started: Instant,
-    /// Which frame the texture currently holds, and the grade it was uploaded
-    /// with — both, because M6 grades the frame on its way to the texture and
-    /// a slider move has to re-upload the frame that is already showing.
-    index: Option<(usize, GradeParams)>,
+    /// Which frame the texture currently holds, and the document it was
+    /// uploaded through — both, because the edit is applied on the frame's way
+    /// to the texture and a slider move has to re-upload the frame that is
+    /// already showing.
+    index: Option<(usize, dlv_doc::edit::EditDoc, bool)>,
     texture: Option<egui::TextureHandle>,
     /// Where the clock stopped, when `Space` froze it (§6 M6). The animation
     /// keeps looping while it is annotated — this is the deliberate escape
@@ -351,39 +360,80 @@ impl AnimState {
     /// The frame due at `now`, uploaded if it is not the one already up.
     /// `None` means nothing changed and the last texture still stands.
     ///
-    /// `grade` is M6's live grade preview: the frame is graded on the CPU, by
-    /// `dlv_doc::grade::apply` — **the bake's own function** — on its way into
-    /// the texture. Not the still pipeline's GPU pass, because that one caches
-    /// its source by path and a new source arrives here ten times a second;
-    /// and not a second WGSL shader, because then the preview and the file
-    /// would be two computations instead of one. At the identity it is a
-    /// no-op and nothing is copied at all.
-    fn tick(&mut self, ctx: &egui::Context, now: Instant, grade: &GradeParams) -> Option<Texture> {
+    /// `edit` is the live preview: the frame goes through the CPU on its way
+    /// into the texture, by **the bake's own functions** — `grade::apply`, or
+    /// (when `fully` is set) the whole of `save::bake`. Not the still
+    /// pipeline's GPU pass, because that one caches its source by path and a
+    /// new source arrives here ten times a second; and not a second WGSL
+    /// shader, because then the preview and the file would be two computations
+    /// instead of one. At the identity it is a no-op and nothing is copied.
+    ///
+    /// `fully` is the difference between the two previews. Edit mode grades
+    /// only, and paints the annotations over the texture with egui so a drag
+    /// stays live; preview mode bakes everything — annotations, crop, and the
+    /// real mosaic behind a `Pixelate` — because it is showing the file, not
+    /// an editor.
+    fn tick(
+        &mut self,
+        ctx: &egui::Context,
+        now: Instant,
+        edit: &dlv_doc::edit::EditDoc,
+        fully: bool,
+    ) -> Option<Texture> {
         let want = self.anim.frame_at(self.elapsed(now));
-        if self.index.as_ref() == Some(&(want, *grade)) && self.texture.is_some() {
+        if self
+            .index
+            .as_ref()
+            .is_some_and(|(i, doc, f)| *i == want && doc == edit && *f == fully)
+            && self.texture.is_some()
+        {
             return None;
         }
         let frame = self.anim.frames.get(want)?;
-        let size = [self.anim.width as usize, self.anim.height as usize];
-        let image = if grade.is_identity() {
-            egui::ColorImage::from_rgba_unmultiplied(size, &frame.rgba)
+        let mut size = (self.anim.width, self.anim.height);
+        let image = if fully && !edit.is_clean() {
+            // The animation is decoded upright, so the bake must not rotate.
+            let baked = dlv_doc::save::bake(
+                self.anim.width,
+                self.anim.height,
+                &frame.rgba,
+                Orientation::Normal,
+                edit,
+            )
+            .ok()?;
+            size = (baked.width, baked.height);
+            egui::ColorImage::from_rgba_unmultiplied(
+                [baked.width as usize, baked.height as usize],
+                &baked.rgba,
+            )
+        } else if edit.grade.is_identity() {
+            egui::ColorImage::from_rgba_unmultiplied(
+                [size.0 as usize, size.1 as usize],
+                &frame.rgba,
+            )
         } else {
             let mut rgba = frame.rgba.clone();
-            dlv_doc::grade::apply(&mut rgba, grade);
-            egui::ColorImage::from_rgba_unmultiplied(size, &rgba)
+            dlv_doc::grade::apply(&mut rgba, &edit.grade);
+            egui::ColorImage::from_rgba_unmultiplied([size.0 as usize, size.1 as usize], &rgba)
         };
         match &mut self.texture {
-            Some(handle) => handle.set(image, egui::TextureOptions::LINEAR),
-            None => {
-                self.texture = Some(ctx.load_texture("animation", image, egui::TextureOptions::LINEAR))
+            // A full bake can change the size (a crop), and egui's `set`
+            // wants the handle's own dimensions — so a resize gets a fresh
+            // texture rather than an assertion.
+            Some(handle) if handle.size() == [size.0 as usize, size.1 as usize] => {
+                handle.set(image, egui::TextureOptions::LINEAR)
+            }
+            _ => {
+                self.texture =
+                    Some(ctx.load_texture("animation", image, egui::TextureOptions::LINEAR))
             }
         }
-        self.index = Some((want, *grade));
+        self.index = Some((want, edit.clone(), fully));
         let handle = self.texture.as_ref()?;
         Some(Texture {
             id: handle.id(),
             _handle: Some(handle.clone()),
-            size: (self.anim.width, self.anim.height),
+            size,
             orientation: Orientation::Normal,
         })
     }
@@ -407,6 +457,28 @@ impl AnimState {
         }
         now + Duration::from_millis(16)
     }
+}
+
+/// Preview mode's answer to "what would this file look like if I saved it".
+///
+/// The edit-mode preview is a *live* one — the grade through a GPU pass, the
+/// annotations painted by egui over the picture, the crop as a different
+/// content rectangle — because it has to keep up with a drag. That preview is
+/// honest about geometry and colour and deliberately approximate about one
+/// thing: `Pixelate` draws as a shaded grid, since mosaicking the texture
+/// would cost a readback for something a person aiming a rectangle only needs
+/// the *shape* of.
+///
+/// Preview mode has no drag to keep up with, so it can afford the real answer:
+/// the exact CPU bake the save runs (`dlv_doc::save::bake`), uploaded as a
+/// texture. Same function, so the preview and the file cannot disagree — and
+/// the pixelation is the genuine mosaic, not a picture of one.
+struct PreviewBake {
+    path: PathBuf,
+    /// The document these pixels were baked from. `EditDoc` is `PartialEq`, so
+    /// "is this still current" is a comparison rather than a hash.
+    doc: dlv_doc::edit::EditDoc,
+    texture: Texture,
 }
 
 /// Which of the three save paths a document takes.
@@ -497,17 +569,28 @@ pub struct App {
     /// The container the export dialog picked, for the one save it applies
     /// to. `None` means "the same container the source is".
     export_container: Option<crate::videoexport::Container>,
-    /// A navigation held up by unsaved edits, waiting for `s` / `d` / `Esc`.
-    nav_confirm: Option<i32>,
+    /// A navigation held up by unsaved edits, waiting for `s` / `d` / `Esc`,
+    /// and the moment the question went up — it expires with its own toast,
+    /// because a question nobody can see must not still be swallowing keys.
+    nav_confirm: Option<(i32, Instant)>,
+    /// Preview mode's baked picture: the file as it *would be* saved, pixels
+    /// and all (§the preview-shows-the-edit rule). `None` until something is
+    /// edited, and rebuilt only when the document it was baked from changes.
+    preview_bake: Option<PreviewBake>,
+    /// A press being held down, and where it started — the hold that peels the
+    /// edits back off (`BYPASS_HOLD`).
+    press_started: Option<(Instant, egui::Pos2)>,
+    /// True while that hold is live: show the source, not the edit.
+    bypass: bool,
     /// A scripted drag in flight (`DLV_DEBUG_CMDS` `drag=`, §8).
     synth: Option<SynthDrag>,
     /// The scrubber a press landed on, if any. It keeps the pointer for the
     /// whole drag — the Range's `setPointerCapture` — so a scrub that wanders
     /// off the strip keeps seeking instead of turning into a swipe.
     scrub: Option<Scrub>,
-    /// Where the transport's seek bar landed last frame — the only part of the
-    /// strip that scrubs, so the play glyph and labels stay clickable.
-    transport_bar: Option<egui::Rect>,
+    /// Where the transport's controls landed last frame: the seek bar is the
+    /// only part that scrubs, and the play glyph is a button in its own right.
+    transport_hits: Option<ui::transport::Hits>,
     /// The Range's rubber band on the seek handle: how far past the end of the
     /// track the drag has pulled it, and — once let go — the spring that puts
     /// it back (`ui::transport::Grab`).
@@ -522,6 +605,10 @@ pub struct App {
     keymap: Keymap,
     /// Chords typed so far in an unfinished sequence (`g` waiting for `g`).
     pending_chords: Vec<Chord>,
+    /// The modifiers on the keystroke being executed. delightvideo's
+    /// `key_mods`, and for the same reason: the crop nudge is one command
+    /// whose *step* is the modifier, so the router has to be able to see it.
+    key_mods: Mods,
 
     info_open: bool,
     help_open: bool,
@@ -580,9 +667,13 @@ impl App {
             export_dialog: None,
             export_container: None,
             nav_confirm: None,
+            preview_bake: None,
+            press_started: None,
+            bypass: false,
+            key_mods: Mods::NONE,
             synth: None,
             scrub: None,
-            transport_bar: None,
+            transport_hits: None,
             scrub_overshoot: 0.0,
             scrub_spring: None,
             swapped_at: None,
@@ -883,8 +974,13 @@ impl App {
         // Edits belong to a file, not to the viewer: moving on drops the
         // session (the confirm in `guard_navigation` is what makes sure that
         // is not a surprise), and the graded texture with it.
+        //
+        // Edit *mode* is not an edit, though, and it stays — so a folder can
+        // be swiped through with the toolbar up, marking up the two frames
+        // that need it without pressing Tab twice per file.
+        // `ensure_edit_session` opens the next file's session when it lands.
         self.edit = None;
-        self.edit_mode = false;
+        self.preview_bake = None;
         self.export_dialog = None;
         self.close_grade();
         // Same reasoning as the player below: a page texture is freed here, so
@@ -1034,7 +1130,8 @@ impl App {
 
     // ── Command router ─────────────────────────────────────────────────────
 
-    fn execute(&mut self, cmd: Command, input: &gesture::Input, held: bool) {
+    fn execute(&mut self, cmd: Command, input: &gesture::Input, held: bool, mods: Mods) {
+        self.key_mods = mods;
         match cmd {
             Command::Quit => self.quit = true,
             Command::Escape => self.escape(input),
@@ -1055,20 +1152,27 @@ impl App {
             Command::ToolText => self.set_tool(Tool::Text),
             Command::ToolPixelate => self.set_tool(Tool::Pixelate),
             Command::ToolCrop => self.set_tool(Tool::Crop),
-            Command::GradePanel => {
-                if let Some(state) = &mut self.edit {
-                    state.grade_open = !state.grade_open;
-                }
-            }
+            // Like the tool keys, `g` is a door into edit mode and not only a
+            // key you can press once you are already there: reaching for the
+            // grade *is* the request to edit.
+            Command::GradePanel => self.toggle_grade(),
             // The arrows have three meanings in edit mode, in this order: the
             // export dialog, then the grade panel, then — with neither up —
             // the ones they have everywhere else, so edit mode never takes
             // away the way out of a picture.
+            // The arrows have four meanings in edit mode, in this order: the
+            // export dialog, then the crop rectangle, then the grade panel,
+            // then — with none of the three up — the ones they have everywhere
+            // else, so edit mode never takes away the way out of a picture.
             Command::GradePrev | Command::GradeNext => {
                 let delta = if cmd == Command::GradePrev { -1 } else { 1 };
                 if let Some(dialog) = &mut self.export_dialog {
                     // Up is up: better quality, whichever way the number runs.
                     dialog.step_value(-delta);
+                } else if self.nudge_crop(
+                    if delta < 0 { crop::Edge::Top } else { crop::Edge::Bottom },
+                    mods,
+                ) {
                 } else if let Some(state) = self.edit.as_mut().filter(|s| s.grade_open) {
                     crate::edit::grade::focus(state, delta);
                 }
@@ -1077,10 +1181,35 @@ impl App {
                 let steps = if cmd == Command::GradeLess { -1.0 } else { 1.0 };
                 if let Some(dialog) = &mut self.export_dialog {
                     dialog.step_row(steps as i32);
+                } else if self.nudge_crop(
+                    if steps < 0.0 { crop::Edge::Left } else { crop::Edge::Right },
+                    mods,
+                ) {
                 } else if let Some(state) = self.edit.as_mut().filter(|s| s.grade_open) {
                     crate::edit::grade::nudge(state, steps);
                 } else {
                     self.navigate(if steps < 0.0 { -1 } else { 1 }, input.now, false);
+                }
+            }
+            // The modified arrows: only a crop command while the crop tool is
+            // in hand, and otherwise whatever the chord meant before.
+            Command::CropTop | Command::CropBottom | Command::CropLeft | Command::CropRight => {
+                let edge = match cmd {
+                    Command::CropTop => crop::Edge::Top,
+                    Command::CropBottom => crop::Edge::Bottom,
+                    Command::CropLeft => crop::Edge::Left,
+                    _ => crop::Edge::Right,
+                };
+                if !self.nudge_crop(edge, mods) {
+                    match (edge, mods.shift, mods.alt, mods.ctrl) {
+                        (crop::Edge::Top, true, false, false) => {
+                            self.transport(Command::VolumeUp, input.now, held)
+                        }
+                        (crop::Edge::Bottom, true, false, false) => {
+                            self.transport(Command::VolumeDown, input.now, held)
+                        }
+                        _ => {}
+                    }
                 }
             }
             // `0` in edit mode: back to the file as it is on disk, in one undo
@@ -1134,6 +1263,15 @@ impl App {
             Command::SaveStreamCopy => self.save_stream_copy(),
             Command::Export => self.open_export_dialog(),
 
+            // `0` is "put it back the way it was" everywhere. In edit mode
+            // that is the edits (`ResetEdits`, which is what the Edit context
+            // binds `0` to); in preview mode it is the edits too, when there
+            // are any on screen to put back — the same picture is showing, so
+            // the same key has to mean the same thing. Only with nothing
+            // edited does it fall back to the view.
+            Command::ZoomFit if self.edit.as_ref().is_some_and(EditState::is_dirty) => {
+                self.reset_edits()
+            }
             Command::ZoomIn
             | Command::ZoomOut
             | Command::ZoomFit
@@ -1370,6 +1508,42 @@ impl App {
         self.close_grade();
     }
 
+    /// Edit mode outlives the file it was turned on for (§the swipe-and-mark-up
+    /// flow): a navigation drops the *session* and keeps the *mode*, and this
+    /// opens the next session as soon as the next file has decoded far enough
+    /// to say what it is.
+    fn ensure_edit_session(&mut self) {
+        if !self.edit_mode {
+            return;
+        }
+        let path = self.path();
+        if self.edit.as_ref().is_some_and(|s| s.path == path) {
+            return;
+        }
+        let kind = match self.library.get(&path) {
+            Some(Doc::Still(_)) => DocKind::Still,
+            Some(Doc::Animated(_)) => DocKind::AnimatedStill,
+            Some(Doc::Temporal(info)) => info.kind,
+            // Nothing here can be edited, so the mode ends rather than
+            // following you into a document.
+            Some(Doc::Vector(_)) => {
+                self.leave_edit();
+                self.toasts
+                    .notify("Documents cannot be edited".to_string(), false);
+                return;
+            }
+            // Still decoding: come back next frame. A file that failed to
+            // decode at all has nothing to edit either.
+            None => {
+                if self.error.is_some() {
+                    self.leave_edit();
+                }
+                return;
+            }
+        };
+        self.edit = Some(EditState::new(&path, crate::edit::Media::from_kind(kind)));
+    }
+
     fn set_tool(&mut self, tool: Tool) {
         // Reaching for a tool is itself a request to edit: `Tab` toggles edit
         // mode, but it is not the only way in, and having to press it before
@@ -1411,6 +1585,45 @@ impl App {
         crop::apply(state, bounds);
         state.crop = None;
         state.tool = tool;
+    }
+
+    /// `g`, from either mode.
+    fn toggle_grade(&mut self) {
+        if !self.edit_mode {
+            self.toggle_edit();
+            if !self.edit_mode {
+                return;
+            }
+            // Arriving here from view mode, the panel is what was asked for —
+            // opening edit mode and then closing the panel would be one press
+            // doing two opposite things.
+            if let Some(state) = &mut self.edit {
+                state.grade_open = true;
+            }
+            return;
+        }
+        if let Some(state) = &mut self.edit {
+            state.grade_open = !state.grade_open;
+        }
+    }
+
+    /// One arrow-key crop step. Returns false when the crop tool is not in
+    /// hand, which is what lets the same chords keep their old meanings.
+    fn nudge_crop(&mut self, edge: crop::Edge, mods: Mods) -> bool {
+        if !self.edit_mode {
+            return false;
+        }
+        let bounds = self.edit_bounds().unwrap_or_default();
+        let Some(state) = self.edit.as_mut().filter(|s| s.crop.is_some()) else {
+            return false;
+        };
+        let step = crop::nudge_step(mods.shift, mods.ctrl);
+        // Alt grows the edge back out — delightvideo's frame-mode rule.
+        let delta = if mods.alt { -step } else { step };
+        if let Some(c) = &mut state.crop {
+            c.rect = crop::nudge(c.rect, edge, delta, bounds);
+        }
+        true
     }
 
     /// `0` in edit mode — throw every edit away, in one undoable step.
@@ -1544,10 +1757,158 @@ impl App {
     /// between the two — only which rectangle the viewer calls "the content".
     fn preview_crop(&self) -> Option<dlv_doc::edit::Rect> {
         let state = self.edit.as_ref()?;
-        if !self.edit_mode || state.crop.is_some() {
+        if !self.showing_edits() {
+            return None;
+        }
+        // Preview mode's bake already cropped the pixels; cropping the crop
+        // would show a corner of a corner.
+        if self.edits_are_baked() {
+            return None;
+        }
+        if self.edit_mode && state.crop.is_some() {
             return None;
         }
         state.doc.crop
+    }
+
+    /// Is the picture on screen the **edited** one?
+    ///
+    /// Preview mode is not "the file before you touched it" — it is edit mode
+    /// with the chrome taken away, which is the only thing that makes it worth
+    /// having: what you see is what `s` would write. The one way back to the
+    /// source is [`Self::bypass`] — hold the pointer down on the picture — so
+    /// the before and the after are one gesture apart with nothing saved.
+    fn showing_edits(&self) -> bool {
+        !self.bypass && self.edit.is_some()
+    }
+
+    /// Are the edits already *in* the pixels on screen? Then nothing may apply
+    /// them a second time — no crop window, no annotation overlay.
+    fn edits_are_baked(&self) -> bool {
+        if self.edit_mode || !self.showing_edits() {
+            return false;
+        }
+        let Some(state) = &self.edit else { return false };
+        if state.doc.is_clean() {
+            return false;
+        }
+        match self.edit_kind() {
+            Some(DocKind::Still) => self.baked_still().is_some(),
+            // An animated still bakes frame by frame on its way to the
+            // texture (`AnimState::tick`), so by the time anything draws it,
+            // it already carries everything.
+            Some(DocKind::AnimatedStill) => true,
+            // A clip has no CPU bake: its grade rides the frame shader and
+            // its crop is still a window on the source. Annotations were
+            // never saved on a clip, so there is nothing else to be honest
+            // about (§6 M5).
+            _ => false,
+        }
+    }
+
+    /// The still preview's baked texture, when it is current.
+    fn baked_still(&self) -> Option<&Texture> {
+        let state = self.edit.as_ref()?;
+        let bake = self.preview_bake.as_ref()?;
+        (bake.path == state.path && bake.doc == state.doc).then_some(&bake.texture)
+    }
+
+    /// Preview mode's exact answer, through the save's own bake. Only a still
+    /// goes through here; an animation bakes per frame and a clip does not
+    /// bake at all.
+    fn tick_preview_bake(&mut self, ctx: &egui::Context) {
+        if self.edit_mode || self.bypass {
+            return;
+        }
+        let Some(state) = &self.edit else {
+            self.preview_bake = None;
+            return;
+        };
+        if state.doc.is_clean() || self.edit_kind() != Some(DocKind::Still) {
+            self.preview_bake = None;
+            return;
+        }
+        let (path, doc) = (state.path.clone(), state.doc.clone());
+        if self
+            .preview_bake
+            .as_ref()
+            .is_some_and(|b| b.path == path && b.doc == doc)
+        {
+            return;
+        }
+        let Some(frame) = self.library.still(&path).cloned() else {
+            return;
+        };
+        match dlv_doc::save::bake(
+            frame.width,
+            frame.height,
+            &frame.rgba,
+            frame.orientation,
+            &doc,
+        ) {
+            Ok(baked) => {
+                let image = egui::ColorImage::from_rgba_unmultiplied(
+                    [baked.width as usize, baked.height as usize],
+                    &baked.rgba,
+                );
+                let handle = ctx.load_texture("preview", image, egui::TextureOptions::LINEAR);
+                self.preview_bake = Some(PreviewBake {
+                    path,
+                    doc,
+                    texture: Texture {
+                        id: handle.id(),
+                        _handle: Some(handle),
+                        size: (baked.width, baked.height),
+                        // The bake orients the pixels; drawing them through a
+                        // second rotation would undo its work.
+                        orientation: Orientation::Normal,
+                    },
+                });
+            }
+            Err(e) => log::warn!("preview bake: {e}"),
+        }
+    }
+
+    /// The hold that peels the edits off (`BYPASS_HOLD`).
+    ///
+    /// A press under `gesture::TAP_DURATION` is still a click and still plays
+    /// or pauses a clip; past `BYPASS_HOLD` the same press means "show me the
+    /// file". The two never fight because they are different lengths of the
+    /// same gesture, which is what makes one pointer enough for both.
+    fn tick_bypass(&mut self, input: &gesture::Input, claimed: bool, scrubbing: bool) {
+        // Nothing to peel off, or a tool/scrubber already owns this drag.
+        let eligible = self.edit.as_ref().is_some_and(|s| !s.doc.is_clean())
+            && !scrubbing
+            && !claimed
+            && self.rename.is_none()
+            && !self.help_open
+            && self.export_dialog.is_none()
+            // In edit mode only the hand is free: every other tool's press is
+            // the start of an annotation.
+            && (!self.edit_mode || self.edit.as_ref().is_some_and(|s| !s.tool.claims_drag()));
+        if !eligible || !input.pointer_down {
+            self.press_started = None;
+            self.bypass = false;
+            return;
+        }
+        let Some(p) = input.pointer else { return };
+        let pos = egui::pos2(p.x, p.y);
+        if input.pointer_pressed || self.press_started.is_none() {
+            self.press_started = Some((input.now, pos));
+            self.bypass = false;
+            return;
+        }
+        let Some((at, from)) = self.press_started else {
+            return;
+        };
+        // A drag is a drag, not a hold: travel past the commit threshold hands
+        // the press back to the gesture machine.
+        if (pos - from).length() > gesture::DRAG_THRESHOLD {
+            self.press_started = None;
+            self.bypass = false;
+            return;
+        }
+        self.bypass = input.now.duration_since(at) >= BYPASS_HOLD;
     }
 
     fn mapping(&self, area: egui::Rect, now: Instant) -> Option<Mapping> {
@@ -1654,6 +2015,18 @@ impl App {
                                 state.size = size;
                             }
                         }
+                        // The one-shot keys, as buttons. Same code path as the
+                        // keystrokes — the toolbar cannot drift from `i`/`o`/
+                        // `X`/`g` because it *is* them.
+                        Some(ui::editbar::Hit::Action(action)) => match action {
+                            ui::editbar::Action::SetIn => self.set_mark(true),
+                            ui::editbar::Action::SetOut => self.set_mark(false),
+                            ui::editbar::Action::Cut => self.cut_range(),
+                            ui::editbar::Action::Grade => self.toggle_grade(),
+                        },
+                        // The chip says which mode you are in; clicking the
+                        // thing that says "EDIT" is the obvious way out of it.
+                        Some(ui::editbar::Hit::Chip) => self.leave_edit(),
                         None => {}
                     }
                 }
@@ -1721,7 +2094,12 @@ impl App {
     /// texture. Identity costs nothing — no pass, no texture, no branch on the
     /// draw side beyond an `Option`.
     fn tick_grade(&mut self) {
-        if !self.edit_mode {
+        // Edit mode only: preview mode's still goes through the CPU bake
+        // (`tick_preview_bake`), which is a superset of this pass.
+        if !self.edit_mode || !self.showing_edits() {
+            if self.graded.is_some() {
+                self.close_grade();
+            }
             return;
         }
         // A clip grades through `FRAME_WGSL` in `video.rs`, per decoded frame
@@ -2177,26 +2555,27 @@ impl App {
             }
         }
         // The pending navigation the save was standing in for.
-        if let Some(offset) = self.nav_confirm.take() {
+        if let Some((offset, _)) = self.nav_confirm.take() {
             self.proceed_navigation(offset, Instant::now());
         }
     }
 
-    /// Is a navigation blocked by unsaved edits? Puts the confirm toast up the
-    /// first time and swallows the navigation; the second key decides.
+    /// Is a navigation blocked by unsaved edits? Puts the confirm toast up and
+    /// swallows the navigation; the next key decides.
     fn guard_navigation(&mut self, offset: i32) -> bool {
         if !self.edit.as_ref().is_some_and(EditState::is_dirty) {
             return false;
         }
-        if self.nav_confirm.is_some() {
-            return true;
-        }
+        // Asked **again**, every time. The old version put the question up once
+        // and then silently swallowed every later arrow key: the block was
+        // still there, the explanation was not, and the window read as frozen.
+        // A refusal has to say why each time it refuses.
         let summary = self
             .edit
             .as_ref()
             .map(|s| s.doc.summary())
             .unwrap_or_default();
-        self.nav_confirm = Some(offset);
+        self.nav_confirm = Some((offset, Instant::now()));
         self.toasts.notify(
             format!("Unsaved {summary} — s to save, d to discard, Esc to stay"),
             false,
@@ -2206,11 +2585,11 @@ impl App {
 
     /// Throw the edits away and go where the navigation was going.
     fn discard_and_navigate(&mut self) {
-        let Some(offset) = self.nav_confirm.take() else {
+        let Some((offset, _)) = self.nav_confirm.take() else {
             return;
         };
         self.edit = None;
-        self.edit_mode = false;
+        self.preview_bake = None;
         self.close_grade();
         self.toasts.clear();
         self.proceed_navigation(offset, Instant::now());
@@ -2472,8 +2851,9 @@ impl App {
     /// egui's input layer, not on raw winit).
     fn gather_input(&self, ctx: &egui::Context, area: egui::Rect) -> gesture::Input {
         let content = self
-            .image
-            .as_ref()
+            .baked_still()
+            .filter(|_| !self.edit_mode && !self.bypass)
+            .or(self.image.as_ref())
             .map(Texture::display_size)
             // A vector document knows its shape before it has any pixels, and
             // the gesture layer wants the real page aspect from the first frame
@@ -2546,7 +2926,7 @@ impl App {
 
     /// Turn key presses into commands through the keymap (§5). Returns the
     /// commands to run, in order.
-    fn route_keys(&mut self, ctx: &egui::Context) -> Vec<(Command, bool)> {
+    fn route_keys(&mut self, ctx: &egui::Context) -> Vec<(Command, bool, Mods)> {
         let mut out = Vec::new();
         // While the rename field is up the keymap is bypassed entirely, so
         // typing a file name cannot trash the file it names.
@@ -2562,9 +2942,21 @@ impl App {
         {
             return out;
         }
-        // The unsaved-edits question takes three keys and swallows the rest,
-        // so an answer cannot also be a command (§6 M4). `s` saves and goes on
+        // The unsaved-edits question takes three keys: `s` saves and goes on
         // (via `finish_save`), `d` discards, `Esc` stays.
+        //
+        // It used to swallow **every other key** while it was up, and it stayed
+        // up forever once asked — which together were a soft lock: the toast
+        // faded after two seconds and from then on the window answered nothing
+        // at all, not `q`, not `Tab`, not `0`, not the arrow key that had asked
+        // the question in the first place. So the question now expires with its
+        // own toast, and everything that is not one of its three answers falls
+        // straight through to the keymap.
+        if let Some((_, asked_at)) = self.nav_confirm {
+            if Instant::now().duration_since(asked_at) > ui::toast::NOTICE_LIFETIME {
+                self.nav_confirm = None;
+            }
+        }
         if self.nav_confirm.is_some() {
             let keys: Vec<egui::Key> = ctx.input(|i| {
                 i.events
@@ -2577,6 +2969,7 @@ impl App {
                     })
                     .collect()
             });
+            let mut answered = false;
             for key in keys {
                 match key {
                     egui::Key::S => self.save_edits(false, None),
@@ -2585,10 +2978,13 @@ impl App {
                         self.nav_confirm = None;
                         self.toasts.clear();
                     }
-                    _ => {}
+                    _ => continue,
                 }
+                answered = true;
             }
-            return out;
+            if answered {
+                return out;
+            }
         }
         // The repeat flag rides along: it is what paces a *held* `j`/`l` up the
         // shuttle ladder instead of letting key repeat rocket it to 128×.
@@ -2618,7 +3014,7 @@ impl App {
             match self.keymap.lookup(&contexts, &self.pending_chords, chord) {
                 Lookup::Match(cmd) => {
                     self.pending_chords.clear();
-                    out.push((cmd, held));
+                    out.push((cmd, held, chord.mods));
                 }
                 Lookup::Prefix => self.pending_chords.push(chord),
                 Lookup::None => {
@@ -2756,6 +3152,9 @@ impl App {
             // A scripted drag is played one phase per frame and there is no
             // input event to carry it (§8).
             || self.synth.is_some()
+            // A hold that has not moved produces no input events, and the
+            // moment it becomes a bypass has to arrive anyway.
+            || self.press_started.is_some()
             || self.gestures.is_animating(now)
             || self.toasts.next_repaint(now).is_some()
             || self
@@ -2780,7 +3179,7 @@ impl App {
 
         // Gestures first: a drag that lands this frame should be reflected in
         // what this frame draws, not in the next one.
-        let mut commands: Vec<(Command, bool)> = Vec::new();
+        let mut commands: Vec<(Command, bool, Mods)> = Vec::new();
         // A press on a scrubber claims the pointer for the whole drag: a seek
         // is never also a swipe.
         let scrubbing = self.media_pointer(area, &input);
@@ -2788,6 +3187,10 @@ impl App {
         // in hand is an annotation, not a pan (`edit/mod.rs`). The `Pan` tool
         // is what hands it back.
         let claimed = self.edit_pointer(area, &input);
+        // A hold on the picture peels the edits off, in either mode. Decided
+        // before the gesture machine runs so a bypassing hold is not also a
+        // pan, and after `edit_pointer` so a tool's drag is never one.
+        self.tick_bypass(&input, claimed, scrubbing);
         if !claimed
             && !scrubbing
             && self.rename.is_none()
@@ -2801,10 +3204,16 @@ impl App {
                     GestureEvent::PageStep(delta) => self.page_step(delta, &input),
                     // A click on a video is its play/pause control (§delightstack
                     // Video: the whole surface toggles). A drag never gets here —
-                    // Tap fires only for a press that stayed a click.
+                    // Tap fires only for a press that stayed a click, and a
+                    // *hold* is the bypass, not a click.
+                    //
+                    // Edit mode gets it too, as long as the hand is the tool:
+                    // a clip you are trimming is a clip you need to be able to
+                    // start and stop, and the press that would have drawn
+                    // something never reaches here (`claimed`).
                     GestureEvent::Tap => {
-                        if !self.edit_mode && self.has_transport() {
-                            self.execute(Command::PlayPause, &input, false);
+                        if self.has_transport() {
+                            self.execute(Command::PlayPause, &input, false, Mods::NONE);
                         }
                     }
                 }
@@ -2843,7 +3252,7 @@ impl App {
                         entry.text = text.clone();
                     }
                 }
-                commands.push((*cmd, false));
+                commands.push((*cmd, false, Mods::NONE));
             }
             Some(Step::Drag(from, to)) => {
                 self.synth = Some(SynthDrag {
@@ -2859,12 +3268,12 @@ impl App {
         if input.pointer_released {
             if let Some(pos) = ui.ctx().input(|i| i.pointer.interact_pos()) {
                 if self.toasts.undo_hit(pos) {
-                    commands.push((Command::Undo, false));
+                    commands.push((Command::Undo, false, Mods::NONE));
                 }
             }
         }
-        for (cmd, held) in commands {
-            self.execute(cmd, &input, held);
+        for (cmd, held, mods) in commands {
+            self.execute(cmd, &input, held, mods);
             if self.quit {
                 return;
             }
@@ -2893,9 +3302,11 @@ impl App {
             }
         }
 
+        self.ensure_edit_session();
         self.tick_media(ui.ctx(), input.now);
         self.tick_vector(&input);
         self.tick_grade();
+        self.tick_preview_bake(ui.ctx());
         let pointer_pos = input
             .pointer
             .map(|p| area.center() + egui::vec2(p.x, p.y));
@@ -2950,15 +3361,28 @@ impl App {
         let pos = area.center() + egui::vec2(p.x, p.y);
         let audio = player.kind() == Some(DocKind::Audio);
 
+        // In edit mode the strip is always up (`draw_content` holds it at full
+        // alpha), so a press on it is never a blind seek.
+        let strip_alpha = if edit_mode { 1.0 } else { strip_alpha };
         if input.pointer_pressed {
             self.scrub_spring = None;
-            // The trim strip sits above the transport strip — checked first so
-            // the two never fight over a pixel. Only the seek *bar* scrubs:
-            // the play glyph and the labels are clicks like any other.
-            let bar = self.transport_bar;
-            self.scrub = if edit_mode && crate::edit::trim::rect(area).contains(pos) {
-                Some(Scrub::Trim)
-            } else if strip_alpha > 0.01
+            // The play glyph is a button, not a scrubber — and it is the one
+            // that was missing in edit mode, where the click-anywhere-on-the-
+            // video reading is suppressed by whichever tool is in hand.
+            if strip_alpha > 0.01
+                && self
+                    .transport_hits
+                    .is_some_and(|h| h.glyph.expand(2.0).contains(pos))
+            {
+                if input.pointer_pressed {
+                    player.play_pause(input.now);
+                }
+                self.scrub = None;
+                return true;
+            }
+            // Only the seek *bar* scrubs: the labels are clicks like any other.
+            let bar = self.transport_hits.map(|h| h.bar);
+            self.scrub = if strip_alpha > 0.01
                 && bar.is_some_and(|b| b.expand2(egui::vec2(4.0, 10.0)).contains(pos))
             {
                 Some(Scrub::Transport)
@@ -2975,14 +3399,9 @@ impl App {
             // Captured: only x matters, clamped into the scrubber's own track,
             // so the drag can wander vertically without losing the seek.
             let f = match target {
-                Scrub::Trim => {
-                    let r = crate::edit::trim::rect(area).shrink(1.0);
-                    let p = egui::pos2(pos.x.clamp(r.left(), r.right()), r.center().y);
-                    crate::edit::trim::seek_fraction(area, p)
-                }
                 Scrub::Transport => self
-                    .transport_bar
-                    .map(|b| ((pos.x - b.left()) / b.width().max(1.0)).clamp(0.0, 1.0)),
+                    .transport_hits
+                    .map(|h| ((pos.x - h.bar.left()) / h.bar.width().max(1.0)).clamp(0.0, 1.0)),
                 Scrub::Waveform => {
                     let r = ui::waveform::rect(area).shrink(1.0);
                     let p = egui::pos2(pos.x.clamp(r.left(), r.right()), r.center().y);
@@ -2995,9 +3414,8 @@ impl App {
             // The Range's rubber band. Past either end of the track the handle
             // keeps following the pointer, but asymptotically — so the drag
             // says "this is the end" by going elastic rather than by going
-            // dead. Only the seek bar has it: the trim strip and the waveform
-            // are not handles.
-            self.scrub_overshoot = match (target, self.transport_bar) {
+            // dead. Only the seek bar has it — the waveform is not a handle.
+            self.scrub_overshoot = match (target, self.transport_hits.map(|h| h.bar)) {
                 (Scrub::Transport, Some(b)) => {
                     let overflow = if pos.x < b.left() {
                         pos.x - b.left()
@@ -3053,12 +3471,21 @@ impl App {
         // animation that means the CPU grade on its way into the texture
         // (M6), and for a clip the frame shader's own uniforms (M5). Two
         // pipelines, one `EditDoc.grade`.
-        let grade: GradeParams = match self.edit_mode {
-            true => self.edit.as_ref().map(|s| s.doc.grade).unwrap_or_default(),
-            false => Default::default(),
+        // Borrowed, not cloned: this runs every frame, and a pen stroke's
+        // point list has no business being copied sixty times a second.
+        let neutral = dlv_doc::edit::EditDoc::default();
+        let doc: &dlv_doc::edit::EditDoc = match self.showing_edits() {
+            true => self.edit.as_ref().map(|s| &s.doc).unwrap_or(&neutral),
+            false => &neutral,
         };
+        let grade: GradeParams = doc.grade;
+        // In edit mode an animation's annotations are painted live over the
+        // texture, so only the grade goes into it; in preview mode there is no
+        // drag to keep up with and the whole document is baked in, which is
+        // what makes the pixelation real rather than a picture of one.
+        let bake_fully = !self.edit_mode;
         if let Some(anim) = &mut self.anim {
-            if let Some(tex) = anim.tick(ctx, now, &grade) {
+            if let Some(tex) = anim.tick(ctx, now, doc, bake_fully) {
                 self.image = Some(tex);
             }
         }
@@ -3169,10 +3596,13 @@ impl App {
         // one is applied. Both are `None` at the identity, and then this is
         // M1's draw exactly (§4.5's "free when untouched").
         let crop = self.preview_crop();
-        let main = if self.edit_mode {
-            self.graded.as_ref().or(self.image.as_ref())
-        } else {
-            self.image.as_ref()
+        let main = match self.baked_still() {
+            // Preview mode's exact answer, when it is ready. Everything else
+            // falls back to the live preview, which is also what edit mode
+            // uses and what a bypassing hold undoes.
+            Some(tex) if !self.edit_mode && !self.bypass => Some(tex),
+            _ if self.showing_edits() => self.graded.as_ref().or(self.image.as_ref()),
+            _ => self.image.as_ref(),
         };
 
         match (self.placeholder.as_ref(), main) {
@@ -3224,11 +3654,17 @@ impl App {
         }
 
         // The annotations sit on the picture, under the chrome: they are part
-        // of what is being looked at, not part of the app.
-        if self.edit_mode {
+        // of what is being looked at, not part of the app. In preview mode
+        // they are already *in* the pixels, and painting them again would
+        // double every stroke.
+        if self.showing_edits() && !self.edits_are_baked() {
             if let (Some(mapping), Some(state)) = (self.mapping(area, now), &self.edit) {
                 annotate::draw(painter, state, &mapping);
-                crop::draw(painter, state, &mapping);
+                // The crop rectangle and its scrim are editor furniture, not
+                // part of the picture: only edit mode draws them.
+                if self.edit_mode {
+                    crop::draw(painter, state, &mapping);
+                }
             }
         }
 
@@ -3238,27 +3674,31 @@ impl App {
                 down: pointer_down,
                 overshoot: self.scrub_overshoot_at(now),
             };
+            // The trim is drawn *into* the position bar rather than onto a
+            // second timeline above it (§the one-instrument rule).
+            let marks = self
+                .edit
+                .as_ref()
+                .filter(|_| self.edit_mode && self.edit_clip().is_some())
+                .map(|state| (state.doc.clone(), state.pending_cut));
+            // In edit mode the strip is the instrument, so it does not fade:
+            // a timeline you are cutting must not go away because you stopped
+            // moving the mouse to think.
+            let edit_mode = self.edit_mode;
             if let Some(player) = &mut self.player {
                 let state = player.state_at(now);
-                let alpha = player.strip_alpha(now);
-                self.transport_bar =
-                    ui::transport::draw(painter, area, &state, alpha, pointer, grab);
-            }
-        }
-
-        // The timeline strip, above the transport strip and only in edit mode
-        // — view mode's transport is exactly what M2 shipped.
-        if self.edit_mode {
-            if let (Some((info, at)), Some(state)) = (self.edit_clip(), &self.edit) {
-                trim::draw(
+                let alpha = if edit_mode { 1.0 } else { player.strip_alpha(now) };
+                self.transport_hits = ui::transport::draw(
                     painter,
                     area,
-                    &trim::Strip {
-                        doc: &state.doc,
-                        duration_us: info.duration_us,
-                        position_us: at,
-                        pending_cut: state.pending_cut,
-                    },
+                    &state,
+                    alpha,
+                    pointer,
+                    grab,
+                    marks.as_ref().map(|(doc, pending_cut)| ui::transport::Marks {
+                        doc,
+                        pending_cut: *pending_cut,
+                    }),
                 );
             }
         }
@@ -3325,7 +3765,7 @@ impl App {
             &painter,
             area,
             self.gestures.dismiss_offset(now),
-            gesture::DISMISS_DISTANCE,
+            gesture::dismiss_distance(Vec2::new(area.width(), area.height())),
         );
 
         if self.info_open {
@@ -3378,7 +3818,15 @@ impl App {
             self.draw_text_field(ui, area, now);
         }
 
-        self.toasts.draw(&painter, area, now);
+        // A clip's toast sits above the transport strip: that strip's position
+        // bar is also the trim timeline, and "In at 0:02.4" printed across the
+        // marks it is describing is the one place this toast cannot go.
+        let lift = if self.has_transport() {
+            ui::transport::rect(area).height() + ui::MARGIN
+        } else {
+            0.0
+        };
+        self.toasts.draw(&painter, area, now, lift);
 
         if let Some(dialog) = &self.export_dialog {
             // The name the dialog shows is exactly the file Enter would
@@ -3820,23 +4268,60 @@ mod tests {
         let now = Instant::now();
         state.frozen_at = Some(0);
 
-        let identity = GradeParams::default();
-        assert!(state.tick(&ctx, now, &identity).is_some(), "first upload");
+        let identity = dlv_doc::edit::EditDoc::default();
         assert!(
-            state.tick(&ctx, now, &identity).is_none(),
+            state.tick(&ctx, now, &identity, false).is_some(),
+            "first upload"
+        );
+        assert!(
+            state.tick(&ctx, now, &identity, false).is_none(),
             "nothing changed, nothing uploaded"
         );
 
-        let lifted = GradeParams {
-            exposure: 1.0,
+        let lifted = dlv_doc::edit::EditDoc {
+            grade: GradeParams {
+                exposure: 1.0,
+                ..Default::default()
+            },
             ..Default::default()
         };
         assert!(
-            state.tick(&ctx, now, &lifted).is_some(),
+            state.tick(&ctx, now, &lifted, false).is_some(),
             "a slider moved and the frame did not re-upload"
         );
-        assert!(state.tick(&ctx, now, &lifted).is_none());
+        assert!(state.tick(&ctx, now, &lifted, false).is_none());
         // …and back to neutral is a change too.
-        assert!(state.tick(&ctx, now, &identity).is_some());
+        assert!(state.tick(&ctx, now, &identity, false).is_some());
+    }
+
+    /// Preview mode's animated frame is the **baked** frame: a crop changes
+    /// the texture's size, and an annotation is in the pixels rather than
+    /// painted over them.
+    #[test]
+    fn a_preview_frame_is_baked_crop_and_all() {
+        use dlv_doc::edit::{AnnotOp, Rect, Style};
+
+        let ctx = egui::Context::default();
+        let mut state = AnimState::new(animation(4));
+        let now = Instant::now();
+        state.frozen_at = Some(0);
+
+        let doc = dlv_doc::edit::EditDoc {
+            crop: Some(Rect { x0: 1.0, y0: 0.0, x1: 3.0, y1: 2.0 }),
+            annots: vec![AnnotOp::Rect {
+                rect: Rect { x0: 0.0, y0: 0.0, x1: 2.0, y1: 1.0 },
+                style: Style::default(),
+            }],
+            ..Default::default()
+        };
+        // Edit mode leaves the frame at its own size: the crop is a window and
+        // the annotation is painted over the top.
+        let live = state.tick(&ctx, now, &doc, false).expect("live upload");
+        assert_eq!(live.size, (4, 2));
+        // Preview mode bakes, so the texture *is* the crop.
+        let baked = state.tick(&ctx, now, &doc, true).expect("baked upload");
+        assert_eq!(baked.size, (2, 2));
+        // …and asking for the same thing twice uploads once.
+        assert!(state.tick(&ctx, now, &doc, true).is_none());
     }
 }

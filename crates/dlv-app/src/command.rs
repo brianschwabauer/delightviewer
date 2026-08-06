@@ -119,6 +119,10 @@ commands! {
     GradeNext,        "grade-next",       "Next grade slider",         Edit;
     GradeLess,        "grade-less",       "Decrease grade slider",     Edit;
     GradeMore,        "grade-more",       "Increase grade slider",     Edit;
+    CropTop,          "crop-top",         "Crop: top edge (Alt grows)",    Edit;
+    CropBottom,       "crop-bottom",      "Crop: bottom edge (Alt grows)", Edit;
+    CropLeft,         "crop-left",        "Crop: left edge (Alt grows)",   Edit;
+    CropRight,        "crop-right",       "Crop: right edge (Alt grows)",  Edit;
     Redo,             "redo",             "Redo",                      Edit;
     ResetEdits,       "reset-edits",      "Reset all edits",           Edit;
     WidthUp,          "width-up",         "Thicker stroke",            Edit;

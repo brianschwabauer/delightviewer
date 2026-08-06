@@ -67,8 +67,20 @@ const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(300);
 /// A press this short with (almost) no velocity is a click, not a drag.
 const TAP_DURATION: Duration = Duration::from_millis(150);
 const TAP_MAX_VELOCITY: f32 = 0.5;
-/// `pan-y-dismiss` commits at this drop, or on a fast enough flick.
-pub const DISMISS_DISTANCE: f32 = 60.0;
+/// `pan-y-dismiss` commits at a quarter of the window's height, or on a fast
+/// enough flick.
+///
+/// A *fraction*, not the 60 px it used to be: 60 px on an 875×600 window is a
+/// tenth of the drag's own room, which turned a hesitant scroll into a quit.
+/// A quarter is far enough that you have to mean it and short enough that the
+/// flick still carries.
+pub const DISMISS_FRACTION: f32 = 0.25;
+/// The floor, for a window too short for the fraction to be a real gesture.
+pub const DISMISS_DISTANCE_MIN: f32 = 60.0;
+
+pub fn dismiss_distance(viewport: Vec2) -> f32 {
+    (viewport.y * DISMISS_FRACTION).max(DISMISS_DISTANCE_MIN)
+}
 const DISMISS_VELOCITY: f32 = 2.0;
 /// The Carousel's `DISMISS_THRESHOLD`: the drop over which the dismiss's
 /// push-back-in-Z reaches full depth.
@@ -1070,7 +1082,7 @@ impl Gestures {
             }
             Phase::PanYDismiss => {
                 if input.velocity.y.abs() > DISMISS_VELOCITY
-                    || self.dismiss.abs() > DISMISS_DISTANCE
+                    || self.dismiss.abs() > dismiss_distance(input.viewport)
                 {
                     events.push(GestureEvent::Dismiss);
                 } else {
@@ -1528,9 +1540,10 @@ mod tests {
         i.pointer_down = true;
         g.update(&i);
 
+        let viewport = input(t0).viewport;
         let mut i = input(t0 + Duration::from_millis(30));
         i.pointer_down = true;
-        i.pointer_delta = Vec2::new(2.0, 90.0);
+        i.pointer_delta = Vec2::new(2.0, dismiss_distance(viewport) + 10.0);
         g.update(&i);
         assert_eq!(g.phase(), Phase::PanYDismiss);
 
@@ -1538,6 +1551,31 @@ mod tests {
         i.pointer_released = true;
         let events = g.update(&i);
         assert_eq!(events, vec![GestureEvent::Dismiss]);
+    }
+
+    /// The drop has to be a quarter of the window, not the 60 px it was: a
+    /// hesitant scroll must not close the thing you are looking at.
+    #[test]
+    fn a_short_vertical_drag_springs_back_instead_of_dismissing() {
+        let mut g = Gestures::new();
+        let t0 = Instant::now();
+        let viewport = input(t0).viewport;
+        assert!((dismiss_distance(viewport) - viewport.y * 0.25).abs() < 0.01);
+
+        let mut i = input(t0);
+        i.pointer_pressed = true;
+        i.pointer_down = true;
+        g.update(&i);
+
+        let mut i = input(t0 + Duration::from_millis(30));
+        i.pointer_down = true;
+        i.pointer_delta = Vec2::new(0.0, dismiss_distance(viewport) - 20.0);
+        g.update(&i);
+        assert_eq!(g.phase(), Phase::PanYDismiss);
+
+        let mut i = input(t0 + Duration::from_millis(400));
+        i.pointer_released = true;
+        assert_eq!(g.update(&i), vec![], "it quit on a half-hearted drag");
     }
 
     /// §6 M3's `pan-y-page`: on a paged document a vertical drag turns pages
