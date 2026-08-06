@@ -813,6 +813,7 @@ dependencies = [
  "kamadak-exif",
  "log",
  "pdfium-render",
+ "png",
  "resvg",
  "tempfile",
  "thiserror 2.0.19",

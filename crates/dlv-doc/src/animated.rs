@@ -381,6 +381,23 @@ mod tests {
         }
     }
 
+    /// M6's transparent pair (§6 M6): both decode with their alpha intact,
+    /// which is what makes them usable as the bake's transparency fixtures.
+    #[test]
+    fn the_transparent_fixtures_decode_with_their_alpha() {
+        for (name, want) in [("p-anim-alpha-6f.png", 6), ("p-anim-alpha-6f.gif", 6)] {
+            let anim = decode_animation(&fixture(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(anim.frames.len(), want, "{name} frame count");
+            assert_eq!((anim.width, anim.height), (100, 80), "{name} size");
+            for (i, f) in anim.frames.iter().enumerate() {
+                // The left third is transparent, the right two thirds are not.
+                let at = |x: u32, y: u32| f.rgba[((y * anim.width + x) * 4 + 3) as usize];
+                assert_eq!(at(5, 40), 0, "{name} frame {i} lost its transparency");
+                assert_eq!(at(80, 40), 255, "{name} frame {i} went clear");
+            }
+        }
+    }
+
     /// Delays must add up to something like the source duration — all four
     /// fixtures are one second long.
     #[test]

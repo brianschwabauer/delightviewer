@@ -371,6 +371,9 @@ mod tests {
             ("m-tone-2s.wav", DocKind::Audio),
             ("n-doc-3p.pdf", DocKind::Pdf),
             ("o-detail.svg", DocKind::Svg),
+            // M6's transparent pair, for the bake's alpha round trips.
+            ("p-anim-alpha-6f.png", DocKind::AnimatedStill),
+            ("p-anim-alpha-6f.gif", DocKind::AnimatedStill),
         ] {
             let path = dir.join(name);
             assert_eq!(

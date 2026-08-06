@@ -29,6 +29,7 @@
 //! pure, so the timeline strip and the exported file are one computation.
 
 pub mod animated;
+pub mod animsave;
 pub mod classify;
 pub mod edit;
 pub mod grade;
@@ -42,6 +43,7 @@ pub mod vector;
 pub mod yazi_cache;
 
 pub use animated::{decode_animation, AnimFrame, Animation};
+pub use animsave::AnimFormat;
 pub use classify::{classify, DocKind};
 pub use edit::{AnnotOp, EditDoc, History, Style};
 pub use grade::GradeParams;

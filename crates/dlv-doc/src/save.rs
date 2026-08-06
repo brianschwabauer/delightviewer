@@ -88,6 +88,7 @@ impl Format {
 }
 
 /// The finished pixels: display-oriented, graded, annotated, cropped.
+#[derive(Clone)]
 pub struct Baked {
     pub width: u32,
     pub height: u32,

@@ -17,6 +17,7 @@
 //! one. The dialog is otherwise identical — same rows, same keys, same
 //! preview of the exact filename.
 
+use dlv_doc::animsave::{AnimFormat, ANIM_AVIF_DEFAULT_CRF, ANIM_AVIF_DEFAULT_SPEED};
 use dlv_doc::save::{Format, AVIF_DEFAULT_CRF, AVIF_DEFAULT_SPEED, JPEG_DEFAULT_QUALITY};
 use egui::{Align2, Color32, CornerRadius, FontId, Painter, Rect, Stroke, StrokeKind, Vec2};
 
@@ -27,21 +28,30 @@ use super::{card, ACCENT, CARD_PADDING, CARD_ROUNDING, FONT_SIZE, TEXT, TEXT_DIM
 const WIDTH: f32 = 330.0;
 const ROW_H: f32 = 30.0;
 const HEADER_H: f32 = 26.0;
-const FOOTER_H: f32 = 34.0;
+const FOOTER_H: f32 = 42.0;
 
 /// What kind of document is being exported — which decides the row list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Media {
     Still,
+    /// An animated still (§6 M6). Its four animated formats, plus the one
+    /// genuinely useful non-animated answer: the frame on screen, as a PNG.
+    Animated,
     Video,
     Audio,
 }
+
+/// The row that means "not the animation — the frame I am looking at".
+pub const FRAME_ROW: &str = "png frame";
 
 impl Media {
     /// The rows, in order.
     pub fn kinds(self) -> &'static [&'static str] {
         match self {
             Media::Still => &["png", "jpeg", "avif"],
+            // avif first: §6 M6 asks for "animated avif (optimized/small)" as
+            // the headline export, and it is the smallest by a distance.
+            Media::Animated => &["avif", "gif", "webp", "apng", FRAME_ROW],
             Media::Video => &["mp4", "webm"],
             Media::Audio => &["m4a", "mp3", "opus", "flac", "wav"],
         }
@@ -81,6 +91,36 @@ impl ExportDialog {
                 Format::Avif { crf, .. } => crf,
                 _ => AVIF_DEFAULT_CRF,
             },
+        }
+    }
+
+    /// An animated still's dialog, opened on the format it already is.
+    pub fn for_animation(suggested: AnimFormat) -> ExportDialog {
+        let want = suggested.label();
+        ExportDialog {
+            media: Media::Animated,
+            row: Media::Animated
+                .kinds()
+                .iter()
+                .position(|k| *k == want)
+                .unwrap_or(0),
+            quality: JPEG_DEFAULT_QUALITY,
+            crf: ANIM_AVIF_DEFAULT_CRF,
+        }
+    }
+
+    /// The animated format this dialog would write, or `None` for the
+    /// "current frame" row, which is a *still* save.
+    pub fn anim_format(&self) -> Option<AnimFormat> {
+        match self.kinds().get(self.row).copied() {
+            Some("gif") => Some(AnimFormat::Gif),
+            Some("apng") => Some(AnimFormat::Apng),
+            Some("webp") => Some(AnimFormat::Webp),
+            Some("avif") => Some(AnimFormat::Avif {
+                crf: self.crf,
+                speed: ANIM_AVIF_DEFAULT_SPEED,
+            }),
+            _ => None,
         }
     }
 
@@ -128,6 +168,10 @@ impl ExportDialog {
     pub fn ext(&self) -> &'static str {
         match self.media {
             Media::Still => self.format().ext(),
+            Media::Animated => match self.anim_format() {
+                Some(f) => f.ext(),
+                None => "png",
+            },
             _ => self.container().ext(),
         }
     }
@@ -151,24 +195,41 @@ impl ExportDialog {
     /// avif means a *lower* crf — the dialog owns that inversion so nobody
     /// has to remember it.
     pub fn step_value(&mut self, delta: i32) {
-        if self.media != Media::Still {
-            return;
-        }
-        match self.row {
-            1 => self.quality = (self.quality as i32 + delta * 5).clamp(10, 100) as u8,
-            2 => self.crf = (self.crf as i32 - delta * 2).clamp(10, 55) as u8,
+        match self.media {
+            Media::Still => match self.row {
+                1 => self.quality = (self.quality as i32 + delta * 5).clamp(10, 100) as u8,
+                2 => self.crf = (self.crf as i32 - delta * 2).clamp(10, 55) as u8,
+                _ => {}
+            },
+            // The animated dialog has exactly one knob, and it is avif's crf —
+            // the gif, apng and webp encoders take their settings from what
+            // the picture *is* (`animsave` picks webp's mode from whether the
+            // animation has transparency at all), not from a slider.
+            Media::Animated => {
+                if matches!(self.anim_format(), Some(AnimFormat::Avif { .. })) {
+                    self.crf = (self.crf as i32 - delta * 2).clamp(10, 55) as u8;
+                }
+            }
             _ => {}
         }
     }
 
     /// The label for the knob, or `None` for a format that has none.
     pub fn value_label(&self) -> Option<String> {
-        if self.media != Media::Still {
-            return None;
-        }
-        match self.row {
-            1 => Some(format!("quality {}", self.quality)),
-            2 => Some(format!("crf {} · speed {AVIF_DEFAULT_SPEED}", self.crf)),
+        match self.media {
+            Media::Still => match self.row {
+                1 => Some(format!("quality {}", self.quality)),
+                2 => Some(format!("crf {} · speed {AVIF_DEFAULT_SPEED}", self.crf)),
+                _ => None,
+            },
+            Media::Animated => match self.kinds().get(self.row).copied() {
+                Some("avif") => Some(format!("crf {} · no alpha", self.crf)),
+                Some("gif") => Some("256 colours".to_string()),
+                Some("apng") => Some("lossless".to_string()),
+                Some("webp") => Some("keeps alpha".to_string()),
+                Some(FRAME_ROW) => Some("the frame on screen".to_string()),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -248,7 +309,10 @@ pub fn draw(painter: &Painter, area: Rect, dialog: &ExportDialog, filename: &str
 
     // The file that is about to exist.
     painter.text(
-        egui::pos2(panel.center().x, panel.bottom() - CARD_PADDING - 14.0),
+        // Clear of the hint line below it: the two were 1–2 px apart at the
+        // 11 pt/10 pt sizes and touched on the five-row lists (M6's animated
+        // dialog and M5's audio one).
+        egui::pos2(panel.center().x, panel.bottom() - CARD_PADDING - 22.0),
         Align2::CENTER_CENTER,
         filename,
         FontId::proportional(11.0),
@@ -257,7 +321,7 @@ pub fn draw(painter: &Painter, area: Rect, dialog: &ExportDialog, filename: &str
     painter.text(
         egui::pos2(panel.center().x, panel.bottom() - CARD_PADDING),
         Align2::CENTER_BOTTOM,
-        if dialog.media == Media::Still {
+        if matches!(dialog.media, Media::Still | Media::Animated) {
             "⏴⏵ format · ⏶⏷ quality · Enter export · Esc cancel"
         } else {
             "⏴⏵ format · Enter export · Esc cancel"
@@ -387,6 +451,51 @@ mod tests {
         for i in 0..5 {
             d.row = i;
             assert_eq!(d.ext(), d.kinds()[i]);
+        }
+    }
+
+    /// §6 M6: the animated dialog offers the four animated formats plus the
+    /// one still answer, opens on the format the file already is, and its
+    /// only knob is avif's.
+    #[test]
+    fn an_animated_still_gets_its_four_formats_and_a_frame() {
+        let mut d = ExportDialog::for_animation(AnimFormat::Gif);
+        assert_eq!(d.kinds(), &["avif", "gif", "webp", "apng", FRAME_ROW]);
+        assert_eq!(d.row, 1);
+        assert_eq!(d.anim_format(), Some(AnimFormat::Gif));
+        assert_eq!(d.ext(), "gif");
+        // The last row is not an animation at all; it writes a png.
+        d.row = 4;
+        assert_eq!(d.anim_format(), None);
+        assert_eq!(d.ext(), "png");
+        // …and a webp source opens on webp.
+        let d = ExportDialog::for_animation(AnimFormat::Webp);
+        assert_eq!(d.anim_format(), Some(AnimFormat::Webp));
+        assert_eq!(d.ext(), "webp");
+    }
+
+    /// Only avif has a number to press, and up still means better.
+    #[test]
+    fn the_animated_dialog_has_exactly_one_knob() {
+        let mut d = ExportDialog::for_animation(AnimFormat::Avif {
+            crf: ANIM_AVIF_DEFAULT_CRF,
+            speed: ANIM_AVIF_DEFAULT_SPEED,
+        });
+        assert_eq!(d.row, 0);
+        d.step_value(1);
+        assert!(
+            matches!(d.anim_format(), Some(AnimFormat::Avif { crf, .. }) if crf < ANIM_AVIF_DEFAULT_CRF)
+        );
+        // gif does not move.
+        d.row = 1;
+        let before = d.crf;
+        d.step_value(1);
+        assert_eq!(d.crf, before);
+        assert_eq!(d.value_label().as_deref(), Some("256 colours"));
+        // Every row has something to say about what it costs.
+        for i in 0..d.kinds().len() {
+            d.row = i;
+            assert!(d.value_label().is_some(), "row {i} says nothing");
         }
     }
 

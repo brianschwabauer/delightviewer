@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dlv_doc::{Animation, DocKind, Meta, Orientation, Siblings};
+use dlv_doc::{Animation, DocKind, GradeParams, Meta, Orientation, Siblings};
 use winit::application::ApplicationHandler;
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow};
@@ -275,9 +275,15 @@ impl SynthDrag {
 struct AnimState {
     anim: Arc<Animation>,
     started: Instant,
-    /// Which frame the texture currently holds.
-    index: Option<usize>,
+    /// Which frame the texture currently holds, and the grade it was uploaded
+    /// with — both, because M6 grades the frame on its way to the texture and
+    /// a slider move has to re-upload the frame that is already showing.
+    index: Option<(usize, GradeParams)>,
     texture: Option<egui::TextureHandle>,
+    /// Where the clock stopped, when `Space` froze it (§6 M6). The animation
+    /// keeps looping while it is annotated — this is the deliberate escape
+    /// hatch for lining an arrow up on one frame, not a transport.
+    frozen_at: Option<i64>,
 }
 
 impl AnimState {
@@ -287,27 +293,65 @@ impl AnimState {
             started: Instant::now(),
             index: None,
             texture: None,
+            frozen_at: None,
+        }
+    }
+
+    /// Microseconds into the loop, respecting a freeze.
+    fn elapsed(&self, now: Instant) -> i64 {
+        match self.frozen_at {
+            Some(t) => t,
+            None => now.saturating_duration_since(self.started).as_micros() as i64,
+        }
+    }
+
+    /// `Space` in edit mode. Returns true if it is now frozen. Resuming puts
+    /// the clock back where it stopped rather than at frame 0, so a freeze is
+    /// invisible to the loop it interrupted.
+    fn toggle_freeze(&mut self, now: Instant) -> bool {
+        match self.frozen_at.take() {
+            Some(t) => {
+                self.started = now - Duration::from_micros(t.max(0) as u64);
+                false
+            }
+            None => {
+                self.frozen_at = Some(self.elapsed(now));
+                true
+            }
         }
     }
 
     /// The frame due at `now`, uploaded if it is not the one already up.
     /// `None` means nothing changed and the last texture still stands.
-    fn tick(&mut self, ctx: &egui::Context, now: Instant) -> Option<Texture> {
-        let elapsed = now.saturating_duration_since(self.started).as_micros() as i64;
-        let want = self.anim.frame_at(elapsed);
-        if self.index == Some(want) && self.texture.is_some() {
+    ///
+    /// `grade` is M6's live grade preview: the frame is graded on the CPU, by
+    /// `dlv_doc::grade::apply` — **the bake's own function** — on its way into
+    /// the texture. Not the still pipeline's GPU pass, because that one caches
+    /// its source by path and a new source arrives here ten times a second;
+    /// and not a second WGSL shader, because then the preview and the file
+    /// would be two computations instead of one. At the identity it is a
+    /// no-op and nothing is copied at all.
+    fn tick(&mut self, ctx: &egui::Context, now: Instant, grade: &GradeParams) -> Option<Texture> {
+        let want = self.anim.frame_at(self.elapsed(now));
+        if self.index.as_ref() == Some(&(want, *grade)) && self.texture.is_some() {
             return None;
         }
         let frame = self.anim.frames.get(want)?;
         let size = [self.anim.width as usize, self.anim.height as usize];
-        let image = egui::ColorImage::from_rgba_unmultiplied(size, &frame.rgba);
+        let image = if grade.is_identity() {
+            egui::ColorImage::from_rgba_unmultiplied(size, &frame.rgba)
+        } else {
+            let mut rgba = frame.rgba.clone();
+            dlv_doc::grade::apply(&mut rgba, grade);
+            egui::ColorImage::from_rgba_unmultiplied(size, &rgba)
+        };
         match &mut self.texture {
             Some(handle) => handle.set(image, egui::TextureOptions::LINEAR),
             None => {
                 self.texture = Some(ctx.load_texture("animation", image, egui::TextureOptions::LINEAR))
             }
         }
-        self.index = Some(want);
+        self.index = Some((want, *grade));
         let handle = self.texture.as_ref()?;
         Some(Texture {
             id: handle.id(),
@@ -318,8 +362,11 @@ impl AnimState {
     }
 
     /// When the next frame is due — the repaint policy's deadline, so a slow
-    /// animation costs slow repaints.
+    /// animation costs slow repaints. A frozen animation is due nothing.
     fn next_deadline(&self, now: Instant) -> Instant {
+        if self.frozen_at.is_some() {
+            return now + Duration::from_secs(3600);
+        }
         let elapsed = now.saturating_duration_since(self.started).as_micros() as i64;
         let total = self.anim.total_us().max(1);
         let mut t = elapsed.rem_euclid(total);
@@ -332,6 +379,44 @@ impl AnimState {
             t -= f.delay_us;
         }
         now + Duration::from_millis(16)
+    }
+}
+
+/// Which of the three save paths a document takes.
+///
+/// This is an **exhaustive match on [`DocKind`]**, on purpose, and it is the
+/// fix for a bug worth remembering. `save_edits` used to decide by asking a
+/// sequence of questions — "is it a still? no? then it is a clip" — and an
+/// animated still answers *no* to "is it a still?" while wanting neither the
+/// still bake nor the clip's frame walk. When M6 added it, the clip branch
+/// swallowed it and `s` silently wrote nothing ("Nothing to save"), because
+/// `edit_clip()` finds no `Doc::Temporal` behind a gif. Reordering the `if`s
+/// fixed the symptom and left the shape that caused it: a fourth kind would
+/// have fallen through the same crack.
+///
+/// So the routing is a value with no `_` arm. Adding a `DocKind` now fails to
+/// compile until someone says which save it gets, and `routes_by_kind` pins
+/// every existing answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SaveRoute {
+    /// One CPU bake, one encode (`dlv_doc::save`).
+    Still,
+    /// The same bake once per frame, re-encoded animated (`dlv_doc::animsave`).
+    Animated,
+    /// A decode/render/encode walk or a stream copy (`videoexport`).
+    Clip,
+}
+
+impl SaveRoute {
+    /// `None` when edit mode is not open on anything saveable — a PDF or an
+    /// SVG, which have no save path at all.
+    fn of(kind: Option<DocKind>) -> Option<SaveRoute> {
+        match kind? {
+            DocKind::Still => Some(SaveRoute::Still),
+            DocKind::AnimatedStill => Some(SaveRoute::Animated),
+            DocKind::Video | DocKind::Audio => Some(SaveRoute::Clip),
+            DocKind::Pdf | DocKind::Svg => None,
+        }
     }
 }
 
@@ -1066,7 +1151,8 @@ impl App {
             // A clip and a sound file both have a *duration* to edit (§6 M5);
             // an audio file has only that, and the toolbar says so.
             Some(Doc::Temporal(_)) => None,
-            Some(Doc::Animated(_)) => Some("Animated stills cannot be edited"),
+            // §6 M6: every still tool, on a picture that keeps moving.
+            Some(Doc::Animated(_)) => None,
             Some(Doc::Vector(_)) => Some("Documents cannot be edited"),
             None => Some("Nothing to edit yet"),
         };
@@ -1077,6 +1163,7 @@ impl App {
         // The session survives a trip out to view mode and back — §6 M4's
         // "keep the edits in memory for the session".
         let media = crate::edit::Media::from_kind(match self.library.get(&path) {
+            Some(Doc::Animated(_)) => DocKind::AnimatedStill,
             Some(Doc::Temporal(info)) => info.kind,
             _ => DocKind::Still,
         });
@@ -1099,6 +1186,13 @@ impl App {
         }
         self.export_dialog = None;
         self.edit_mode = false;
+        // A freeze is an aid for lining an annotation up, not a property of
+        // the picture: view mode always loops (§1).
+        if let Some(anim) = &mut self.anim {
+            if anim.frozen_at.is_some() {
+                anim.toggle_freeze(Instant::now());
+            }
+        }
         self.close_grade();
     }
 
@@ -1135,6 +1229,18 @@ impl App {
     /// `Enter`: apply the crop, or commit the text field.
     fn confirm(&mut self) {
         if let Some(dialog) = &self.export_dialog {
+            // An animated still's dialog answers with an animated format, or
+            // — on the last row — with "the frame on screen", which is a
+            // still save of one frame and goes somewhere else entirely.
+            if dialog.media == ui::export::Media::Animated {
+                let anim_format = dialog.anim_format();
+                self.export_dialog = None;
+                match anim_format {
+                    Some(f) => self.save_animation(false, Some(f)),
+                    None => self.save_current_frame(dlv_doc::save::Format::Png),
+                }
+                return;
+            }
             let (format, container) = match dialog.media {
                 ui::export::Media::Still => (Some(dialog.format()), None),
                 _ => (None, Some(dialog.container())),
@@ -1168,6 +1274,14 @@ impl App {
             let (w, h) = frame.display_size();
             return Some(dlv_doc::edit::Rect::from_size(w as f32, h as f32));
         }
+        // An animation is decoded upright by `animated.rs`, so its display
+        // grid and its source grid are the same one — same as a clip's.
+        if let Some(anim) = self.library.animation(path) {
+            return Some(dlv_doc::edit::Rect::from_size(
+                anim.width as f32,
+                anim.height as f32,
+            ));
+        }
         // A video frame carries no EXIF, so its display grid and its source
         // grid are the same one (M4's handoff note) — the crop rectangle *is*
         // the source rectangle, which is why the export needs no conversion.
@@ -1184,6 +1298,7 @@ impl App {
         let path = &self.edit.as_ref()?.path;
         match self.library.get(path) {
             Some(Doc::Still(_)) => Some(DocKind::Still),
+            Some(Doc::Animated(_)) => Some(DocKind::AnimatedStill),
             Some(Doc::Temporal(info)) => Some(info.kind),
             _ => None,
         }
@@ -1506,25 +1621,35 @@ impl App {
                     crate::videoexport::AudioOnly::same_as(&path),
                 ),
             ),
+            Some(DocKind::AnimatedStill) => ui::export::ExportDialog::for_animation(
+                dlv_doc::AnimFormat::same_as(&path),
+            ),
             _ => ui::export::ExportDialog::new(dlv_doc::save::Format::same_as(&path)),
         });
     }
 
     /// `s` (versioned), `S` (overwrite in place) and the export dialog's
-    /// Enter, which is the same job with a format attached.
+    /// Enter, which is the same job with a format attached. Which of the three
+    /// save paths it is, is [`SaveRoute`]'s decision, not this function's.
     fn save_edits(&mut self, overwrite: bool, format: Option<dlv_doc::save::Format>) {
-        // A clip is a different job entirely — a frame walk and an encode,
-        // not a bake — but it is the same key and the same worker.
-        if self.edit_kind().is_some_and(|k| k != DocKind::Still) {
-            let container = match (&self.export_container, self.edit_kind()) {
-                (Some(c), _) => *c,
-                (None, Some(DocKind::Audio)) => crate::videoexport::Container::Audio(
-                    crate::videoexport::AudioOnly::same_as(&self.path()),
-                ),
-                _ => crate::videoexport::Container::same_as(&self.path()),
-            };
-            self.save_clip(overwrite, container, crate::videoexport::Mode::Exact);
-            return;
+        match SaveRoute::of(self.edit_kind()) {
+            None => return,
+            Some(SaveRoute::Animated) => {
+                self.save_animation(overwrite, None);
+                return;
+            }
+            Some(SaveRoute::Clip) => {
+                let container = match (&self.export_container, self.edit_kind()) {
+                    (Some(c), _) => *c,
+                    (None, Some(DocKind::Audio)) => crate::videoexport::Container::Audio(
+                        crate::videoexport::AudioOnly::same_as(&self.path()),
+                    ),
+                    _ => crate::videoexport::Container::same_as(&self.path()),
+                };
+                self.save_clip(overwrite, container, crate::videoexport::Mode::Exact);
+                return;
+            }
+            Some(SaveRoute::Still) => {}
         }
         let Some(state) = &self.edit else { return };
         let path = state.path.clone();
@@ -1559,6 +1684,104 @@ impl App {
         if let Some(state) = &mut self.edit {
             state.saved = true;
         }
+    }
+
+    /// `s` / `S` / the export dialog, for an animated still (§6 M6). The
+    /// default is the source's own format, which is §1's promise that a save
+    /// keeps the file type, the animation and the transparency.
+    fn save_animation(&mut self, overwrite: bool, format: Option<dlv_doc::AnimFormat>) {
+        use dlv_doc::animsave::AnimFormat;
+
+        let Some(state) = &self.edit else { return };
+        let path = state.path.clone();
+        let edit = state.doc.clone();
+        let Some(anim) = self.library.animation(&path).cloned() else {
+            self.toasts.notify("Nothing to save".to_string(), true);
+            return;
+        };
+        let format = format.unwrap_or_else(|| AnimFormat::same_as(&path));
+        // The one loss this pipeline has, said out loud rather than found out
+        // later: AV1 has no alpha channel here.
+        if !format.keeps_alpha() && dlv_doc::animsave::has_transparency(&anim) {
+            self.toasts.notify(
+                "avif has no transparency — the clear areas will be white".to_string(),
+                false,
+            );
+        }
+        self.ensure_saver();
+        let Some(saver) = &mut self.saver else { return };
+        let dest = if overwrite {
+            path.clone()
+        } else {
+            saver.reserve_ext(&path, format.ext())
+        };
+        let name = dest
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        saver.submit(crate::export::Job::Animated(Box::new(
+            crate::export::AnimJob {
+                dest,
+                format,
+                anim,
+                // An animation carries no EXIF here — `animated.rs` decodes
+                // every format to upright RGBA and `AnimState` draws it with
+                // `Orientation::Normal`, so the bake must not rotate either.
+                orientation: dlv_doc::Orientation::Normal,
+                edit,
+                overwrite,
+            },
+        )));
+        self.toasts.notify(format!("Saving {name}…"), false);
+        if let Some(state) = &mut self.edit {
+            state.saved = true;
+        }
+    }
+
+    /// The frame that is on screen right now, as a still (§6 M6's export
+    /// extra). Genuinely useful: it is how you get one picture out of a
+    /// twelve-frame reaction gif, and it goes through the *still* bake, which
+    /// is the same bake each animated frame goes through anyway.
+    fn save_current_frame(&mut self, format: dlv_doc::save::Format) {
+        let Some(state) = &self.edit else { return };
+        let path = state.path.clone();
+        let edit = state.doc.clone();
+        let Some(anim) = self.library.animation(&path).cloned() else {
+            self.toasts.notify("Nothing to save".to_string(), true);
+            return;
+        };
+        let index = self
+            .anim
+            .as_ref()
+            .map(|a| anim.frame_at(a.elapsed(Instant::now())))
+            .unwrap_or(0);
+        let Some(frame) = anim.frames.get(index) else {
+            self.toasts.notify("Nothing to save".to_string(), true);
+            return;
+        };
+        let still = std::sync::Arc::new(crate::state::Frame {
+            width: anim.width,
+            height: anim.height,
+            rgba: frame.rgba.clone(),
+            orientation: dlv_doc::Orientation::Normal,
+            kind: DocKind::Still,
+        });
+        self.ensure_saver();
+        let Some(saver) = &mut self.saver else { return };
+        let dest = saver.reserve_versioned(&path, format);
+        let name = dest
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        saver.submit(crate::export::Job::Still(crate::export::StillJob {
+            dest,
+            format,
+            frame: still,
+            edit,
+            overwrite: false,
+        }));
+        self.toasts
+            .notify(format!("Saving frame {} as {name}…", index + 1), false);
     }
 
     /// `C`: the keyframe-snapped stream copy (§4.5). Video only — an audio
@@ -1759,6 +1982,25 @@ impl App {
     /// unless the controller has a file open: an animated still deliberately
     /// has no transport, and a photograph has nothing to play.
     fn transport(&mut self, cmd: Command, now: Instant, held: bool) {
+        // §6 M6: an animated still has no transport — except that while it is
+        // being annotated, `Space` freezes the frame under the pointer. It
+        // does not change what is saved (an annotation is on every frame
+        // either way); it is how you aim.
+        if cmd == Command::PlayPause && self.edit_mode && self.anim.is_some() {
+            if let Some(anim) = &mut self.anim {
+                let frozen = anim.toggle_freeze(now);
+                self.toasts.notify(
+                    if frozen {
+                        "Frozen for aiming — Space to resume"
+                    } else {
+                        "Looping"
+                    }
+                    .to_string(),
+                    false,
+                );
+            }
+            return;
+        }
         let Some(player) = self.player.as_mut().filter(|p| p.kind().is_some()) else {
             return;
         };
@@ -2416,8 +2658,16 @@ impl App {
     /// the view transform draws. A video frame and a JPEG are the same thing
     /// by the time they get there (`video.rs`).
     fn tick_media(&mut self, ctx: &egui::Context, now: Instant) {
+        // In edit mode the frame that plays is the *graded* frame — for the
+        // animation that means the CPU grade on its way into the texture
+        // (M6), and for a clip the frame shader's own uniforms (M5). Two
+        // pipelines, one `EditDoc.grade`.
+        let grade: GradeParams = match self.edit_mode {
+            true => self.edit.as_ref().map(|s| s.doc.grade).unwrap_or_default(),
+            false => Default::default(),
+        };
         if let Some(anim) = &mut self.anim {
-            if let Some(tex) = anim.tick(ctx, now) {
+            if let Some(tex) = anim.tick(ctx, now, &grade) {
                 self.image = Some(tex);
             }
         }
@@ -2425,14 +2675,6 @@ impl App {
         // rides in the frame shader's own uniforms (`video.rs`), so grading a
         // clip is WYSIWYG at full playback rate and by construction — the
         // export walks the file through the same call.
-        let grade = match self.edit_mode {
-            true => self
-                .edit
-                .as_ref()
-                .map(|s| s.doc.grade)
-                .unwrap_or_default(),
-            false => Default::default(),
-        };
         let Some(gfx) = &mut self.gfx else { return };
         let Some(player) = &mut self.player else { return };
         if let Some(frame) = player.frame(&gfx.device, &gfx.queue, &mut gfx.renderer, &grade) {
@@ -2973,4 +3215,138 @@ fn push_oriented_quad(
     }
     mesh.indices
         .extend_from_slice(&[idx, idx + 1, idx + 2, idx, idx + 2, idx + 3]);
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use dlv_doc::AnimFrame;
+
+    fn animation(n: usize) -> Arc<Animation> {
+        Arc::new(Animation {
+            width: 4,
+            height: 2,
+            frames: (0..n)
+                .map(|i| AnimFrame {
+                    rgba: [(20 + i * 20) as u8, 90, 90, 255].repeat(8),
+                    delay_us: 100_000,
+                })
+                .collect(),
+            complete: true,
+        })
+    }
+
+    /// The regression test for the M6 routing bug: every kind of document goes
+    /// to the save path it actually wants, and — the part that broke — an
+    /// animated still goes to the **animated** bake and not to the clip walk,
+    /// even though it is just as much "not a still" as a video is.
+    #[test]
+    fn routes_by_kind() {
+        use dlv_doc::DocKind as K;
+        assert_eq!(SaveRoute::of(Some(K::Still)), Some(SaveRoute::Still));
+        assert_eq!(
+            SaveRoute::of(Some(K::AnimatedStill)),
+            Some(SaveRoute::Animated),
+            "an animated still must not be routed to the clip frame-walk"
+        );
+        assert_eq!(SaveRoute::of(Some(K::Video)), Some(SaveRoute::Clip));
+        assert_eq!(SaveRoute::of(Some(K::Audio)), Some(SaveRoute::Clip));
+        // Documents have no save path, and neither does "nothing open".
+        assert_eq!(SaveRoute::of(Some(K::Pdf)), None);
+        assert_eq!(SaveRoute::of(Some(K::Svg)), None);
+        assert_eq!(SaveRoute::of(None), None);
+        // The three animated-ish kinds are genuinely three different answers —
+        // the distinction the old ordering collapsed.
+        assert_ne!(
+            SaveRoute::of(Some(K::AnimatedStill)),
+            SaveRoute::of(Some(K::Video))
+        );
+        assert_ne!(
+            SaveRoute::of(Some(K::AnimatedStill)),
+            SaveRoute::of(Some(K::Still))
+        );
+    }
+
+    /// An **annotation-only** edit — no grade, no crop — is dirty and does
+    /// reach the bake. This is the shape the driven M6 verification missed:
+    /// every one of its runs carried a grade too, so a routing failure that
+    /// dropped the whole document looked the same as a working save.
+    #[test]
+    fn an_annotation_alone_is_a_real_edit_on_an_animated_still() {
+        use dlv_doc::edit::{AnnotOp, Rect, Style};
+
+        let mut state = EditState::new(Path::new("/tmp/x.gif"), crate::edit::Media::Animated);
+        assert!(!state.is_dirty(), "a fresh session is not dirty");
+        state.push(AnnotOp::Rect {
+            rect: Rect { x0: 4.0, y0: 4.0, x1: 30.0, y1: 20.0 },
+            style: Style::default(),
+        });
+        // No grade and no crop: the annotation is the entire edit.
+        assert!(state.doc.grade.is_identity());
+        assert!(state.doc.crop.is_none());
+        assert!(!state.doc.is_clean(), "annots alone must not read as clean");
+        assert!(state.is_dirty(), "annots alone must make the session dirty");
+        assert!(state.doc.summary().contains("annotation"));
+        // …and it is the animated save that would run.
+        assert_eq!(
+            SaveRoute::of(Some(dlv_doc::DocKind::AnimatedStill)),
+            Some(SaveRoute::Animated)
+        );
+    }
+
+    /// §6 M6's freeze: `Space` stops the clock where it is, and resuming picks
+    /// the loop back up from there rather than restarting it.
+    #[test]
+    fn a_freeze_holds_its_frame_and_resumes_where_it_stopped() {
+        let mut state = AnimState::new(animation(10));
+        let t0 = Instant::now();
+        state.started = t0 - Duration::from_micros(350_000);
+        assert_eq!(state.anim.frame_at(state.elapsed(t0)), 3);
+
+        assert!(state.toggle_freeze(t0));
+        // Time passes and the frame does not.
+        let later = t0 + Duration::from_secs(5);
+        assert_eq!(state.anim.frame_at(state.elapsed(later)), 3);
+        // A frozen animation asks for no repaints.
+        assert!(state.next_deadline(later) > later + Duration::from_secs(60));
+
+        assert!(!state.toggle_freeze(later));
+        // Still frame 3, not frame 0: the loop was picked up, not restarted.
+        assert_eq!(state.anim.frame_at(state.elapsed(later)), 3);
+        assert_eq!(
+            state.anim.frame_at(state.elapsed(later + Duration::from_micros(200_000))),
+            5
+        );
+    }
+
+    /// The grade is part of the upload's cache key: moving a slider has to
+    /// re-upload the frame that is already on screen, and *not* moving one
+    /// must not re-upload anything.
+    #[test]
+    fn the_grade_is_part_of_what_makes_a_frame_stale() {
+        let ctx = egui::Context::default();
+        let mut state = AnimState::new(animation(4));
+        let now = Instant::now();
+        state.frozen_at = Some(0);
+
+        let identity = GradeParams::default();
+        assert!(state.tick(&ctx, now, &identity).is_some(), "first upload");
+        assert!(
+            state.tick(&ctx, now, &identity).is_none(),
+            "nothing changed, nothing uploaded"
+        );
+
+        let lifted = GradeParams {
+            exposure: 1.0,
+            ..Default::default()
+        };
+        assert!(
+            state.tick(&ctx, now, &lifted).is_some(),
+            "a slider moved and the frame did not re-upload"
+        );
+        assert!(state.tick(&ctx, now, &lifted).is_none());
+        // …and back to neutral is a change too.
+        assert!(state.tick(&ctx, now, &identity).is_some());
+    }
 }

@@ -23,14 +23,20 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::Instant;
 
+use dlv_doc::animsave::{self, AnimFormat};
 use dlv_doc::edit::EditDoc;
 use dlv_doc::save::{self, Format};
+use dlv_doc::Animation;
 
 use crate::state::{Frame, Waker};
 
-/// One save: a baked still, or a re-encoded/stream-copied clip.
+/// One save: a baked still, a baked animation, or a re-encoded/stream-copied
+/// clip.
 pub enum Job {
     Still(StillJob),
+    /// An animated still (§6 M6): the same bake, once per frame, re-encoded to
+    /// the source's own animated format.
+    Animated(Box<AnimJob>),
     Video(Box<VideoJob>),
 }
 
@@ -38,6 +44,7 @@ impl Job {
     fn dest(&self) -> &Path {
         match self {
             Job::Still(j) => &j.dest,
+            Job::Animated(j) => &j.dest,
             Job::Video(j) => &j.plan.dest,
         }
     }
@@ -45,9 +52,22 @@ impl Job {
     fn overwrite(&self) -> bool {
         match self {
             Job::Still(j) => j.overwrite,
+            Job::Animated(j) => j.overwrite,
             Job::Video(j) => j.overwrite,
         }
     }
+}
+
+/// One animated-still save (§6 M6). Like [`StillJob`] it shares the library's
+/// decoded frames rather than copying them — a 60-frame 800×600 animation is
+/// 115 MB — and owns a snapshot of the document.
+pub struct AnimJob {
+    pub dest: PathBuf,
+    pub format: AnimFormat,
+    pub anim: Arc<Animation>,
+    pub orientation: dlv_doc::Orientation,
+    pub edit: EditDoc,
+    pub overwrite: bool,
 }
 
 /// A video or audio save (§6 M5).
@@ -194,6 +214,38 @@ impl Saver {
                     )
                     .map(|_| None)
                     .map_err(|e| e.to_string()),
+                    Job::Animated(j) => {
+                        // Every frame is a full bake and an encode, so this is
+                        // the second job kind that has to count itself out
+                        // loud (§6 M6's "frame n/N").
+                        let tx = done_tx.clone();
+                        let waker = waker.clone();
+                        let name = name.clone();
+                        let frames = j.anim.frames.len().max(1);
+                        let mut last = -1i32;
+                        let mut report = move |f: f32| {
+                            let n = (f * frames as f32).round() as i32;
+                            if n == last {
+                                return;
+                            }
+                            last = n;
+                            let _ = tx.send(Done::Progress {
+                                name: name.clone(),
+                                fraction: f,
+                            });
+                            waker();
+                        };
+                        animsave::save_animation(
+                            &j.dest,
+                            j.format,
+                            &j.anim,
+                            j.orientation,
+                            &j.edit,
+                            &mut report,
+                        )
+                        .map(|_| None)
+                        .map_err(|e| e.to_string())
+                    }
                     Job::Video(j) => {
                         // A long job reports in as it goes; the toast is the
                         // only place a five-second encode is visible.

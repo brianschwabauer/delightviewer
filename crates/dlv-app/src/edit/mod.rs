@@ -14,12 +14,14 @@
 //! the region is the *crop* when there is one, a cropped picture needs no
 //! special case anywhere: the crop simply changes what "the content" is.
 //!
-//! Edit mode targets **stills** and, since M5, **video and audio**. `Tab` on
-//! an animated still or a document still says so and stays in view mode
-//! (annotating a PDF page is M3's-handoff's problem, and an animated still has
-//! no single frame to be the source of truth). On a clip the tools that make
-//! sense make sense: the grade and the crop preview live through the frame
-//! shader, and `i`/`o`/`X` cut it down — see [`trim`].
+//! Edit mode targets **stills**, since M5 **video and audio**, and since M6
+//! **animated stills**. `Tab` on a document still says so and stays in view
+//! mode (annotating a PDF page is M3's-handoff's problem). On a clip the tools
+//! that make sense make sense: the grade and the crop preview live through the
+//! frame shader, and `i`/`o`/`X` cut it down — see [`trim`]. On an animated
+//! still **every** still tool is available and the picture keeps moving: the
+//! ops are stored once, in source pixels, and the bake puts them on every
+//! frame identically (`dlv_doc::animsave`).
 
 pub mod annotate;
 pub mod crop;
@@ -114,6 +116,12 @@ impl Tool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Media {
     Still,
+    /// gif / apng / animated webp / avif sequence (§6 M6). Every still tool,
+    /// applied to every frame — an annotation on a picture that moves is a
+    /// static overlay, which is the only reading that does not invent a
+    /// question about time. What it does *not* get is a trim: that is video's
+    /// domain, and an animated still has no transport to trim against.
+    Animated,
     Video,
     Audio,
 }
@@ -122,7 +130,7 @@ impl Media {
     /// The toolbar, for this kind of document.
     pub fn tools(self) -> &'static [Tool] {
         match self {
-            Media::Still => Tool::ALL,
+            Media::Still | Media::Animated => Tool::ALL,
             Media::Video => &[Tool::Pan, Tool::Crop],
             Media::Audio => &[],
         }
@@ -130,11 +138,12 @@ impl Media {
 
     /// Does the palette and the stroke width mean anything here?
     pub fn has_annotations(self) -> bool {
-        self == Media::Still
+        matches!(self, Media::Still | Media::Animated)
     }
 
     pub fn from_kind(kind: dlv_doc::DocKind) -> Media {
         match kind {
+            dlv_doc::DocKind::AnimatedStill => Media::Animated,
             dlv_doc::DocKind::Video => Media::Video,
             dlv_doc::DocKind::Audio => Media::Audio,
             _ => Media::Still,
@@ -195,7 +204,7 @@ impl EditState {
             // it is satty's default too — but a clip has no arrow, and lands
             // on the hand instead.
             tool: match media {
-                Media::Still => Tool::Arrow,
+                Media::Still | Media::Animated => Tool::Arrow,
                 _ => Tool::Pan,
             },
             color: 0,
@@ -490,6 +499,24 @@ mod tests {
                 assert_eq!(got, want[i], "{orientation:?} corner {i}");
             }
         }
+    }
+
+    /// §6 M6: an animated still is a still, tool for tool — the whole point
+    /// is that annotating a gif is not a different editor.
+    #[test]
+    fn an_animated_still_gets_the_whole_still_toolbar() {
+        assert_eq!(Media::Animated.tools(), Media::Still.tools());
+        assert!(Media::Animated.has_annotations());
+        assert_eq!(
+            Media::from_kind(dlv_doc::DocKind::AnimatedStill),
+            Media::Animated
+        );
+        // …and it opens on the arrow, like a screenshot does.
+        let s = EditState::new(Path::new("/tmp/x.gif"), Media::Animated);
+        assert_eq!(s.tool, Tool::Arrow);
+        // A clip is still the short toolbar, and a document is still nothing.
+        assert_eq!(Media::Video.tools().len(), 2);
+        assert!(!Media::Video.has_annotations());
     }
 
     #[test]

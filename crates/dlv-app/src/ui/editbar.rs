@@ -248,6 +248,8 @@ pub fn draw(painter: &Painter, layout: &Layout, state: &EditState) {
 fn hint_for(state: &EditState) -> &'static str {
     match state.media {
         crate::edit::Media::Still => "",
+        // The one key an animated still has that a photograph does not.
+        crate::edit::Media::Animated => "Space  freeze a frame",
         crate::edit::Media::Video => "i o  in / out · X  cut · g  grade",
         crate::edit::Media::Audio => "i o  in / out · s  save",
     }

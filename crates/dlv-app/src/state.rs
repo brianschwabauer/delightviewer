@@ -267,6 +267,15 @@ impl Library {
         }
     }
 
+    /// The decoded animation for `path`, when one is loaded (§6 M6: the save
+    /// worker bakes from these frames, shared rather than copied).
+    pub fn animation(&self, path: &Path) -> Option<&Arc<dlv_doc::Animation>> {
+        match self.cache.get(path) {
+            Some(Doc::Animated(a)) => Some(a),
+            _ => None,
+        }
+    }
+
     pub fn waveform(&self, path: &Path) -> Option<&Arc<Waveform>> {
         self.waveforms.get(path)
     }

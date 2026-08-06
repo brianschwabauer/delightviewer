@@ -12,6 +12,10 @@ repository.workspace = true
 thiserror.workspace = true
 log.workspace = true
 image.workspace = true
+# APNG *writing* (§6 M6). Already in the tree — `image`'s png codec is this
+# crate — so naming it directly costs no new compilation, and it is the only
+# animated-PNG encoder in the Rust ecosystem worth the name.
+png = "0.18"
 dv-media.workspace = true
 # `GradeParams` itself (§4.5): the grade the viewer edits IS delightvideo's,
 # so the parameter set and its shader packing cannot drift. dv-core is pure
