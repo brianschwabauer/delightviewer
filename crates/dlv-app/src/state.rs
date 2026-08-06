@@ -24,6 +24,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
+use dlv_doc::vector::{self, VectorInfo};
 use dlv_doc::{Animation, DocKind, Orientation, Still};
 use dv_media::Waveform;
 
@@ -65,7 +66,41 @@ pub enum Doc {
     Animated(Arc<Animation>),
     /// Video or audio: probed here, played by the controller.
     Temporal(TemporalInfo),
+    /// PDF or SVG: opened on the vector worker, which keeps the document and
+    /// answers page renders (§4.4). What crosses the channel is its *shape* —
+    /// page count and page sizes — because pdfium's handles are not `Send`.
+    Vector(Arc<VectorInfo>),
 }
+
+/// One finished page raster, on its way to a GPU texture (§4.4).
+pub struct PageRaster {
+    pub page: usize,
+    /// The size that was *asked* for. `rerender.rs` compares against this, not
+    /// against the size that came back, so a back end that rounds cannot make
+    /// the app ask again forever.
+    pub requested: (u32, u32),
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// A job for the vector worker.
+enum VecRequest {
+    /// Open the document and render its first page at the default fit.
+    Open { path: PathBuf, kind: DocKind },
+    /// Rasterize one page at an exact size.
+    Render {
+        path: PathBuf,
+        page: usize,
+        width: u32,
+        height: u32,
+    },
+}
+
+/// The window the first page is rasterized against, before the app has told
+/// anyone how big the window really is (§4.1 — no probe-then-size). Whatever it
+/// gets wrong, the debounce corrects 220 ms later without a flash.
+const DEFAULT_FIT: (f32, f32) = (875.0, 600.0);
 
 /// Something the event loop must be woken for. The worker threads deliver on a
 /// channel, not as winit events, so they ring this bell instead of the app
@@ -82,6 +117,8 @@ pub enum Msg {
     /// An audio file's peaks, which take a full decode pass and so arrive
     /// after the file itself is already on screen (§4.6).
     Waveform(PathBuf, Arc<Waveform>),
+    /// A vector page, rasterized at the size the app asked for (§4.4).
+    Page(PathBuf, PageRaster),
     /// Classified during a *preload* and deliberately not decoded: temporal
     /// media is too heavy to warm speculatively.
     Deferred(PathBuf, DocKind),
@@ -105,6 +142,10 @@ struct Request {
 /// cache of what has already been decoded.
 pub struct Library {
     requests: Sender<Request>,
+    /// The vector worker's queue. Separate from the decode worker's because a
+    /// 4× page render must never sit behind a speculative still preload — and
+    /// because pdfium has to stay on one thread for its whole life (`pdf.rs`).
+    vectors: Sender<VecRequest>,
     rx: Receiver<Msg>,
     waker: Arc<OnceLock<Waker>>,
     cache: HashMap<PathBuf, Doc>,
@@ -123,13 +164,16 @@ impl Library {
     pub fn start(first: &Path) -> Library {
         let (msg_tx, rx) = mpsc::channel();
         let (requests, req_rx) = mpsc::channel::<Request>();
+        let (vectors, vec_rx) = mpsc::channel::<VecRequest>();
         let waker: Arc<OnceLock<Waker>> = Arc::new(OnceLock::new());
 
         spawn_placeholder(first.to_path_buf(), msg_tx.clone(), waker.clone());
-        spawn_worker(req_rx, msg_tx, waker.clone());
+        spawn_vector_worker(vec_rx, msg_tx.clone(), waker.clone());
+        spawn_worker(req_rx, msg_tx, vectors.clone(), waker.clone());
 
         let mut lib = Library {
             requests,
+            vectors,
             rx,
             waker,
             cache: HashMap::new(),
@@ -176,6 +220,17 @@ impl Library {
         let _ = self.requests.send(Request {
             path: path.to_path_buf(),
             preload,
+        });
+    }
+
+    /// Ask the vector worker for one page at an exact pixel size (§4.4). The
+    /// answer arrives as [`Msg::Page`].
+    pub fn render_page(&self, path: &Path, page: usize, width: u32, height: u32) {
+        let _ = self.vectors.send(VecRequest::Render {
+            path: path.to_path_buf(),
+            page,
+            width,
+            height,
         });
     }
 
@@ -227,6 +282,9 @@ impl Library {
                     self.waveforms.insert(path.clone(), w.clone());
                     out.push(Msg::Waveform(path, w));
                 }
+                // Rasters are GPU-bound and large; they go straight through to
+                // the app, which owns the page-texture cache (§4.4).
+                Msg::Page(path, raster) => out.push(Msg::Page(path, raster)),
                 Msg::Deferred(path, kind) => {
                     self.in_flight.remove(&path);
                     self.deferred.insert(path.clone(), kind);
@@ -303,7 +361,12 @@ fn spawn_placeholder(path: PathBuf, tx: Sender<Msg>, waker: Arc<OnceLock<Waker>>
 /// One worker, served in request order, is deliberate: the app always requests
 /// the file it is *showing* before the neighbours it is merely preloading, so
 /// a queue is already a priority queue.
-fn spawn_worker(requests: Receiver<Request>, tx: Sender<Msg>, waker: Arc<OnceLock<Waker>>) {
+fn spawn_worker(
+    requests: Receiver<Request>,
+    tx: Sender<Msg>,
+    vectors: Sender<VecRequest>,
+    waker: Arc<OnceLock<Waker>>,
+) {
     std::thread::spawn(move || {
         for Request { path, preload } in requests {
             let kind = match dlv_doc::classify(&path) {
@@ -356,8 +419,16 @@ fn spawn_worker(requests: Receiver<Request>, tx: Sender<Msg>, waker: Arc<OnceLoc
                     Ok(info) => Msg::Loaded(path.clone(), Doc::Temporal(info)),
                     Err(e) => Msg::Failed(path.clone(), e),
                 },
-                DocKind::Pdf => Msg::Failed(path.clone(), "PDF lands in M3".into()),
-                DocKind::Svg => Msg::Failed(path.clone(), "SVG lands in M3".into()),
+                // A vector document is opened by the *vector* worker, which
+                // then owns it for as long as it is on screen (§4.4). Nothing
+                // comes back on this thread; the `Loaded` for it is sent from
+                // there, which is also what clears `in_flight`.
+                DocKind::Pdf | DocKind::Svg => {
+                    if vectors.send(VecRequest::Open { path, kind }).is_err() {
+                        return;
+                    }
+                    continue;
+                }
             };
             let wants_waveform = matches!(kind, DocKind::Audio)
                 && matches!(msg, Msg::Loaded(_, Doc::Temporal(_)));
@@ -387,6 +458,160 @@ fn spawn_worker(requests: Receiver<Request>, tx: Sender<Msg>, waker: Arc<OnceLoc
             }
         }
     });
+}
+
+/// **The vector worker** (§4.4) — one thread, for the life of the process, that
+/// owns every open PDF and SVG.
+///
+/// It is a thread of its own for two reasons. pdfium's bindings are a
+/// process-global singleton whose handles must stay on the thread that created
+/// them (`dlv_doc::vector::pdf`), so *some* thread has to be the pdfium thread.
+/// And a re-render at density 4 takes tens of milliseconds; queued behind the
+/// decode worker it would sit behind whatever still the app is speculatively
+/// warming, and the sharp page would arrive late for no reason.
+///
+/// It holds exactly one document — the one being looked at. Opening another
+/// drops the first: a quick look shows one file, and a parsed PDF is not
+/// something to keep around for a folder someone is arrowing through.
+fn spawn_vector_worker(
+    requests: Receiver<VecRequest>,
+    tx: Sender<Msg>,
+    waker: Arc<OnceLock<Waker>>,
+) {
+    std::thread::spawn(move || {
+        let mut open: Option<(PathBuf, DocKind, Box<dyn dlv_doc::VectorDoc>)> = None;
+
+        // Open `path` if it is not already the document in hand.
+        fn ensure<'a>(
+            open: &'a mut Option<(PathBuf, DocKind, Box<dyn dlv_doc::VectorDoc>)>,
+            path: &Path,
+            kind: DocKind,
+        ) -> Result<&'a dyn dlv_doc::VectorDoc, String> {
+            if !matches!(open, Some((p, _, _)) if p == path) {
+                let t = Instant::now();
+                let doc = vector::open(path, kind).map_err(|e| e.to_string())?;
+                log::info!(
+                    "t+{:>6.1}ms  vector-opened  {} page(s) in {:.1}ms  {}",
+                    crate::since_start_ms(),
+                    doc.page_count(),
+                    t.elapsed().as_secs_f32() * 1e3,
+                    path.display()
+                );
+                *open = Some((path.to_path_buf(), kind, doc));
+            }
+            match open {
+                Some((_, _, doc)) => Ok(&**doc),
+                None => Err("vector document vanished".into()),
+            }
+        }
+
+        for request in requests {
+            match request {
+                VecRequest::Open { path, kind } => {
+                    let info = match ensure(&mut open, &path, kind) {
+                        Ok(doc) => vector::info(doc, kind),
+                        Err(e) => {
+                            let _ = tx.send(Msg::Failed(path, e));
+                            wake(&waker);
+                            continue;
+                        }
+                    };
+                    let first = info.page_size(0);
+                    if tx
+                        .send(Msg::Loaded(
+                            path.clone(),
+                            Doc::Vector(Arc::new(info)),
+                        ))
+                        .is_err()
+                    {
+                        return;
+                    }
+                    wake(&waker);
+                    // Page 1 immediately, at the default fit: the app has a
+                    // real picture to show as soon as there is a window.
+                    let (w, h) = vector::raster_size(first, DEFAULT_FIT, 1);
+                    if !render_page(&mut open, &path, kind, 0, w, h, &tx, &waker) {
+                        return;
+                    }
+                }
+                VecRequest::Render {
+                    path,
+                    page,
+                    width,
+                    height,
+                } => {
+                    let kind = match &open {
+                        Some((p, k, _)) if *p == path => *k,
+                        _ => match dlv_doc::classify(&path) {
+                            Ok(k) => k,
+                            Err(e) => {
+                                let _ = tx.send(Msg::Failed(path, e.to_string()));
+                                wake(&waker);
+                                continue;
+                            }
+                        },
+                    };
+                    if !render_page(&mut open, &path, kind, page, width, height, &tx, &waker) {
+                        return;
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// Rasterize one page and post it. `false` means the app is gone.
+#[allow(clippy::too_many_arguments)]
+fn render_page(
+    open: &mut Option<(PathBuf, DocKind, Box<dyn dlv_doc::VectorDoc>)>,
+    path: &Path,
+    kind: DocKind,
+    page: usize,
+    width: u32,
+    height: u32,
+    tx: &Sender<Msg>,
+    waker: &Arc<OnceLock<Waker>>,
+) -> bool {
+    let t = Instant::now();
+    let rendered = match open {
+        Some((p, _, doc)) if p == path => doc.render(page, width, height),
+        _ => match vector::open(path, kind) {
+            Ok(doc) => {
+                let out = doc.render(page, width, height);
+                *open = Some((path.to_path_buf(), kind, doc));
+                out
+            }
+            Err(e) => Err(e),
+        },
+    };
+    let msg = match rendered {
+        Ok(image) => {
+            log::info!(
+                "t+{:>6.1}ms  vector-page  {} at {}x{} in {:.1}ms",
+                crate::since_start_ms(),
+                page + 1,
+                image.width,
+                image.height,
+                t.elapsed().as_secs_f32() * 1e3
+            );
+            Msg::Page(
+                path.to_path_buf(),
+                PageRaster {
+                    page,
+                    requested: (width, height),
+                    width: image.width,
+                    height: image.height,
+                    rgba: image.rgba,
+                },
+            )
+        }
+        Err(e) => Msg::Failed(path.to_path_buf(), e.to_string()),
+    };
+    if tx.send(msg).is_err() {
+        return false;
+    }
+    wake(waker);
+    true
 }
 
 fn probe_temporal(path: &Path, kind: DocKind) -> Result<TemporalInfo, String> {

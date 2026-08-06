@@ -21,6 +21,7 @@ pub mod classify;
 pub mod meta;
 pub mod siblings;
 pub mod still;
+pub mod vector;
 pub mod yazi_cache;
 
 pub use animated::{decode_animation, AnimFrame, Animation};
@@ -28,6 +29,7 @@ pub use classify::{classify, DocKind};
 pub use meta::Meta;
 pub use siblings::Siblings;
 pub use still::{decode_still, Orientation, Still};
+pub use vector::{PageImage, VectorDoc, VectorInfo};
 
 use thiserror::Error;
 

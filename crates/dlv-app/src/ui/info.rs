@@ -125,3 +125,21 @@ pub fn draw_position(painter: &Painter, area: Rect, index: usize, total: usize, 
         Color32::from_rgba_unmultiplied(TEXT_DIM.r(), TEXT_DIM.g(), TEXT_DIM.b(), a),
     );
 }
+
+/// `page 2 / 3` for a PDF, immediately above the sibling indicator (§6 M3).
+///
+/// It does not fade: which page you are on is a fact about what is on screen,
+/// not an event that just happened, and a document with no page number is a
+/// document you have to count your way through.
+pub fn draw_page_position(painter: &Painter, area: Rect, page: usize, total: usize) {
+    if total <= 1 {
+        return;
+    }
+    painter.text(
+        egui::pos2(area.left() + MARGIN, area.bottom() - MARGIN - LINE_HEIGHT),
+        Align2::LEFT_BOTTOM,
+        format!("page {} / {}", page + 1, total),
+        FontId::proportional(FONT_SIZE),
+        TEXT_DIM,
+    );
+}

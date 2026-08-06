@@ -18,6 +18,19 @@ kamadak-exif = "0.6"
 # The exact hasher yazi 26.x keys its preview cache with (§4.1). Same crate,
 # so the digest cannot drift from a reimplementation.
 twox-hash = { version = "2", default-features = false, features = ["std", "xxhash3_128"] }
+# PDF (§2.4). No `static` feature: `libpdfium.so` is dlopen'd at runtime, so the
+# viewer builds — and everything but PDF runs — without it. See `vector/pdf.rs`.
+pdfium-render = { version = "0.9.3", default-features = false, features = [
+    "pdfium_7881",
+    "thread_safe",
+] }
+# SVG (§2.4), the version delightvideo's dv-graphic pins. Text is on and raster
+# embedding is off — the opposite of dv-graphic's choice, for opposite reasons.
+resvg = { version = "0.48", default-features = false, features = [
+    "text",
+    "system-fonts",
+    "svgz",
+] }
 
 [dev-dependencies]
 tempfile = "3"

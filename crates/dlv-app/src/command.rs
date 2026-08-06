@@ -85,6 +85,8 @@ commands! {
     LastSibling,      "last-sibling",     "Last file in folder",       Navigation;
     PageUp,           "page-up",          "Previous page",             Navigation;
     PageDown,         "page-down",        "Next page",                 Navigation;
+    PageFirst,        "page-first",       "First page",                Navigation;
+    PageLast,         "page-last",        "Last page",                 Navigation;
 
     // View transform (§4.3).
     ZoomIn,           "zoom-in",          "Zoom in",                   View;

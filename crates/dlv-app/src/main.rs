@@ -12,6 +12,7 @@ mod gesture;
 mod graphics;
 mod keymap;
 mod playback;
+mod rerender;
 mod state;
 mod ui;
 mod video;

@@ -369,6 +369,8 @@ mod tests {
             ("k-clip-3s.mp4", DocKind::Video),
             ("l-tone-3s.mp3", DocKind::Audio),
             ("m-tone-2s.wav", DocKind::Audio),
+            ("n-doc-3p.pdf", DocKind::Pdf),
+            ("o-detail.svg", DocKind::Svg),
         ] {
             let path = dir.join(name);
             assert_eq!(

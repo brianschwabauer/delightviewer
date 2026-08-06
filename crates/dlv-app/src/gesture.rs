@@ -70,6 +70,9 @@ const DISMISS_VELOCITY: f32 = 2.0;
 /// A pan-x handoff commits past a third of the viewport width, or on a fling.
 const HANDOFF_COMMIT_FRACTION: f32 = 1.0 / 3.0;
 const HANDOFF_FLING_VELOCITY: f32 = 0.5;
+/// The page slide is a touch quicker than the file slide: turning a page is a
+/// smaller event than changing what you are looking at.
+pub const PAGE_SLIDE_DURATION: Duration = Duration::from_millis(240);
 /// Scale below which the view counts as "fitted" (Carousel's 1.01 epsilon).
 pub const FIT_EPSILON: f32 = 0.01;
 
@@ -422,6 +425,9 @@ pub enum GestureEvent {
     Navigate(i32),
     /// `pan-y-dismiss` past its threshold at scale 1 — the quick-look dismiss.
     Dismiss,
+    /// A committed vertical handoff on a paged document: turn the page (§4.3's
+    /// `pan-y-page`). +1 is the next page.
+    PageStep(i32),
 }
 
 /// What the app must feed in each frame.
@@ -462,7 +468,20 @@ pub struct Gestures {
     handoff: f32,
     /// The current pan-y-dismiss drop, in screen points.
     dismiss: f32,
+    /// Accumulated pan-y offset past the page edge, for a paged document
+    /// (§4.3's `pan-y-page`, which M1 deferred to here).
+    page_handoff: f32,
+    /// Decided once, at commit: this vertical drag turns pages rather than
+    /// dismissing. Commit-once applies to *what a drag means*, not just to
+    /// which axis it is on.
+    page_drag: bool,
+    /// `(index, count)` when a paged document is open. `None` — or a count of
+    /// one — means vertical drags dismiss, exactly as they did in M1.
+    pages: Option<(usize, usize)>,
     slide: Option<Slide>,
+    /// The page turn's own slide, on the vertical axis.
+    page_slide: Option<Slide>,
+    last_viewport_height: f32,
     /// Wheel accumulator for the `WHEEL_AT_FIT_NAVIGATES` experiment.
     wheel_nav: f32,
     /// Last viewport width seen, so a slide that starts on the frame the file
@@ -492,7 +511,12 @@ impl Gestures {
             last_click_pos: Vec2::ZERO,
             handoff: 0.0,
             dismiss: 0.0,
+            page_handoff: 0.0,
+            page_drag: false,
+            pages: None,
             slide: None,
+            page_slide: None,
+            last_viewport_height: 600.0,
             wheel_nav: 0.0,
             last_viewport_width: 875.0,
             wheel_navigates: match std::env::var("DLV_WHEEL_NAV").as_deref() {
@@ -531,15 +555,78 @@ impl Gestures {
         self.dismiss
     }
 
+    /// The vertical offset the item is drawn at: a live page handoff, or the
+    /// tail of a committed page turn. Added to the dismiss drop by the caller —
+    /// the two can never be non-zero at once (a drag is one or the other).
+    pub fn page_offset(&self, now: Instant) -> f32 {
+        match self.page_slide {
+            Some(s) => (1.0 - s.progress(now)) * s.direction * self.last_viewport_height,
+            None => self.page_handoff,
+        }
+    }
+
     pub fn slide(&self) -> Option<Slide> {
         self.slide
+    }
+
+    /// Tell the gesture layer whether the open document has pages, and which
+    /// one is showing. `None` restores M1's behaviour exactly.
+    pub fn set_pages(&mut self, pages: Option<(usize, usize)>) {
+        self.pages = pages;
+        if pages.is_none() {
+            self.page_handoff = 0.0;
+            self.page_drag = false;
+        }
+    }
+
+    /// Is there a page to reach by dragging the content `dy` (positive = down,
+    /// revealing what is above, i.e. the *previous* page)?
+    fn can_page(&self, dy: f32) -> bool {
+        let Some((index, count)) = self.pages else {
+            return false;
+        };
+        if count <= 1 || dy == 0.0 {
+            return false;
+        }
+        if dy > 0.0 {
+            index > 0
+        } else {
+            index + 1 < count
+        }
+    }
+
+    /// Start the page-turn slide, and land on the edge of the new page the
+    /// reader is arriving from: going forward puts you at the top, going back
+    /// at the bottom. A page turn that dropped you mid-page would be the one
+    /// place this viewer made you hunt for the text.
+    pub fn start_page_slide(&mut self, direction: i32, input: &Input, now: Instant) {
+        let fitted = fit_size(input.content, input.viewport);
+        self.page_handoff = 0.0;
+        self.page_drag = false;
+        self.last_viewport_height = input.viewport.y;
+        self.page_slide = Some(Slide {
+            direction: direction as f32,
+            t0: now,
+            duration: PAGE_SLIDE_DURATION,
+        });
+        self.anim = None;
+        // Forward → show the top of the new page (pan pushes the content down),
+        // backward → its bottom. Only when there is more page than window: at
+        // fit the whole page is already visible, and "the top" would just be
+        // the clamp's 100 px of overshoot applied for no reason.
+        if self.view.scale > 1.0 + FIT_EPSILON {
+            let extreme = Vec2::new(self.view.pan.x, direction as f32 * f32::INFINITY);
+            self.view.pan = clamp_pan(extreme, fitted, input.viewport, self.view.scale);
+        }
     }
 
     pub fn is_animating(&self, now: Instant) -> bool {
         self.anim.is_some()
             || self.slide.map(|s| !s.finished(now)).unwrap_or(false)
+            || self.page_slide.map(|s| !s.finished(now)).unwrap_or(false)
             || self.handoff != 0.0
             || self.dismiss != 0.0
+            || self.page_handoff != 0.0
     }
 
     /// Reset for a newly opened file, keeping any slide in flight.
@@ -550,6 +637,10 @@ impl Gestures {
         self.press_at = None;
         self.handoff = 0.0;
         self.dismiss = 0.0;
+        self.page_handoff = 0.0;
+        self.page_drag = false;
+        self.page_slide = None;
+        self.pages = None;
         self.wheel_nav = 0.0;
         self.last_viewport_width = viewport_width;
         self.slide = direction.map(|d| Slide {
@@ -563,6 +654,7 @@ impl Gestures {
     pub fn update(&mut self, input: &Input) -> Vec<GestureEvent> {
         let mut events = Vec::new();
         self.last_viewport_width = input.viewport.x;
+        self.last_viewport_height = input.viewport.y;
         let fitted = fit_size(input.content, input.viewport);
         if fitted.x <= 0.0 {
             return events;
@@ -571,6 +663,11 @@ impl Gestures {
         if let Some(s) = self.slide {
             if s.finished(input.now) {
                 self.slide = None;
+            }
+        }
+        if let Some(s) = self.page_slide {
+            if s.finished(input.now) {
+                self.page_slide = None;
             }
         }
 
@@ -709,6 +806,10 @@ impl Gestures {
         }
         let horizontal = self.press_travel.x.abs() >= self.press_travel.y.abs();
         let zoomed = self.view.scale > 1.0 + FIT_EPSILON;
+        // A vertical drag on a paged document turns pages instead of
+        // dismissing — unless there is no page that way, in which case the
+        // quick-look dismiss is still what a downward flick means (§6 M3).
+        self.page_drag = !horizontal && !zoomed && self.can_page(self.press_travel.y);
         self.phase = match (horizontal, zoomed) {
             // Zoomed in, any direction: pan the picture. Horizontal pans still
             // hand off once they run out of picture, which `drag` handles.
@@ -739,17 +840,28 @@ impl Gestures {
                 // leftover rather than as a separate edge test.
                 let wanted = self.view.pan + d;
                 let clamped = clamp_pan(wanted, fitted, input.viewport, self.view.scale);
-                let leftover = wanted.x - clamped.x;
+                let leftover = wanted - clamped;
                 self.view.pan = clamped;
-                if leftover != 0.0 {
-                    self.handoff += leftover;
+                if leftover.x != 0.0 {
+                    self.handoff += leftover.x;
+                }
+                // The vertical leftover is the page edge: panning past the top
+                // of a page is how you reach the previous one (§6 M3). It only
+                // accumulates while there *is* a page that way; otherwise the
+                // clamp's 100 px of overshoot is the whole answer, as before.
+                if leftover.y != 0.0 && (self.page_handoff != 0.0 || self.can_page(leftover.y)) {
+                    self.page_handoff += leftover.y;
                 }
             }
             Phase::PanX => {
                 self.handoff += d.x;
             }
             Phase::PanYDismiss => {
-                self.dismiss += d.y;
+                if self.page_drag {
+                    self.page_handoff += d.y;
+                } else {
+                    self.dismiss += d.y;
+                }
             }
         }
     }
@@ -778,6 +890,9 @@ impl Gestures {
             Phase::PanX => {
                 self.settle_handoff(input, events);
             }
+            Phase::PanYDismiss if self.page_drag => {
+                self.settle_page_handoff(input, events);
+            }
             Phase::PanYDismiss => {
                 if input.velocity.y.abs() > DISMISS_VELOCITY
                     || self.dismiss.abs() > DISMISS_DISTANCE
@@ -788,7 +903,10 @@ impl Gestures {
                 }
             }
             Phase::PinchZoom => {
-                if self.handoff != 0.0 {
+                if self.page_handoff != 0.0 {
+                    self.settle_page_handoff(input, events);
+                    self.spring_handoff_back();
+                } else if self.handoff != 0.0 {
                     self.settle_handoff(input, events);
                 } else if self.view.scale <= 1.0 + FIT_EPSILON {
                     self.animate(View::FIT, SPRING_DURATION, Easing::BackOut, input.now);
@@ -823,9 +941,28 @@ impl Gestures {
         self.spring_handoff_back();
     }
 
+    /// The vertical twin of [`settle_handoff`](Self::settle_handoff): a third
+    /// of the viewport *height*, or a fling, turns the page.
+    fn settle_page_handoff(&mut self, input: &Input, events: &mut Vec<GestureEvent>) {
+        let moved_far = self.page_handoff.abs() > input.viewport.y * HANDOFF_COMMIT_FRACTION;
+        let moved_fast = input.velocity.y.abs() > HANDOFF_FLING_VELOCITY;
+        if (moved_far || moved_fast) && self.page_handoff != 0.0 {
+            // Dragging the page down reveals the page above it.
+            events.push(GestureEvent::PageStep(if self.page_handoff > 0.0 {
+                -1
+            } else {
+                1
+            }));
+        }
+        self.page_handoff = 0.0;
+        self.page_drag = false;
+    }
+
     fn spring_handoff_back(&mut self) {
         self.handoff = 0.0;
         self.dismiss = 0.0;
+        self.page_handoff = 0.0;
+        self.page_drag = false;
     }
 
     fn handle_click(&mut self, input: &Input, fitted: Vec2) {
@@ -1193,6 +1330,124 @@ mod tests {
         i.pointer_released = true;
         let events = g.update(&i);
         assert_eq!(events, vec![GestureEvent::Dismiss]);
+    }
+
+    /// §6 M3's `pan-y-page`: on a paged document a vertical drag turns pages
+    /// instead of dismissing — and the direction is the Carousel's, dragging
+    /// the page *down* to reveal the one above it.
+    #[test]
+    fn a_vertical_drag_on_a_paged_document_turns_the_page() {
+        let mut g = Gestures::new();
+        g.set_pages(Some((1, 3))); // page 2 of 3: pages both ways
+        let t0 = Instant::now();
+        let mut i = input(t0);
+        i.pointer_pressed = true;
+        i.pointer_down = true;
+        g.update(&i);
+
+        let mut i = input(t0 + Duration::from_millis(30));
+        i.pointer_down = true;
+        i.pointer_delta = Vec2::new(0.0, -300.0); // dragged up → next page
+        g.update(&i);
+        assert_eq!(g.phase(), Phase::PanYDismiss);
+        assert!(g.page_offset(i.now) < 0.0, "the page should follow the drag");
+
+        let mut i = input(t0 + Duration::from_millis(60));
+        i.pointer_released = true;
+        assert_eq!(g.update(&i), vec![GestureEvent::PageStep(1)]);
+        assert_eq!(g.page_offset(i.now), 0.0);
+
+        // Downward is the previous page.
+        let mut i = input(t0 + Duration::from_millis(100));
+        i.pointer_pressed = true;
+        i.pointer_down = true;
+        g.update(&i);
+        let mut i = input(t0 + Duration::from_millis(130));
+        i.pointer_down = true;
+        i.pointer_delta = Vec2::new(0.0, 300.0);
+        g.update(&i);
+        let mut i = input(t0 + Duration::from_millis(160));
+        i.pointer_released = true;
+        assert_eq!(g.update(&i), vec![GestureEvent::PageStep(-1)]);
+    }
+
+    /// …but the quick-look dismiss is not lost: on the first page there is no
+    /// previous page, so dragging down means what it always meant. Same for a
+    /// single-page document, and for a file with no pages at all.
+    #[test]
+    fn the_dismiss_survives_at_the_edges_of_a_document() {
+        for pages in [None, Some((0usize, 1usize)), Some((0, 3))] {
+            let mut g = Gestures::new();
+            g.set_pages(pages);
+            let t0 = Instant::now();
+            let mut i = input(t0);
+            i.pointer_pressed = true;
+            i.pointer_down = true;
+            g.update(&i);
+            let mut i = input(t0 + Duration::from_millis(30));
+            i.pointer_down = true;
+            i.pointer_delta = Vec2::new(0.0, 300.0); // down, off the first page
+            g.update(&i);
+            let mut i = input(t0 + Duration::from_millis(60));
+            i.pointer_released = true;
+            assert_eq!(
+                g.update(&i),
+                vec![GestureEvent::Dismiss],
+                "pages = {pages:?}"
+            );
+        }
+        // And on the *last* page, dragging up has nowhere to go either.
+        let mut g = Gestures::new();
+        g.set_pages(Some((2, 3)));
+        let t0 = Instant::now();
+        let mut i = input(t0);
+        i.pointer_pressed = true;
+        i.pointer_down = true;
+        g.update(&i);
+        let mut i = input(t0 + Duration::from_millis(30));
+        i.pointer_down = true;
+        i.pointer_delta = Vec2::new(0.0, -300.0);
+        g.update(&i);
+        let mut i = input(t0 + Duration::from_millis(60));
+        i.pointer_released = true;
+        assert_eq!(g.update(&i), vec![GestureEvent::Dismiss]);
+    }
+
+    /// Zoomed in, the page turn is an *edge* handoff: panning within the page
+    /// just pans, and only the travel the clamp refuses becomes a page turn —
+    /// the vertical twin of M1's pan-x handoff.
+    #[test]
+    fn a_zoomed_pan_turns_the_page_only_past_the_edge() {
+        let mut g = Gestures::new();
+        g.set_pages(Some((0, 3)));
+        let t0 = Instant::now();
+        // Zoom to 3× so there is page to pan through.
+        let i = input(t0);
+        g.command(Command::ZoomDouble, &i);
+        g.update(&input(t0 + Duration::from_millis(300)));
+        assert!(g.view().scale > 2.0);
+
+        let mut i = input(t0 + Duration::from_millis(400));
+        i.pointer_pressed = true;
+        i.pointer_down = true;
+        g.update(&i);
+        // A small drag pans and hands nothing off.
+        let mut i = input(t0 + Duration::from_millis(430));
+        i.pointer_down = true;
+        i.pointer_delta = Vec2::new(0.0, -40.0);
+        g.update(&i);
+        assert_eq!(g.phase(), Phase::PinchZoom);
+        assert_eq!(g.page_offset(i.now), 0.0, "panning is not a page turn");
+
+        // Now drag far past the bottom of the page.
+        let mut i = input(t0 + Duration::from_millis(460));
+        i.pointer_down = true;
+        i.pointer_delta = Vec2::new(0.0, -4000.0);
+        g.update(&i);
+        assert!(g.page_offset(i.now) < 0.0, "the edge should hand off");
+        let mut i = input(t0 + Duration::from_millis(500));
+        i.pointer_released = true;
+        assert_eq!(g.update(&i), vec![GestureEvent::PageStep(1)]);
     }
 
     /// A short vertical nudge that is released early springs back instead.

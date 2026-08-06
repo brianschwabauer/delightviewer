@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="480" viewBox="0 0 640 480">
+  <!-- Fixture for M3's vector re-render (§4.4): fine text and hairline strokes,
+       which are the two things that look obviously wrong at density 1 and
+       obviously right at density 3. -->
+  <rect width="640" height="480" fill="#ffffff"/>
+  <g stroke="#1a1a2e" stroke-width="0.25">
+    <path d="M20 40 H620 M20 50 H620 M20 60 H620 M20 70 H620 M20 80 H620"/>
+    <path d="M20 40 V80 M30 40 V80 M40 40 V80 M50 40 V80 M60 40 V80"/>
+  </g>
+  <g stroke="#c02040" stroke-width="0.5" fill="none">
+    <circle cx="520" cy="380" r="70"/>
+    <circle cx="520" cy="380" r="60"/>
+    <circle cx="520" cy="380" r="50"/>
+    <circle cx="520" cy="380" r="40"/>
+    <circle cx="520" cy="380" r="30"/>
+  </g>
+  <text x="20" y="130" font-family="DejaVu Sans, sans-serif" font-size="42" fill="#204080">Sharpness probe</text>
+  <text x="20" y="170" font-family="DejaVu Sans, sans-serif" font-size="9" fill="#101018">Nine point: the quick brown fox jumps over the lazy dog 0123456789.</text>
+  <text x="20" y="184" font-family="DejaVu Sans, sans-serif" font-size="6" fill="#101018">Six point: iiiiillllll mmmmmm wwwwww .,;:'&quot; 1234567890 probe line one.</text>
+  <text x="20" y="194" font-family="DejaVu Sans, sans-serif" font-size="6" fill="#101018">Six point: iiiiillllll mmmmmm wwwwww .,;:'&quot; 1234567890 probe line two.</text>
+  <text x="20" y="204" font-family="DejaVu Sans, sans-serif" font-size="6" fill="#101018">Six point: iiiiillllll mmmmmm wwwwww .,;:'&quot; 1234567890 probe line three.</text>
+  <g stroke="#101018" stroke-width="0.2">
+    <path d="M20 230 H620 M20 236 H620 M20 242 H620 M20 248 H620 M20 254 H620 M20 260 H620"/>
+  </g>
+  <g fill="none" stroke="#2a8040" stroke-width="0.75">
+    <path d="M20 300 L60 460 L100 300 L140 460 L180 300 L220 460 L260 300 L300 460 L340 300"/>
+  </g>
+</svg>

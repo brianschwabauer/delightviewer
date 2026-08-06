@@ -1,0 +1,306 @@
+//! Vector documents — PDF and SVG behind one trait (§2.4, §4.4).
+//!
+//! A vector document has no pixels of its own. It has *pages*, each with a size
+//! in PostScript points, and it can be asked to draw any of them into a buffer
+//! of any resolution. That is the whole of [`VectorDoc`], and it is what makes
+//! §4.4's re-render pipeline possible: the same page is rasterized again at a
+//! higher density when the view zooms in, and the result is simply a bigger
+//! texture of the same picture.
+//!
+//! Two implementations, one shape:
+//!
+//! - [`pdf`] — pdfium, dynamically linked (see that module for how the library
+//!   is found).
+//! - [`svg`] — resvg, single-page: a usvg tree is parsed once and can be drawn
+//!   at any scale forever after.
+//!
+//! **Pages are opaque.** Both back ends composite onto white, so a page is
+//! always fully opaque RGBA. An SVG with a transparent background is a picture
+//! of a *document*, and every document viewer in existence puts one on white;
+//! it also means the app never has to think about premultiplication when it
+//! hands the buffer to the GPU.
+//!
+//! **Nothing here is `Send`.** pdfium is a C library with process-global
+//! bindings and pdfium-render's document handles are not thread-safe; a
+//! [`VectorDoc`] is opened and rendered on one thread, and only the finished
+//! [`PageImage`] travels. `dlv-app`'s vector worker (`rerender.rs`) is that
+//! thread.
+
+pub mod pdf;
+pub mod svg;
+
+use std::path::Path;
+
+use crate::{DocError, DocKind, Result};
+
+/// One rasterized page: opaque RGBA8, row-major, no padding.
+pub struct PageImage {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// A document made of resolution-independent pages.
+pub trait VectorDoc {
+    fn page_count(&self) -> usize;
+
+    /// The page's size in PostScript points (1/72"), or `None` past the end.
+    fn page_size(&self, page: usize) -> Option<(f32, f32)>;
+
+    /// Rasterize `page` into a `width` × `height` RGBA buffer.
+    ///
+    /// The caller picks the pixel size — §4.4's `fit_size × density` — because
+    /// only the app knows how large the page is being *drawn*. A document that
+    /// knew about densities would have to know about viewports too.
+    fn render(&self, page: usize, width: u32, height: u32) -> Result<PageImage>;
+}
+
+/// §4.4's density ceiling. Four times the fitted size is already a 3500×2400
+/// raster in an 875×600 window; past that the memory is real and the extra
+/// detail is not.
+pub const MAX_DENSITY: u32 = 4;
+
+/// Nominal pixels per inch for a page's "natural" size. 96 is the CSS pixel,
+/// which is what makes `1` (zoom to 100%) mean the same thing for a PDF as a
+/// browser would.
+pub const NOMINAL_DPI: f32 = 96.0;
+
+/// Largest raster either back end will attempt, per side. A page that wants
+/// more than this at the requested density gets less; the alternative is a
+/// multi-gigabyte allocation for a poster-sized PDF at 4×.
+pub const MAX_RASTER_SIDE: u32 = 8192;
+
+/// §4.4's density rule: `ceil(effective_scale)`, clamped to 1..=[`MAX_DENSITY`].
+pub fn density_for_scale(scale: f32) -> u32 {
+    if !scale.is_finite() {
+        return 1;
+    }
+    (scale.ceil() as i64).clamp(1, MAX_DENSITY as i64) as u32
+}
+
+/// The natural on-screen size of a page in pixels, at [`NOMINAL_DPI`].
+///
+/// This is what the view transform treats as the content size, and it is
+/// **independent of the density the page happens to be rasterized at** — which
+/// is exactly why a density swap cannot move the picture (§4.4).
+pub fn nominal_size(page_pt: (f32, f32)) -> (u32, u32) {
+    let k = NOMINAL_DPI / 72.0;
+    (
+        ((page_pt.0 * k).round() as u32).max(1),
+        ((page_pt.1 * k).round() as u32).max(1),
+    )
+}
+
+/// The page's letterboxed size in pixels inside `fit`, at density 1.
+pub fn fit_pixels(page_pt: (f32, f32), fit: (f32, f32)) -> (u32, u32) {
+    if page_pt.0 <= 0.0 || page_pt.1 <= 0.0 || fit.0 <= 0.0 || fit.1 <= 0.0 {
+        return (1, 1);
+    }
+    let k = (fit.0 / page_pt.0).min(fit.1 / page_pt.1);
+    (
+        ((page_pt.0 * k).round() as u32).max(1),
+        ((page_pt.1 * k).round() as u32).max(1),
+    )
+}
+
+/// §4.4's raster size: `fit_size × density`, respecting [`MAX_RASTER_SIDE`].
+///
+/// It is the *fitted* size that is rounded, and the density that multiplies it
+/// — not the other way round. Density 3 is then exactly three times density 1
+/// in both axes, which is the property `rerender.rs` relies on to know that a
+/// swap cannot change the picture's shape (and the property the fixture test
+/// asserts).
+pub fn raster_size(page_pt: (f32, f32), fit: (f32, f32), density: u32) -> (u32, u32) {
+    let (bw, bh) = fit_pixels(page_pt, fit);
+    let density = density.max(1);
+    let (mut w, mut h) = (bw * density, bh * density);
+    let over = (w as f32 / MAX_RASTER_SIDE as f32).max(h as f32 / MAX_RASTER_SIDE as f32);
+    if over > 1.0 {
+        w = ((w as f32 / over).round() as u32).max(1);
+        h = ((h as f32 / over).round() as u32).max(1);
+    }
+    (w, h)
+}
+
+/// What the app keeps about a vector document once it is open: enough to lay
+/// the page out and to draw a page-shaped rectangle before any pixels exist,
+/// with none of the back end's un-`Send` machinery attached.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VectorInfo {
+    pub kind: DocKind,
+    /// Page sizes in points, in document order.
+    pub pages: Vec<(f32, f32)>,
+}
+
+impl VectorInfo {
+    pub fn page_count(&self) -> usize {
+        self.pages.len()
+    }
+
+    /// The size of `page` in points, falling back to the first page so a
+    /// caller never has to handle an empty document specially.
+    pub fn page_size(&self, page: usize) -> (f32, f32) {
+        self.pages
+            .get(page)
+            .or_else(|| self.pages.first())
+            .copied()
+            .unwrap_or((612.0, 792.0))
+    }
+}
+
+/// Read a document's shape without keeping it open.
+pub fn info(doc: &dyn VectorDoc, kind: DocKind) -> VectorInfo {
+    VectorInfo {
+        kind,
+        pages: (0..doc.page_count())
+            .map(|i| doc.page_size(i).unwrap_or((612.0, 792.0)))
+            .collect(),
+    }
+}
+
+/// Open `path` as whichever kind of vector document it is.
+pub fn open(path: &Path, kind: DocKind) -> Result<Box<dyn VectorDoc>> {
+    match kind {
+        DocKind::Pdf => Ok(Box::new(pdf::PdfDoc::open(path)?)),
+        DocKind::Svg => Ok(Box::new(svg::SvgDoc::open(path)?)),
+        other => Err(DocError::Unsupported(format!("{other:?} is not a vector document"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn fixture(name: &str) -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures")
+            .join(name)
+    }
+
+    /// Fraction of pixels that are not the white the page was cleared to.
+    fn ink(img: &PageImage) -> f32 {
+        let inked = img
+            .rgba
+            .chunks_exact(4)
+            .filter(|p| p[0] < 240 || p[1] < 240 || p[2] < 240)
+            .count();
+        inked as f32 / (img.width * img.height).max(1) as f32
+    }
+
+    fn opaque(img: &PageImage) -> bool {
+        img.rgba.chunks_exact(4).all(|p| p[3] == 255)
+    }
+
+    /// **One** PDF test, deliberately: pdfium's bindings are a process-global
+    /// singleton bound to the thread that created them (`pdf.rs`), and cargo
+    /// runs tests on many threads. Everything the PDF back end has to prove is
+    /// proved here, on one thread, against the real three-page fixture.
+    #[test]
+    fn a_pdf_has_pages_that_render_bigger_with_density() {
+        let doc = match open(&fixture("n-doc-3p.pdf"), DocKind::Pdf) {
+            Ok(d) => d,
+            Err(e) => {
+                // A machine without libpdfium is a machine that cannot run this
+                // test; it must not be a machine that fails the suite (§6 M3's
+                // graceful degradation).
+                eprintln!("skipping: {e}");
+                return;
+            }
+        };
+        assert_eq!(doc.page_count(), 3);
+
+        let page = doc.page_size(0).expect("page 0 size");
+        assert!(page.0 > 500.0 && page.1 > 700.0, "expected a letter page, got {page:?}");
+        assert_eq!(doc.page_size(0), doc.page_size(2), "the fixture is uniform");
+        assert_eq!(doc.page_size(3), None, "there is no fourth page");
+
+        let fit = (464.0, 600.0);
+        let (w1, h1) = raster_size(page, fit, 1);
+        let (w3, h3) = raster_size(page, fit, 3);
+        assert_eq!((w3, h3), (w1 * 3, h1 * 3));
+
+        let one = doc.render(0, w1, h1).expect("render at density 1");
+        let three = doc.render(0, w3, h3).expect("render at density 3");
+        assert_eq!((one.width, one.height), (w1, h1));
+        assert_eq!((three.width, three.height), (w1 * 3, h1 * 3));
+        assert_eq!(one.rgba.len(), (w1 as usize) * (h1 as usize) * 4);
+        assert_eq!(three.rgba.len(), one.rgba.len() * 9);
+        assert!(opaque(&one) && opaque(&three), "a page is opaque");
+        assert!(ink(&one) > 0.005, "page 1 came out blank ({})", ink(&one));
+
+        // Every page draws, and they are not the same picture — the fixture's
+        // three pages differ in colour and in the word across the top.
+        let two = doc.render(1, w1, h1).expect("render page 2");
+        assert!(ink(&two) > 0.005, "page 2 came out blank");
+        assert_ne!(one.rgba, two.rgba, "the pages are indistinguishable");
+        assert!(doc.render(9, w1, h1).is_err(), "no page 9 to render");
+    }
+
+    #[test]
+    fn an_svg_is_a_single_page_that_renders_at_any_density() {
+        let doc = open(&fixture("o-detail.svg"), DocKind::Svg).expect("open svg");
+        assert_eq!(doc.page_count(), 1);
+        assert_eq!(doc.page_size(1), None);
+        let page = doc.page_size(0).expect("size");
+        assert!((page.0 - 640.0).abs() < 0.5 && (page.1 - 480.0).abs() < 0.5, "{page:?}");
+
+        let fit = (800.0, 600.0);
+        let (w1, h1) = raster_size(page, fit, 1);
+        let (w3, h3) = raster_size(page, fit, 3);
+        assert_eq!((w3, h3), (w1 * 3, h1 * 3));
+
+        let one = doc.render(0, w1, h1).expect("render at density 1");
+        let three = doc.render(0, w3, h3).expect("render at density 3");
+        assert_eq!((one.width, one.height), (w1, h1));
+        assert_eq!((three.width, three.height), (w1 * 3, h1 * 3));
+        assert!(opaque(&one), "an SVG page is composited onto white");
+        assert!(ink(&one) > 0.005, "the svg came out blank ({})", ink(&one));
+        assert!(ink(&three) > 0.005, "the 3x svg came out blank");
+    }
+
+    #[test]
+    fn density_is_the_ceiling_of_the_scale_capped_at_four() {
+        assert_eq!(density_for_scale(1.0), 1);
+        assert_eq!(density_for_scale(1.01), 2);
+        assert_eq!(density_for_scale(2.0), 2);
+        assert_eq!(density_for_scale(3.4), 4);
+        // The cap, and the floor — a rubber-banded scale below fit is still 1.
+        assert_eq!(density_for_scale(6.0), MAX_DENSITY);
+        assert_eq!(density_for_scale(0.5), 1);
+        assert_eq!(density_for_scale(f32::NAN), 1);
+    }
+
+    /// The whole correctness story of §4.4 in one assertion: the raster gets
+    /// bigger with density, the *nominal* size does not move, and the aspect
+    /// ratio is identical — which is what keeps the on-screen scale continuous
+    /// when a sharper texture swaps in.
+    #[test]
+    fn density_scales_the_raster_and_not_the_layout() {
+        let page = (612.0, 792.0); // US Letter
+        let fit = (464.0, 600.0);
+        let (w1, h1) = raster_size(page, fit, 1);
+        let (w3, h3) = raster_size(page, fit, 3);
+        assert_eq!((w3, h3), (w1 * 3, h1 * 3));
+        assert!((w1 as f32 / h1 as f32 - w3 as f32 / h3 as f32).abs() < 1e-3);
+        assert_eq!(nominal_size(page), (816, 1056));
+    }
+
+    #[test]
+    fn a_huge_page_at_high_density_is_capped_per_side() {
+        let (w, h) = raster_size((612.0, 792.0), (10000.0, 20000.0), 4);
+        assert!(w <= MAX_RASTER_SIDE && h <= MAX_RASTER_SIDE, "{w}x{h}");
+        assert_eq!(h, MAX_RASTER_SIDE);
+    }
+
+    #[test]
+    fn page_size_falls_back_rather_than_panicking() {
+        let info = VectorInfo {
+            kind: DocKind::Pdf,
+            pages: vec![(100.0, 200.0)],
+        };
+        assert_eq!(info.page_count(), 1);
+        assert_eq!(info.page_size(0), (100.0, 200.0));
+        assert_eq!(info.page_size(7), (100.0, 200.0));
+    }
+}

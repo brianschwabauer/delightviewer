@@ -327,11 +327,15 @@ impl Keymap {
         reg(View, vec![Chord::plain(Key::O)], Command::OpenWith);
         reg(View, vec![Chord::plain(Key::U)], Command::Undo);
 
-        // ── Pdf, stacked on View (§5) — M3 gives these behaviour ────────────
+        // ── Pdf, stacked on View (§5) ───────────────────────────────────────
         reg(Pdf, vec![Chord::plain(Key::ArrowUp)], Command::PageUp);
         reg(Pdf, vec![Chord::plain(Key::ArrowDown)], Command::PageDown);
         reg(Pdf, vec![Chord::plain(Key::PageUp)], Command::PageUp);
         reg(Pdf, vec![Chord::plain(Key::PageDown)], Command::PageDown);
+        // Home/End are the document's ends here, where `gg`/`G` are the
+        // folder's — the same distinction every document reader makes.
+        reg(Pdf, vec![Chord::plain(Key::Home)], Command::PageFirst);
+        reg(Pdf, vec![Chord::plain(Key::End)], Command::PageLast);
 
         km
     }

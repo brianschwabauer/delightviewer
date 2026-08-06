@@ -24,7 +24,8 @@ use crate::gesture::{self, GestureEvent, Gestures, Vec2, View, WheelUnit};
 use crate::graphics::{Gfx, BG};
 use crate::keymap::{Chord, Context, Keymap, Lookup, Mods};
 use crate::playback::Player;
-use crate::state::{Doc, Frame, Library, Msg};
+use crate::rerender::{PageStep, VectorView};
+use crate::state::{Doc, Frame, Library, Msg, PageRaster};
 use crate::ui;
 
 /// Fixed floating size, matched by the Hyprland windowrule (§1). Content
@@ -258,12 +259,19 @@ pub struct App {
     /// Frames waiting for the next redraw (textures need an egui context).
     pending_placeholder: Option<(PathBuf, Frame)>,
     pending_doc: Option<(PathBuf, Doc)>,
+    /// Finished page rasters waiting to become textures. Uploaded inside the
+    /// frame, like everything else — a raster can land before there is a `Gfx`
+    /// at all (§4.1: the worker starts before the window does).
+    pending_pages: Vec<(PathBuf, PageRaster)>,
 
     /// Video/audio transport (§4.6). Built on the first temporal file and kept
     /// afterwards — the cpal device and the controller thread cost ~25 ms.
     player: Option<Player>,
     /// An animated still, looping (§4.2). No transport, by design.
     anim: Option<AnimState>,
+    /// The open PDF or SVG: pages, the density debounce and the page-texture
+    /// LRU (§4.4).
+    vector: Option<VectorView>,
 
     /// When the real image started fading in.
     swapped_at: Option<Instant>,
@@ -280,6 +288,13 @@ pub struct App {
     toasts: ui::toast::Toasts,
     meta: Option<Meta>,
     navigated_at: Option<Instant>,
+
+    /// A page turn whose raster has landed and whose slide has not started yet
+    /// (the slide needs the frame's `Input`, the upload does not).
+    page_turned: Option<i32>,
+    /// egui's device scale, cached so the re-render can size a raster in
+    /// *physical* pixels outside a frame closure.
+    pixels_per_point: f32,
 
     debug: Option<DebugScript>,
     quit: bool,
@@ -310,8 +325,10 @@ impl App {
             outgoing: None,
             pending_placeholder: None,
             pending_doc: None,
+            pending_pages: Vec::new(),
             player: None,
             anim: None,
+            vector: None,
             swapped_at: None,
             error: None,
             gestures: Gestures::new(),
@@ -323,6 +340,8 @@ impl App {
             toasts: ui::toast::Toasts::new(),
             meta: None,
             navigated_at: None,
+            page_turned: None,
+            pixels_per_point: 1.0,
             debug: DebugScript::from_env(),
             quit: false,
             repaint_at: None,
@@ -346,10 +365,19 @@ impl App {
             .unwrap_or_else(|| "delightviewer".to_string())
     }
 
-    /// The context stack, most specific first (§5). `Edit` and `Pdf` join it
-    /// in M4/M3; today the viewer is always in View.
+    /// The context stack, most specific first (§5). `Pdf` is pushed for **any**
+    /// open vector document, not only a multi-page one: the page keys should
+    /// mean the same thing (and say so in `?`) whether or not this particular
+    /// PDF happens to have a second page. On a single-page document they are
+    /// simply no-ops. `Edit` joins the stack in M4.
     fn contexts(&self) -> Vec<Context> {
-        vec![Context::View, Context::Global]
+        let mut out = Vec::with_capacity(3);
+        if self.vector.is_some() {
+            out.push(Context::Pdf);
+        }
+        out.push(Context::View);
+        out.push(Context::Global);
+        out
     }
 
     fn init_gfx(&mut self, event_loop: &ActiveEventLoop) -> Result<(), crate::graphics::GfxError> {
@@ -395,6 +423,11 @@ impl App {
                 // The waveform is cached in the Library; the redraw picks it up
                 // from there, so there is nothing to do but come back awake.
                 Msg::Waveform(_, _) => {}
+                Msg::Page(path, raster) => {
+                    if path == current {
+                        self.pending_pages.push((path, raster));
+                    }
+                }
                 // A neighbour that turned out to be temporal media: classified,
                 // deliberately not decoded (§6 M2's preload policy).
                 Msg::Deferred(path, kind) => {
@@ -419,6 +452,7 @@ impl App {
                 log::info!("t+{:>6.1}ms  placeholder-drawn", crate::since_start_ms());
             }
         }
+        self.upload_pending_pages();
         let Some((path, doc)) = self.pending_doc.take() else {
             return;
         };
@@ -449,9 +483,53 @@ impl App {
                 ));
                 self.open_temporal(&path, &info);
             }
+            Doc::Vector(info) => {
+                let nominal = dlv_doc::vector::nominal_size(info.page_size(0));
+                self.meta = Some(Meta::read(&path, Some(info.kind), Some(nominal)));
+                log::info!(
+                    "t+{:>6.1}ms  vector  {} page(s), {:.0}x{:.0}pt",
+                    crate::since_start_ms(),
+                    info.page_count(),
+                    info.page_size(0).0,
+                    info.page_size(0).1
+                );
+                self.vector = Some(VectorView::new(path.clone(), (*info).clone()));
+                // The pages themselves arrive as rasters; the crossfade starts
+                // when the first one does, not now.
+                return;
+            }
         }
         self.swapped_at = Some(Instant::now());
         log::info!("t+{:>6.1}ms  real-frame-swapped", crate::since_start_ms());
+    }
+
+    /// Turn finished rasters into page textures (§4.4's atomic swap: the new
+    /// texture is created, uploaded and registered before the outgoing one is
+    /// freed, and the view only starts pointing at it on the next draw).
+    fn upload_pending_pages(&mut self) {
+        if self.pending_pages.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.pending_pages);
+        let (Some(view), Some(gfx)) = (&mut self.vector, &mut self.gfx) else {
+            return;
+        };
+        let mut first = false;
+        for (path, raster) in pending {
+            if path != view.path {
+                continue;
+            }
+            let had = view.first_page_drawn;
+            let turned = view.accept(&gfx.device, &gfx.queue, &mut gfx.renderer, &raster);
+            first |= !had && view.first_page_drawn;
+            if let Some(direction) = turned {
+                self.page_turned = Some(direction);
+            }
+        }
+        if first {
+            self.swapped_at = Some(Instant::now());
+            log::info!("t+{:>6.1}ms  real-frame-swapped", crate::since_start_ms());
+        }
     }
 
     /// Hand a video/audio file to the controller, building it on first use
@@ -510,6 +588,9 @@ impl App {
         self.meta = None;
         self.anim = None;
         self.pending_doc = None;
+        // Same reasoning as the player below: a page texture is freed here, so
+        // a PDF cannot be the thing that slides away.
+        self.close_vector();
         // Leaving a video must stop its audio, not merely stop drawing it. The
         // controller itself is kept — reopening one is a `set_source`.
         if let (Some(player), Some(gfx)) = (&mut self.player, &mut self.gfx) {
@@ -614,7 +695,108 @@ impl App {
             | Command::VolumeUp
             | Command::VolumeDown => self.transport(cmd, input.now, held),
 
-            Command::PageUp | Command::PageDown => {}
+            Command::PageUp => self.page_step(-1, input),
+            Command::PageDown => self.page_step(1, input),
+            Command::PageFirst => {
+                let to = self.vector.as_ref().map(|v| -(v.page as i32)).unwrap_or(0);
+                self.page_step(to, input);
+            }
+            Command::PageLast => {
+                let to = self
+                    .vector
+                    .as_ref()
+                    .map(|v| v.page_count() as i32 - 1 - v.page as i32)
+                    .unwrap_or(0);
+                self.page_step(to, input);
+            }
+        }
+    }
+
+    // ── Vector documents (§4.4) ────────────────────────────────────────────
+
+    /// The viewport in *physical* pixels, which is what a raster is sized in.
+    fn viewport_px(&self, input: &gesture::Input) -> Vec2 {
+        Vec2::new(
+            input.viewport.x * self.pixels_per_point,
+            input.viewport.y * self.pixels_per_point,
+        )
+    }
+
+    /// Turn `delta` pages. The page does **not** change until its raster
+    /// exists (§4.4): the current page keeps drawing, so a page turn can be
+    /// slow but is never blank.
+    fn page_step(&mut self, delta: i32, input: &gesture::Input) {
+        if delta == 0 {
+            return;
+        }
+        let viewport = self.viewport_px(input);
+        let scale = self.gestures.view().scale;
+        let Some(view) = &mut self.vector else { return };
+        let path = view.path.clone();
+        match view.step_page(delta, viewport, scale) {
+            PageStep::Render(key) => {
+                self.library.render_page(&path, key.page, key.width, key.height);
+            }
+            PageStep::Switched(direction) => {
+                self.gestures.start_page_slide(direction, input, input.now);
+            }
+            PageStep::None | PageStep::Waiting => {}
+        }
+    }
+
+    /// One frame of the re-render pipeline: start the page-turn slide a landed
+    /// raster earned, run the debounce, and point the view at the current page.
+    fn tick_vector(&mut self, input: &gesture::Input) {
+        if self.vector.is_none() {
+            self.gestures.set_pages(None);
+            return;
+        }
+        if let Some(direction) = self.page_turned.take() {
+            self.gestures.start_page_slide(direction, input, input.now);
+        }
+        let viewport = self.viewport_px(input);
+        let scale = self.gestures.view().scale;
+        let (request, texture, pages) = {
+            let Some(view) = &mut self.vector else { return };
+            (
+                view.tick(viewport, scale, input.now)
+                    .map(|key| (view.path.clone(), key)),
+                view.texture(),
+                (view.page, view.page_count()),
+            )
+        };
+        if let Some((path, key)) = request {
+            self.library.render_page(&path, key.page, key.width, key.height);
+        }
+        if let Some(tex) = texture {
+            self.image = Some(Texture {
+                _handle: None,
+                id: tex.id,
+                size: tex.size,
+                orientation: tex.orientation,
+            });
+        }
+        self.gestures.set_pages(Some(pages));
+    }
+
+    /// Free every page texture and forget the document — before the renderer
+    /// goes, and before anything still holding one of those ids draws again.
+    fn close_vector(&mut self) {
+        let Some(mut view) = self.vector.take() else {
+            return;
+        };
+        if let Some(gfx) = &mut self.gfx {
+            view.clear(&mut gfx.renderer);
+        }
+        self.pending_pages.clear();
+        self.page_turned = None;
+        // The id `image` (and any outgoing slide) is holding has just been
+        // freed — the same trap `after_file_change` avoids for video frames.
+        if self.image.as_ref().is_some_and(|t| t._handle.is_none()) {
+            self.image = None;
+        }
+        if self.outgoing.as_ref().is_some_and(|t| t._handle.is_none()) {
+            self.outgoing = None;
         }
     }
 
@@ -806,6 +988,17 @@ impl App {
             .image
             .as_ref()
             .map(Texture::display_size)
+            // A vector document knows its shape before it has any pixels, and
+            // the gesture layer wants the real page aspect from the first frame
+            // — not the placeholder's, and not 1×1.
+            .or_else(|| {
+                self.vector
+                    .as_ref()
+                    .map(|v| {
+                        let (w, h) = v.nominal();
+                        Vec2::new(w as f32, h as f32)
+                    })
+            })
             .or_else(|| self.placeholder.as_ref().map(Texture::display_size))
             .unwrap_or(Vec2::new(1.0, 1.0));
         let centre = area.center();
@@ -984,6 +1177,11 @@ impl App {
             if let Some(deadline) = self.anim.as_ref().map(|a| a.next_deadline(now)) {
                 next = Some(next.map_or(deadline, |n| n.min(deadline)));
             }
+            // §4.4's 220 ms re-render debounce: one more link in the same
+            // chain, exactly as M2's handoff note anticipated.
+            if let Some(deadline) = self.vector.as_ref().and_then(VectorView::deadline) {
+                next = Some(next.map_or(deadline, |n| n.min(deadline)));
+            }
             self.repaint_at = next;
         }
     }
@@ -1017,6 +1215,7 @@ impl App {
     /// maximum texture side once the frame's raw input is installed, and it
     /// asserts against it (M0 progress log).
     fn frame(&mut self, ui: &mut egui::Ui) {
+        self.pixels_per_point = ui.ctx().pixels_per_point();
         self.upload_pending(ui.ctx());
         let area = ui.max_rect();
         let painter = ui.painter().clone();
@@ -1033,6 +1232,7 @@ impl App {
                 match event {
                     GestureEvent::Navigate(offset) => self.navigate(offset, input.now),
                     GestureEvent::Dismiss => self.quit = true,
+                    GestureEvent::PageStep(delta) => self.page_step(delta, &input),
                 }
             }
         }
@@ -1074,6 +1274,7 @@ impl App {
         }
 
         self.tick_media(ui.ctx(), input.now);
+        self.tick_vector(&input);
         self.draw_content(&painter, area, input.now);
         self.draw_overlays(ui, area, input.now);
     }
@@ -1151,7 +1352,9 @@ impl App {
     fn draw_content(&mut self, painter: &egui::Painter, area: egui::Rect, now: Instant) {
         let view = self.gestures.view();
         let x = self.gestures.handoff_offset(now);
-        let dismiss = self.gestures.dismiss_offset();
+        // The page turn and the dismiss drop share the vertical axis; a drag is
+        // committed to one or the other, so they are never both live.
+        let dismiss = self.gestures.dismiss_offset() + self.gestures.page_offset(now);
 
         // The outgoing file leaves in the opposite direction from one viewport
         // away, so the pair reads as one strip sliding past.
@@ -1192,6 +1395,16 @@ impl App {
                         ui::waveform::draw(painter, area, w, progress);
                     }
                     None => ui::waveform::draw_pending(painter, area),
+                }
+            }
+            // A vector document whose shape is known but whose first page has
+            // not been rasterized yet: a blank page, letterboxed exactly where
+            // the real one will land. It is on screen within a frame of the
+            // open, and the page does not move when the pixels arrive (§6 M3).
+            (None, None) if self.vector.is_some() => {
+                if let Some(v) = &self.vector {
+                    let (w, h) = v.nominal();
+                    draw_blank_page(painter, area, Vec2::new(w as f32, h as f32), view, x, dismiss);
                 }
             }
             // Nothing decoded yet: the file name is the first frame (§4.1).
@@ -1242,6 +1455,9 @@ impl App {
             self.siblings.len(),
             alpha,
         );
+        if let Some(v) = &self.vector {
+            ui::info::draw_page_position(&painter, area, v.page, v.page_count());
+        }
 
         self.toasts.draw(&painter, area, now);
 
@@ -1330,6 +1546,7 @@ impl ApplicationHandler<crate::Wake> for App {
             player.shutdown();
         }
         self.anim = None;
+        self.close_vector();
         self.placeholder = None;
         self.image = None;
         self.outgoing = None;
@@ -1412,6 +1629,26 @@ fn draw_first_frame(painter: &egui::Painter, rect: egui::Rect, title: &str, erro
             egui::Color32::from_gray(105),
         );
     }
+}
+
+/// The page-shaped rectangle a vector document shows before its first raster
+/// exists. Same fit, same transform, same place as the real page.
+fn draw_blank_page(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    content: Vec2,
+    view: View,
+    x_offset: f32,
+    y_offset: f32,
+) {
+    let fitted = gesture::fit_size(content, Vec2::new(rect.width(), rect.height()));
+    let size = egui::vec2(fitted.x * view.scale, fitted.y * view.scale);
+    let centre = rect.center() + egui::vec2(view.pan.x + x_offset, view.pan.y + y_offset);
+    painter.with_clip_rect(rect).rect_filled(
+        egui::Rect::from_center_size(centre, size),
+        0,
+        egui::Color32::from_gray(236),
+    );
 }
 
 /// Draw `tex` under the view transform: fitted inside `rect`, scaled about the
