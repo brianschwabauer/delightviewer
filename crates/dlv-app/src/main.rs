@@ -64,10 +64,11 @@ keys:
   y / Y         copy image / copy path
   d / u         trash / undo
   r             rename
-  Tab           edit mode (stills): a b e h p t x arrow/box/ellipse/
+  Tab           edit mode: a b e h p t x arrow/box/ellipse/
                 highlight/pen/text/pixelate · c crop · g grade
                 1-9 colour · +/- width · u/Ctrl+r undo/redo
-                s save -vN · S overwrite · Ctrl+e export
+                video: i/o trim in/out · X cut range
+                s save -vN · S overwrite · C stream-copy · Ctrl+e export
 ";
 
 fn main() {
