@@ -34,7 +34,7 @@ pub const SKIP_US: i64 = 10_000_000;
 pub const VOLUME_STEP: f32 = 0.1;
 /// How long the transport strip stays up after the last pointer or transport
 /// activity.
-pub const STRIP_LINGER: Duration = Duration::from_millis(1500);
+pub const STRIP_LINGER: Duration = Duration::from_millis(2500);
 
 /// Next shuttle rate for a `j`/`l` press — `None` means "keep the current
 /// rate", which is how a held key is paced. Ported from delightvideo's
@@ -231,8 +231,13 @@ impl Player {
         self.activity_at = now;
     }
 
-    /// Strip opacity at `now`: solid while active, then a short fade out.
+    /// Strip opacity at `now`: solid while active, then a short fade out. A
+    /// paused player keeps its controls — only playback earns the fade
+    /// (delightstack Video's inactivity timer runs only while playing).
     pub fn strip_alpha(&self, now: Instant) -> f32 {
+        if !self.pb.is_playing() {
+            return 1.0;
+        }
         let age = now.saturating_duration_since(self.activity_at);
         if age < STRIP_LINGER {
             1.0

@@ -76,9 +76,23 @@ fn draw_state_glyph(painter: &Painter, centre: egui::Pos2, playing: bool, color:
     }
 }
 
-pub fn draw(painter: &Painter, area: Rect, state: &TransportState, alpha: f32) {
+/// Draw the strip and report where the seek bar landed, so the pointer layer
+/// can claim exactly the bar — and nothing else — as a scrubber.
+///
+/// The look is the delightstack Video's control bar: a scrim gradient under
+/// white-on-dark controls, and the position bar is its Range — two rounded
+/// track segments with a notch either side of a pill handle that grows under
+/// the pointer and grows a halo while scrubbing.
+pub fn draw(
+    painter: &Painter,
+    area: Rect,
+    state: &TransportState,
+    alpha: f32,
+    pointer: Option<egui::Pos2>,
+    scrubbing: bool,
+) -> Option<Rect> {
     if alpha <= 0.01 {
-        return;
+        return None;
     }
     let strip = rect(area);
     let a = |c: Color32, mul: f32| {
@@ -89,22 +103,40 @@ pub fn draw(painter: &Painter, area: Rect, state: &TransportState, alpha: f32) {
             (alpha.clamp(0.0, 1.0) * mul * 255.0) as u8,
         )
     };
-    // A scrim under the strip, so a bright frame cannot swallow it.
-    painter.rect_filled(
-        strip.expand2(egui::vec2(MARGIN * 0.6, 6.0)),
-        CornerRadius::same(8),
-        a(Color32::from_rgb(10, 10, 13), 0.72),
+    // The Video's scrim: a gradient rising from the bottom edge, so a bright
+    // frame cannot swallow the controls and there is no box floating on the
+    // picture.
+    let scrim_top = area.bottom() - HEIGHT - MARGIN - 44.0;
+    let mut scrim = egui::Mesh::default();
+    let top_color = a(Color32::BLACK, 0.0);
+    let bottom_color = a(Color32::BLACK, 0.7);
+    let r = Rect::from_min_max(
+        egui::pos2(area.left(), scrim_top),
+        egui::pos2(area.right(), area.bottom()),
     );
+    scrim.colored_vertex(r.left_top(), top_color);
+    scrim.colored_vertex(r.right_top(), top_color);
+    scrim.colored_vertex(r.right_bottom(), bottom_color);
+    scrim.colored_vertex(r.left_bottom(), bottom_color);
+    scrim.add_triangle(0, 1, 2);
+    scrim.add_triangle(0, 2, 3);
+    painter.add(Shape::mesh(scrim));
 
     let font = FontId::proportional(FONT_SIZE);
     let mid = strip.center().y;
+    // The play glyph is a button-sized target: a soft backdrop appears under
+    // the pointer, exactly like the Video's `.btn:hover`.
+    let glyph_centre = egui::pos2(strip.left() + 8.0, mid);
+    let glyph_rect = Rect::from_center_size(glyph_centre, egui::vec2(26.0, 26.0));
+    if pointer.is_some_and(|p| glyph_rect.contains(p)) {
+        painter.rect_filled(
+            glyph_rect,
+            CornerRadius::same(6),
+            a(Color32::from_rgb(255, 255, 255), 0.14),
+        );
+    }
     // Painted, not typed: egui's default font has no ▶ or ❙❙ and draws tofu.
-    draw_state_glyph(
-        painter,
-        egui::pos2(strip.left() + 8.0, mid),
-        state.playing,
-        a(TEXT, 1.0),
-    );
+    draw_state_glyph(painter, glyph_centre, state.playing, a(TEXT, 1.0));
 
     let elapsed = timecode(state.position_us);
     let total = timecode(state.duration_us);
@@ -164,21 +196,83 @@ pub fn draw(painter: &Painter, area: Rect, state: &TransportState, alpha: f32) {
         egui::pos2(right, mid + BAR_HEIGHT / 2.0),
     );
     if bar.width() < 20.0 {
-        return;
+        return None;
+    }
+
+    // ── The Range, painted (delightstack `Range.svelte`) ───────────────────
+    let hovered = scrubbing || pointer.is_some_and(|p| bar.expand2(egui::vec2(4.0, 10.0)).contains(p));
+    let f = progress(state);
+    let fx = bar.left() + bar.width() * f;
+    // Track heights: the played (active) segment runs thicker than the rest,
+    // and both grow 2 px under the pointer.
+    let grow = if hovered { 2.0 } else { 0.0 };
+    let active_h = 5.0 + grow;
+    let inactive_h = 3.0 + grow;
+    // The notch: a gap either side of the handle, so it sits *in* the track
+    // rather than on it.
+    let notch = 6.0;
+    let fill = Color32::from_rgb(240, 244, 255);
+    if fx - notch > bar.left() {
+        painter.rect_filled(
+            Rect::from_min_max(
+                egui::pos2(bar.left(), mid - active_h / 2.0),
+                egui::pos2(fx - notch, mid + active_h / 2.0),
+            ),
+            CornerRadius::same((active_h / 2.0) as u8),
+            a(fill, 1.0),
+        );
+    }
+    if fx + notch < bar.right() {
+        painter.rect_filled(
+            Rect::from_min_max(
+                egui::pos2(fx + notch, mid - inactive_h / 2.0),
+                egui::pos2(bar.right(), mid + inactive_h / 2.0),
+            ),
+            CornerRadius::same((inactive_h / 2.0) as u8),
+            a(Color32::from_rgb(255, 255, 255), 0.26),
+        );
+    }
+    // The handle: a pill that widens under the pointer and squashes slightly
+    // while held, with a halo saying how engaged it is.
+    let (hw, hh, halo, halo_a) = if scrubbing {
+        (7.5, 16.0, 15.0, 0.18)
+    } else if hovered {
+        (7.5, 18.0, 13.0, 0.12)
+    } else {
+        (5.0, 14.0, 0.0, 0.0)
+    };
+    if halo > 0.0 {
+        painter.circle_filled(egui::pos2(fx, mid), halo, a(Color32::WHITE, halo_a));
     }
     painter.rect_filled(
-        bar,
-        CornerRadius::same(2),
-        a(Color32::from_rgb(72, 72, 84), 1.0),
+        Rect::from_center_size(egui::pos2(fx, mid), egui::vec2(hw, hh)),
+        CornerRadius::same((hw / 2.0) as u8),
+        a(fill, 1.0),
     );
-    let f = progress(state);
-    let played = Rect::from_min_max(bar.min, egui::pos2(bar.left() + bar.width() * f, bar.max.y));
-    painter.rect_filled(played, CornerRadius::same(2), a(ACCENT, 1.0));
-    painter.circle_filled(
-        egui::pos2(played.right(), mid),
-        4.0,
-        a(Color32::from_rgb(240, 244, 255), 1.0),
-    );
+
+    // The hover timecode, floating above the bar like the Video's seek
+    // tooltip — where the click would land, not where the playhead is.
+    if hovered && state.duration_us > 0 {
+        if let Some(p) = pointer {
+            let hover_f = ((p.x - bar.left()) / bar.width().max(1.0)).clamp(0.0, 1.0);
+            let label = timecode((hover_f as f64 * state.duration_us as f64) as i64);
+            let w = crate::ui::text_width(painter, &label, FONT_SIZE);
+            let cx = p.x.clamp(area.left() + w / 2.0 + 8.0, area.right() - w / 2.0 - 8.0);
+            let tip = Rect::from_center_size(
+                egui::pos2(cx, bar.top() - 18.0),
+                egui::vec2(w + 12.0, 20.0),
+            );
+            painter.rect_filled(tip, CornerRadius::same(4), a(Color32::from_rgb(0, 0, 0), 0.85));
+            painter.text(
+                tip.center(),
+                Align2::CENTER_CENTER,
+                &label,
+                FontId::proportional(FONT_SIZE),
+                a(TEXT, 1.0),
+            );
+        }
+    }
+    Some(bar)
 }
 
 /// How far through the file the playhead is, 0..=1.

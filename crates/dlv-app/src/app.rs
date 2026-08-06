@@ -220,6 +220,15 @@ fn parse_drag(arg: Option<&str>) -> Option<Step> {
     }
 }
 
+/// Which scrubber a press claimed — the trim strip, the transport's position
+/// bar, or the audio waveform.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scrub {
+    Trim,
+    Transport,
+    Waveform,
+}
+
 /// A scripted pointer drag, played out one phase per frame so the app sees the
 /// same press / move / release sequence a hand would produce (§8).
 struct SynthDrag {
@@ -431,6 +440,13 @@ pub struct App {
     image: Option<Texture>,
     /// The file being slid away from, kept alive for the slide transition.
     outgoing: Option<Texture>,
+    /// The prev/next stills, uploaded ahead of need so a swipe reveals the
+    /// real neighbour sliding in beside the current file — the Carousel's
+    /// adjacent slides, which are what make the drag read as one strip.
+    neighbours: Vec<(PathBuf, Texture)>,
+    /// Set when a navigation promoted a neighbour's texture into `image`, so
+    /// the upload path can skip re-uploading the identical pixels.
+    promoted: Option<PathBuf>,
     /// Frames waiting for the next redraw (textures need an egui context).
     pending_placeholder: Option<(PathBuf, Frame)>,
     pending_doc: Option<(PathBuf, Doc)>,
@@ -467,6 +483,13 @@ pub struct App {
     nav_confirm: Option<i32>,
     /// A scripted drag in flight (`DLV_DEBUG_CMDS` `drag=`, §8).
     synth: Option<SynthDrag>,
+    /// The scrubber a press landed on, if any. It keeps the pointer for the
+    /// whole drag — the Range's `setPointerCapture` — so a scrub that wanders
+    /// off the strip keeps seeking instead of turning into a swipe.
+    scrub: Option<Scrub>,
+    /// Where the transport's seek bar landed last frame — the only part of the
+    /// strip that scrubs, so the play glyph and labels stay clickable.
+    transport_bar: Option<egui::Rect>,
 
     /// When the real image started fading in.
     swapped_at: Option<Instant>,
@@ -518,6 +541,8 @@ impl App {
             placeholder: None,
             image: None,
             outgoing: None,
+            neighbours: Vec::new(),
+            promoted: None,
             pending_placeholder: None,
             pending_doc: None,
             pending_pages: Vec::new(),
@@ -533,6 +558,8 @@ impl App {
             export_container: None,
             nav_confirm: None,
             synth: None,
+            scrub: None,
+            transport_bar: None,
             swapped_at: None,
             error: None,
             gestures: Gestures::new(),
@@ -679,7 +706,12 @@ impl App {
         };
         match doc {
             Doc::Still(f) => {
-                self.image = Some(upload(ctx, "image", &f));
+                // A promoted neighbour is already these exact pixels on the
+                // GPU; re-uploading them would only burn a frame's budget.
+                if self.promoted.as_ref() != Some(&path) {
+                    self.image = Some(upload(ctx, "image", &f));
+                }
+                self.promoted = None;
                 self.meta = Some(Meta::read(&path, Some(f.kind), Some(f.display_size())));
             }
             Doc::Animated(anim) => {
@@ -766,10 +798,12 @@ impl App {
 
     // ── Navigation ─────────────────────────────────────────────────────────
 
-    /// Move `offset` files and start the slide transition. Everything that
-    /// changes the displayed file goes through here so the preload, the title
-    /// and the view reset can never be forgotten.
-    fn navigate(&mut self, offset: i32, now: Instant) {
+    /// Move `offset` files. Everything that changes the displayed file goes
+    /// through here so the preload, the title and the view reset can never be
+    /// forgotten. `animate` slides the strip — true for gestures; keyboard
+    /// navigation switches instantly, exactly like the Carousel's arrow keys,
+    /// so a held key flips through files as fast as they decode.
+    fn navigate(&mut self, offset: i32, now: Instant, animate: bool) {
         if self.siblings.len() <= 1 {
             return;
         }
@@ -785,7 +819,7 @@ impl App {
         if !moved {
             return;
         }
-        self.after_file_change(Some(offset.signum()), now);
+        self.after_file_change(animate.then(|| offset.signum()), now);
     }
 
     fn jump(&mut self, to_first: bool, now: Instant) {
@@ -798,17 +832,22 @@ impl App {
             self.siblings.last().is_some()
         };
         if moved {
-            self.after_file_change(Some(if to_first { -1 } else { 1 }), now);
+            // Home/End are keyboard: instant, like the arrows.
+            self.after_file_change(None, now);
         }
     }
 
     /// Everything that must happen when the displayed file changes.
     fn after_file_change(&mut self, direction: Option<i32>, now: Instant) {
+        // Logical points, not physical pixels: the slide's start offset is
+        // added to handoffs measured in points, and mixing the two made the
+        // incoming item start from the wrong place on a scaled display.
         let viewport_width = self
             .gfx
             .as_ref()
             .map(|g| g.surface_config.width as f32)
-            .unwrap_or(WINDOW_SIZE.0 as f32);
+            .unwrap_or(WINDOW_SIZE.0 as f32)
+            / self.pixels_per_point.max(0.5);
         self.outgoing = self.image.take();
         self.placeholder = None;
         self.error = None;
@@ -841,6 +880,17 @@ impl App {
             .reset_for_new_item(direction, now, viewport_width);
 
         let path = self.path();
+        // The neighbour that was just on screen beside the drag *is* this
+        // file: promoting its texture means the incoming slot is never empty
+        // for even a frame while the real upload path catches up.
+        if let Some(i) = self.neighbours.iter().position(|(p, _)| *p == path) {
+            let (p, tex) = self.neighbours.swap_remove(i);
+            self.image = Some(tex);
+            self.swapped_at = Some(now);
+            self.promoted = Some(p);
+        } else {
+            self.promoted = None;
+        }
         // The file being shown is requested first, so the single worker's queue
         // is already a priority queue (state.rs).
         self.library.request(&path);
@@ -854,6 +904,88 @@ impl App {
         if let Some(gfx) = &self.gfx {
             gfx.window.set_title(&self.title());
             gfx.window.request_redraw();
+        }
+    }
+
+    /// The display size a file will occupy, from whatever the library already
+    /// knows without decoding anything new — decoded pixels, a probe's
+    /// dimensions, a page size. `None` when the shape is still unknown.
+    fn doc_size(&self, path: &Path) -> Option<Vec2> {
+        match self.library.get(path)? {
+            Doc::Still(f) => {
+                let (w, h) = f.display_size();
+                Some(Vec2::new(w as f32, h as f32))
+            }
+            Doc::Animated(a) => Some(Vec2::new(a.width as f32, a.height as f32)),
+            Doc::Temporal(info) if info.width > 0 && info.height > 0 => {
+                Some(Vec2::new(info.width as f32, info.height as f32))
+            }
+            Doc::Temporal(_) => None,
+            Doc::Vector(info) => {
+                let (w, h) = dlv_doc::vector::nominal_size(info.page_size(0));
+                Some(Vec2::new(w as f32, h as f32))
+            }
+        }
+    }
+
+    /// Turn the preloaded prev/next stills into textures, so they are already
+    /// on the GPU when a drag reveals them. The current file always goes
+    /// first, and a fresh navigation gets 250 ms of quiet before any
+    /// neighbour work — a held arrow key must never pay for textures it flips
+    /// straight past. A pointer going down waives the wait (a drag may be
+    /// about to need them), and at most one neighbour uploads per frame so
+    /// the warm-up can never hitch a live drag.
+    fn upload_neighbours(&mut self, ctx: &egui::Context, input: &gesture::Input) {
+        let keep: Vec<PathBuf> = [-1isize, 1]
+            .iter()
+            .filter_map(|&o| self.siblings.peek(o).map(Path::to_path_buf))
+            .collect();
+        self.neighbours.retain(|(p, _)| keep.iter().any(|k| k == p));
+        let current_shown = self.image.is_some()
+            || self.placeholder.is_some()
+            || self.vector.is_some()
+            || self.is_audio_view();
+        if !current_shown || self.neighbours.len() == keep.len() {
+            return;
+        }
+        let settled = self
+            .navigated_at
+            .is_none_or(|at| input.now.duration_since(at) > Duration::from_millis(250));
+        if !settled && !input.pointer_down {
+            return;
+        }
+        for path in keep {
+            if self.neighbours.iter().any(|(p, _)| *p == path) {
+                continue;
+            }
+            if let Some(f) = self.library.still(&path).cloned() {
+                self.neighbours.push((path, upload(ctx, "neighbour", &f)));
+                break;
+            }
+            // An animated neighbour previews as its first frame — the real
+            // loop starts when it becomes the current file.
+            if let Some(a) = self
+                .library
+                .animation(&path)
+                .filter(|a| !a.frames.is_empty())
+                .cloned()
+            {
+                let image = egui::ColorImage::from_rgba_unmultiplied(
+                    [a.width as usize, a.height as usize],
+                    &a.frames[0].rgba,
+                );
+                let handle = ctx.load_texture("neighbour", image, egui::TextureOptions::LINEAR);
+                self.neighbours.push((
+                    path,
+                    Texture {
+                        id: handle.id(),
+                        _handle: Some(handle),
+                        size: (a.width, a.height),
+                        orientation: Orientation::Normal,
+                    },
+                ));
+                break;
+            }
         }
     }
 
@@ -883,8 +1015,8 @@ impl App {
             Command::Escape => self.escape(input),
             Command::Help => self.help_open = !self.help_open,
 
-            Command::PrevSibling => self.navigate(-1, input.now),
-            Command::NextSibling => self.navigate(1, input.now),
+            Command::PrevSibling => self.navigate(-1, input.now, false),
+            Command::NextSibling => self.navigate(1, input.now, false),
             Command::FirstSibling => self.jump(true, input.now),
             Command::LastSibling => self.jump(false, input.now),
 
@@ -923,7 +1055,7 @@ impl App {
                 } else if let Some(state) = self.edit.as_mut().filter(|s| s.grade_open) {
                     crate::edit::grade::nudge(state, steps);
                 } else {
-                    self.navigate(if steps < 0.0 { -1 } else { 1 }, input.now);
+                    self.navigate(if steps < 0.0 { -1 } else { 1 }, input.now, false);
                 }
             }
             Command::Redo => {
@@ -1331,7 +1463,7 @@ impl App {
             .unwrap_or(bounds);
         let offset = egui::vec2(
             self.gestures.handoff_offset(now),
-            self.gestures.dismiss_offset() + self.gestures.page_offset(now),
+            self.gestures.dismiss_offset(now) + self.gestures.page_offset(now),
         );
         Some(Mapping::new(
             area,
@@ -1974,7 +2106,7 @@ impl App {
         match offset {
             i32::MIN => self.jump(true, now),
             i32::MAX => self.jump(false, now),
-            other => self.navigate(other, now),
+            other => self.navigate(other, now, false),
         }
     }
 
@@ -2239,11 +2371,16 @@ impl App {
                         egui::MouseWheelUnit::Line => WheelUnit::Line,
                         egui::MouseWheelUnit::Page => WheelUnit::Page,
                     };
-                    wheel.push((unit, Vec2::new(delta.x, delta.y), modifiers.command));
+                    // egui's wheel sign is winit's (positive = scroll up); the
+                    // gesture physics keeps the Carousel's DOM convention
+                    // (positive deltaY = scroll down), so the delta flips here
+                    // and nowhere else.
+                    wheel.push((unit, Vec2::new(-delta.x, -delta.y), modifiers.command));
                 }
             }
             gesture::Input {
                 viewport: Vec2::new(area.width(), area.height()),
+                touch: i.any_touches(),
                 content,
                 pointer: i
                     .pointer
@@ -2495,21 +2632,37 @@ impl App {
         painter.rect_filled(area, 0, BG);
 
         let input = self.gather_input(ui.ctx(), area);
+        self.upload_neighbours(ui.ctx(), &input);
 
         // Gestures first: a drag that lands this frame should be reflected in
         // what this frame draws, not in the next one.
         let mut commands: Vec<(Command, bool)> = Vec::new();
-        self.media_pointer(area, &input);
+        // A press on a scrubber claims the pointer for the whole drag: a seek
+        // is never also a swipe.
+        let scrubbing = self.media_pointer(area, &input);
         // The edit layer gets first refusal on the pointer: a drag with a tool
         // in hand is an annotation, not a pan (`edit/mod.rs`). The `Pan` tool
         // is what hands it back.
         let claimed = self.edit_pointer(area, &input);
-        if !claimed && self.rename.is_none() && !self.help_open && !self.is_audio_view() {
+        if !claimed
+            && !scrubbing
+            && self.rename.is_none()
+            && !self.help_open
+            && !self.is_audio_view()
+        {
             for event in self.gestures.update(&input) {
                 match event {
-                    GestureEvent::Navigate(offset) => self.navigate(offset, input.now),
+                    GestureEvent::Navigate(offset) => self.navigate(offset, input.now, true),
                     GestureEvent::Dismiss => self.quit = true,
                     GestureEvent::PageStep(delta) => self.page_step(delta, &input),
+                    // A click on a video is its play/pause control (§delightstack
+                    // Video: the whole surface toggles). A drag never gets here —
+                    // Tap fires only for a press that stayed a click.
+                    GestureEvent::Tap => {
+                        if !self.edit_mode && self.has_transport() {
+                            self.execute(Command::PlayPause, &input, false);
+                        }
+                    }
                 }
             }
         }
@@ -2571,6 +2724,10 @@ impl App {
                 return;
             }
         }
+        // A navigation this frame may have handed a preloaded file straight to
+        // `pending_doc`; uploading it *now* — same frame — is what keeps a
+        // committed swipe from flashing an empty slot for one frame.
+        self.upload_pending(ui.ctx());
         // A scripted `rename=new.png` fills the field it just opened and
         // commits — the one command whose effect needs typing, and the reason
         // a script step may carry a value at all (§8).
@@ -2594,7 +2751,10 @@ impl App {
         self.tick_media(ui.ctx(), input.now);
         self.tick_vector(&input);
         self.tick_grade();
-        self.draw_content(&painter, area, input.now);
+        let pointer_pos = input
+            .pointer
+            .map(|p| area.center() + egui::vec2(p.x, p.y));
+        self.draw_content(&painter, area, input.now, pointer_pos);
         self.draw_overlays(ui, area, input.now);
     }
 
@@ -2613,44 +2773,84 @@ impl App {
     }
 
     /// Pointer work that belongs to the transport: keeping the strip awake,
-    /// and the click/drag seek on the waveform and the position bar.
-    fn media_pointer(&mut self, area: egui::Rect, input: &gesture::Input) {
+    /// and the click/drag seek on the trim strip, position bar and waveform.
+    ///
+    /// A press decides ownership once: landing on a scrubber claims the
+    /// pointer for the whole drag (the Carousel skips its swipe capture for
+    /// the Video's slider subtree in exactly the same way), and the claim is
+    /// what the return value reports — while it holds, the gesture layer must
+    /// not see the pointer at all.
+    fn media_pointer(&mut self, area: egui::Rect, input: &gesture::Input) -> bool {
         if !self.has_transport() {
-            return;
+            self.scrub = None;
+            return false;
         }
         let edit_mode = self.edit_mode;
         let moved = input.pointer_delta.x.abs() + input.pointer_delta.y.abs() > 0.1;
         let Some(player) = self.player.as_mut() else {
-            return;
+            self.scrub = None;
+            return false;
         };
+        // Sampled before the activity note below wakes the strip: a press on
+        // an *invisible* strip is a click on the video, not a blind seek.
+        let strip_alpha = player.strip_alpha(input.now);
         if moved || input.pointer_down || input.pointer_pressed {
             player.note_activity(input.now);
         }
-        if !input.pointer_down && !input.pointer_pressed {
-            return;
-        }
         // The pointer arrives centred on the viewport (gesture space); the
         // seek targets are in screen points.
-        let Some(p) = input.pointer else { return };
+        let Some(p) = input.pointer else {
+            return self.scrub.is_some();
+        };
         let pos = area.center() + egui::vec2(p.x, p.y);
         let audio = player.kind() == Some(DocKind::Audio);
-        // The trim strip is a scrubber too, and it is above the transport
-        // strip — check it first so the two never fight over a pixel.
-        if edit_mode {
-            if let Some(f) = crate::edit::trim::seek_fraction(area, pos) {
+
+        if input.pointer_pressed {
+            // The trim strip sits above the transport strip — checked first so
+            // the two never fight over a pixel. Only the seek *bar* scrubs:
+            // the play glyph and the labels are clicks like any other.
+            let bar = self.transport_bar;
+            self.scrub = if edit_mode && crate::edit::trim::rect(area).contains(pos) {
+                Some(Scrub::Trim)
+            } else if strip_alpha > 0.01
+                && bar.is_some_and(|b| b.expand2(egui::vec2(4.0, 10.0)).contains(pos))
+            {
+                Some(Scrub::Transport)
+            } else if audio && ui::waveform::rect(area).contains(pos) {
+                Some(Scrub::Waveform)
+            } else {
+                None
+            };
+        }
+        let Some(target) = self.scrub else {
+            return false;
+        };
+        if input.pointer_down || input.pointer_pressed {
+            // Captured: only x matters, clamped into the scrubber's own track,
+            // so the drag can wander vertically without losing the seek.
+            let f = match target {
+                Scrub::Trim => {
+                    let r = crate::edit::trim::rect(area).shrink(1.0);
+                    let p = egui::pos2(pos.x.clamp(r.left(), r.right()), r.center().y);
+                    crate::edit::trim::seek_fraction(area, p)
+                }
+                Scrub::Transport => self
+                    .transport_bar
+                    .map(|b| ((pos.x - b.left()) / b.width().max(1.0)).clamp(0.0, 1.0)),
+                Scrub::Waveform => {
+                    let r = ui::waveform::rect(area).shrink(1.0);
+                    let p = egui::pos2(pos.x.clamp(r.left(), r.right()), r.center().y);
+                    ui::waveform::seek_fraction(area, p)
+                }
+            };
+            if let Some(f) = f {
                 player.seek_fraction(f, input.now);
-                return;
             }
         }
-        let strip = ui::transport::rect(area).expand2(egui::vec2(0.0, 8.0));
-        if strip.contains(pos) {
-            let f = ((pos.x - strip.left()) / strip.width().max(1.0)).clamp(0.0, 1.0);
-            player.seek_fraction(f, input.now);
-        } else if audio {
-            if let Some(f) = ui::waveform::seek_fraction(area, pos) {
-                player.seek_fraction(f, input.now);
-            }
+        if input.pointer_released {
+            self.scrub = None;
         }
+        true
     }
 
     /// Advance whatever is moving — the looping animation's frame, and the
@@ -2689,22 +2889,79 @@ impl App {
         }
     }
 
-    fn draw_content(&mut self, painter: &egui::Painter, area: egui::Rect, now: Instant) {
-        let view = self.gestures.view();
+    fn draw_content(
+        &mut self,
+        painter: &egui::Painter,
+        area: egui::Rect,
+        now: Instant,
+        pointer: Option<egui::Pos2>,
+    ) {
+        let mut view = self.gestures.view();
         let x = self.gestures.handoff_offset(now);
+        // The dismiss drop pushes the item away in depth — the Carousel's
+        // `translateZ(circInOut(|y|/300) · −200)` behind a 100 px perspective.
+        // Screen-space, that perspective is one magnification applied to the
+        // whole transform: scale, pan and the drop itself all shrink by `k`,
+        // which is exactly what makes it read as receding rather than as a
+        // separate shrink-while-falling.
+        let drop = self.gestures.dismiss_offset(now);
+        let k = gesture::dismiss_scale(drop);
+        view.scale *= k;
+        view.pan = Vec2::new(view.pan.x * k, view.pan.y * k);
         // The page turn and the dismiss drop share the vertical axis; a drag is
         // committed to one or the other, so they are never both live.
-        let dismiss = self.gestures.dismiss_offset() + self.gestures.page_offset(now);
+        let dismiss = drop * k + self.gestures.page_offset(now);
 
         // The outgoing file leaves in the opposite direction from one viewport
         // away, so the pair reads as one strip sliding past.
+        let mut standing_in = false;
         if let (Some(out), Some(slide)) = (&self.outgoing, self.gestures.slide()) {
             let p = slide.progress(now);
             let out_x = x - slide.direction * area.width();
             draw_item(painter, area, out, View::FIT, out_x, 0.0, 1.0 - p * 0.15, None);
             let _ = p;
         } else if self.outgoing.is_some() {
-            self.outgoing = None;
+            // No slide (instant keyboard switch): the old frame stands in until
+            // the new file has pixels, so a held arrow key flips picture to
+            // picture with no blank in between.
+            let arrived = self.image.is_some()
+                || self.placeholder.is_some()
+                || self.vector.is_some()
+                || self.is_audio_view();
+            if arrived {
+                self.outgoing = None;
+            } else if let Some(out) = &self.outgoing {
+                draw_item(painter, area, out, View::FIT, 0.0, 0.0, 1.0, None);
+                standing_in = true;
+            }
+        }
+
+        // The neighbours, one viewport to either side, while the strip is
+        // displaced by a live drag or its snap-back — the Carousel's adjacent
+        // slides. During a committed slide the outgoing item plays this part.
+        if x != 0.0 && self.gestures.slide().is_none() {
+            let w = area.width();
+            for (o, nx, revealed) in [(-1isize, x - w, x > 0.0), (1, x + w, x < 0.0)] {
+                if !revealed {
+                    continue;
+                }
+                let Some(path) = self.siblings.peek(o) else {
+                    continue;
+                };
+                match self.neighbours.iter().find(|(p, _)| p == path) {
+                    Some((_, tex)) => {
+                        draw_item(painter, area, tex, View::FIT, nx, 0.0, 1.0, None)
+                    }
+                    // No pixels yet (a video, a PDF, a still mid-decode): a
+                    // quiet slab at the file's own aspect, riding the same
+                    // offset — never its name.
+                    None => {
+                        if let Some(size) = self.doc_size(path) {
+                            draw_ghost(painter, area, size, nx);
+                        }
+                    }
+                }
+            }
         }
 
         let fade = match (self.swapped_at, self.placeholder.is_some()) {
@@ -2760,9 +3017,19 @@ impl App {
                     draw_blank_page(painter, area, Vec2::new(w as f32, h as f32), view, x, dismiss);
                 }
             }
-            // Nothing decoded yet: the file name is the first frame (§4.1).
+            // Nothing decoded yet. At rest the file name is the first frame
+            // (§4.1); while anything is in motion — a slide, a drag, an
+            // instant switch — text never stands in for a picture: the old
+            // frame does, or a ghost slab at the file's own aspect.
             (None, None) => {
-                draw_first_frame(painter, area, &self.title(), self.error.as_deref());
+                let moving = standing_in || x != 0.0 || self.gestures.slide().is_some();
+                if !moving {
+                    draw_first_frame(painter, area, &self.title(), self.error.as_deref());
+                } else if !standing_in {
+                    if let Some(size) = self.doc_size(&self.path()) {
+                        draw_ghost(painter, area, size, x);
+                    }
+                }
             }
         }
 
@@ -2777,7 +3044,14 @@ impl App {
 
         if let Some(player) = &self.player {
             if player.kind().is_some() {
-                ui::transport::draw(painter, area, &player.state(), player.strip_alpha(now));
+                self.transport_bar = ui::transport::draw(
+                    painter,
+                    area,
+                    &player.state(),
+                    player.strip_alpha(now),
+                    pointer,
+                    self.scrub == Some(Scrub::Transport),
+                );
             }
         }
 
@@ -3090,6 +3364,21 @@ fn draw_first_frame(painter: &egui::Painter, rect: egui::Rect, title: &str, erro
             egui::Color32::from_gray(105),
         );
     }
+}
+
+/// A file with no pixels yet, standing in at its own aspect: a quiet slab a
+/// step lighter than the background, exactly where the picture will land.
+fn draw_ghost(painter: &egui::Painter, rect: egui::Rect, content: Vec2, x_offset: f32) {
+    let fitted = gesture::fit_size(content, Vec2::new(rect.width(), rect.height()));
+    if fitted.x <= 0.0 {
+        return;
+    }
+    let centre = rect.center() + egui::vec2(x_offset, 0.0);
+    painter.with_clip_rect(rect).rect_filled(
+        egui::Rect::from_center_size(centre, egui::vec2(fitted.x, fitted.y)),
+        0,
+        egui::Color32::from_rgb(30, 30, 36),
+    );
 }
 
 /// The page-shaped rectangle a vector document shows before its first raster

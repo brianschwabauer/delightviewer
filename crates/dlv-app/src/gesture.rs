@@ -49,8 +49,11 @@ pub const WHEEL_DURATION: Duration = Duration::from_millis(300);
 pub const MOMENTUM_DURATION: Duration = Duration::from_millis(600);
 /// Spring-back after a rubber-banded (sub-1) scale is released.
 pub const SPRING_DURATION: Duration = Duration::from_millis(400);
-/// The prev/next slide transition.
-pub const SLIDE_DURATION: Duration = Duration::from_millis(300);
+/// The prev/next slide transition, sized to the window like the Carousel's
+/// `clamp(250, viewportW × 0.35, 600)` — a big window slides a touch longer.
+pub fn slide_duration(viewport_width: f32) -> Duration {
+    Duration::from_millis((viewport_width * 0.35).clamp(250.0, 600.0) as u64)
+}
 /// `normalizeWheel` line/page multipliers and clamp.
 const DELTA_LINE_MULTIPLIER: f32 = 8.0;
 const DELTA_PAGE_MULTIPLIER: f32 = 24.0;
@@ -67,9 +70,26 @@ const TAP_MAX_VELOCITY: f32 = 0.5;
 /// `pan-y-dismiss` commits at this drop, or on a fast enough flick.
 const DISMISS_DISTANCE: f32 = 60.0;
 const DISMISS_VELOCITY: f32 = 2.0;
-/// A pan-x handoff commits past a third of the viewport width, or on a fling.
+/// The Carousel's `DISMISS_THRESHOLD`: the drop over which the dismiss's
+/// push-back-in-Z reaches full depth.
+const DISMISS_RANGE: f32 = 300.0;
+/// How long a touchpad pinch may go quiet before the sub-fit spring fires —
+/// the pinch has no release event to hang the spring on.
+const PINCH_SPRING_IDLE: Duration = Duration::from_millis(150);
+/// A vertical page handoff commits past a third of the viewport height, or on
+/// a fling — the viewer's own rule for `pan-y-page` (§6 M3).
 const HANDOFF_COMMIT_FRACTION: f32 = 1.0 / 3.0;
 const HANDOFF_FLING_VELOCITY: f32 = 0.5;
+/// The Carousel's pan-x release rule (`onInteractionEnd`): the swipe commits
+/// past 150 px of travel, or on a flick over 0.5 px/ms — an absolute distance,
+/// not a viewport fraction.
+const COMMIT_DISTANCE: f32 = 150.0;
+const FLICK_VELOCITY: f32 = 0.5;
+/// Multi-item flick: skip `ceil(velocity × factor)` items, capped at 8. The
+/// factor is per pointer type — touch flicks read slower than they feel.
+const FLICK_FACTOR_MOUSE: f32 = 0.15;
+const FLICK_FACTOR_TOUCH: f32 = 0.35;
+const MAX_FLICK_ITEMS: f32 = 8.0;
 /// The page slide is a touch quicker than the file slide: turning a page is a
 /// smaller event than changing what you are looking at.
 pub const PAGE_SLIDE_DURATION: Duration = Duration::from_millis(240);
@@ -187,6 +207,25 @@ pub fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, t: f32) -> f32 {
 pub fn circ_in(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
     1.0 - (1.0 - t * t).max(0.0).sqrt()
+}
+
+/// `circInOut`, for the dismiss's depth push.
+pub fn circ_in_out(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    if t < 0.5 {
+        (1.0 - (1.0 - (2.0 * t).powi(2)).max(0.0).sqrt()) / 2.0
+    } else {
+        ((1.0 - (-2.0 * t + 2.0).powi(2)).max(0.0).sqrt() + 1.0) / 2.0
+    }
+}
+
+/// The scale the dismiss drop puts on the item. The Carousel pushes the item
+/// back in Z — `translateZ(circInOut(|y| / 300) · −200px)` against a 100 px
+/// perspective — and this is that transform's screen-space magnification:
+/// `100 / (100 + 200·circInOut(p))`, reaching ⅓ at a full 300 px drop.
+pub fn dismiss_scale(offset: f32) -> f32 {
+    let p = (offset.abs() / DISMISS_RANGE).clamp(0.0, 1.0);
+    100.0 / (100.0 + 200.0 * circ_in_out(p))
 }
 
 // ── The view transform ─────────────────────────────────────────────────────
@@ -378,12 +417,49 @@ impl Anim {
     }
 }
 
+/// A released drag offset settling back to zero — the Carousel's snap-back
+/// when a drag is let go before it commits.
+#[derive(Debug, Clone, Copy)]
+struct Settle {
+    from: f32,
+    t0: Instant,
+    duration: Duration,
+    easing: Easing,
+}
+
+impl Settle {
+    fn new(from: f32, now: Instant) -> Settle {
+        // The Carousel's `animateContainer('reset')`: 300 ms, back-out — the
+        // slight overshoot is what makes the snap read as elastic.
+        Settle {
+            from,
+            t0: now,
+            duration: Duration::from_millis(300),
+            easing: Easing::BackOut,
+        }
+    }
+
+    fn value(&self, now: Instant) -> f32 {
+        let t = now.duration_since(self.t0).as_secs_f32() / self.duration.as_secs_f32().max(1e-6);
+        self.from * (1.0 - self.easing.apply(t.clamp(0.0, 1.0)))
+    }
+
+    fn finished(&self, now: Instant) -> bool {
+        now.duration_since(self.t0) >= self.duration
+    }
+}
+
 /// The prev/next slide transition — the outgoing file leaves and the incoming
 /// one arrives, both driven off one progress value.
 #[derive(Debug, Clone, Copy)]
 pub struct Slide {
     /// −1 when moving to the previous file (content slides right), +1 for next.
     pub direction: f32,
+    /// The incoming item's start offset in screen points — a full viewport
+    /// away, less however far a drag had already carried it. Starting the
+    /// slide from the drag's own position is what keeps a committed swipe
+    /// continuous instead of jumping back to the far edge first.
+    from: f32,
     t0: Instant,
     duration: Duration,
 }
@@ -393,6 +469,11 @@ impl Slide {
     pub fn progress(&self, now: Instant) -> f32 {
         let t = now.duration_since(self.t0).as_secs_f32() / self.duration.as_secs_f32().max(1e-6);
         Easing::OutQuint.apply(t.clamp(0.0, 1.0))
+    }
+
+    /// The incoming item's current offset: `from` easing down to zero.
+    pub fn offset(&self, now: Instant) -> f32 {
+        self.from * (1.0 - self.progress(now))
     }
 
     pub fn finished(&self, now: Instant) -> bool {
@@ -421,8 +502,12 @@ pub enum Phase {
 /// What the gesture layer wants the app to do, beyond moving the picture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GestureEvent {
-    /// A committed edge handoff, or a wheel/keyboard navigation tick.
+    /// A committed edge handoff, or a wheel/keyboard navigation tick. A flick
+    /// can carry more than one item at a time (the Carousel's multi-item skip).
     Navigate(i32),
+    /// A press that stayed a click: under 150 ms, no travel, no velocity. The
+    /// app decides what a click on the content means (play/pause a video).
+    Tap,
     /// `pan-y-dismiss` past its threshold at scale 1 — the quick-look dismiss.
     Dismiss,
     /// A committed vertical handoff on a paged document: turn the page (§4.3's
@@ -433,6 +518,9 @@ pub enum GestureEvent {
 /// What the app must feed in each frame.
 pub struct Input {
     pub viewport: Vec2,
+    /// Any live touches this frame — a touch flick skips more items per px/ms
+    /// than a mouse one (the Carousel's `pointerType === 'touch'` factor).
+    pub touch: bool,
     /// Source content size (already orientation-corrected).
     pub content: Vec2,
     /// Pointer position, viewport-centre-relative, if it is over the window.
@@ -481,6 +569,17 @@ pub struct Gestures {
     slide: Option<Slide>,
     /// The page turn's own slide, on the vertical axis.
     page_slide: Option<Slide>,
+    /// Released-but-uncommitted drag offsets, snapping back to zero.
+    handoff_settle: Option<Settle>,
+    dismiss_settle: Option<Settle>,
+    page_settle: Option<Settle>,
+    /// The handoff at the moment a swipe committed, waiting for the app to
+    /// navigate so the slide can start from it.
+    pending_slide_from: Option<f32>,
+    /// When the sub-fit spring-back is due. The Carousel springs only after
+    /// the *last* wheel event's blend has finished — springing on every tick
+    /// is what made zooming out feel like a fight.
+    spring_at: Option<Instant>,
     last_viewport_height: f32,
     /// Wheel accumulator for the `WHEEL_AT_FIT_NAVIGATES` experiment.
     wheel_nav: f32,
@@ -516,6 +615,11 @@ impl Gestures {
             pages: None,
             slide: None,
             page_slide: None,
+            handoff_settle: None,
+            dismiss_settle: None,
+            page_settle: None,
+            pending_slide_from: None,
+            spring_at: None,
             last_viewport_height: 600.0,
             wheel_nav: 0.0,
             last_viewport_width: 875.0,
@@ -539,20 +643,23 @@ impl Gestures {
     /// handoff, or the tail of a committed slide.
     pub fn handoff_offset(&self, now: Instant) -> f32 {
         match self.slide {
-            Some(s) => {
-                let p = s.progress(now);
-                // Moving to the *next* file (direction +1), the incoming item
-                // starts one viewport to the right and arrives at 0 — the same
-                // way it would have if you had dragged it there yourself.
-                (1.0 - p) * s.direction * self.last_viewport_width
-            }
-            None => self.handoff,
+            // Moving to the *next* file (direction +1), the incoming item
+            // starts one viewport to the right — less any distance the drag
+            // already covered — and arrives at 0.
+            Some(s) => s.offset(now),
+            None => match self.handoff_settle {
+                Some(s) => s.value(now),
+                None => self.handoff,
+            },
         }
     }
 
     /// The dismiss drop, for the app's fade/shrink feedback.
-    pub fn dismiss_offset(&self) -> f32 {
-        self.dismiss
+    pub fn dismiss_offset(&self, now: Instant) -> f32 {
+        match self.dismiss_settle {
+            Some(s) => s.value(now),
+            None => self.dismiss,
+        }
     }
 
     /// The vertical offset the item is drawn at: a live page handoff, or the
@@ -560,8 +667,11 @@ impl Gestures {
     /// the two can never be non-zero at once (a drag is one or the other).
     pub fn page_offset(&self, now: Instant) -> f32 {
         match self.page_slide {
-            Some(s) => (1.0 - s.progress(now)) * s.direction * self.last_viewport_height,
-            None => self.page_handoff,
+            Some(s) => s.offset(now),
+            None => match self.page_settle {
+                Some(s) => s.value(now),
+                None => self.page_handoff,
+            },
         }
     }
 
@@ -576,6 +686,7 @@ impl Gestures {
         if pages.is_none() {
             self.page_handoff = 0.0;
             self.page_drag = false;
+            self.page_settle = None;
         }
     }
 
@@ -606,6 +717,7 @@ impl Gestures {
         self.last_viewport_height = input.viewport.y;
         self.page_slide = Some(Slide {
             direction: direction as f32,
+            from: direction as f32 * input.viewport.y,
             t0: now,
             duration: PAGE_SLIDE_DURATION,
         });
@@ -624,6 +736,10 @@ impl Gestures {
         self.anim.is_some()
             || self.slide.map(|s| !s.finished(now)).unwrap_or(false)
             || self.page_slide.map(|s| !s.finished(now)).unwrap_or(false)
+            || self.handoff_settle.map(|s| !s.finished(now)).unwrap_or(false)
+            || self.dismiss_settle.map(|s| !s.finished(now)).unwrap_or(false)
+            || self.page_settle.map(|s| !s.finished(now)).unwrap_or(false)
+            || self.spring_at.is_some()
             || self.handoff != 0.0
             || self.dismiss != 0.0
             || self.page_handoff != 0.0
@@ -640,13 +756,21 @@ impl Gestures {
         self.page_handoff = 0.0;
         self.page_drag = false;
         self.page_slide = None;
+        self.handoff_settle = None;
+        self.dismiss_settle = None;
+        self.page_settle = None;
         self.pages = None;
         self.wheel_nav = 0.0;
+        self.spring_at = None;
         self.last_viewport_width = viewport_width;
+        let carried = self.pending_slide_from.take();
         self.slide = direction.map(|d| Slide {
             direction: d as f32,
+            // A slide committed by a drag continues from wherever the drag
+            // left the strip; anything else starts a full viewport away.
+            from: d as f32 * viewport_width + carried.unwrap_or(0.0),
             t0: now,
-            duration: SLIDE_DURATION,
+            duration: slide_duration(viewport_width),
         });
     }
 
@@ -670,6 +794,15 @@ impl Gestures {
                 self.page_slide = None;
             }
         }
+        if self.handoff_settle.is_some_and(|s| s.finished(input.now)) {
+            self.handoff_settle = None;
+        }
+        if self.dismiss_settle.is_some_and(|s| s.finished(input.now)) {
+            self.dismiss_settle = None;
+        }
+        if self.page_settle.is_some_and(|s| s.finished(input.now)) {
+            self.page_settle = None;
+        }
 
         // A running animation owns the view until a pointer or wheel takes it
         // back — the Carousel commits styles and cancels for the same reason.
@@ -678,6 +811,17 @@ impl Gestures {
             self.view = view;
             if done {
                 self.anim = None;
+            }
+        }
+
+        // The scheduled sub-fit spring: due, nothing else animating, nothing
+        // held — go home with the 400 ms back-out chaser.
+        if let Some(at) = self.spring_at {
+            if input.now >= at && self.anim.is_none() && !input.pointer_down {
+                self.spring_at = None;
+                if self.view.scale < 1.0 - 1e-3 {
+                    self.animate(View::FIT, SPRING_DURATION, Easing::BackOut, input.now);
+                }
             }
         }
 
@@ -742,13 +886,22 @@ impl Gestures {
         let mut to = zoom_about(self.view, target_scale, anchor);
         to.pan = clamp_pan(to.pan, fitted, input.viewport, to.scale);
         if to.scale < 1.0 {
-            // Under fit: the spring is the animation, and it goes home.
-            self.animate(View::FIT, SPRING_DURATION, Easing::BackOut, input.now);
-            // …but show the rubber-banded state for this frame so the wheel
-            // still reads as resistance rather than as nothing happening.
-            self.view = to;
+            // Under fit: ease toward the rubber-banded target like any other
+            // wheel step, and *schedule* the spring for when that blend ends.
+            // Every further tick pushes the deadline out, so the spring never
+            // fights a wheel that is still rolling — it fires once, after the
+            // last event, exactly like the Carousel's `lastWheelEvent` guard.
+            if duration.is_zero() {
+                self.view = to;
+                self.anim = None;
+                self.spring_at = Some(input.now + PINCH_SPRING_IDLE);
+            } else {
+                self.animate(to, duration, Easing::OutQuint, input.now);
+                self.spring_at = Some(input.now + duration);
+            }
             return;
         }
+        self.spring_at = None;
         if duration.is_zero() {
             self.view = to;
             self.anim = None;
@@ -775,8 +928,21 @@ impl Gestures {
             self.press_travel = Vec2::ZERO;
             self.press_at = Some(input.now);
             // Taking the view back from a running animation, at wherever it
-            // had got to — the Carousel's `commitStyles(); cancel()`.
+            // had got to — the Carousel's `commitStyles(); cancel()`. A
+            // mid-snap-back offset is caught the same way: the new drag picks
+            // the item up wherever the settle has carried it. The release
+            // path owns any sub-fit spring from here.
             self.anim = None;
+            self.spring_at = None;
+            if let Some(s) = self.handoff_settle.take() {
+                self.handoff = s.value(input.now);
+            }
+            if let Some(s) = self.dismiss_settle.take() {
+                self.dismiss = s.value(input.now);
+            }
+            if let Some(s) = self.page_settle.take() {
+                self.page_handoff = s.value(input.now);
+            }
         }
 
         if input.pointer_down && self.phase != Phase::Idle {
@@ -881,8 +1047,9 @@ impl Gestures {
         self.press_at = None;
 
         if is_click {
+            events.push(GestureEvent::Tap);
             self.handle_click(input, fitted);
-            self.spring_handoff_back();
+            self.spring_handoff_back(input.now);
             return;
         }
 
@@ -899,13 +1066,13 @@ impl Gestures {
                 {
                     events.push(GestureEvent::Dismiss);
                 } else {
-                    self.dismiss = 0.0;
+                    self.spring_handoff_back(input.now);
                 }
             }
             Phase::PinchZoom => {
                 if self.page_handoff != 0.0 {
                     self.settle_page_handoff(input, events);
-                    self.spring_handoff_back();
+                    self.spring_handoff_back(input.now);
                 } else if self.handoff != 0.0 {
                     self.settle_handoff(input, events);
                 } else if self.view.scale <= 1.0 + FIT_EPSILON {
@@ -925,20 +1092,41 @@ impl Gestures {
                     self.animate(to, MOMENTUM_DURATION, Easing::OutQuint, input.now);
                 }
             }
-            Phase::Idle | Phase::Indeterminate => self.spring_handoff_back(),
+            Phase::Idle | Phase::Indeterminate => self.spring_handoff_back(input.now),
         }
     }
 
-    /// Past a third of the width, or a fast enough fling, commits; otherwise
-    /// the handoff springs back.
+    /// The Carousel's release rule: past 150 px, or a >0.5 px/ms flick,
+    /// commits — a fast flick can carry several items. Otherwise the handoff
+    /// snaps back. While zoomed, velocity counts half, distance a quarter, and
+    /// a flick never skips more than one.
     fn settle_handoff(&mut self, input: &Input, events: &mut Vec<GestureEvent>) {
-        let moved_far = self.handoff.abs() > input.viewport.x * HANDOFF_COMMIT_FRACTION;
-        let moved_fast = input.velocity.x.abs() > HANDOFF_FLING_VELOCITY;
-        if (moved_far || moved_fast) && self.handoff != 0.0 {
-            // Dragging the content right reveals what is to its left.
-            events.push(GestureEvent::Navigate(if self.handoff > 0.0 { -1 } else { 1 }));
+        let zoomed = self.view.scale > 1.0 + FIT_EPSILON;
+        let mut velocity = input.velocity.x.abs();
+        let mut distance = self.handoff.abs();
+        if zoomed {
+            velocity *= 0.5;
+            distance *= 0.25;
         }
-        self.spring_handoff_back();
+        let moved_fast = velocity > FLICK_VELOCITY;
+        let moved_far = distance > COMMIT_DISTANCE;
+        if (moved_far || moved_fast) && self.handoff != 0.0 {
+            let factor = if input.touch {
+                FLICK_FACTOR_TOUCH
+            } else {
+                FLICK_FACTOR_MOUSE
+            };
+            let mut amount = (velocity * factor).ceil().clamp(1.0, MAX_FLICK_ITEMS) as i32;
+            if zoomed {
+                amount = 1;
+            }
+            // Dragging the content right reveals what is to its left.
+            let step = if self.handoff > 0.0 { -amount } else { amount };
+            // The committed slide continues from where the drag let go.
+            self.pending_slide_from = Some(self.handoff);
+            events.push(GestureEvent::Navigate(step));
+        }
+        self.spring_handoff_back(input.now);
     }
 
     /// The vertical twin of [`settle_handoff`](Self::settle_handoff): a third
@@ -958,7 +1146,18 @@ impl Gestures {
         self.page_drag = false;
     }
 
-    fn spring_handoff_back(&mut self) {
+    /// A released, uncommitted drag animates back into place — the Carousel's
+    /// snap-back — rather than teleporting.
+    fn spring_handoff_back(&mut self, now: Instant) {
+        if self.handoff != 0.0 {
+            self.handoff_settle = Some(Settle::new(self.handoff, now));
+        }
+        if self.dismiss != 0.0 {
+            self.dismiss_settle = Some(Settle::new(self.dismiss, now));
+        }
+        if self.page_handoff != 0.0 {
+            self.page_settle = Some(Settle::new(self.page_handoff, now));
+        }
         self.handoff = 0.0;
         self.dismiss = 0.0;
         self.page_handoff = 0.0;
@@ -1255,6 +1454,7 @@ mod tests {
     fn input(now: Instant) -> Input {
         Input {
             viewport: VIEWPORT,
+            touch: false,
             content: Vec2::new(1600.0, 1200.0),
             pointer: Some(Vec2::ZERO),
             pointer_down: false,
@@ -1467,7 +1667,12 @@ mod tests {
         i.pointer_released = true;
         let events = g.update(&i);
         assert!(events.is_empty(), "{events:?}");
-        assert_eq!(g.dismiss_offset(), 0.0);
+        // The snap-back is an animation now: full offset at release, gone
+        // (within back-out's settling wobble) after its 300 ms.
+        let at_release = g.dismiss_offset(t0 + Duration::from_millis(400));
+        assert!((at_release - 20.0).abs() < 1e-3, "got {at_release}");
+        let settled = g.dismiss_offset(t0 + Duration::from_millis(750));
+        assert!(settled.abs() < 1e-3, "got {settled}");
     }
 
     #[test]
@@ -1507,6 +1712,51 @@ mod tests {
         assert_eq!(g.update(&i), vec![GestureEvent::Navigate(-1)]);
     }
 
+    /// A hard mouse flick skips several files: `ceil(v × 0.15)`, the
+    /// Carousel's multi-item skip.
+    #[test]
+    fn a_fast_flick_skips_several_items() {
+        let mut g = Gestures::new();
+        let t0 = Instant::now();
+        let mut i = input(t0);
+        i.pointer_pressed = true;
+        i.pointer_down = true;
+        g.update(&i);
+        let mut i = input(t0 + Duration::from_millis(40));
+        i.pointer_down = true;
+        i.pointer_delta = Vec2::new(-60.0, 0.0);
+        g.update(&i);
+        let mut i = input(t0 + Duration::from_millis(60));
+        i.pointer_released = true;
+        i.velocity = Vec2::new(-10.0, 0.0); // ceil(10 × 0.15) = 2
+        assert_eq!(g.update(&i), vec![GestureEvent::Navigate(2)]);
+    }
+
+    /// A committed swipe's slide continues from where the drag let go, not
+    /// from a full viewport away.
+    #[test]
+    fn a_committed_slide_starts_from_the_drag_position() {
+        let mut g = Gestures::new();
+        let t0 = Instant::now();
+        let mut i = input(t0);
+        i.pointer_pressed = true;
+        i.pointer_down = true;
+        g.update(&i);
+        let mut i = input(t0 + Duration::from_millis(100));
+        i.pointer_down = true;
+        i.pointer_delta = Vec2::new(-300.0, 0.0);
+        g.update(&i);
+        let release_at = t0 + Duration::from_millis(200);
+        let mut i = input(release_at);
+        i.pointer_released = true;
+        assert_eq!(g.update(&i), vec![GestureEvent::Navigate(1)]);
+        // The app navigates and resets; the incoming item starts at
+        // 800 (one viewport) − 300 (already dragged) = 500.
+        g.reset_for_new_item(Some(1), release_at, VIEWPORT.x);
+        let start = g.handoff_offset(release_at);
+        assert!((start - 500.0).abs() < 1e-3, "got {start}");
+    }
+
     /// …and a slow, short one does not.
     #[test]
     fn a_short_slow_drag_springs_back_without_navigating() {
@@ -1523,7 +1773,11 @@ mod tests {
         let mut i = input(t0 + Duration::from_millis(600));
         i.pointer_released = true;
         assert!(g.update(&i).is_empty());
-        assert_eq!(g.handoff_offset(t0 + Duration::from_millis(600)), 0.0);
+        // Snapping back: the offset animates to zero rather than teleporting.
+        let at_release = g.handoff_offset(t0 + Duration::from_millis(600));
+        assert!((at_release - 50.0).abs() < 1e-3, "got {at_release}");
+        let settled = g.handoff_offset(t0 + Duration::from_millis(950));
+        assert!(settled.abs() < 1e-3, "got {settled}");
     }
 
     #[test]
@@ -1595,7 +1849,9 @@ mod tests {
         assert!(g.view().pan.x < 0.0, "got {}", g.view().pan.x);
     }
 
-    /// Wheeling *out* from fit rubber-bands and then springs back to exactly 1.
+    /// Wheeling *out* from fit rubber-bands — eased, like every wheel step —
+    /// and springs back to exactly 1 only after the blend has finished, never
+    /// while the wheel is still rolling.
     #[test]
     fn wheeling_out_from_fit_springs_back() {
         let mut g = Gestures::new();
@@ -1603,10 +1859,37 @@ mod tests {
         let mut i = input(t0);
         i.wheel = vec![(WheelUnit::Point, Vec2::new(0.0, 10.0), false)];
         g.update(&i);
+        // Mid-blend: giving way, smoothly.
+        g.update(&input(t0 + Duration::from_millis(150)));
         assert!(g.view().scale < 1.0, "the band must give: {}", g.view().scale);
-        let i = input(t0 + Duration::from_millis(500));
+        // A second tick keeps pushing the spring out; still under fit well
+        // after the first tick's blend would have ended.
+        let mut i = input(t0 + Duration::from_millis(200));
+        i.wheel = vec![(WheelUnit::Point, Vec2::new(0.0, 10.0), false)];
         g.update(&i);
+        g.update(&input(t0 + Duration::from_millis(450)));
+        assert!(g.view().scale < 1.0, "still held down: {}", g.view().scale);
+        // Quiet: the blend ends at 500 ms, the 400 ms spring follows.
+        g.update(&input(t0 + Duration::from_millis(600)));
+        g.update(&input(t0 + Duration::from_millis(1100)));
         assert!((g.view().scale - 1.0).abs() < 1e-3, "got {}", g.view().scale);
+    }
+
+    /// The dismiss depth: no drop is full size, a full 300 px drop is a third.
+    #[test]
+    fn the_dismiss_scale_is_the_perspective_push() {
+        assert!((dismiss_scale(0.0) - 1.0).abs() < 1e-6);
+        assert!((dismiss_scale(300.0) - 1.0 / 3.0).abs() < 1e-4);
+        assert!((dismiss_scale(-300.0) - 1.0 / 3.0).abs() < 1e-4);
+        // Past the range it saturates rather than vanishing.
+        assert!((dismiss_scale(900.0) - 1.0 / 3.0).abs() < 1e-4);
+        // Monotonically shrinking on the way down.
+        let mut prev = 1.0;
+        for i in 0..=30 {
+            let k = dismiss_scale(i as f32 * 10.0);
+            assert!(k <= prev + 1e-6, "not monotonic at {i}");
+            prev = k;
+        }
     }
 
     #[test]
