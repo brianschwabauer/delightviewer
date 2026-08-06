@@ -278,7 +278,7 @@ impl Keymap {
             #[allow(clippy::unwrap_used)] // the constructor test verifies this table
             km.register(context, seq, cmd).unwrap();
         };
-        use Context::{Global, Pdf, View};
+        use Context::{Edit, Global, Pdf, View};
 
         // ── Global (§5) ─────────────────────────────────────────────────────
         reg(Global, vec![Chord::plain(Key::Q)], Command::Quit);
@@ -326,6 +326,93 @@ impl Keymap {
         reg(View, vec![Chord::plain(Key::R)], Command::Rename);
         reg(View, vec![Chord::plain(Key::O)], Command::OpenWith);
         reg(View, vec![Chord::plain(Key::U)], Command::Undo);
+
+        // ── Edit, stacked on View (§5, §6 M4) ───────────────────────────────
+        // Pushed only while edit mode is on, so every one of these shadows a
+        // View binding for exactly as long as `Tab` says it should.
+        reg(Edit, vec![Chord::plain(Key::V)], Command::ToolPan);
+        reg(Edit, vec![Chord::plain(Key::A)], Command::ToolArrow);
+        reg(Edit, vec![Chord::plain(Key::B)], Command::ToolBox);
+        reg(Edit, vec![Chord::plain(Key::E)], Command::ToolEllipse);
+        reg(Edit, vec![Chord::plain(Key::H)], Command::ToolHighlight);
+        reg(Edit, vec![Chord::plain(Key::P)], Command::ToolPen);
+        reg(Edit, vec![Chord::plain(Key::T)], Command::ToolText);
+        reg(Edit, vec![Chord::plain(Key::X)], Command::ToolPixelate);
+        reg(Edit, vec![Chord::plain(Key::C)], Command::ToolCrop);
+        reg(Edit, vec![Chord::plain(Key::G)], Command::GradePanel);
+        // `u` is Undo in both contexts — one command whose meaning is "undo
+        // the thing that is on screen", which in edit mode is an edit.
+        reg(Edit, vec![Chord::plain(Key::U)], Command::Undo);
+        reg(
+            Edit,
+            vec![Chord {
+                mods: Mods {
+                    ctrl: true,
+                    shift: false,
+                    alt: false,
+                },
+                key: Key::R,
+            }],
+            Command::Redo,
+        );
+        // The number row is the palette (§5), which is why `1`/`2` stop being
+        // zoom levels in edit mode.
+        for (i, key) in [
+            Key::Num1,
+            Key::Num2,
+            Key::Num3,
+            Key::Num4,
+            Key::Num5,
+            Key::Num6,
+            Key::Num7,
+            Key::Num8,
+            Key::Num9,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            reg(
+                Edit,
+                vec![Chord::plain(key)],
+                [
+                    Command::Color1,
+                    Command::Color2,
+                    Command::Color3,
+                    Command::Color4,
+                    Command::Color5,
+                    Command::Color6,
+                    Command::Color7,
+                    Command::Color8,
+                    Command::Color9,
+                ][i],
+            );
+        }
+        // Stroke width on `+`/`-`. §5 reserves `[`/`]` for transport, and §6
+        // M4 says so explicitly; zoom keeps the wheel, `0` and double-click.
+        reg(Edit, vec![Chord::plain(Key::Equals)], Command::WidthUp);
+        reg(Edit, vec![Chord::shift(Key::Equals)], Command::WidthUp);
+        reg(Edit, vec![Chord::plain(Key::Minus)], Command::WidthDown);
+        reg(Edit, vec![Chord::plain(Key::Enter)], Command::Confirm);
+        // The arrows drive the grade panel while it is open and fall through
+        // to their View meanings when it is not (the router decides).
+        reg(Edit, vec![Chord::plain(Key::ArrowUp)], Command::GradePrev);
+        reg(Edit, vec![Chord::plain(Key::ArrowDown)], Command::GradeNext);
+        reg(Edit, vec![Chord::plain(Key::ArrowLeft)], Command::GradeLess);
+        reg(Edit, vec![Chord::plain(Key::ArrowRight)], Command::GradeMore);
+        reg(Edit, vec![Chord::plain(Key::S)], Command::Save);
+        reg(Edit, vec![Chord::shift(Key::S)], Command::SaveOverwrite);
+        reg(
+            Edit,
+            vec![Chord {
+                mods: Mods {
+                    ctrl: true,
+                    shift: false,
+                    alt: false,
+                },
+                key: Key::E,
+            }],
+            Command::Export,
+        );
 
         // ── Pdf, stacked on View (§5) ───────────────────────────────────────
         reg(Pdf, vec![Chord::plain(Key::ArrowUp)], Command::PageUp);

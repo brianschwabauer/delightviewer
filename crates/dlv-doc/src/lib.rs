@@ -15,10 +15,21 @@
 //! decoder for gif/apng/animated-webp/avif-sequence. Video and audio are
 //! classified here and played by the app's dv-playback controller — they never
 //! decode in this crate. PDF and SVG land in M3.
+//!
+//! M4 added the *edit* half of the same idea. [`edit`] is what an edit **is**
+//! — annotation ops, a crop and a grade, in source pixels, with a snapshot
+//! undo stack; [`grade`] is the CPU port of the frame shader's colour maths;
+//! [`save`] bakes the three of them into a file; [`naming`] picks the `-vN` it
+//! goes to. All four are windowless and unit-tested headless, which is the
+//! whole reason saves are baked here rather than read back off the GPU (§2.6).
 
 pub mod animated;
 pub mod classify;
+pub mod edit;
+pub mod grade;
 pub mod meta;
+pub mod naming;
+pub mod save;
 pub mod siblings;
 pub mod still;
 pub mod vector;
@@ -26,6 +37,8 @@ pub mod yazi_cache;
 
 pub use animated::{decode_animation, AnimFrame, Animation};
 pub use classify::{classify, DocKind};
+pub use edit::{AnnotOp, EditDoc, History, Style};
+pub use grade::GradeParams;
 pub use meta::Meta;
 pub use siblings::Siblings;
 pub use still::{decode_still, Orientation, Still};

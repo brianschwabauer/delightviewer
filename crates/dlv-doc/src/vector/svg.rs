@@ -22,7 +22,11 @@ use crate::{DocError, Result};
 /// The system font database, loaded once. `load_system_fonts` walks
 /// `/usr/share/fonts`, which costs tens of milliseconds — once per process is
 /// fine, once per SVG is not.
-fn fonts() -> Arc<usvg::fontdb::Database> {
+///
+/// Public because `save.rs` renders text annotations through resvg too (§4.5's
+/// bake), and a second font database in the same process would be a second
+/// tens-of-milliseconds walk for the same answer.
+pub fn fonts() -> Arc<usvg::fontdb::Database> {
     static DB: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
     DB.get_or_init(|| {
         let mut db = usvg::fontdb::Database::new();

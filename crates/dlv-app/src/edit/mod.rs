@@ -1,0 +1,497 @@
+//! Edit mode (§4.5, §6 M4): the `Tab`-toggled markup/crop/grade layer.
+//!
+//! **What lives where.** `dlv-doc`'s [`EditDoc`] is what an edit *is* —
+//! annotation ops in display-oriented source pixels, a crop, a grade — and
+//! `dlv_doc::save` is how it becomes a file. This module is the *session*: the
+//! tool in hand, the colour and width on it, the drag in progress, the undo
+//! stack, and the arithmetic that turns a point on screen into a point on the
+//! picture and back.
+//!
+//! **The mapping is the whole trick.** M1's view transform draws the picture
+//! as a quad whose rect is `fit_size(content) · scale` centred at
+//! `viewport centre + pan`. [`Mapping`] is that rect plus the region of the
+//! picture it shows, so `to_image`/`to_screen` are two divisions — and because
+//! the region is the *crop* when there is one, a cropped picture needs no
+//! special case anywhere: the crop simply changes what "the content" is.
+//!
+//! Edit mode targets **stills** (§6 M4). `Tab` on anything else says so and
+//! stays in view mode; annotating a video frame or a PDF page is M5's and
+//! M3's-handoff's problem respectively.
+
+pub mod annotate;
+pub mod crop;
+pub mod grade;
+
+use std::path::{Path, PathBuf};
+
+use dlv_doc::edit::{
+    AnnotOp, EditDoc, History, Point, Rect, Style, PALETTE, WIDTH_MAX, WIDTH_MIN,
+};
+use dlv_doc::Orientation;
+
+use crate::gesture::{fit_size, Vec2, View};
+
+/// The tools on the toolbar, in toolbar order (§5's `a b e p t x c`, plus the
+/// highlighter and the hand).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tool {
+    /// No tool: drags pan the picture, exactly as they do in view mode. Not in
+    /// §5 — see the progress log — but edit mode has to keep the gesture layer
+    /// reachable, and every other tool wants the drag for itself.
+    Pan,
+    Arrow,
+    Box,
+    Ellipse,
+    Highlight,
+    Pen,
+    Text,
+    Pixelate,
+    Crop,
+}
+
+impl Tool {
+    /// Toolbar order.
+    pub const ALL: &'static [Tool] = &[
+        Tool::Pan,
+        Tool::Arrow,
+        Tool::Box,
+        Tool::Ellipse,
+        Tool::Highlight,
+        Tool::Pen,
+        Tool::Text,
+        Tool::Pixelate,
+        Tool::Crop,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Tool::Pan => "pan",
+            Tool::Arrow => "arrow",
+            Tool::Box => "box",
+            Tool::Ellipse => "ellipse",
+            Tool::Highlight => "highlight",
+            Tool::Pen => "pen",
+            Tool::Text => "text",
+            Tool::Pixelate => "pixelate",
+            Tool::Crop => "crop",
+        }
+    }
+
+    /// The key that selects it, for the toolbar's caption.
+    pub fn key(self) -> &'static str {
+        match self {
+            Tool::Pan => "v",
+            Tool::Arrow => "a",
+            Tool::Box => "b",
+            Tool::Ellipse => "e",
+            Tool::Highlight => "h",
+            Tool::Pen => "p",
+            Tool::Text => "t",
+            Tool::Pixelate => "x",
+            Tool::Crop => "c",
+        }
+    }
+
+    /// Does a drag with this tool belong to the edit layer rather than to the
+    /// gesture machine?
+    pub fn claims_drag(self) -> bool {
+        self != Tool::Pan
+    }
+}
+
+/// A live text field, anchored where it was clicked.
+pub struct TextEntry {
+    /// Where the text starts, in display-oriented source pixels.
+    pub at: Point,
+    pub text: String,
+    pub size: f32,
+    pub color: dlv_doc::edit::Color,
+    /// Take focus on the first frame, like the rename field does.
+    pub fresh: bool,
+}
+
+/// The whole edit session for one file.
+pub struct EditState {
+    /// The file these edits belong to. Edits do not follow the viewer to the
+    /// next picture.
+    pub path: PathBuf,
+    pub doc: EditDoc,
+    pub history: History,
+    pub tool: Tool,
+    /// Index into [`PALETTE`].
+    pub color: usize,
+    pub width: f32,
+    /// The grade panel (`g`), and which of its rows the arrow keys move.
+    pub grade_open: bool,
+    pub grade_row: usize,
+    /// An annotation being dragged out.
+    pub drag: Option<annotate::Drag>,
+    /// The crop tool's live rectangle and handle drag (`c`).
+    pub crop: Option<crop::CropState>,
+    pub text: Option<TextEntry>,
+    /// True once the current document has been written to a file, so leaving
+    /// does not nag about edits that are already on disk.
+    pub saved: bool,
+}
+
+impl EditState {
+    pub fn new(path: &Path) -> EditState {
+        EditState {
+            path: path.to_path_buf(),
+            doc: EditDoc::default(),
+            history: History::new(),
+            // Arrow is the tool a screenshot annotator reaches for first, and
+            // it is satty's default too.
+            tool: Tool::Arrow,
+            color: 0,
+            width: dlv_doc::edit::WIDTH_DEFAULT,
+            grade_open: false,
+            grade_row: 0,
+            drag: None,
+            crop: None,
+            text: None,
+            saved: true,
+        }
+    }
+
+    pub fn style(&self) -> Style {
+        Style {
+            color: PALETTE[self.color.min(PALETTE.len() - 1)].1,
+            width: self.width,
+        }
+    }
+
+    pub fn color(&self) -> dlv_doc::edit::Color {
+        PALETTE[self.color.min(PALETTE.len() - 1)].1
+    }
+
+    /// Record the document before a change, then hand it over to be mutated.
+    pub fn checkpoint(&mut self) {
+        self.history.checkpoint(&self.doc);
+        self.saved = false;
+    }
+
+    pub fn push(&mut self, op: AnnotOp) {
+        if op.is_degenerate() {
+            return;
+        }
+        self.checkpoint();
+        self.doc.annots.push(op);
+    }
+
+    pub fn undo(&mut self) -> bool {
+        match self.history.undo(&self.doc) {
+            Some(doc) => {
+                self.doc = doc;
+                self.saved = false;
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn redo(&mut self) -> bool {
+        match self.history.redo(&self.doc) {
+            Some(doc) => {
+                self.doc = doc;
+                self.saved = false;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Are there edits on screen that are not on disk?
+    pub fn is_dirty(&self) -> bool {
+        !self.saved && !self.doc.is_clean()
+    }
+
+    pub fn set_width(&mut self, delta: f32) {
+        // A multiplicative step, so thin strokes move in ones and fat ones in
+        // fives — the same reason zoom is a factor and not an addition.
+        let next = if delta > 0.0 {
+            (self.width * 1.35).max(self.width + 1.0)
+        } else {
+            (self.width / 1.35).min(self.width - 1.0)
+        };
+        self.width = next.clamp(WIDTH_MIN, WIDTH_MAX);
+    }
+
+    /// Cancel whatever is in progress, innermost first (§5's layered Esc).
+    /// Returns false when there was nothing to cancel and Esc should fall
+    /// through to leaving edit mode.
+    pub fn cancel(&mut self) -> bool {
+        if self.text.take().is_some() {
+            return true;
+        }
+        if self.drag.take().is_some() {
+            return true;
+        }
+        if self.crop.take().is_some() {
+            return true;
+        }
+        if self.grade_open {
+            self.grade_open = false;
+            return true;
+        }
+        false
+    }
+}
+
+// ── Screen ↔ picture ───────────────────────────────────────────────────────
+
+/// Where the picture is on screen, and which part of it that rectangle shows.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Mapping {
+    /// The quad, in screen points.
+    pub screen: egui::Rect,
+    /// The region of the picture inside it, in display-oriented source pixels.
+    pub content: Rect,
+}
+
+impl Mapping {
+    /// The rect `draw_item` would place for `content` inside `area` under
+    /// `view` — the same arithmetic, and the reason annotations land exactly
+    /// where they are drawn at any zoom.
+    pub fn new(area: egui::Rect, content: Rect, view: View, offset: egui::Vec2) -> Mapping {
+        let size = Vec2::new(content.width().max(1.0), content.height().max(1.0));
+        let fitted = fit_size(size, Vec2::new(area.width(), area.height()));
+        let placed = egui::Rect::from_center_size(
+            area.center() + egui::vec2(view.pan.x, view.pan.y) + offset,
+            egui::vec2(fitted.x * view.scale, fitted.y * view.scale),
+        );
+        Mapping {
+            screen: placed,
+            content,
+        }
+    }
+
+    /// Screen points per source pixel.
+    pub fn scale(&self) -> f32 {
+        self.screen.width() / self.content.width().max(1.0)
+    }
+
+    pub fn to_screen(self, p: Point) -> egui::Pos2 {
+        let k = self.scale();
+        egui::pos2(
+            self.screen.left() + (p.x - self.content.x0) * k,
+            self.screen.top() + (p.y - self.content.y0) * k,
+        )
+    }
+
+    pub fn to_image(self, p: egui::Pos2) -> Point {
+        let k = self.scale().max(1e-6);
+        Point::new(
+            self.content.x0 + (p.x - self.screen.left()) / k,
+            self.content.y0 + (p.y - self.screen.top()) / k,
+        )
+    }
+
+    pub fn rect_to_screen(&self, r: Rect) -> egui::Rect {
+        egui::Rect::from_two_pos(
+            self.to_screen(Point::new(r.x0, r.y0)),
+            self.to_screen(Point::new(r.x1, r.y1)),
+        )
+    }
+}
+
+/// The pointer, as the edit layer wants it: absolute screen points, and the
+/// three edges of a drag. Built from egui's input, or synthesized by the
+/// `DLV_DEBUG_CMDS` `drag=` step (§8) — which is the whole reason it is a
+/// struct rather than four arguments.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Pointer {
+    pub pos: Option<egui::Pos2>,
+    pub down: bool,
+    pub pressed: bool,
+    pub released: bool,
+}
+
+// ── The UV permutation, generalized ────────────────────────────────────────
+
+/// The source UV a **display** UV samples, under an EXIF orientation.
+///
+/// `app.rs::push_oriented_quad` has this as a table of four corners, which is
+/// all an uncropped picture needs. A *crop* is an arbitrary sub-rectangle of
+/// display space, so its corners have to be mapped one at a time — this is
+/// that map, and a unit test asserts it reproduces the table exactly at the
+/// four corners for all eight orientations.
+pub fn display_uv_to_source(u: f32, v: f32, orientation: Orientation) -> (f32, f32) {
+    use Orientation as O;
+    match orientation {
+        O::Normal => (u, v),
+        O::FlipH => (1.0 - u, v),
+        O::Rotate180 => (1.0 - u, 1.0 - v),
+        O::FlipV => (u, 1.0 - v),
+        O::Transpose => (v, u),
+        O::Rotate90 => (v, 1.0 - u),
+        O::Transverse => (1.0 - v, 1.0 - u),
+        O::Rotate270 => (1.0 - v, u),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn area() -> egui::Rect {
+        egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0))
+    }
+
+    #[test]
+    fn a_point_survives_a_round_trip_at_any_zoom() {
+        for scale in [0.5f32, 1.0, 2.7, 6.0] {
+            let view = View {
+                scale,
+                pan: Vec2::new(37.0, -12.0),
+            };
+            let m = Mapping::new(area(), Rect::from_size(1200.0, 900.0), view, egui::Vec2::ZERO);
+            for p in [
+                Point::new(0.0, 0.0),
+                Point::new(1200.0, 900.0),
+                Point::new(613.0, 240.5),
+            ] {
+                let back = m.to_image(m.to_screen(p));
+                assert!((back.x - p.x).abs() < 0.01, "{scale}: {back:?} vs {p:?}");
+                assert!((back.y - p.y).abs() < 0.01, "{scale}: {back:?} vs {p:?}");
+            }
+        }
+    }
+
+    /// At fit, a landscape picture in a landscape window is letterboxed
+    /// top/bottom, and its corners land on the letterbox edges.
+    #[test]
+    fn fit_places_the_picture_where_draw_item_does() {
+        let m = Mapping::new(
+            area(),
+            Rect::from_size(1600.0, 800.0),
+            View::FIT,
+            egui::Vec2::ZERO,
+        );
+        assert!((m.screen.width() - 800.0).abs() < 0.01);
+        assert!((m.screen.height() - 400.0).abs() < 0.01);
+        assert!((m.screen.top() - 100.0).abs() < 0.01);
+        assert!((m.scale() - 0.5).abs() < 1e-4);
+    }
+
+    /// A crop changes what "the content" is, and everything downstream follows
+    /// without knowing about crops at all.
+    #[test]
+    fn a_crop_is_just_a_different_content_rect() {
+        let full = Mapping::new(
+            area(),
+            Rect::from_size(1000.0, 1000.0),
+            View::FIT,
+            egui::Vec2::ZERO,
+        );
+        let cropped = Mapping::new(
+            area(),
+            Rect {
+                x0: 250.0,
+                y0: 250.0,
+                x1: 750.0,
+                y1: 750.0,
+            },
+            View::FIT,
+            egui::Vec2::ZERO,
+        );
+        // The crop is half the picture, so it is drawn twice as large…
+        assert!((cropped.scale() / full.scale() - 2.0).abs() < 1e-4);
+        // …and the centre of the crop is still the centre of the window.
+        let c = cropped.to_screen(Point::new(500.0, 500.0));
+        assert!((c.x - 400.0).abs() < 0.01 && (c.y - 300.0).abs() < 0.01);
+    }
+
+    /// The generalized UV map has to agree with `app.rs`'s corner table, or a
+    /// cropped rotated picture would sample the wrong pixels.
+    #[test]
+    fn the_uv_map_reproduces_the_corner_table() {
+        use Orientation as O;
+        // (display LT, RT, RB, LB) → source corner, from `push_oriented_quad`.
+        let a = (0.0, 0.0);
+        let b = (1.0, 0.0);
+        let c = (1.0, 1.0);
+        let d = (0.0, 1.0);
+        let table = [
+            (O::Normal, [a, b, c, d]),
+            (O::FlipH, [b, a, d, c]),
+            (O::Rotate180, [c, d, a, b]),
+            (O::FlipV, [d, c, b, a]),
+            (O::Transpose, [a, d, c, b]),
+            (O::Rotate90, [d, a, b, c]),
+            (O::Transverse, [c, b, a, d]),
+            (O::Rotate270, [b, c, d, a]),
+        ];
+        let display = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
+        for (orientation, want) in table {
+            for (i, (u, v)) in display.into_iter().enumerate() {
+                let got = display_uv_to_source(u, v, orientation);
+                assert_eq!(got, want[i], "{orientation:?} corner {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn width_steps_multiplicatively_and_stays_in_range() {
+        let mut s = EditState::new(Path::new("/tmp/x.png"));
+        s.width = WIDTH_MIN;
+        for _ in 0..40 {
+            s.set_width(-1.0);
+        }
+        assert_eq!(s.width, WIDTH_MIN);
+        for _ in 0..40 {
+            s.set_width(1.0);
+        }
+        assert_eq!(s.width, WIDTH_MAX);
+        // Every step actually moves, even at the thin end where 1.35× rounds
+        // to nothing.
+        s.width = 1.0;
+        s.set_width(1.0);
+        assert!(s.width >= 2.0);
+    }
+
+    #[test]
+    fn escape_cancels_innermost_first() {
+        let mut s = EditState::new(Path::new("/tmp/x.png"));
+        s.grade_open = true;
+        s.text = Some(TextEntry {
+            at: Point::default(),
+            text: String::new(),
+            size: 20.0,
+            color: PALETTE[0].1,
+            fresh: true,
+        });
+        assert!(s.cancel()); // the text field
+        assert!(s.text.is_none());
+        assert!(s.grade_open);
+        assert!(s.cancel()); // the grade panel
+        assert!(!s.grade_open);
+        assert!(!s.cancel()); // nothing left: Esc leaves edit mode
+    }
+
+    #[test]
+    fn a_degenerate_op_is_not_pushed_and_costs_no_undo_step() {
+        let mut s = EditState::new(Path::new("/tmp/x.png"));
+        s.push(AnnotOp::Rect {
+            rect: Rect::from_size(0.5, 0.5),
+            style: s.style(),
+        });
+        assert!(s.doc.annots.is_empty());
+        assert!(!s.history.can_undo());
+        assert!(!s.is_dirty());
+    }
+
+    #[test]
+    fn pushing_an_op_makes_the_session_dirty_and_undoable() {
+        let mut s = EditState::new(Path::new("/tmp/x.png"));
+        s.push(AnnotOp::Rect {
+            rect: Rect::from_size(50.0, 40.0),
+            style: s.style(),
+        });
+        assert!(s.is_dirty());
+        assert!(s.undo());
+        assert!(s.doc.annots.is_empty());
+        assert!(s.redo());
+        assert_eq!(s.doc.annots.len(), 1);
+    }
+}

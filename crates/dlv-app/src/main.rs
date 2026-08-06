@@ -7,6 +7,8 @@
 
 mod app;
 mod command;
+mod edit;
+mod export;
 mod fileops;
 mod gesture;
 mod graphics;
@@ -61,6 +63,10 @@ keys:
   y / Y         copy image / copy path
   d / u         trash / undo
   r             rename
+  Tab           edit mode (stills): a b e h p t x arrow/box/ellipse/
+                highlight/pen/text/pixelate · c crop · g grade
+                1-9 colour · +/- width · u/Ctrl+r undo/redo
+                s save -vN · S overwrite · Ctrl+e export
 ";
 
 fn main() {

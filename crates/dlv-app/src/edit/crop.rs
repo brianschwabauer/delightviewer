@@ -1,0 +1,495 @@
+//! The crop tool (§6 M4): drag a rectangle with corner and edge handles,
+//! rule-of-thirds guides while it is live, `Enter` applies, `Esc` cancels.
+//!
+//! The crop is **non-destructive until save** — it is a rectangle on
+//! [`EditDoc`], and applying it only changes what the mapping calls "the
+//! content" (`edit/mod.rs`). That is why zoom and pan keep working while
+//! cropping, and why undo of a crop is one snapshot like everything else.
+
+use dlv_doc::edit::{Point, Rect};
+
+use super::{EditState, Mapping, Pointer};
+
+/// Which part of the rectangle a drag has hold of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Handle {
+    TopLeft,
+    Top,
+    TopRight,
+    Right,
+    BottomRight,
+    Bottom,
+    BottomLeft,
+    Left,
+    /// The middle: move the whole rectangle.
+    Inside,
+}
+
+impl Handle {
+    /// The eight resize handles, in drawing order.
+    pub const EDGES: &'static [Handle] = &[
+        Handle::TopLeft,
+        Handle::Top,
+        Handle::TopRight,
+        Handle::Right,
+        Handle::BottomRight,
+        Handle::Bottom,
+        Handle::BottomLeft,
+        Handle::Left,
+    ];
+
+    /// Where the handle sits on `r`.
+    pub fn position(self, r: Rect) -> Point {
+        let (cx, cy) = (r.center().x, r.center().y);
+        match self {
+            Handle::TopLeft => Point::new(r.x0, r.y0),
+            Handle::Top => Point::new(cx, r.y0),
+            Handle::TopRight => Point::new(r.x1, r.y0),
+            Handle::Right => Point::new(r.x1, cy),
+            Handle::BottomRight => Point::new(r.x1, r.y1),
+            Handle::Bottom => Point::new(cx, r.y1),
+            Handle::BottomLeft => Point::new(r.x0, r.y1),
+            Handle::Left => Point::new(r.x0, cy),
+            Handle::Inside => Point::new(cx, cy),
+        }
+    }
+
+    fn moves_x0(self) -> bool {
+        matches!(self, Handle::TopLeft | Handle::Left | Handle::BottomLeft)
+    }
+    fn moves_x1(self) -> bool {
+        matches!(self, Handle::TopRight | Handle::Right | Handle::BottomRight)
+    }
+    fn moves_y0(self) -> bool {
+        matches!(self, Handle::TopLeft | Handle::Top | Handle::TopRight)
+    }
+    fn moves_y1(self) -> bool {
+        matches!(self, Handle::BottomLeft | Handle::Bottom | Handle::BottomRight)
+    }
+
+    pub fn cursor(self) -> egui::CursorIcon {
+        match self {
+            Handle::TopLeft | Handle::BottomRight => egui::CursorIcon::ResizeNwSe,
+            Handle::TopRight | Handle::BottomLeft => egui::CursorIcon::ResizeNeSw,
+            Handle::Top | Handle::Bottom => egui::CursorIcon::ResizeVertical,
+            Handle::Left | Handle::Right => egui::CursorIcon::ResizeHorizontal,
+            Handle::Inside => egui::CursorIcon::Move,
+        }
+    }
+}
+
+/// The live crop rectangle. Absent when the crop tool is not in hand.
+pub struct CropState {
+    pub rect: Rect,
+    /// The handle being dragged, and where inside it the pointer grabbed.
+    pub drag: Option<(Handle, Point)>,
+    /// True while a *fresh* rectangle is being swept out, so the guides can
+    /// stay out of the way until there is a rectangle to guide.
+    pub sweeping: bool,
+}
+
+/// How close, in screen points, the pointer has to be to a handle.
+pub const HANDLE_GRAB: f32 = 14.0;
+/// A crop smaller than this in either axis is not a crop.
+const MIN_SIDE: f32 = 8.0;
+
+impl CropState {
+    /// Start cropping. An existing crop is picked back up; otherwise the whole
+    /// picture is the starting rectangle, which is what makes the first drag
+    /// on a corner feel like cropping rather than like drawing.
+    pub fn start(existing: Option<Rect>, bounds: Rect) -> CropState {
+        CropState {
+            rect: existing.unwrap_or(bounds),
+            drag: None,
+            sweeping: false,
+        }
+    }
+}
+
+/// Which handle `pos` (screen points) is over, if any.
+pub fn hit(rect: Rect, mapping: &Mapping, pos: egui::Pos2) -> Option<Handle> {
+    for &handle in Handle::EDGES {
+        let at = mapping.to_screen(handle.position(rect));
+        if (at - pos).length() <= HANDLE_GRAB {
+            return Some(handle);
+        }
+    }
+    let screen = mapping.rect_to_screen(rect);
+    screen.contains(pos).then_some(Handle::Inside)
+}
+
+/// One frame of the crop tool. Returns true when the pointer belongs to it.
+pub fn update(state: &mut EditState, mapping: &Mapping, pointer: &Pointer, bounds: Rect) -> bool {
+    let Some(crop) = &mut state.crop else {
+        return false;
+    };
+    let Some(pos) = pointer.pos else {
+        crop.drag = None;
+        return false;
+    };
+    let at = clamp(mapping.to_image(pos), bounds);
+
+    if pointer.pressed {
+        match hit(crop.rect, mapping, pos) {
+            Some(handle) => {
+                let anchor = handle.position(crop.rect);
+                crop.drag = Some((handle, Point::new(at.x - anchor.x, at.y - anchor.y)));
+                crop.sweeping = false;
+            }
+            // A press outside the rectangle sweeps a brand-new one — the same
+            // gesture as every crop tool ever made.
+            None => {
+                crop.rect = Rect::from_corners(at, at);
+                crop.drag = Some((Handle::BottomRight, Point::default()));
+                crop.sweeping = true;
+            }
+        }
+        return true;
+    }
+
+    let Some((handle, grab)) = crop.drag else {
+        // Not dragging, but the crop tool still owns the pointer so a click
+        // cannot fall through and pan the picture out from under the crop.
+        return true;
+    };
+    let target = Point::new(at.x - grab.x, at.y - grab.y);
+    crop.rect = moved(crop.rect, handle, target, bounds);
+    if pointer.released || !pointer.down {
+        crop.drag = None;
+        crop.sweeping = false;
+        // A sweep that produced nothing (a click) goes back to the whole
+        // picture rather than leaving a 1 px crop nobody can grab.
+        if crop.rect.width() < MIN_SIDE || crop.rect.height() < MIN_SIDE {
+            crop.rect = bounds;
+        }
+    }
+    true
+}
+
+/// Apply the live rectangle to the document. A crop that is the whole picture
+/// is *no* crop — otherwise `s` would rewrite a file to say the same thing.
+pub fn apply(state: &mut EditState, bounds: Rect) -> bool {
+    let Some(crop) = state.crop.take() else {
+        return false;
+    };
+    let rect = crop.rect.clamped_to(bounds);
+    let whole = (rect.x0 - bounds.x0).abs() < 0.5
+        && (rect.y0 - bounds.y0).abs() < 0.5
+        && (rect.x1 - bounds.x1).abs() < 0.5
+        && (rect.y1 - bounds.y1).abs() < 0.5;
+    let next = if whole { None } else { Some(rect) };
+    if next == state.doc.crop {
+        return false;
+    }
+    state.checkpoint();
+    state.doc.crop = next;
+    true
+}
+
+/// Move one handle to `to`, keeping the rectangle inside `bounds`, min-first,
+/// and never inverted.
+fn moved(r: Rect, handle: Handle, to: Point, bounds: Rect) -> Rect {
+    if handle == Handle::Inside {
+        // Translation: slide, then push back inside rather than clipping —
+        // dragging a crop into the edge should stop it, not shrink it.
+        let (w, h) = (r.width(), r.height());
+        let x0 = (to.x - w / 2.0).clamp(bounds.x0, (bounds.x1 - w).max(bounds.x0));
+        let y0 = (to.y - h / 2.0).clamp(bounds.y0, (bounds.y1 - h).max(bounds.y0));
+        return Rect {
+            x0,
+            y0,
+            x1: x0 + w,
+            y1: y0 + h,
+        };
+    }
+    let mut out = r;
+    if handle.moves_x0() {
+        out.x0 = to.x.clamp(bounds.x0, bounds.x1);
+    }
+    if handle.moves_x1() {
+        out.x1 = to.x.clamp(bounds.x0, bounds.x1);
+    }
+    if handle.moves_y0() {
+        out.y0 = to.y.clamp(bounds.y0, bounds.y1);
+    }
+    if handle.moves_y1() {
+        out.y1 = to.y.clamp(bounds.y0, bounds.y1);
+    }
+    // Dragging a side past its opposite flips the rectangle rather than
+    // inverting it — again, what every crop tool does.
+    Rect::from_corners(Point::new(out.x0, out.y0), Point::new(out.x1, out.y1))
+}
+
+fn clamp(p: Point, bounds: Rect) -> Point {
+    Point::new(
+        p.x.clamp(bounds.x0, bounds.x1),
+        p.y.clamp(bounds.y0, bounds.y1),
+    )
+}
+
+// ── Drawing ────────────────────────────────────────────────────────────────
+
+const SCRIM: egui::Color32 = egui::Color32::from_rgba_premultiplied(0, 0, 0, 130);
+const LINE: egui::Color32 = egui::Color32::from_rgb(240, 240, 245);
+const GUIDE: egui::Color32 = egui::Color32::from_rgba_premultiplied(190, 190, 200, 110);
+const HANDLE_LEN: f32 = 18.0;
+const HANDLE_THICK: f32 = 3.0;
+
+/// The crop overlay: everything outside the rectangle dimmed, the rectangle
+/// outlined, rule-of-thirds guides inside it, and grabbable handles on it.
+pub fn draw(painter: &egui::Painter, state: &EditState, mapping: &Mapping) {
+    let Some(crop) = &state.crop else {
+        return;
+    };
+    let painter = painter.with_clip_rect(mapping.screen);
+    let r = mapping.rect_to_screen(crop.rect);
+    let outer = mapping.screen;
+
+    // Dim what is being cropped away — four bands, so the picture inside the
+    // rectangle is untouched rather than drawn twice.
+    for band in [
+        egui::Rect::from_min_max(outer.left_top(), egui::pos2(outer.right(), r.top())),
+        egui::Rect::from_min_max(egui::pos2(outer.left(), r.bottom()), outer.right_bottom()),
+        egui::Rect::from_min_max(egui::pos2(outer.left(), r.top()), egui::pos2(r.left(), r.bottom())),
+        egui::Rect::from_min_max(egui::pos2(r.right(), r.top()), egui::pos2(outer.right(), r.bottom())),
+    ] {
+        if band.is_positive() {
+            painter.rect_filled(band, 0, SCRIM);
+        }
+    }
+
+    // Rule of thirds, only once there is a rectangle worth guiding.
+    if !crop.sweeping && r.width() > 40.0 && r.height() > 40.0 {
+        let stroke = egui::Stroke::new(1.0, GUIDE);
+        for i in 1..3 {
+            let x = r.left() + r.width() * i as f32 / 3.0;
+            painter.line_segment([egui::pos2(x, r.top()), egui::pos2(x, r.bottom())], stroke);
+            let y = r.top() + r.height() * i as f32 / 3.0;
+            painter.line_segment([egui::pos2(r.left(), y), egui::pos2(r.right(), y)], stroke);
+        }
+    }
+
+    painter.rect_stroke(
+        r,
+        0,
+        egui::Stroke::new(1.0, LINE),
+        egui::StrokeKind::Middle,
+    );
+
+    // Handles: bars along the edges rather than dots, because a bar says which
+    // way it moves and a dot does not.
+    let bar = |a: egui::Pos2, b: egui::Pos2| {
+        painter.line_segment([a, b], egui::Stroke::new(HANDLE_THICK, LINE));
+    };
+    let len = HANDLE_LEN.min(r.width() / 3.0).min(r.height() / 3.0).max(6.0);
+    for corner in [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()] {
+        let sx = if corner.x <= r.center().x { 1.0 } else { -1.0 };
+        let sy = if corner.y <= r.center().y { 1.0 } else { -1.0 };
+        bar(corner, egui::pos2(corner.x + sx * len, corner.y));
+        bar(corner, egui::pos2(corner.x, corner.y + sy * len));
+    }
+    for (a, b) in [
+        (
+            egui::pos2(r.center().x - len / 2.0, r.top()),
+            egui::pos2(r.center().x + len / 2.0, r.top()),
+        ),
+        (
+            egui::pos2(r.center().x - len / 2.0, r.bottom()),
+            egui::pos2(r.center().x + len / 2.0, r.bottom()),
+        ),
+        (
+            egui::pos2(r.left(), r.center().y - len / 2.0),
+            egui::pos2(r.left(), r.center().y + len / 2.0),
+        ),
+        (
+            egui::pos2(r.right(), r.center().y - len / 2.0),
+            egui::pos2(r.right(), r.center().y + len / 2.0),
+        ),
+    ] {
+        bar(a, b);
+    }
+
+    // The size, where it does not fight the picture.
+    let label = format!(
+        "{} × {}",
+        crop.rect.width().round() as i64,
+        crop.rect.height().round() as i64
+    );
+    let at = egui::pos2(r.center().x, (r.top() - 10.0).max(outer.top() + 12.0));
+    painter.text(
+        at,
+        egui::Align2::CENTER_BOTTOM,
+        label,
+        egui::FontId::proportional(11.0),
+        LINE,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    fn bounds() -> Rect {
+        Rect::from_size(400.0, 300.0)
+    }
+
+    fn mapping() -> Mapping {
+        Mapping {
+            screen: egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(400.0, 300.0)),
+            content: bounds(),
+        }
+    }
+
+    fn state() -> EditState {
+        let mut s = EditState::new(Path::new("/tmp/x.png"));
+        s.tool = super::super::Tool::Crop;
+        s.crop = Some(CropState::start(None, bounds()));
+        s
+    }
+
+    fn press(x: f32, y: f32) -> Pointer {
+        Pointer { pos: Some(egui::pos2(x, y)), down: true, pressed: true, released: false }
+    }
+    fn hold(x: f32, y: f32) -> Pointer {
+        Pointer { pos: Some(egui::pos2(x, y)), down: true, pressed: false, released: false }
+    }
+    fn release(x: f32, y: f32) -> Pointer {
+        Pointer { pos: Some(egui::pos2(x, y)), down: false, pressed: false, released: true }
+    }
+
+    #[test]
+    fn cropping_starts_as_the_whole_picture() {
+        let s = state();
+        assert_eq!(s.crop.as_ref().expect("crop").rect, bounds());
+    }
+
+    #[test]
+    fn dragging_a_corner_handle_resizes_from_that_corner() {
+        let mut s = state();
+        let m = mapping();
+        // Grab the top-left corner and pull it in.
+        update(&mut s, &m, &press(0.0, 0.0), bounds());
+        update(&mut s, &m, &release(100.0, 60.0), bounds());
+        assert_eq!(
+            s.crop.as_ref().expect("crop").rect,
+            Rect { x0: 100.0, y0: 60.0, x1: 400.0, y1: 300.0 }
+        );
+    }
+
+    #[test]
+    fn dragging_an_edge_handle_moves_only_that_edge() {
+        let mut s = state();
+        let m = mapping();
+        // The right edge handle is at (400, 150).
+        update(&mut s, &m, &press(400.0, 150.0), bounds());
+        update(&mut s, &m, &release(250.0, 40.0), bounds());
+        let r = s.crop.as_ref().expect("crop").rect;
+        assert_eq!(r, Rect { x0: 0.0, y0: 0.0, x1: 250.0, y1: 300.0 });
+    }
+
+    #[test]
+    fn a_press_outside_sweeps_a_fresh_rectangle() {
+        let mut s = state();
+        let m = mapping();
+        // Shrink first so there *is* an outside.
+        update(&mut s, &m, &press(0.0, 0.0), bounds());
+        update(&mut s, &m, &release(200.0, 150.0), bounds());
+        // Now press well inside the remaining picture but outside the crop.
+        update(&mut s, &m, &press(210.0, 30.0), bounds());
+        assert!(s.crop.as_ref().expect("crop").sweeping);
+        update(&mut s, &m, &hold(380.0, 120.0), bounds());
+        update(&mut s, &m, &release(380.0, 120.0), bounds());
+        assert_eq!(
+            s.crop.as_ref().expect("crop").rect,
+            Rect { x0: 210.0, y0: 30.0, x1: 380.0, y1: 120.0 }
+        );
+    }
+
+    #[test]
+    fn dragging_the_middle_moves_the_whole_rectangle_and_stops_at_the_edge() {
+        let mut s = state();
+        let m = mapping();
+        update(&mut s, &m, &press(0.0, 0.0), bounds());
+        update(&mut s, &m, &release(100.0, 100.0), bounds());
+        // A 300×200 rect at (100,100). Grab its middle and shove it right.
+        let centre = s.crop.as_ref().expect("crop").rect.center();
+        update(&mut s, &m, &press(centre.x, centre.y), bounds());
+        update(&mut s, &m, &release(9000.0, 9000.0), bounds());
+        let r = s.crop.as_ref().expect("crop").rect;
+        assert_eq!((r.width(), r.height()), (300.0, 200.0), "size changed");
+        assert_eq!((r.x1, r.y1), (400.0, 300.0), "did not stop at the edge");
+    }
+
+    #[test]
+    fn dragging_a_side_past_its_opposite_flips_rather_than_inverting() {
+        let mut s = state();
+        let m = mapping();
+        update(&mut s, &m, &press(400.0, 150.0), bounds()); // right edge
+        update(&mut s, &m, &release(0.0, 0.0), bounds());
+        let r = s.crop.as_ref().expect("crop").rect;
+        assert!(r.x1 >= r.x0, "{r:?}");
+    }
+
+    #[test]
+    fn a_click_that_sweeps_nothing_goes_back_to_the_whole_picture() {
+        let mut s = state();
+        let m = mapping();
+        update(&mut s, &m, &press(0.0, 0.0), bounds());
+        update(&mut s, &m, &release(150.0, 150.0), bounds());
+        // A bare click outside the crop (which now starts at 150, 150).
+        update(&mut s, &m, &press(40.0, 40.0), bounds());
+        update(&mut s, &m, &release(40.0, 40.0), bounds());
+        assert_eq!(s.crop.as_ref().expect("crop").rect, bounds());
+    }
+
+    #[test]
+    fn applying_the_whole_picture_is_no_crop_at_all() {
+        let mut s = state();
+        assert!(!apply(&mut s, bounds()));
+        assert!(s.doc.crop.is_none());
+        assert!(!s.is_dirty());
+    }
+
+    #[test]
+    fn applying_a_real_crop_is_one_undo_step() {
+        let mut s = state();
+        let m = mapping();
+        update(&mut s, &m, &press(0.0, 0.0), bounds());
+        update(&mut s, &m, &release(40.0, 30.0), bounds());
+        assert!(apply(&mut s, bounds()));
+        assert_eq!(
+            s.doc.crop,
+            Some(Rect { x0: 40.0, y0: 30.0, x1: 400.0, y1: 300.0 })
+        );
+        assert!(s.crop.is_none());
+        assert!(s.undo());
+        assert!(s.doc.crop.is_none());
+    }
+
+    /// Esc during a crop throws the live rectangle away and leaves the
+    /// document alone (§5's layered Esc).
+    #[test]
+    fn cancelling_a_crop_leaves_the_document_untouched() {
+        let mut s = state();
+        let m = mapping();
+        update(&mut s, &m, &press(0.0, 0.0), bounds());
+        update(&mut s, &m, &release(40.0, 30.0), bounds());
+        assert!(s.cancel());
+        assert!(s.crop.is_none());
+        assert!(s.doc.crop.is_none());
+        assert!(!s.is_dirty());
+    }
+
+    #[test]
+    fn handles_are_hit_within_the_grab_radius() {
+        let m = mapping();
+        let r = bounds();
+        assert_eq!(hit(r, &m, egui::pos2(2.0, 2.0)), Some(Handle::TopLeft));
+        assert_eq!(hit(r, &m, egui::pos2(200.0, 4.0)), Some(Handle::Top));
+        assert_eq!(hit(r, &m, egui::pos2(200.0, 150.0)), Some(Handle::Inside));
+        // A shrunken rect leaves genuine outside.
+        let small = Rect { x0: 100.0, y0: 100.0, x1: 200.0, y1: 200.0 };
+        assert_eq!(hit(small, &m, egui::pos2(20.0, 20.0)), None);
+    }
+}

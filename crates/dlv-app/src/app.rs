@@ -19,6 +19,9 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::window::{Window, WindowId};
 
 use crate::command::Command;
+use crate::edit::grade::GradePreview;
+use crate::edit::{annotate, crop, EditState, Mapping, Tool};
+use crate::export::Saver;
 use crate::fileops;
 use crate::gesture::{self, GestureEvent, Gestures, Vec2, View, WheelUnit};
 use crate::graphics::{Gfx, BG};
@@ -67,10 +70,29 @@ impl Texture {
 /// The `DLV_DEBUG_CMDS` self-test hook (§8): a comma-separated command script
 /// executed one step per interval once the window is on screen, so a milestone
 /// can be driven for real without an input-injection stack.
+/// One step of the debug script. M1 had only commands; M4 adds a synthetic
+/// **pointer drag**, because an arrow, a box and a crop are drags and there is
+/// no keyboard spelling of one (§8).
+#[derive(Debug, Clone)]
+enum Step {
+    /// A command, plus the text a step may carry (`rename=new.png`,
+    /// `text=hello`, `export=avif`) for the commands that open a field.
+    Cmd(Command, Option<String>),
+    /// `drag=x1,y1,x2,y2` in window points.
+    Drag(egui::Pos2, egui::Pos2),
+}
+
+impl Step {
+    fn label(&self) -> &'static str {
+        match self {
+            Step::Cmd(cmd, _) => cmd.name(),
+            Step::Drag(..) => "drag",
+        }
+    }
+}
+
 struct DebugScript {
-    /// A command, plus the text a step may carry (`rename=new.png`) for the
-    /// commands that open a text field.
-    steps: Vec<(Command, Option<String>)>,
+    steps: Vec<Step>,
     next: usize,
     /// Set on the first present; the script starts from there, not from
     /// process start, so it never races the window.
@@ -101,8 +123,15 @@ impl DebugScript {
             // Both spellings work: the shell-friendly `zoom_in` and the
             // canonical `zoom-in` that `keymap.toml` uses.
             let canonical = name.replace('_', "-");
+            if canonical == "drag" {
+                match parse_drag(arg.as_deref()) {
+                    Some(step) => steps.push(step),
+                    None => log::warn!("DLV_DEBUG_CMDS: drag wants x1,y1,x2,y2"),
+                }
+                continue;
+            }
             match Command::from_name(&canonical) {
-                Some(c) => steps.push((c, arg)),
+                Some(c) => steps.push(Step::Cmd(c, arg)),
                 None => log::warn!("DLV_DEBUG_CMDS: unknown command '{name}'"),
             }
         }
@@ -121,8 +150,8 @@ impl DebugScript {
         })
     }
 
-    /// The command due now, if any.
-    fn due(&mut self, now: Instant) -> Option<(Command, Option<String>)> {
+    /// The step due now, if any.
+    fn due(&mut self, now: Instant) -> Option<Step> {
         let started = self.started?;
         if self.next >= self.steps.len() {
             return None;
@@ -131,15 +160,19 @@ impl DebugScript {
         if now < due_at {
             return None;
         }
-        let (cmd, arg) = self.steps[self.next].clone();
+        let step = self.steps[self.next].clone();
         self.next += 1;
-        log::info!("t+{:>6.1}ms  debug-cmd  {}", crate::since_start_ms(), cmd.name());
+        log::info!(
+            "t+{:>6.1}ms  debug-cmd  {}",
+            crate::since_start_ms(),
+            step.label()
+        );
         // Capture near the end of this step's slot, so the 200–300 ms zoom and
         // slide animations the command started have settled by then.
         if self.shot_prefix.is_some() {
-            self.shot_at = Some((now + self.interval.mul_f32(0.85), cmd.name()));
+            self.shot_at = Some((now + self.interval.mul_f32(0.85), step.label()));
         }
-        Some((cmd, arg))
+        Some(step)
     }
 
     /// The next moment the app has to be awake for: a command, or a capture.
@@ -173,6 +206,63 @@ impl DebugScript {
             prefix.display(),
             self.shots
         )))
+    }
+}
+
+fn parse_drag(arg: Option<&str>) -> Option<Step> {
+    let parts: Vec<f32> = arg?
+        .split(&[',', ':'][..])
+        .filter_map(|s| s.trim().parse::<f32>().ok())
+        .collect();
+    match parts[..] {
+        [x1, y1, x2, y2] => Some(Step::Drag(egui::pos2(x1, y1), egui::pos2(x2, y2))),
+        _ => None,
+    }
+}
+
+/// A scripted pointer drag, played out one phase per frame so the app sees the
+/// same press / move / release sequence a hand would produce (§8).
+struct SynthDrag {
+    from: egui::Pos2,
+    to: egui::Pos2,
+    phase: usize,
+}
+
+impl SynthDrag {
+    /// The pointer state for this frame, and whether there are more frames.
+    fn step(&mut self) -> (crate::edit::Pointer, bool) {
+        let mid = egui::pos2(
+            (self.from.x + self.to.x) / 2.0,
+            (self.from.y + self.to.y) / 2.0,
+        );
+        let pointer = match self.phase {
+            0 => crate::edit::Pointer {
+                pos: Some(self.from),
+                down: true,
+                pressed: true,
+                released: false,
+            },
+            1 => crate::edit::Pointer {
+                pos: Some(mid),
+                down: true,
+                pressed: false,
+                released: false,
+            },
+            2 => crate::edit::Pointer {
+                pos: Some(self.to),
+                down: true,
+                pressed: false,
+                released: false,
+            },
+            _ => crate::edit::Pointer {
+                pos: Some(self.to),
+                down: false,
+                pressed: false,
+                released: true,
+            },
+        };
+        self.phase += 1;
+        (pointer, self.phase <= 3)
     }
 }
 
@@ -273,6 +363,23 @@ pub struct App {
     /// LRU (§4.4).
     vector: Option<VectorView>,
 
+    /// The edit session (§4.5). Kept across a `Tab` out of edit mode so
+    /// re-entering shows the same edits; dropped when the file changes.
+    edit: Option<EditState>,
+    edit_mode: bool,
+    /// The graded copy of the picture, when the grade is not the identity.
+    /// `_handle: None` — `GradePreview` owns its lifetime, exactly as
+    /// `rerender::PageCache` owns a page's.
+    graded: Option<Texture>,
+    grade_preview: Option<GradePreview>,
+    /// The save worker, built on the first save (§6 M4's job pattern).
+    saver: Option<Saver>,
+    export_dialog: Option<ui::export::ExportDialog>,
+    /// A navigation held up by unsaved edits, waiting for `s` / `d` / `Esc`.
+    nav_confirm: Option<i32>,
+    /// A scripted drag in flight (`DLV_DEBUG_CMDS` `drag=`, §8).
+    synth: Option<SynthDrag>,
+
     /// When the real image started fading in.
     swapped_at: Option<Instant>,
     error: Option<String>,
@@ -329,6 +436,14 @@ impl App {
             player: None,
             anim: None,
             vector: None,
+            edit: None,
+            edit_mode: false,
+            graded: None,
+            grade_preview: None,
+            saver: None,
+            export_dialog: None,
+            nav_confirm: None,
+            synth: None,
             swapped_at: None,
             error: None,
             gestures: Gestures::new(),
@@ -365,13 +480,18 @@ impl App {
             .unwrap_or_else(|| "delightviewer".to_string())
     }
 
-    /// The context stack, most specific first (§5). `Pdf` is pushed for **any**
-    /// open vector document, not only a multi-page one: the page keys should
-    /// mean the same thing (and say so in `?`) whether or not this particular
-    /// PDF happens to have a second page. On a single-page document they are
-    /// simply no-ops. `Edit` joins the stack in M4.
+    /// The context stack, most specific first (§5). `Edit` goes in front of
+    /// everything while edit mode is on, which is what makes `a`/`b`/`1`…
+    /// tools and colours there and leaves them meaningless here. `Pdf` is
+    /// pushed for **any** open vector document, not only a multi-page one: the
+    /// page keys should mean the same thing (and say so in `?`) whether or not
+    /// this particular PDF happens to have a second page. On a single-page
+    /// document they are simply no-ops.
     fn contexts(&self) -> Vec<Context> {
-        let mut out = Vec::with_capacity(3);
+        let mut out = Vec::with_capacity(4);
+        if self.edit_mode {
+            out.push(Context::Edit);
+        }
         if self.vector.is_some() {
             out.push(Context::Pdf);
         }
@@ -406,7 +526,19 @@ impl App {
     /// parked and uploaded inside the redraw.
     fn poll_workers(&mut self) -> bool {
         let current = self.path();
-        let (messages, got) = self.library.poll();
+        // Finished saves first: a toast about a file that landed should not
+        // wait for the next decode.
+        let saves: Vec<crate::export::Done> = self
+            .saver
+            .as_mut()
+            .map(crate::export::Saver::poll)
+            .unwrap_or_default();
+        let mut got = !saves.is_empty();
+        for done in saves {
+            self.finish_save(done);
+        }
+        let (messages, decoded) = self.library.poll();
+        got |= decoded;
         for msg in messages {
             match msg {
                 Msg::Placeholder(path, f) => {
@@ -552,6 +684,10 @@ impl App {
         if self.siblings.len() <= 1 {
             return;
         }
+        // Edits that are not on disk are worth a question (§6 M4).
+        if self.guard_navigation(offset) {
+            return;
+        }
         let moved = match offset.cmp(&0) {
             std::cmp::Ordering::Greater => self.siblings.step(offset as isize).is_some(),
             std::cmp::Ordering::Less => self.siblings.step(offset as isize).is_some(),
@@ -564,6 +700,9 @@ impl App {
     }
 
     fn jump(&mut self, to_first: bool, now: Instant) {
+        if self.guard_navigation(if to_first { i32::MIN } else { i32::MAX }) {
+            return;
+        }
         let moved = if to_first {
             self.siblings.first().is_some()
         } else {
@@ -588,6 +727,13 @@ impl App {
         self.meta = None;
         self.anim = None;
         self.pending_doc = None;
+        // Edits belong to a file, not to the viewer: moving on drops the
+        // session (the confirm in `guard_navigation` is what makes sure that
+        // is not a surprise), and the graded texture with it.
+        self.edit = None;
+        self.edit_mode = false;
+        self.export_dialog = None;
+        self.close_grade();
         // Same reasoning as the player below: a page texture is freed here, so
         // a PDF cannot be the thing that slides away.
         self.close_vector();
@@ -653,6 +799,84 @@ impl App {
             Command::FirstSibling => self.jump(true, input.now),
             Command::LastSibling => self.jump(false, input.now),
 
+            // ── Edit mode (§4.5, §6 M4) ─────────────────────────────────────
+            Command::ToolPan => self.set_tool(Tool::Pan),
+            Command::ToolArrow => self.set_tool(Tool::Arrow),
+            Command::ToolBox => self.set_tool(Tool::Box),
+            Command::ToolEllipse => self.set_tool(Tool::Ellipse),
+            Command::ToolHighlight => self.set_tool(Tool::Highlight),
+            Command::ToolPen => self.set_tool(Tool::Pen),
+            Command::ToolText => self.set_tool(Tool::Text),
+            Command::ToolPixelate => self.set_tool(Tool::Pixelate),
+            Command::ToolCrop => self.set_tool(Tool::Crop),
+            Command::GradePanel => {
+                if let Some(state) = &mut self.edit {
+                    state.grade_open = !state.grade_open;
+                }
+            }
+            // The arrows have three meanings in edit mode, in this order: the
+            // export dialog, then the grade panel, then — with neither up —
+            // the ones they have everywhere else, so edit mode never takes
+            // away the way out of a picture.
+            Command::GradePrev | Command::GradeNext => {
+                let delta = if cmd == Command::GradePrev { -1 } else { 1 };
+                if let Some(dialog) = &mut self.export_dialog {
+                    // Up is up: better quality, whichever way the number runs.
+                    dialog.step_value(-delta);
+                } else if let Some(state) = self.edit.as_mut().filter(|s| s.grade_open) {
+                    crate::edit::grade::focus(state, delta);
+                }
+            }
+            Command::GradeLess | Command::GradeMore => {
+                let steps = if cmd == Command::GradeLess { -1.0 } else { 1.0 };
+                if let Some(dialog) = &mut self.export_dialog {
+                    dialog.step_row(steps as i32);
+                } else if let Some(state) = self.edit.as_mut().filter(|s| s.grade_open) {
+                    crate::edit::grade::nudge(state, steps);
+                } else {
+                    self.navigate(if steps < 0.0 { -1 } else { 1 }, input.now);
+                }
+            }
+            Command::Redo => {
+                if let Some(state) = &mut self.edit {
+                    if !state.redo() {
+                        self.toasts.notify("Nothing to redo", false);
+                    }
+                }
+            }
+            Command::WidthUp | Command::WidthDown => {
+                let delta = if cmd == Command::WidthUp { 1.0 } else { -1.0 };
+                if let Some(state) = &mut self.edit {
+                    state.set_width(delta);
+                }
+            }
+            Command::Confirm => self.confirm(),
+            Command::Color1
+            | Command::Color2
+            | Command::Color3
+            | Command::Color4
+            | Command::Color5
+            | Command::Color6
+            | Command::Color7
+            | Command::Color8
+            | Command::Color9 => {
+                // The command's own name carries the swatch number, so the
+                // keymap, the help sheet and the palette cannot disagree
+                // about which key is which colour.
+                let index = cmd
+                    .name()
+                    .strip_prefix("color-")
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .unwrap_or(1)
+                    .saturating_sub(1);
+                if let Some(state) = &mut self.edit {
+                    state.color = index.min(dlv_doc::edit::PALETTE.len() - 1);
+                }
+            }
+            Command::Save => self.save_edits(false, None),
+            Command::SaveOverwrite => self.save_edits(true, None),
+            Command::Export => self.open_export_dialog(),
+
             Command::ZoomIn
             | Command::ZoomOut
             | Command::ZoomFit
@@ -666,7 +890,15 @@ impl App {
 
             Command::CopyImage => self.copy_image(),
             Command::CopyPath => self.copy_path(),
-            Command::Trash => self.trash(input.now),
+            // `d` is the discard answer while the unsaved-edits question is
+            // up, and the trash the rest of the time.
+            Command::Trash => {
+                if self.nav_confirm.is_some() {
+                    self.discard_and_navigate();
+                } else {
+                    self.trash(input.now);
+                }
+            }
             Command::Rename => self.rename = Some(ui::rename::Rename::start(&self.path())),
             Command::OpenWith => {
                 let result = fileops::open_with_default(&self.path());
@@ -674,11 +906,22 @@ impl App {
                     self.toasts.notify(result.message().to_string(), true);
                 }
             }
-            Command::Undo => self.undo(),
+            // One command, two meanings, decided by what is on screen: in edit
+            // mode `u` steps the edit history back; in view mode it takes back
+            // the file operation the toast is still offering to undo.
+            Command::Undo => {
+                if self.edit_mode {
+                    if let Some(state) = &mut self.edit {
+                        if !state.undo() {
+                            self.toasts.notify("Nothing to undo", false);
+                        }
+                    }
+                } else {
+                    self.undo();
+                }
+            }
 
-            // M4 owns this; the binding exists so `Tab` is reserved and `?`
-            // tells the truth about what the app will do.
-            Command::ToggleEdit => self.toasts.notify("Edit mode lands in M4", false),
+            Command::ToggleEdit => self.toggle_edit(),
 
             // Transport (§5) — inert unless a temporal file is open, which is
             // why every arm goes through `transport`.
@@ -800,6 +1043,439 @@ impl App {
         }
     }
 
+    // ── Edit mode (§4.5) ───────────────────────────────────────────────────
+
+    /// `Tab`. Edit mode targets **stills** (§6 M4); everything else says so
+    /// and stays where it is.
+    fn toggle_edit(&mut self) {
+        if self.edit_mode {
+            self.leave_edit();
+            return;
+        }
+        let path = self.path();
+        let reason = match self.library.get(&path) {
+            Some(Doc::Still(_)) => None,
+            Some(Doc::Animated(_)) => Some("Animated stills cannot be edited"),
+            Some(Doc::Temporal(info)) => Some(match info.kind {
+                DocKind::Audio => "Audio has nothing to edit",
+                _ => "Video editing lands in M5",
+            }),
+            Some(Doc::Vector(_)) => Some("Documents cannot be edited"),
+            None => Some("Nothing to edit yet"),
+        };
+        if let Some(reason) = reason {
+            self.toasts.notify(reason.to_string(), false);
+            return;
+        }
+        // The session survives a trip out to view mode and back — §6 M4's
+        // "keep the edits in memory for the session".
+        if !matches!(&self.edit, Some(state) if state.path == path) {
+            self.edit = Some(EditState::new(&path));
+        }
+        self.edit_mode = true;
+        self.help_open = false;
+    }
+
+    /// Back to view mode. The document stays; the *live* things — a half-drawn
+    /// annotation, a crop rectangle nobody applied, the graded texture — do
+    /// not, because view mode shows the file, not a preview of an edit.
+    fn leave_edit(&mut self) {
+        if let Some(state) = &mut self.edit {
+            annotate::commit_text(state);
+            state.drag = None;
+            state.crop = None;
+            state.grade_open = false;
+        }
+        self.export_dialog = None;
+        self.edit_mode = false;
+        self.close_grade();
+    }
+
+    fn set_tool(&mut self, tool: Tool) {
+        let Some(state) = &mut self.edit else { return };
+        // Switching tools commits whatever was being typed, rather than
+        // silently dropping it.
+        annotate::commit_text(state);
+        state.drag = None;
+        if tool == Tool::Crop {
+            let bounds = self.edit_bounds().unwrap_or_default();
+            if let Some(state) = &mut self.edit {
+                state.crop = Some(crop::CropState::start(state.doc.crop, bounds));
+                state.tool = Tool::Crop;
+            }
+            return;
+        }
+        if let Some(state) = &mut self.edit {
+            state.crop = None;
+            state.tool = tool;
+        }
+    }
+
+    /// `Enter`: apply the crop, or commit the text field.
+    fn confirm(&mut self) {
+        if let Some(dialog) = &self.export_dialog {
+            let format = dialog.format();
+            self.export_dialog = None;
+            self.save_edits(false, Some(format));
+            return;
+        }
+        let Some(bounds) = self.edit_bounds() else { return };
+        let Some(state) = &mut self.edit else { return };
+        if state.text.is_some() {
+            annotate::commit_text(state);
+            return;
+        }
+        if state.crop.is_some() {
+            crop::apply(state, bounds);
+            state.tool = Tool::Arrow;
+        }
+    }
+
+    /// The picture's full extent in display-oriented source pixels — the
+    /// coordinate space every annotation and the crop live in.
+    fn edit_bounds(&self) -> Option<dlv_doc::edit::Rect> {
+        let frame = self.library.still(&self.edit.as_ref()?.path)?;
+        let (w, h) = frame.display_size();
+        Some(dlv_doc::edit::Rect::from_size(w as f32, h as f32))
+    }
+
+    /// Where the picture is on screen this frame, and which part of it is
+    /// showing — see `edit/mod.rs`. `None` when there is nothing to map onto.
+    fn mapping(&self, area: egui::Rect, now: Instant) -> Option<Mapping> {
+        let bounds = self.edit_bounds()?;
+        let content = self
+            .edit
+            .as_ref()
+            .and_then(|s| s.doc.crop)
+            .unwrap_or(bounds);
+        let offset = egui::vec2(
+            self.gestures.handoff_offset(now),
+            self.gestures.dismiss_offset() + self.gestures.page_offset(now),
+        );
+        Some(Mapping::new(
+            area,
+            content,
+            self.gestures.view(),
+            offset,
+        ))
+    }
+
+    /// The edit layer's share of the pointer. Returns true when it took the
+    /// drag, so the gesture machine does not also get it.
+    fn edit_pointer(&mut self, area: egui::Rect, input: &gesture::Input) -> bool {
+        if !self.edit_mode {
+            return false;
+        }
+        // A scripted drag replaces the real pointer wholesale (§8).
+        let mut pointer = match &self.synth {
+            Some(_) => {
+                let mut done = false;
+                let p = match &mut self.synth {
+                    Some(s) => {
+                        let (p, more) = s.step();
+                        done = !more;
+                        p
+                    }
+                    None => crate::edit::Pointer::default(),
+                };
+                if done {
+                    self.synth = None;
+                }
+                p
+            }
+            None => crate::edit::Pointer {
+                pos: input
+                    .pointer
+                    .map(|p| area.center() + egui::vec2(p.x, p.y)),
+                down: input.pointer_down,
+                pressed: input.pointer_pressed,
+                released: input.pointer_released,
+            },
+        };
+        let Some(pos) = pointer.pos else { return false };
+
+        // The export dialog is modal: clicks pick a row and nothing else.
+        if self.export_dialog.is_some() {
+            if pointer.pressed {
+                match ui::export::hit(area, pos) {
+                    Some(row) => {
+                        if let Some(d) = &mut self.export_dialog {
+                            d.row = row;
+                        }
+                    }
+                    // Clicking off a modal dismisses it — the same thing Esc
+                    // does, reached with the hand that is already on the mouse.
+                    None if !ui::export::covers(area, pos) => self.export_dialog = None,
+                    None => {}
+                }
+            }
+            return true;
+        }
+
+        // The chrome first: a click on the toolbar is not a click on the
+        // picture, and neither is a drag on a grade slider.
+        let bar = {
+            let painter = self.gfx.as_ref().map(|g| {
+                g.egui_ctx.layer_painter(egui::LayerId::background())
+            });
+            match (&self.edit, painter) {
+                (Some(state), Some(p)) => Some(ui::editbar::layout(area, state, &p)),
+                _ => None,
+            }
+        };
+        if let Some(bar) = &bar {
+            if ui::editbar::covers(bar, pos) {
+                if pointer.pressed {
+                    match ui::editbar::hit(bar, pos) {
+                        Some(ui::editbar::Hit::Tool(tool)) => self.set_tool(tool),
+                        Some(ui::editbar::Hit::Color(i)) => {
+                            if let Some(state) = &mut self.edit {
+                                state.color = i;
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                return true;
+            }
+        }
+        if self.edit.as_ref().is_some_and(|s| s.grade_open)
+            && (pointer.down || pointer.pressed)
+            && ui::gradepanel::covers(area, pos)
+        {
+            if let Some((row, f)) = ui::gradepanel::hit(area, pos) {
+                if let Some(state) = &mut self.edit {
+                    if pointer.pressed {
+                        state.checkpoint();
+                    }
+                    state.grade_row = row;
+                    crate::edit::grade::SLIDERS[row].set_fraction(&mut state.doc.grade, f);
+                    state.saved = false;
+                }
+            }
+            return true;
+        }
+
+        let Some(mapping) = self.mapping(area, input.now) else {
+            return false;
+        };
+        let Some(bounds) = self.edit_bounds() else {
+            return false;
+        };
+        // A press that lands outside the picture is not an annotation.
+        if pointer.pressed && !mapping.screen.expand(2.0).contains(pos) {
+            pointer.pressed = false;
+            pointer.down = false;
+        }
+        let Some(state) = &mut self.edit else {
+            return false;
+        };
+        if state.tool == Tool::Crop {
+            let cursor = state
+                .crop
+                .as_ref()
+                .and_then(|c| crop::hit(c.rect, &mapping, pos))
+                .map(crop::Handle::cursor);
+            let claimed = crop::update(state, &mapping, &pointer, bounds);
+            // A handle that says what it does before it is grabbed is the
+            // difference between a crop tool and a rectangle.
+            if let (Some(cursor), Some(gfx)) = (cursor, &self.gfx) {
+                gfx.egui_ctx.set_cursor_icon(cursor);
+            }
+            return claimed;
+        }
+        annotate::update(state, &mapping, &pointer, bounds)
+    }
+
+    /// The grade preview (§4.5): render the picture through the grade shader
+    /// when the parameters are not the identity, and hand `draw_content` a
+    /// texture. Identity costs nothing — no pass, no texture, no branch on the
+    /// draw side beyond an `Option`.
+    fn tick_grade(&mut self) {
+        if !self.edit_mode {
+            return;
+        }
+        let Some(state) = &self.edit else { return };
+        if state.doc.grade.is_identity() {
+            // Free it *once* on the way back to neutral, not on every frame
+            // that happens to be neutral — §4.5's fast path is supposed to
+            // cost nothing at all.
+            if self.graded.is_some() {
+                self.close_grade();
+            }
+            return;
+        }
+        let path = state.path.clone();
+        let grade = state.doc.grade;
+        let Some(frame) = self.library.still(&path).cloned() else {
+            return;
+        };
+        if self.grade_preview.is_none() {
+            let Some(gfx) = &self.gfx else { return };
+            self.grade_preview = Some(GradePreview::new(&gfx.device));
+        }
+        let (Some(preview), Some(gfx)) = (&mut self.grade_preview, &mut self.gfx) else {
+            return;
+        };
+        if let Some(tex) = preview.update(
+            &gfx.device,
+            &gfx.queue,
+            &mut gfx.renderer,
+            &path,
+            frame.width,
+            frame.height,
+            &frame.rgba,
+            &grade,
+        ) {
+            self.graded = Some(Texture {
+                _handle: None,
+                id: tex.id,
+                size: (tex.width, tex.height),
+                orientation: frame.orientation,
+            });
+        }
+    }
+
+    /// Free the graded texture. Like `close_vector`, this invalidates a
+    /// registered id, so whatever was holding it stops in the same breath.
+    fn close_grade(&mut self) {
+        self.graded = None;
+        if let (Some(preview), Some(gfx)) = (&mut self.grade_preview, &mut self.gfx) {
+            preview.clear(&mut gfx.renderer);
+        }
+    }
+
+    // ── Saving (§4.5, §6 M4) ───────────────────────────────────────────────
+
+    fn open_export_dialog(&mut self) {
+        let path = self.path();
+        self.export_dialog = Some(ui::export::ExportDialog::new(
+            dlv_doc::save::Format::same_as(&path),
+        ));
+    }
+
+    /// `s` (versioned), `S` (overwrite in place) and the export dialog's
+    /// Enter, which is the same job with a format attached.
+    fn save_edits(&mut self, overwrite: bool, format: Option<dlv_doc::save::Format>) {
+        let Some(state) = &self.edit else { return };
+        let path = state.path.clone();
+        let edit = state.doc.clone();
+        let Some(frame) = self.library.still(&path).cloned() else {
+            self.toasts.notify("Nothing to save".to_string(), true);
+            return;
+        };
+        let format = format.unwrap_or_else(|| dlv_doc::save::Format::same_as(&path));
+        if self.saver.is_none() {
+            let waker = self.library.waker_handle();
+            self.saver = Some(Saver::new(std::sync::Arc::new(move || {
+                if let Some(w) = waker.get() {
+                    w();
+                }
+            })));
+        }
+        let Some(saver) = &mut self.saver else { return };
+        let dest = if overwrite {
+            path.clone()
+        } else {
+            saver.reserve_versioned(&path, format)
+        };
+        let name = dest
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        saver.submit(crate::export::Job {
+            dest,
+            format,
+            frame,
+            edit,
+            overwrite,
+        });
+        // avif is seconds, not milliseconds — say something immediately, and
+        // replace it when the file lands.
+        self.toasts
+            .notify(format!("Saving {name}…"), false);
+        if let Some(state) = &mut self.edit {
+            state.saved = true;
+        }
+    }
+
+    /// A finished save: the toast, and — for an overwrite — throwing away both
+    /// the decoded pixels and the edits, because the file on disk now *is* the
+    /// edit and applying it twice would double it.
+    fn finish_save(&mut self, done: crate::export::Done) {
+        self.toasts.notify(done.message(), done.is_error());
+        let crate::export::Done::Ok {
+            dest, overwrite, ..
+        } = &done
+        else {
+            if let Some(state) = &mut self.edit {
+                state.saved = false;
+            }
+            return;
+        };
+        if *overwrite {
+            let dest = dest.clone();
+            self.library.forget(&dest);
+            self.close_grade();
+            if let Some(state) = &mut self.edit {
+                state.doc = Default::default();
+                state.history.clear();
+                state.saved = true;
+            }
+            if dest == self.path() {
+                self.library.request(&dest);
+                self.image = None;
+                self.swapped_at = None;
+            }
+        }
+        // The pending navigation the save was standing in for.
+        if let Some(offset) = self.nav_confirm.take() {
+            self.proceed_navigation(offset, Instant::now());
+        }
+    }
+
+    /// Is a navigation blocked by unsaved edits? Puts the confirm toast up the
+    /// first time and swallows the navigation; the second key decides.
+    fn guard_navigation(&mut self, offset: i32) -> bool {
+        if !self.edit.as_ref().is_some_and(EditState::is_dirty) {
+            return false;
+        }
+        if self.nav_confirm.is_some() {
+            return true;
+        }
+        let summary = self
+            .edit
+            .as_ref()
+            .map(|s| s.doc.summary())
+            .unwrap_or_default();
+        self.nav_confirm = Some(offset);
+        self.toasts.notify(
+            format!("Unsaved {summary} — s to save, d to discard, Esc to stay"),
+            false,
+        );
+        true
+    }
+
+    /// Throw the edits away and go where the navigation was going.
+    fn discard_and_navigate(&mut self) {
+        let Some(offset) = self.nav_confirm.take() else {
+            return;
+        };
+        self.edit = None;
+        self.edit_mode = false;
+        self.close_grade();
+        self.toasts.clear();
+        self.proceed_navigation(offset, Instant::now());
+    }
+
+    fn proceed_navigation(&mut self, offset: i32, now: Instant) {
+        match offset {
+            i32::MIN => self.jump(true, now),
+            i32::MAX => self.jump(false, now),
+            other => self.navigate(other, now),
+        }
+    }
+
     /// The transport keys (§5, §7.3's ladder). Nothing here has any effect
     /// unless the controller has a file open: an animated still deliberately
     /// has no transport, and a photograph has nothing to play.
@@ -842,8 +1518,26 @@ impl App {
         if self.rename.take().is_some() {
             return;
         }
+        // A question that is waiting for an answer outranks everything: Esc
+        // means "never mind, stay here", not "discard my work".
+        if self.nav_confirm.take().is_some() {
+            self.toasts.clear();
+            return;
+        }
+        if self.export_dialog.take().is_some() {
+            return;
+        }
         if self.help_open {
             self.help_open = false;
+            return;
+        }
+        // Innermost edit thing first (a text field, a live drag, the crop
+        // rectangle, the grade panel), then edit mode itself (§5's layering).
+        if self.edit_mode {
+            if self.edit.as_mut().is_some_and(EditState::cancel) {
+                return;
+            }
+            self.leave_edit();
             return;
         }
         if self.toasts.is_showing() {
@@ -1001,6 +1695,13 @@ impl App {
             })
             .or_else(|| self.placeholder.as_ref().map(Texture::display_size))
             .unwrap_or(Vec2::new(1.0, 1.0));
+        // An applied crop *is* the content as far as fit, zoom and the pan
+        // clamp are concerned — which is the whole reason the crop preview
+        // needs no special case in the gesture layer.
+        let content = match self.edit_mode.then(|| self.edit.as_ref()?.doc.crop).flatten() {
+            Some(crop) => Vec2::new(crop.width(), crop.height()),
+            None => content,
+        };
         let centre = area.center();
         ctx.input(|i| {
             let mut wheel = Vec::new();
@@ -1052,6 +1753,43 @@ impl App {
         // While the rename field is up the keymap is bypassed entirely, so
         // typing a file name cannot trash the file it names.
         if self.rename.is_some() {
+            return out;
+        }
+        // Same for the text-annotation field: `q` types a q.
+        if self.edit_mode
+            && self
+                .edit
+                .as_ref()
+                .is_some_and(|s| s.text.is_some())
+        {
+            return out;
+        }
+        // The unsaved-edits question takes three keys and swallows the rest,
+        // so an answer cannot also be a command (§6 M4). `s` saves and goes on
+        // (via `finish_save`), `d` discards, `Esc` stays.
+        if self.nav_confirm.is_some() {
+            let keys: Vec<egui::Key> = ctx.input(|i| {
+                i.events
+                    .iter()
+                    .filter_map(|e| match e {
+                        egui::Event::Key {
+                            key, pressed: true, ..
+                        } => Some(*key),
+                        _ => None,
+                    })
+                    .collect()
+            });
+            for key in keys {
+                match key {
+                    egui::Key::S => self.save_edits(false, None),
+                    egui::Key::D => self.discard_and_navigate(),
+                    egui::Key::Escape => {
+                        self.nav_confirm = None;
+                        self.toasts.clear();
+                    }
+                    _ => {}
+                }
+            }
             return out;
         }
         // The repeat flag rides along: it is what paces a *held* `j`/`l` up the
@@ -1126,6 +1864,12 @@ impl App {
             .viewport_output
             .get(&egui::ViewportId::ROOT)
             .map(|vp| vp.repaint_delay);
+        // The device scale taken from `FullOutput` rather than read out of the
+        // context mid-frame: this is the value egui-wgpu actually tessellates
+        // and presents with, so a physical pixel count (`viewport_px`, and
+        // through it every vector raster size) cannot disagree with the frame
+        // it was computed for.
+        self.pixels_per_point = full_output.pixels_per_point;
         let now = Instant::now();
         let animating = self.is_animating(now);
         let shot = self.debug.as_mut().and_then(|d| d.take_shot_path(now));
@@ -1138,7 +1882,13 @@ impl App {
         }
         if !self.logged_first_frame {
             self.logged_first_frame = true;
-            log::info!("t+{:>6.1}ms  window-mapped", crate::since_start_ms());
+            log::info!(
+                "t+{:>6.1}ms  window-mapped  {}x{} @{}x",
+                crate::since_start_ms(),
+                gfx.surface_config.width,
+                gfx.surface_config.height,
+                self.pixels_per_point
+            );
             if let Some(d) = &mut self.debug {
                 d.started = Some(Instant::now());
             }
@@ -1201,6 +1951,9 @@ impl App {
         fading
             || playing
             || strip_awake
+            // A scripted drag is played one phase per frame and there is no
+            // input event to carry it (§8).
+            || self.synth.is_some()
             || self.gestures.is_animating(now)
             || self.toasts.next_repaint(now).is_some()
             || self
@@ -1215,7 +1968,6 @@ impl App {
     /// maximum texture side once the frame's raw input is installed, and it
     /// asserts against it (M0 progress log).
     fn frame(&mut self, ui: &mut egui::Ui) {
-        self.pixels_per_point = ui.ctx().pixels_per_point();
         self.upload_pending(ui.ctx());
         let area = ui.max_rect();
         let painter = ui.painter().clone();
@@ -1227,7 +1979,11 @@ impl App {
         // what this frame draws, not in the next one.
         let mut commands: Vec<(Command, bool)> = Vec::new();
         self.media_pointer(area, &input);
-        if self.rename.is_none() && !self.help_open && !self.is_audio_view() {
+        // The edit layer gets first refusal on the pointer: a drag with a tool
+        // in hand is an annotation, not a pan (`edit/mod.rs`). The `Pan` tool
+        // is what hands it back.
+        let claimed = self.edit_pointer(area, &input);
+        if !claimed && self.rename.is_none() && !self.help_open && !self.is_audio_view() {
             for event in self.gestures.update(&input) {
                 match event {
                     GestureEvent::Navigate(offset) => self.navigate(offset, input.now),
@@ -1237,19 +1993,48 @@ impl App {
             }
         }
         // A zoomed image advertises that it can be dragged, and says so harder
-        // while it is being dragged.
-        ui.ctx().set_cursor_icon(match self.gestures.phase() {
-            gesture::Phase::PanX | gesture::Phase::PinchZoom | gesture::Phase::PanYDismiss => {
-                egui::CursorIcon::Grabbing
-            }
-            _ if self.gestures.is_zoomed() => egui::CursorIcon::Grab,
-            _ => egui::CursorIcon::Default,
-        });
+        // while it is being dragged — but a tool in hand has already said what
+        // the pointer means, so edit mode keeps whatever it set.
+        if !claimed {
+            ui.ctx().set_cursor_icon(match self.gestures.phase() {
+                gesture::Phase::PanX
+                | gesture::Phase::PinchZoom
+                | gesture::Phase::PanYDismiss => egui::CursorIcon::Grabbing,
+                _ if self.gestures.is_zoomed() => egui::CursorIcon::Grab,
+                _ => egui::CursorIcon::Default,
+            });
+        } else if self
+            .edit
+            .as_ref()
+            .is_some_and(|s| s.tool.claims_drag() && s.tool != Tool::Crop)
+        {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+        }
 
         commands.extend(self.route_keys(ui.ctx()));
         let scripted = self.debug.as_mut().and_then(|d| d.due(input.now));
-        if let Some((cmd, _)) = &scripted {
-            commands.push((*cmd, false));
+        match &scripted {
+            Some(Step::Cmd(cmd, arg)) => {
+                // `confirm=some text` fills the open annotation field before
+                // the confirm commits it — the text tool's answer to
+                // `rename=`'s problem (§8).
+                if *cmd == Command::Confirm {
+                    if let (Some(text), Some(entry)) =
+                        (arg, self.edit.as_mut().and_then(|s| s.text.as_mut()))
+                    {
+                        entry.text = text.clone();
+                    }
+                }
+                commands.push((*cmd, false));
+            }
+            Some(Step::Drag(from, to)) => {
+                self.synth = Some(SynthDrag {
+                    from: *from,
+                    to: *to,
+                    phase: 0,
+                });
+            }
+            None => {}
         }
         // A click on the toast's Undo button is the same command the `u` key is.
         if input.pointer_released {
@@ -1268,13 +2053,26 @@ impl App {
         // A scripted `rename=new.png` fills the field it just opened and
         // commits — the one command whose effect needs typing, and the reason
         // a script step may carry a value at all (§8).
-        if let (Some((Command::Rename, Some(name))), true) = (&scripted, self.rename.is_some()) {
+        if let (Some(Step::Cmd(Command::Rename, Some(name))), true) =
+            (&scripted, self.rename.is_some())
+        {
             let name = name.clone();
             self.commit_rename(name);
+        }
+        // `export=avif` picks the format the dialog just opened on; a later
+        // `confirm` step is what actually exports.
+        if let Some(Step::Cmd(Command::Export, Some(kind))) = &scripted {
+            let kind = kind.clone();
+            if let Some(dialog) = &mut self.export_dialog {
+                if !dialog.select(&kind) {
+                    log::warn!("DLV_DEBUG_CMDS: unknown export format '{kind}'");
+                }
+            }
         }
 
         self.tick_media(ui.ctx(), input.now);
         self.tick_vector(&input);
+        self.tick_grade();
         self.draw_content(&painter, area, input.now);
         self.draw_overlays(ui, area, input.now);
     }
@@ -1361,7 +2159,7 @@ impl App {
         if let (Some(out), Some(slide)) = (&self.outgoing, self.gestures.slide()) {
             let p = slide.progress(now);
             let out_x = x - slide.direction * area.width();
-            draw_item(painter, area, out, View::FIT, out_x, 0.0, 1.0 - p * 0.15);
+            draw_item(painter, area, out, View::FIT, out_x, 0.0, 1.0 - p * 0.15, None);
             let _ = p;
         } else if self.outgoing.is_some() {
             self.outgoing = None;
@@ -1375,13 +2173,26 @@ impl App {
             (None, _) => 0.0,
         };
 
-        match (self.placeholder.as_ref(), self.image.as_ref()) {
+        // In edit mode the picture on screen is the *edited* one: the graded
+        // copy when the grade is live (`tick_grade`), through the crop when
+        // one is applied. Both are `None` at the identity, and then this is
+        // M1's draw exactly (§4.5's "free when untouched").
+        let (main, crop) = if self.edit_mode {
+            (
+                self.graded.as_ref().or(self.image.as_ref()),
+                self.edit.as_ref().and_then(|s| s.doc.crop),
+            )
+        } else {
+            (self.image.as_ref(), None)
+        };
+
+        match (self.placeholder.as_ref(), main) {
             (Some(p), Some(i)) => {
-                draw_item(painter, area, p, view, x, dismiss, 1.0);
-                draw_item(painter, area, i, view, x, dismiss, fade);
+                draw_item(painter, area, p, view, x, dismiss, 1.0, None);
+                draw_item(painter, area, i, view, x, dismiss, fade, crop);
             }
-            (Some(p), None) => draw_item(painter, area, p, view, x, dismiss, 1.0),
-            (None, Some(i)) => draw_item(painter, area, i, view, x, dismiss, 1.0),
+            (Some(p), None) => draw_item(painter, area, p, view, x, dismiss, 1.0, None),
+            (None, Some(i)) => draw_item(painter, area, i, view, x, dismiss, 1.0, crop),
             // An audio file's picture is its waveform (§4.6).
             (None, None) if self.is_audio_view() => {
                 let path = self.path();
@@ -1413,10 +2224,70 @@ impl App {
             }
         }
 
+        // The annotations sit on the picture, under the chrome: they are part
+        // of what is being looked at, not part of the app.
+        if self.edit_mode {
+            if let (Some(mapping), Some(state)) = (self.mapping(area, now), &self.edit) {
+                annotate::draw(painter, state, &mapping);
+                crop::draw(painter, state, &mapping);
+            }
+        }
+
         if let Some(player) = &self.player {
             if player.kind().is_some() {
                 ui::transport::draw(painter, area, &player.state(), player.strip_alpha(now));
             }
+        }
+    }
+
+    /// The text tool's field (§4.5: "egui TextEdit overlay at click point").
+    ///
+    /// A real widget, like the rename field and for the same reasons — but
+    /// frameless and wearing the annotation's own font size and colour, so
+    /// what is being typed already looks like what will be saved rather than
+    /// like a dialog box parked on the picture.
+    fn draw_text_field(&mut self, ui: &mut egui::Ui, area: egui::Rect, now: Instant) {
+        let Some(mapping) = self.mapping(area, now) else {
+            return;
+        };
+        let Some(state) = &mut self.edit else { return };
+        let Some(entry) = &mut state.text else { return };
+        let at = mapping.to_screen(entry.at);
+        let size = (entry.size * mapping.scale()).clamp(9.0, 120.0);
+        let color = entry.color;
+        let field = egui::Rect::from_min_size(
+            at,
+            egui::vec2(
+                (area.right() - at.x - 12.0).clamp(60.0, 420.0),
+                size * 1.5,
+            ),
+        );
+        let response = ui.put(
+            field,
+            egui::TextEdit::singleline(&mut entry.text)
+                .font(egui::FontId::proportional(size))
+                .text_color(egui::Color32::from_rgba_unmultiplied(
+                    color[0], color[1], color[2], color[3],
+                ))
+                // No plate behind it: what is being typed should already look
+                // like the annotation, not like a dialog on the picture.
+                .frame(egui::Frame::NONE)
+                .desired_width(f32::INFINITY),
+        );
+        if entry.fresh {
+            entry.fresh = false;
+            response.request_focus();
+        }
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            state.text = None;
+            return;
+        }
+        if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            annotate::commit_text(state);
+            return;
+        }
+        if response.lost_focus() {
+            response.request_focus();
         }
     }
 
@@ -1459,7 +2330,42 @@ impl App {
             ui::info::draw_page_position(&painter, area, v.page, v.page_count());
         }
 
+        // Edit-mode chrome, over the picture and its annotations but under the
+        // toast — which is where the answer to "did it save?" belongs.
+        if self.edit_mode {
+            if let Some(state) = &self.edit {
+                ui::editbar::draw_border(&painter, area);
+                let bar = ui::editbar::layout(area, state, &painter);
+                ui::editbar::draw(&painter, &bar, state);
+                if state.grade_open {
+                    ui::gradepanel::draw(&painter, area, state);
+                }
+            }
+            self.draw_text_field(ui, area, now);
+        }
+
         self.toasts.draw(&painter, area, now);
+
+        if let (Some(dialog), Some(saver)) = (&self.export_dialog, &self.saver) {
+            let name = saver
+                .peek_versioned(&self.path(), dialog.format())
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            ui::export::draw(&painter, area, dialog, &name);
+        } else if let Some(dialog) = &self.export_dialog {
+            // No saver yet — nothing has been saved this session, so the name
+            // is whatever `next_versioned` says with nothing pending.
+            let name = dlv_doc::naming::next_versioned_for(
+                &self.path(),
+                dialog.format().ext(),
+                &[],
+            )
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+            ui::export::draw(&painter, area, dialog, &name);
+        }
 
         if self.help_open {
             ui::help::draw(&painter, area, &self.keymap);
@@ -1547,6 +2453,8 @@ impl ApplicationHandler<crate::Wake> for App {
         }
         self.anim = None;
         self.close_vector();
+        self.close_grade();
+        self.grade_preview = None;
         self.placeholder = None;
         self.image = None;
         self.outgoing = None;
@@ -1654,6 +2562,7 @@ fn draw_blank_page(
 /// Draw `tex` under the view transform: fitted inside `rect`, scaled about the
 /// centre, then panned. `x_offset` is the slide/handoff translation and
 /// `y_offset` the dismiss drop, both in screen points.
+#[allow(clippy::too_many_arguments)]
 fn draw_item(
     painter: &egui::Painter,
     rect: egui::Rect,
@@ -1662,11 +2571,21 @@ fn draw_item(
     x_offset: f32,
     y_offset: f32,
     alpha: f32,
+    crop: Option<dlv_doc::edit::Rect>,
 ) {
     let display = tex.display_size();
     if display.x <= 0.0 || rect.width() <= 0.0 || rect.height() <= 0.0 {
         return;
     }
+    // A crop is drawn by shrinking the *content*, not by clipping the quad:
+    // the crop is what is being looked at, so it is what gets fitted, zoomed
+    // and panned — and `edit::Mapping` does the same arithmetic, which is why
+    // an annotation lands on the same pixel before and after a crop.
+    let crop = crop.map(|c| c.clamped_to(dlv_doc::edit::Rect::from_size(display.x, display.y)));
+    let display = match crop {
+        Some(c) if c.width() >= 1.0 && c.height() >= 1.0 => Vec2::new(c.width(), c.height()),
+        _ => display,
+    };
     let fitted = gesture::fit_size(display, Vec2::new(rect.width(), rect.height()));
     let size = egui::vec2(fitted.x * view.scale, fitted.y * view.scale);
     let centre = rect.center()
@@ -1682,7 +2601,19 @@ fn draw_item(
     let a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
     let tint = egui::Color32::from_white_alpha(a);
     let mut mesh = egui::Mesh::with_texture(tex.id);
-    push_oriented_quad(&mut mesh, placed, tex.orientation, tint);
+    let full = tex.display_size();
+    let window = crop
+        .filter(|c| c.width() >= 1.0 && c.height() >= 1.0)
+        .map(|c| {
+            [
+                c.x0 / full.x,
+                c.y0 / full.y,
+                c.x1 / full.x,
+                c.y1 / full.y,
+            ]
+        })
+        .unwrap_or([0.0, 0.0, 1.0, 1.0]);
+    push_oriented_quad(&mut mesh, placed, tex.orientation, tint, window);
     // Clip to the window so a zoomed or sliding image cannot paint over the
     // overlays' margins.
     painter.with_clip_rect(rect).add(egui::Shape::mesh(mesh));
@@ -1690,31 +2621,34 @@ fn draw_item(
 
 /// A textured quad whose UVs carry the EXIF transform. Rotating the *sampling*
 /// rather than the pixels is why `dlv-doc` never touches the buffer (§4.2).
+///
+/// `window` is the part of the picture to show, in **display** UV
+/// `[u0, v0, u1, v1]` — `[0, 0, 1, 1]` for everything, a crop otherwise (§4.5).
+/// M0's version was this with the window fixed at the whole picture, as a
+/// table of four corners; the general case has to map an arbitrary corner, so
+/// the table became `edit::display_uv_to_source` — which a unit test pins back
+/// to the original table at exactly those four corners.
 fn push_oriented_quad(
     mesh: &mut egui::Mesh,
     rect: egui::Rect,
     orientation: Orientation,
     color: egui::Color32,
+    window: [f32; 4],
 ) {
     use egui::pos2;
 
-    // Source corners, in source order.
-    let a = pos2(0.0, 0.0); // top-left
-    let b = pos2(1.0, 0.0); // top-right
-    let c = pos2(1.0, 1.0); // bottom-right
-    let d = pos2(0.0, 1.0); // bottom-left
-
-    // For each *display* corner (LT, RT, RB, LB), which source corner it samples.
-    let uv = match orientation {
-        Orientation::Normal => [a, b, c, d],
-        Orientation::FlipH => [b, a, d, c],
-        Orientation::Rotate180 => [c, d, a, b],
-        Orientation::FlipV => [d, c, b, a],
-        Orientation::Transpose => [a, d, c, b],
-        Orientation::Rotate90 => [d, a, b, c],
-        Orientation::Transverse => [c, b, a, d],
-        Orientation::Rotate270 => [b, c, d, a],
-    };
+    // The window's corners in display UV, in display order (LT, RT, RB, LB),
+    // each mapped to the source UV it samples.
+    let uv = [
+        (window[0], window[1]),
+        (window[2], window[1]),
+        (window[2], window[3]),
+        (window[0], window[3]),
+    ]
+    .map(|(u, v)| {
+        let (su, sv) = crate::edit::display_uv_to_source(u, v, orientation);
+        pos2(su, sv)
+    });
 
     let idx = mesh.vertices.len() as u32;
     let corners = [

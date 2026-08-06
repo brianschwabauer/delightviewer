@@ -13,6 +13,10 @@ thiserror.workspace = true
 log.workspace = true
 image.workspace = true
 dv-media.workspace = true
+# `GradeParams` itself (§4.5): the grade the viewer edits IS delightvideo's,
+# so the parameter set and its shader packing cannot drift. dv-core is pure
+# logic and is already in the build through dv-playback.
+dv-core.workspace = true
 # EXIF orientation (§4.2) — read, never applied to pixels.
 kamadak-exif = "0.6"
 # The exact hasher yazi 26.x keys its preview cache with (§4.1). Same crate,

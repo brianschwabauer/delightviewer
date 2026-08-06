@@ -1,0 +1,539 @@
+//! The edit document (§4.5): what an edit *is*, independent of how it is drawn.
+//!
+//! `dlv-app` draws these interactively with an egui `Painter` in view space
+//! (crisp at any zoom); `save.rs` rasterizes the same ops with tiny-skia at
+//! source resolution. Both read this module, so the preview and the saved file
+//! are two renderers of one description rather than two descriptions.
+//!
+//! **Coordinates.** §4.5 says "source-pixel coordinates"; concretely that is
+//! the **display-oriented** source pixel grid — the picture as the viewer
+//! shows it, at full resolution, origin top-left. For the overwhelmingly
+//! common `Orientation::Normal` file the two are the same grid. For a rotated
+//! one they differ, and the display grid is the right choice because it is the
+//! grid the user drew on and — since `save.rs` bakes the orientation in before
+//! it rasterizes anything (§6 M4: "the saved file should look as displayed") —
+//! it is also the grid of the file that comes out.
+
+use crate::grade::GradeParams;
+
+/// A point in display-oriented source pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Point {
+    pub x: f32,
+    pub y: f32,
+}
+
+impl Point {
+    pub fn new(x: f32, y: f32) -> Point {
+        Point { x, y }
+    }
+}
+
+/// An axis-aligned rectangle in display-oriented source pixels, always stored
+/// min-first.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Rect {
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
+}
+
+impl Rect {
+    /// The rectangle spanned by two corners, in any order.
+    pub fn from_corners(a: Point, b: Point) -> Rect {
+        Rect {
+            x0: a.x.min(b.x),
+            y0: a.y.min(b.y),
+            x1: a.x.max(b.x),
+            y1: a.y.max(b.y),
+        }
+    }
+
+    pub fn from_size(w: f32, h: f32) -> Rect {
+        Rect {
+            x0: 0.0,
+            y0: 0.0,
+            x1: w,
+            y1: h,
+        }
+    }
+
+    pub fn width(&self) -> f32 {
+        self.x1 - self.x0
+    }
+
+    pub fn height(&self) -> f32 {
+        self.y1 - self.y0
+    }
+
+    pub fn min(&self) -> Point {
+        Point::new(self.x0, self.y0)
+    }
+
+    pub fn center(&self) -> Point {
+        Point::new((self.x0 + self.x1) / 2.0, (self.y0 + self.y1) / 2.0)
+    }
+
+    pub fn contains(&self, p: Point) -> bool {
+        p.x >= self.x0 && p.x <= self.x1 && p.y >= self.y0 && p.y <= self.y1
+    }
+
+    /// Clamp to `bounds`, keeping min-first order. A rectangle dragged off the
+    /// picture becomes the part of it that is on the picture.
+    pub fn clamped_to(&self, bounds: Rect) -> Rect {
+        Rect {
+            x0: self.x0.clamp(bounds.x0, bounds.x1),
+            y0: self.y0.clamp(bounds.y0, bounds.y1),
+            x1: self.x1.clamp(bounds.x0, bounds.x1),
+            y1: self.y1.clamp(bounds.y0, bounds.y1),
+        }
+    }
+
+    /// The integer pixel rectangle this crop selects out of a `w × h` image:
+    /// rounded, clamped, and never empty.
+    pub fn to_pixels(&self, w: u32, h: u32) -> (u32, u32, u32, u32) {
+        let x0 = (self.x0.round().max(0.0) as u32).min(w.saturating_sub(1));
+        let y0 = (self.y0.round().max(0.0) as u32).min(h.saturating_sub(1));
+        let x1 = (self.x1.round().max(0.0) as u32).clamp(x0 + 1, w);
+        let y1 = (self.y1.round().max(0.0) as u32).clamp(y0 + 1, h);
+        (x0, y0, x1 - x0, y1 - y0)
+    }
+}
+
+/// Straight (non-premultiplied) RGBA.
+pub type Color = [u8; 4];
+
+/// The colour palette on the number row (§5: `1`–`9`).
+///
+/// Nine satty-ish swatches, but derived rather than eyeballed: each is an
+/// `oklch()` colour converted to sRGB, so they are perceptually even in
+/// lightness and chroma instead of being even in a channel nobody looks at.
+/// Black and white are the two achromatic ends; the ninth is the viewer's own
+/// UI accent, so an annotation can match the chrome around it.
+pub const PALETTE: [(&str, Color); 9] = [
+    // oklch(0.63 0.22 25)
+    ("red", [241, 56, 62, 255]),
+    // oklch(0.72 0.17 55)
+    ("orange", [243, 130, 29, 255]),
+    // oklch(0.86 0.16 95)
+    ("yellow", [242, 207, 59, 255]),
+    // oklch(0.72 0.18 145)
+    ("green", [76, 193, 87, 255]),
+    // oklch(0.65 0.17 250)
+    ("blue", [35, 147, 241, 255]),
+    // oklch(0.58 0.21 300)
+    ("purple", [144, 81, 225, 255]),
+    // oklch(0.20 0 0)
+    ("black", [22, 22, 22, 255]),
+    // oklch(0.99 0 0)
+    ("white", [252, 252, 252, 255]),
+    // oklch(0.76 0.11 260) — the UI accent
+    ("accent", [136, 178, 247, 255]),
+];
+
+/// The alpha a highlight is filled with. Semi-transparent by definition — a
+/// highlight that hides what it marks is a redaction.
+pub const HIGHLIGHT_ALPHA: u8 = 92;
+
+/// Stroke width in source pixels, and the range `+`/`-` walks.
+pub const WIDTH_MIN: f32 = 1.0;
+pub const WIDTH_MAX: f32 = 40.0;
+pub const WIDTH_DEFAULT: f32 = 4.0;
+
+/// Text size is tied to the stroke width so one control governs "how big is
+/// what I am drawing" for every tool.
+pub fn text_size_for(width: f32) -> f32 {
+    (width * 5.0).clamp(9.0, 200.0)
+}
+
+/// The mosaic block a pixelate region uses, likewise tied to the width.
+pub fn pixelate_block_for(width: f32) -> f32 {
+    (width * 3.0).clamp(4.0, 160.0)
+}
+
+/// Colour and thickness, shared by every op that has an outline.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Style {
+    pub color: Color,
+    /// Stroke width in source pixels.
+    pub width: f32,
+}
+
+impl Default for Style {
+    fn default() -> Style {
+        Style {
+            color: PALETTE[0].1,
+            width: WIDTH_DEFAULT,
+        }
+    }
+}
+
+/// One annotation (§4.5). Ops are tiny by design — the undo stack is whole
+/// snapshots of the document, which is only reasonable because of that.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AnnotOp {
+    Arrow {
+        from: Point,
+        to: Point,
+        style: Style,
+    },
+    Rect {
+        rect: Rect,
+        style: Style,
+    },
+    Ellipse {
+        rect: Rect,
+        style: Style,
+    },
+    Freehand {
+        points: Vec<Point>,
+        style: Style,
+    },
+    Text {
+        at: Point,
+        text: String,
+        color: Color,
+        size: f32,
+    },
+    /// A box filled at [`HIGHLIGHT_ALPHA`] — the marker-pen variant of `Rect`.
+    Highlight {
+        rect: Rect,
+        color: Color,
+    },
+    /// Mosaic the region. Previewed as a shaded rect, exact at bake (§4.5).
+    Pixelate {
+        rect: Rect,
+        block: f32,
+    },
+}
+
+impl AnnotOp {
+    /// A human name, for the toolbar and the undo toast.
+    pub fn label(&self) -> &'static str {
+        match self {
+            AnnotOp::Arrow { .. } => "arrow",
+            AnnotOp::Rect { .. } => "box",
+            AnnotOp::Ellipse { .. } => "ellipse",
+            AnnotOp::Freehand { .. } => "pen",
+            AnnotOp::Text { .. } => "text",
+            AnnotOp::Highlight { .. } => "highlight",
+            AnnotOp::Pixelate { .. } => "pixelate",
+        }
+    }
+
+    /// Is this op too small to be anything but a slip of the hand? A click
+    /// that was meant as a click should not leave a one-pixel box behind.
+    pub fn is_degenerate(&self) -> bool {
+        const MIN: f32 = 2.0;
+        match self {
+            AnnotOp::Arrow { from, to, .. } => {
+                (to.x - from.x).abs() < MIN && (to.y - from.y).abs() < MIN
+            }
+            AnnotOp::Rect { rect, .. }
+            | AnnotOp::Ellipse { rect, .. }
+            | AnnotOp::Highlight { rect, .. }
+            | AnnotOp::Pixelate { rect, .. } => rect.width() < MIN || rect.height() < MIN,
+            AnnotOp::Freehand { points, .. } => points.len() < 2,
+            AnnotOp::Text { text, .. } => text.trim().is_empty(),
+        }
+    }
+}
+
+/// The three points of an arrow head plus the point the shaft should stop at,
+/// so the head is a solid triangle rather than a blob on the end of a line.
+/// Shared by the egui preview and the tiny-skia bake — an arrow that changed
+/// shape when it was saved would be the one thing nobody would forgive.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ArrowGeometry {
+    pub shaft_end: Point,
+    pub head: [Point; 3],
+}
+
+pub fn arrow_geometry(from: Point, to: Point, width: f32) -> ArrowGeometry {
+    let (dx, dy) = (to.x - from.x, to.y - from.y);
+    let len = dx.hypot(dy).max(1e-3);
+    let (ux, uy) = (dx / len, dy / len);
+    // The head is proportional to the stroke, but never longer than half the
+    // arrow — a short arrow is still an arrow, not a triangle.
+    let head_len = (width * 4.5).max(6.0).min(len * 0.5);
+    let half = head_len * 0.45;
+    let base = Point::new(to.x - ux * head_len, to.y - uy * head_len);
+    // The shaft stops just inside the head so an anti-aliased join cannot show
+    // a notch at the base of the triangle.
+    let shaft_end = Point::new(
+        to.x - ux * head_len * 0.75,
+        to.y - uy * head_len * 0.75,
+    );
+    ArrowGeometry {
+        shaft_end,
+        head: [
+            to,
+            Point::new(base.x - uy * half, base.y + ux * half),
+            Point::new(base.x + uy * half, base.y - ux * half),
+        ],
+    }
+}
+
+/// Everything an edit session holds for one still (§4.5). `trim`/`cuts` are
+/// M5's and are deliberately absent until there is code that reads them.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct EditDoc {
+    pub annots: Vec<AnnotOp>,
+    /// In display-oriented source pixels. `None` = the whole picture.
+    pub crop: Option<Rect>,
+    pub grade: GradeParams,
+}
+
+impl EditDoc {
+    /// Nothing has been changed — the file on disk is already what is on
+    /// screen, so there is nothing to warn about on the way out.
+    pub fn is_clean(&self) -> bool {
+        self.annots.is_empty() && self.crop.is_none() && self.grade.is_identity()
+    }
+
+    /// A one-line summary for the "unsaved edits" toast.
+    pub fn summary(&self) -> String {
+        let mut parts = Vec::new();
+        match self.annots.len() {
+            0 => {}
+            1 => parts.push("1 annotation".to_string()),
+            n => parts.push(format!("{n} annotations")),
+        }
+        if self.crop.is_some() {
+            parts.push("crop".to_string());
+        }
+        if !self.grade.is_identity() {
+            parts.push("grade".to_string());
+        }
+        parts.join(", ")
+    }
+
+    /// The crop, or the whole `w × h` picture when there is none.
+    pub fn crop_or_full(&self, w: u32, h: u32) -> Rect {
+        self.crop
+            .unwrap_or_else(|| Rect::from_size(w as f32, h as f32))
+    }
+}
+
+/// The snapshot undo stack (§4.5). Ops are small enough that copying the whole
+/// document is cheaper than describing what changed, and a snapshot stack
+/// cannot get the inverse of an operation wrong.
+pub struct History {
+    past: Vec<EditDoc>,
+    future: Vec<EditDoc>,
+}
+
+/// Deep undo is pointless for a quick look and unbounded memory is never fine.
+const HISTORY_LIMIT: usize = 64;
+
+impl Default for History {
+    fn default() -> History {
+        History::new()
+    }
+}
+
+impl History {
+    pub fn new() -> History {
+        History {
+            past: Vec::new(),
+            future: Vec::new(),
+        }
+    }
+
+    /// Record the state *before* a change. Call this immediately before
+    /// mutating the document, not after.
+    pub fn checkpoint(&mut self, doc: &EditDoc) {
+        if self.past.last() == Some(doc) {
+            return;
+        }
+        self.past.push(doc.clone());
+        if self.past.len() > HISTORY_LIMIT {
+            self.past.remove(0);
+        }
+        // A new edit is a new branch: whatever was redoable is now history
+        // that never happened.
+        self.future.clear();
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.past.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.future.is_empty()
+    }
+
+    /// Step back, handing `current` to the redo stack.
+    pub fn undo(&mut self, current: &EditDoc) -> Option<EditDoc> {
+        let previous = self.past.pop()?;
+        self.future.push(current.clone());
+        Some(previous)
+    }
+
+    pub fn redo(&mut self, current: &EditDoc) -> Option<EditDoc> {
+        let next = self.future.pop()?;
+        self.past.push(current.clone());
+        Some(next)
+    }
+
+    pub fn clear(&mut self) {
+        self.past.clear();
+        self.future.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn style() -> Style {
+        Style::default()
+    }
+
+    #[test]
+    fn rect_from_corners_is_always_min_first() {
+        let r = Rect::from_corners(Point::new(30.0, 40.0), Point::new(10.0, 5.0));
+        assert_eq!(r, Rect { x0: 10.0, y0: 5.0, x1: 30.0, y1: 40.0 });
+        assert_eq!(r.width(), 20.0);
+        assert_eq!(r.height(), 35.0);
+    }
+
+    #[test]
+    fn crop_pixels_are_clamped_and_never_empty() {
+        // Off the left/top edge and past the right/bottom one.
+        let r = Rect { x0: -20.0, y0: -5.0, x1: 500.0, y1: 500.0 };
+        assert_eq!(r.to_pixels(100, 80), (0, 0, 100, 80));
+        // A zero-area rect still selects one pixel rather than nothing.
+        let r = Rect { x0: 10.4, y0: 10.4, x1: 10.4, y1: 10.4 };
+        let (x, y, w, h) = r.to_pixels(100, 80);
+        assert_eq!((x, y), (10, 10));
+        assert!(w >= 1 && h >= 1);
+        // An ordinary crop rounds to the nearest pixel.
+        let r = Rect { x0: 10.4, y0: 20.6, x1: 60.4, y1: 70.6 };
+        assert_eq!(r.to_pixels(100, 80), (10, 21, 50, 50));
+    }
+
+    #[test]
+    fn clamping_a_rect_keeps_it_inside() {
+        let bounds = Rect::from_size(100.0, 100.0);
+        let r = Rect { x0: -10.0, y0: 50.0, x1: 140.0, y1: 90.0 }.clamped_to(bounds);
+        assert_eq!(r, Rect { x0: 0.0, y0: 50.0, x1: 100.0, y1: 90.0 });
+    }
+
+    #[test]
+    fn arrow_head_points_at_the_target_and_is_symmetric() {
+        let g = arrow_geometry(Point::new(0.0, 0.0), Point::new(100.0, 0.0), 4.0);
+        assert_eq!(g.head[0], Point::new(100.0, 0.0));
+        // The two base corners straddle the axis symmetrically.
+        assert!((g.head[1].y + g.head[2].y).abs() < 1e-4);
+        assert!((g.head[1].x - g.head[2].x).abs() < 1e-4);
+        // The shaft stops short of the tip, inside the head.
+        assert!(g.shaft_end.x < 100.0 && g.shaft_end.x > g.head[1].x - 1.0);
+    }
+
+    /// A very short arrow must not grow a head longer than itself.
+    #[test]
+    fn arrow_head_never_exceeds_half_the_arrow() {
+        let g = arrow_geometry(Point::new(0.0, 0.0), Point::new(8.0, 0.0), 30.0);
+        assert!(g.head[1].x >= 4.0 - 1e-3, "{:?}", g.head);
+    }
+
+    #[test]
+    fn degenerate_ops_are_recognized() {
+        let tiny = Rect { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 };
+        assert!(AnnotOp::Rect { rect: tiny, style: style() }.is_degenerate());
+        assert!(AnnotOp::Freehand { points: vec![Point::default()], style: style() }.is_degenerate());
+        assert!(AnnotOp::Text {
+            at: Point::default(),
+            text: "  ".into(),
+            color: PALETTE[0].1,
+            size: 20.0
+        }
+        .is_degenerate());
+        let real = Rect { x0: 0.0, y0: 0.0, x1: 40.0, y1: 30.0 };
+        assert!(!AnnotOp::Ellipse { rect: real, style: style() }.is_degenerate());
+    }
+
+    #[test]
+    fn a_fresh_document_is_clean() {
+        let mut doc = EditDoc::default();
+        assert!(doc.is_clean());
+        doc.grade.exposure = 0.5;
+        assert!(!doc.is_clean());
+        assert_eq!(doc.summary(), "grade");
+        doc.crop = Some(Rect::from_size(10.0, 10.0));
+        doc.annots.push(AnnotOp::Rect {
+            rect: Rect::from_size(10.0, 10.0),
+            style: style(),
+        });
+        assert_eq!(doc.summary(), "1 annotation, crop, grade");
+    }
+
+    #[test]
+    fn undo_and_redo_walk_the_snapshot_stack() {
+        let mut history = History::new();
+        let mut doc = EditDoc::default();
+        assert!(!history.can_undo());
+
+        history.checkpoint(&doc);
+        doc.annots.push(AnnotOp::Rect {
+            rect: Rect::from_size(10.0, 10.0),
+            style: style(),
+        });
+        history.checkpoint(&doc);
+        doc.grade.exposure = 1.0;
+
+        let back = history.undo(&doc).expect("undo");
+        assert_eq!(back.annots.len(), 1);
+        assert!(back.grade.is_identity());
+        let back2 = history.undo(&back).expect("undo");
+        assert!(back2.is_clean());
+        assert!(!history.can_undo());
+
+        let forward = history.redo(&back2).expect("redo");
+        assert_eq!(forward.annots.len(), 1);
+        let forward2 = history.redo(&forward).expect("redo");
+        assert_eq!(forward2.grade.exposure, 1.0);
+        assert!(!history.can_redo());
+    }
+
+    /// A new edit after an undo throws the redo branch away — the rule every
+    /// editor has, and the one a snapshot stack makes trivial to get right.
+    #[test]
+    fn a_new_edit_clears_the_redo_branch() {
+        let mut history = History::new();
+        let mut doc = EditDoc::default();
+        history.checkpoint(&doc);
+        doc.grade.exposure = 1.0;
+        let doc = history.undo(&doc).expect("undo");
+        assert!(history.can_redo());
+        let mut doc = doc;
+        history.checkpoint(&doc);
+        doc.grade.contrast = 1.2;
+        assert!(!history.can_redo());
+    }
+
+    #[test]
+    fn the_history_is_bounded() {
+        let mut history = History::new();
+        let mut doc = EditDoc::default();
+        for i in 0..(HISTORY_LIMIT + 20) {
+            history.checkpoint(&doc);
+            doc.grade.exposure = i as f64 / 100.0;
+        }
+        assert_eq!(history.past.len(), HISTORY_LIMIT);
+    }
+
+    #[test]
+    fn the_palette_is_nine_named_swatches() {
+        assert_eq!(PALETTE.len(), 9);
+        let mut names: Vec<&str> = PALETTE.iter().map(|(n, _)| *n).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), 9);
+        for (name, c) in PALETTE {
+            assert_eq!(c[3], 255, "{name} is not opaque");
+        }
+    }
+}

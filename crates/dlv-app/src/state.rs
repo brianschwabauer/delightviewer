@@ -192,6 +192,13 @@ impl Library {
         let _ = self.waker.set(waker);
     }
 
+    /// The same doorbell, for a worker the library does not own — M4's save
+    /// worker (`export.rs`), which is built lazily on the first save and so
+    /// cannot be handed the proxy at startup.
+    pub fn waker_handle(&self) -> Arc<OnceLock<Waker>> {
+        self.waker.clone()
+    }
+
     /// Ask for `path` unless it is already decoded, already queued, or already
     /// known to be undecodable. A file that a *preload* deferred is asked for
     /// again here: this call means someone is looking at it.

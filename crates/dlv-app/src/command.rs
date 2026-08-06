@@ -11,6 +11,7 @@ pub enum Category {
     Transport,
     Navigation,
     View,
+    Edit,
     File,
     App,
 }
@@ -21,6 +22,7 @@ impl Category {
             Category::Transport => "Transport",
             Category::Navigation => "Navigation",
             Category::View => "View",
+            Category::Edit => "Edit",
             Category::File => "File",
             Category::App => "App",
         }
@@ -98,6 +100,42 @@ commands! {
     Fullscreen,       "fullscreen",       "Fullscreen",                View;
     ToggleEdit,       "toggle-edit",      "Edit mode",                 View;
 
+    // Edit mode (§5, §6 M4). Everything here is bound in `Context::Edit`,
+    // which `App::contexts` only pushes while edit mode is on — so `a`, `b`,
+    // `c`… mean nothing at all in view mode and the View bindings they shadow
+    // (`1`/`2` zoom, `=`/`-` zoom, `←`/`→` navigate) come back the moment Tab
+    // is pressed again.
+    ToolPan,          "tool-pan",         "Pan tool",                  Edit;
+    ToolArrow,        "tool-arrow",       "Arrow tool",                Edit;
+    ToolBox,          "tool-box",         "Box tool",                  Edit;
+    ToolEllipse,      "tool-ellipse",     "Ellipse tool",              Edit;
+    ToolHighlight,    "tool-highlight",   "Highlighter",               Edit;
+    ToolPen,          "tool-pen",         "Pen tool",                  Edit;
+    ToolText,         "tool-text",        "Text tool",                 Edit;
+    ToolPixelate,     "tool-pixelate",    "Pixelate tool",             Edit;
+    ToolCrop,         "tool-crop",        "Crop tool",                 Edit;
+    GradePanel,       "grade-panel",      "Grade panel",               Edit;
+    GradePrev,        "grade-prev",       "Previous grade slider",     Edit;
+    GradeNext,        "grade-next",       "Next grade slider",         Edit;
+    GradeLess,        "grade-less",       "Decrease grade slider",     Edit;
+    GradeMore,        "grade-more",       "Increase grade slider",     Edit;
+    Redo,             "redo",             "Redo",                      Edit;
+    WidthUp,          "width-up",         "Thicker stroke",            Edit;
+    WidthDown,        "width-down",       "Thinner stroke",            Edit;
+    Confirm,          "confirm",          "Apply / commit",            Edit;
+    Color1,           "color-1",          "Colour 1 (red)",            Edit;
+    Color2,           "color-2",          "Colour 2 (orange)",         Edit;
+    Color3,           "color-3",          "Colour 3 (yellow)",         Edit;
+    Color4,           "color-4",          "Colour 4 (green)",          Edit;
+    Color5,           "color-5",          "Colour 5 (blue)",           Edit;
+    Color6,           "color-6",          "Colour 6 (purple)",         Edit;
+    Color7,           "color-7",          "Colour 7 (black)",          Edit;
+    Color8,           "color-8",          "Colour 8 (white)",          Edit;
+    Color9,           "color-9",          "Colour 9 (accent)",         Edit;
+    Save,             "save",             "Save a new version",        Edit;
+    SaveOverwrite,    "save-overwrite",   "Overwrite in place",        Edit;
+    Export,           "export",           "Export…",                   Edit;
+
     // File operations (§5, §6 M1).
     CopyImage,        "copy-image",       "Copy image to clipboard",   File;
     CopyPath,         "copy-path",        "Copy file path",            File;
@@ -131,8 +169,12 @@ mod tests {
         seen.dedup();
         assert_eq!(seen.len(), count, "duplicate command name");
         for name in seen {
+            // Digits are allowed — `color-1` is a name, not a typo — but
+            // nothing else beyond lowercase and hyphens.
             assert!(
-                name.chars().all(|c| c.is_ascii_lowercase() || c == '-'),
+                name
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'),
                 "{name} is not kebab-case"
             );
         }
