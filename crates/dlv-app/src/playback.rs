@@ -84,6 +84,10 @@ pub struct Player {
     converter: FrameConverter,
     active: Option<Active>,
     volume: f32,
+    /// The *edit's* gain, as a linear multiplier, kept apart from the listening
+    /// volume: one is a property of the file being written, the other is how
+    /// loud this room is. The mixer hears their product.
+    gain: f32,
     muted: bool,
     last_bump: Instant,
     /// Last pointer/transport activity — the strip's auto-hide clock.
@@ -196,6 +200,7 @@ impl Player {
             pb,
             active: None,
             volume: 1.0,
+            gain: 1.0,
             muted: false,
             last_bump: now,
             activity_at: now,
@@ -434,10 +439,28 @@ impl Player {
         self.muted
     }
 
+    /// The edit's gain, as a linear multiplier. Applied to what you hear so a
+    /// gain nudge in edit mode is audible immediately — the same rule the grade
+    /// follows, where the preview *is* the edit.
+    pub fn set_gain(&mut self, gain: f32) {
+        if (self.gain - gain).abs() < 1e-4 {
+            return;
+        }
+        self.gain = gain.max(0.0);
+        self.push_volume();
+    }
+
+    fn push_volume(&mut self) {
+        // The mixer has no headroom above unity, so a boost is heard as far as
+        // the level allows and written in full — the file is where the gain
+        // really lives.
+        self.pb.set_volume((self.volume * self.gain).clamp(0.0, 1.0));
+    }
+
     pub fn nudge_volume(&mut self, delta: f32, now: Instant) -> f32 {
         self.note_activity(now);
         self.volume = (self.volume + delta).clamp(0.0, 1.0);
-        self.pb.set_volume(self.volume);
+        self.push_volume();
         // Nudging the volume up is also how you unmute — a level nobody can
         // hear because of a mute they forgot about is a bug report.
         if self.muted && delta > 0.0 {

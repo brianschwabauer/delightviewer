@@ -58,6 +58,28 @@ const SCRUB_SPRING: Duration = Duration::from_millis(420);
 /// after can be compared without saving either.
 const BYPASS_HOLD: Duration = Duration::from_millis(220);
 
+/// How long a toolbar button with a menu behind it has to be held before the
+/// menu is what the press meant. Photoshop's tool groups, and the same number
+/// they use: long enough that a click is never mistaken for a hold, short
+/// enough that the hold does not feel like waiting.
+const MENU_HOLD: Duration = Duration::from_millis(320);
+
+/// One `↑`/`↓` step on a clip's gain, in decibels, and the range it is held
+/// to. A decibel is the unit the ear hears in; ±24 is as far as any sane
+/// recording needs pushing and −30 is quiet enough to be a fade to nothing.
+const GAIN_STEP: f32 = 1.0;
+const GAIN_MIN: f32 = -30.0;
+const GAIN_MAX: f32 = 24.0;
+
+/// Does this control act on release, because holding it means something else?
+fn defers_to_hold(hit: ui::editbar::Hit) -> bool {
+    match hit {
+        ui::editbar::Hit::Tool(tool) => tool.is_shape(),
+        ui::editbar::Hit::Save => true,
+        _ => false,
+    }
+}
+
 /// One uploaded image plus the display transform it wants.
 ///
 /// `_handle` is `Some` for pixels egui owns (a decoded still, an animation
@@ -611,7 +633,7 @@ pub struct App {
     key_mods: Mods,
 
     info_open: bool,
-    help_open: bool,
+    help: ui::help::Help,
     rename: Option<ui::rename::Rename>,
     toasts: ui::toast::Toasts,
     meta: Option<Meta>,
@@ -626,6 +648,17 @@ pub struct App {
 
     debug: Option<DebugScript>,
     quit: bool,
+
+    /// The toolbar's hover and press fades (`delightful-ui` §3, §4).
+    hovers: ui::hover::Hovers,
+    /// What the pointer is over on the toolbar this frame.
+    bar_hot: Option<ui::editbar::Hit>,
+    /// A press being held on the toolbar: what it landed on, when it started,
+    /// and whether holding it has already opened that control's dropdown.
+    bar_press: Option<(ui::editbar::Hit, Instant, bool)>,
+    /// The cursor whatever claimed the pointer this frame asked for. `None`
+    /// falls back to the gesture layer's own answer (`frame`).
+    cursor: Option<egui::CursorIcon>,
 
     /// Deadline for the next scheduled repaint (repaint-on-event policy).
     repaint_at: Option<Instant>,
@@ -682,8 +715,12 @@ impl App {
             keymap,
             pending_chords: Vec::new(),
             info_open: false,
-            help_open: false,
+            help: ui::help::Help::default(),
             rename: None,
+            hovers: ui::hover::Hovers::new(),
+            bar_hot: None,
+            bar_press: None,
+            cursor: None,
             toasts: ui::toast::Toasts::new(),
             meta: None,
             navigated_at: None,
@@ -1135,7 +1172,7 @@ impl App {
         match cmd {
             Command::Quit => self.quit = true,
             Command::Escape => self.escape(input),
-            Command::Help => self.help_open = !self.help_open,
+            Command::Help => self.help.toggle(),
 
             Command::PrevSibling => self.navigate(-1, input.now, false),
             Command::NextSibling => self.navigate(1, input.now, false),
@@ -1156,10 +1193,6 @@ impl App {
             // key you can press once you are already there: reaching for the
             // grade *is* the request to edit.
             Command::GradePanel => self.toggle_grade(),
-            // The arrows have three meanings in edit mode, in this order: the
-            // export dialog, then the grade panel, then — with neither up —
-            // the ones they have everywhere else, so edit mode never takes
-            // away the way out of a picture.
             // The arrows have four meanings in edit mode, in this order: the
             // export dialog, then the crop rectangle, then the grade panel,
             // then — with none of the three up — the ones they have everywhere
@@ -1167,20 +1200,28 @@ impl App {
             Command::GradePrev | Command::GradeNext => {
                 let delta = if cmd == Command::GradePrev { -1 } else { 1 };
                 if let Some(dialog) = &mut self.export_dialog {
-                    // Up is up: better quality, whichever way the number runs.
-                    dialog.step_value(-delta);
+                    // Up and down walk the *list*: the rows are stacked, so the
+                    // arrows that move between them have to be the vertical
+                    // pair. The knob moved to left/right, where "more" is.
+                    dialog.step_row(delta);
                 } else if self.nudge_crop(
                     if delta < 0 { crop::Edge::Top } else { crop::Edge::Bottom },
                     mods,
                 ) {
                 } else if let Some(state) = self.edit.as_mut().filter(|s| s.grade_open) {
                     crate::edit::grade::focus(state, delta);
+                } else {
+                    // Nothing else wants the arrows: they are the volume, and
+                    // in edit mode that is the clip's own gain.
+                    self.volume_or_gain(delta < 0, input.now, held);
                 }
             }
             Command::GradeLess | Command::GradeMore => {
                 let steps = if cmd == Command::GradeLess { -1.0 } else { 1.0 };
                 if let Some(dialog) = &mut self.export_dialog {
-                    dialog.step_row(steps as i32);
+                    // Right is better, whichever way the format's own number
+                    // happens to run (`step_value` owns that inversion).
+                    dialog.step_value(steps as i32);
                 } else if self.nudge_crop(
                     if steps < 0.0 { crop::Edge::Left } else { crop::Edge::Right },
                     mods,
@@ -1333,9 +1374,10 @@ impl App {
             | Command::NextEdge
             | Command::StepBack
             | Command::StepForward
-            | Command::Mute
-            | Command::VolumeUp
-            | Command::VolumeDown => self.transport(cmd, input.now, held),
+            | Command::Mute => self.transport(cmd, input.now, held),
+            Command::VolumeUp | Command::VolumeDown => {
+                self.volume_or_gain(cmd == Command::VolumeUp, input.now, held)
+            }
 
             Command::PageUp => self.page_step(-1, input),
             Command::PageDown => self.page_step(1, input),
@@ -1477,7 +1519,7 @@ impl App {
             self.edit = Some(EditState::new(&path, media));
         }
         self.edit_mode = true;
-        self.help_open = false;
+        self.help.close();
     }
 
     /// Back to view mode. The document stays; the *live* things — a half-drawn
@@ -1494,7 +1536,7 @@ impl App {
             crop::apply(state, bounds);
             state.crop = None;
             state.grade_open = false;
-            state.palette_open = false;
+            state.close_menus();
         }
         self.export_dialog = None;
         self.edit_mode = false;
@@ -1562,7 +1604,7 @@ impl App {
         if !self
             .edit
             .as_ref()
-            .is_some_and(|s| s.media.tools().contains(&tool))
+            .is_some_and(|s| s.media.allows(tool))
         {
             return;
         }
@@ -1572,7 +1614,16 @@ impl App {
         // silently dropping it.
         annotate::commit_text(state);
         state.drag = None;
-        state.palette_open = false;
+        state.close_menus();
+        // The shape slot remembers: picking the pen from the list — or with
+        // `p` — is what makes the slot a pen until something else changes it.
+        if tool.is_shape() {
+            state.shape = tool;
+        }
+        // The grade is a mode like any other, so reaching for a tool puts it
+        // away. Drawing an arrow with the grade panel still up used to leave
+        // two things claiming the arrow keys and no way to tell which had them.
+        state.grade_open = false;
         if tool == Tool::Crop {
             state.crop = Some(crop::CropState::start(state.doc.crop, bounds));
             state.tool = Tool::Crop;
@@ -1588,6 +1639,11 @@ impl App {
     }
 
     /// `g`, from either mode.
+    ///
+    /// The grade is a **mode**, not a panel that floats over one: opening it
+    /// puts whatever tool was in hand down, the same way picking up a tool
+    /// closes it (`set_tool`). Two modes armed at once is two answers to what a
+    /// drag means and two claimants for the arrow keys.
     fn toggle_grade(&mut self) {
         if !self.edit_mode {
             self.toggle_edit();
@@ -1597,14 +1653,31 @@ impl App {
             // Arriving here from view mode, the panel is what was asked for —
             // opening edit mode and then closing the panel would be one press
             // doing two opposite things.
+            self.open_grade();
+            return;
+        }
+        if self.edit.as_ref().is_some_and(|s| s.grade_open) {
             if let Some(state) = &mut self.edit {
-                state.grade_open = true;
+                state.grade_open = false;
             }
             return;
         }
-        if let Some(state) = &mut self.edit {
-            state.grade_open = !state.grade_open;
-        }
+        self.open_grade();
+    }
+
+    /// Open the grade panel and disarm every other mode.
+    fn open_grade(&mut self) {
+        let bounds = self.edit_bounds().unwrap_or_default();
+        let Some(state) = &mut self.edit else { return };
+        annotate::commit_text(state);
+        state.drag = None;
+        state.close_menus();
+        // A crop rectangle still in hand is applied rather than dropped — the
+        // same thing switching tools does, for the same reason.
+        crop::apply(state, bounds);
+        state.crop = None;
+        state.tool = Tool::Pan;
+        state.grade_open = true;
     }
 
     /// One arrow-key crop step. Returns false when the crop tool is not in
@@ -1686,7 +1759,12 @@ impl App {
         if state.crop.is_some() {
             crop::apply(state, bounds);
             // Back to the document's own first tool — a clip has no arrow.
-            state.tool = *state.media.tools().first().unwrap_or(&Tool::Pan);
+            state.tool = state
+                .media
+                .toolbar(state.shape)
+                .first()
+                .copied()
+                .unwrap_or(Tool::Pan);
         }
     }
 
@@ -1881,7 +1959,7 @@ impl App {
             && !scrubbing
             && !claimed
             && self.rename.is_none()
-            && !self.help_open
+            && !self.help.open
             && self.export_dialog.is_none()
             // In edit mode only the hand is free: every other tool's press is
             // the start of an annotation.
@@ -1960,13 +2038,27 @@ impl App {
         };
         let Some(pos) = pointer.pos else { return false };
 
-        // The export dialog is modal: clicks pick a row and nothing else.
+        // The export dialog is modal: clicks pick a row and nothing else. It
+        // wears the toolbar's hover, press and cursor, through the same
+        // tracker — a modal that only answers the keyboard is a modal that
+        // catches the hand that reached for the mouse.
         if let Some(dialog) = &self.export_dialog {
+            let row = ui::export::hit(area, dialog, pos);
+            let covers = ui::export::covers(area, dialog, pos);
+            self.bar_hot = row.map(ui::editbar::Hit::ExportRow);
+            if covers {
+                self.cursor = Some(match row {
+                    Some(_) => egui::CursorIcon::PointingHand,
+                    None => egui::CursorIcon::Default,
+                });
+            }
             if pointer.pressed {
-                let row = ui::export::hit(area, dialog, pos);
-                let covers = ui::export::covers(area, dialog, pos);
                 match row {
+                    // The press selects, so the row lights up under the finger
+                    // and the preview filename follows it…
                     Some(row) => {
+                        self.bar_press =
+                            Some((ui::editbar::Hit::ExportRow(row), input.now, false));
                         if let Some(d) = &mut self.export_dialog {
                             d.row = row;
                         }
@@ -1975,6 +2067,18 @@ impl App {
                     // does, reached with the hand that is already on the mouse.
                     None if !covers => self.export_dialog = None,
                     None => {}
+                }
+            }
+            // …and the release **exports**. Picking a format out of a list of
+            // formats is the whole question this dialog asks, so answering it
+            // and then having to reach for Enter is one step too many. The
+            // keyboard path is unchanged: arrows to choose, Enter to confirm,
+            // which is what a hand already on the keys wants.
+            if pointer.released {
+                if let Some((ui::editbar::Hit::ExportRow(pressed), _, _)) = self.bar_press.take() {
+                    if row == Some(pressed) {
+                        self.confirm();
+                    }
                 }
             }
             return true;
@@ -1992,70 +2096,106 @@ impl App {
             }
         };
         if let Some(bar) = &bar {
-            if ui::editbar::covers(bar, pos) {
-                if pointer.pressed {
-                    match ui::editbar::hit(bar, pos) {
-                        Some(ui::editbar::Hit::Tool(tool)) => self.set_tool(tool),
-                        // Picking a colour closes the menu: a dropdown that
-                        // stays open after it has been used is a dropdown you
-                        // have to dismiss.
-                        Some(ui::editbar::Hit::Color(i)) => {
+            let over = ui::editbar::hit(bar, pos);
+            let covers = ui::editbar::covers(bar, pos);
+            if covers {
+                self.bar_hot = over;
+                // `delightful-ui` §2: anything clickable says so before it is
+                // clicked. The plate between two buttons is not clickable.
+                self.cursor = Some(match over {
+                    Some(_) => egui::CursorIcon::PointingHand,
+                    None => egui::CursorIcon::Default,
+                });
+            }
+            if covers || self.bar_press.is_some() {
+                // The two slots with a menu behind them act on *release*, so
+                // that holding them can mean something else — Photoshop's
+                // rule, and the only way one button can be both "the shape I
+                // had" and "the shape list".
+                if let (true, Some(hit)) = (pointer.pressed, over) {
+                    self.bar_press = Some((hit, input.now, false));
+                    if !defers_to_hold(hit) {
+                        self.editbar_action(hit, input.now);
+                    }
+                }
+                // The hold itself, measured while the button is still down.
+                if pointer.down {
+                    if let Some((hit, at, opened)) = self.bar_press {
+                        if !opened && input.now.duration_since(at) >= MENU_HOLD {
                             if let Some(state) = &mut self.edit {
-                                state.color = i;
-                                state.palette_open = false;
+                                match hit {
+                                    ui::editbar::Hit::Tool(t) if t.is_shape() => {
+                                        state.close_menus();
+                                        state.shape_menu_open = true;
+                                    }
+                                    ui::editbar::Hit::Save => {
+                                        state.close_menus();
+                                        state.save_menu_open = true;
+                                    }
+                                    _ => {}
+                                }
                             }
+                            self.bar_press = Some((hit, at, true));
                         }
-                        Some(ui::editbar::Hit::Palette) => {
-                            if let Some(state) = &mut self.edit {
-                                state.palette_open = !state.palette_open;
+                    }
+                }
+                if pointer.released {
+                    if let Some((hit, _, opened)) = self.bar_press.take() {
+                        if opened {
+                            // Pressed, held until the list appeared, and let go
+                            // over one of its rows: one gesture, one choice.
+                            if matches!(
+                                over,
+                                Some(ui::editbar::Hit::Shape(_))
+                                    | Some(ui::editbar::Hit::SaveAction(_))
+                            ) {
+                                if let Some(row) = over {
+                                    self.editbar_action(row, input.now);
+                                }
                             }
+                        } else if defers_to_hold(hit) && over == Some(hit) {
+                            self.editbar_action(hit, input.now);
                         }
-                        Some(ui::editbar::Hit::Size(size)) => {
-                            if let Some(state) = &mut self.edit {
-                                state.size = size;
-                            }
+                    }
+                }
+                if covers {
+                    return true;
+                }
+            }
+            // A press anywhere else puts every dropdown away — the same thing
+            // clicking off any menu does, and the reason none of them needs a
+            // close button of its own.
+            if pointer.pressed {
+                if let Some(state) = &mut self.edit {
+                    state.close_menus();
+                }
+            }
+        }
+        if self.edit.as_ref().is_some_and(|s| s.grade_open) && ui::gradepanel::covers(area, pos) {
+            // A slider says it can be dragged before it is, and says it harder
+            // while it is being — the grab/grabbing pair every draggable wears.
+            if ui::gradepanel::hit(area, pos).is_some() {
+                self.cursor = Some(if pointer.down {
+                    egui::CursorIcon::Grabbing
+                } else {
+                    egui::CursorIcon::Grab
+                });
+            } else {
+                self.cursor = Some(egui::CursorIcon::Default);
+            }
+            if pointer.down || pointer.pressed {
+                if let Some((row, f)) = ui::gradepanel::hit(area, pos) {
+                    if let Some(state) = &mut self.edit {
+                        if pointer.pressed {
+                            state.checkpoint();
                         }
-                        // The one-shot keys, as buttons. Same code path as the
-                        // keystrokes — the toolbar cannot drift from `i`/`o`/
-                        // `X`/`g` because it *is* them.
-                        Some(ui::editbar::Hit::Action(action)) => match action {
-                            ui::editbar::Action::SetIn => self.set_mark(true),
-                            ui::editbar::Action::SetOut => self.set_mark(false),
-                            ui::editbar::Action::Cut => self.cut_range(),
-                            ui::editbar::Action::Grade => self.toggle_grade(),
-                        },
-                        // The chip says which mode you are in; clicking the
-                        // thing that says "EDIT" is the obvious way out of it.
-                        Some(ui::editbar::Hit::Chip) => self.leave_edit(),
-                        None => {}
+                        state.grade_row = row;
+                        crate::edit::grade::SLIDERS[row].set_fraction(&mut state.doc.grade, f);
+                        state.saved = false;
                     }
                 }
                 return true;
             }
-            // A press anywhere else puts the palette away — the same thing
-            // clicking off any menu does, and the reason it needs no close
-            // button of its own.
-            if pointer.pressed {
-                if let Some(state) = &mut self.edit {
-                    state.palette_open = false;
-                }
-            }
-        }
-        if self.edit.as_ref().is_some_and(|s| s.grade_open)
-            && (pointer.down || pointer.pressed)
-            && ui::gradepanel::covers(area, pos)
-        {
-            if let Some((row, f)) = ui::gradepanel::hit(area, pos) {
-                if let Some(state) = &mut self.edit {
-                    if pointer.pressed {
-                        state.checkpoint();
-                    }
-                    state.grade_row = row;
-                    crate::edit::grade::SLIDERS[row].set_fraction(&mut state.doc.grade, f);
-                    state.saved = false;
-                }
-            }
-            return true;
         }
 
         let Some(mapping) = self.mapping(area, input.now) else {
@@ -2072,6 +2212,13 @@ impl App {
         let Some(state) = &mut self.edit else {
             return false;
         };
+        // What the pointer looks like over the picture: the tool in hand, and
+        // — for the hand itself — whether it is holding the picture right now.
+        let over_picture = mapping.screen.expand(2.0).contains(pos);
+        let tool_cursor = match (state.tool, pointer.down) {
+            (Tool::Pan, true) => egui::CursorIcon::Grabbing,
+            (tool, _) => tool.cursor(),
+        };
         if state.tool == Tool::Crop {
             let cursor = state
                 .crop
@@ -2080,13 +2227,91 @@ impl App {
                 .map(crop::Handle::cursor);
             let claimed = crop::update(state, &mapping, &pointer, bounds);
             // A handle that says what it does before it is grabbed is the
-            // difference between a crop tool and a rectangle.
-            if let (Some(cursor), Some(gfx)) = (cursor, &self.gfx) {
-                gfx.egui_ctx.set_cursor_icon(cursor);
-            }
+            // difference between a crop tool and a rectangle. Off the handles,
+            // the crosshair says a fresh rectangle is what a drag would make.
+            self.cursor = cursor.or(if over_picture { Some(tool_cursor) } else { None });
             return claimed;
         }
+        // The hand is left to the gesture layer, which knows whether there is
+        // anything to pan — a grab cursor over a picture that is already
+        // fitted promises a drag that does not happen.
+        if over_picture && state.tool != Tool::Pan {
+            self.cursor = Some(tool_cursor);
+        }
         annotate::update(state, &mapping, &pointer, bounds)
+    }
+
+    /// One toolbar control, activated. Every arm goes through the same method
+    /// the keystroke does, so the strip cannot drift from the keymap — it *is*
+    /// the keymap, with pictures on.
+    fn editbar_action(&mut self, hit: ui::editbar::Hit, now: Instant) {
+        use ui::editbar::{Action, Hit, SaveItem};
+        match hit {
+            Hit::Tool(tool) => self.set_tool(tool),
+            // Picking a shape both arms it and makes it the one the slot wears
+            // from now on.
+            Hit::Shape(tool) => self.set_tool(tool),
+            Hit::ShapeMenu => {
+                if let Some(state) = &mut self.edit {
+                    let open = state.shape_menu_open;
+                    state.close_menus();
+                    state.shape_menu_open = !open;
+                }
+            }
+            // Picking a colour closes the menu: a dropdown that stays open
+            // after it has been used is a dropdown you have to dismiss.
+            Hit::Color(i) => {
+                if let Some(state) = &mut self.edit {
+                    state.color = i;
+                    state.palette_open = false;
+                }
+            }
+            Hit::Palette => {
+                if let Some(state) = &mut self.edit {
+                    let open = state.palette_open;
+                    state.close_menus();
+                    state.palette_open = !open;
+                }
+            }
+            Hit::Size(size) => {
+                if let Some(state) = &mut self.edit {
+                    state.size = size;
+                }
+            }
+            // The one-shot keys, as buttons.
+            Hit::Action(action) => match action {
+                Action::SetIn => self.set_mark(true),
+                Action::SetOut => self.set_mark(false),
+                Action::Cut => self.cut_range(),
+                Action::Grade => self.toggle_grade(),
+            },
+            // The X at the head of the strip.
+            Hit::Chip => self.leave_edit(),
+            Hit::Save => self.save_edits(false, None),
+            Hit::SaveMenu => {
+                if let Some(state) = &mut self.edit {
+                    let open = state.save_menu_open;
+                    state.close_menus();
+                    state.save_menu_open = !open;
+                }
+            }
+            // The export dialog's own rows are picked where they are hit
+            // (`edit_pointer`); this is only the toolbar's dispatcher.
+            Hit::ExportRow(_) => {}
+            Hit::SaveAction(item) => {
+                if let Some(state) = &mut self.edit {
+                    state.close_menus();
+                }
+                match item {
+                    SaveItem::Save => self.save_edits(false, None),
+                    SaveItem::Overwrite => self.save_edits(true, None),
+                    SaveItem::Export => self.open_export_dialog(),
+                    SaveItem::Discard => self.reset_edits(),
+                    SaveItem::CopyImage => self.copy_image(),
+                    SaveItem::Trash => self.trash(now),
+                }
+            }
+        }
     }
 
     /// The grade preview (§4.5): render the picture through the grade shader
@@ -2421,10 +2646,13 @@ impl App {
         if self.edit.as_ref().is_some_and(|s| !s.doc.annots.is_empty())
             || self.edit.as_ref().is_some_and(|s| s.doc.crop.is_some())
             || self.edit.as_ref().is_some_and(|s| !s.doc.grade.is_identity())
+            // A gain is not a pixel, but it is still a re-encode: `-c copy`
+            // hands the source's own audio packets through untouched.
+            || self.edit.as_ref().is_some_and(|s| s.doc.gain_db != 0.0)
         {
             // A copy copies; anything that changes a pixel has to be encoded.
             self.toasts.notify(
-                "Stream copy cannot apply a grade or a crop — use s".to_string(),
+                "Stream copy cannot apply a grade, a crop or a gain — use s".to_string(),
                 true,
             );
             return;
@@ -2487,6 +2715,7 @@ impl App {
             fps: info.fps,
             has_video,
             has_audio: info.has_audio,
+            gain_db: doc.gain_db,
             container,
             mode,
         };
@@ -2626,6 +2855,36 @@ impl App {
             }
             return;
         }
+        // `[` / `]` walk the *marks* — the in and out points and both edges of
+        // every cut, with the file's own ends always in the list. Before
+        // anything is marked that is exactly what they did before (start and
+        // end); once a clip is being cut it is what an edge key is for
+        // everywhere else, which is to land on the thing you are editing.
+        if matches!(cmd, Command::PrevEdge | Command::NextEdge) {
+            if let Some((info, at)) = self.edit_clip() {
+                let doc = self.edit.as_ref().map(|s| &s.doc);
+                let edges = dlv_doc::trim::edges(
+                    info.duration_us,
+                    doc.and_then(|d| d.trim),
+                    doc.map(|d| d.cuts.as_slice()).unwrap_or(&[]),
+                );
+                let forward = cmd == Command::NextEdge;
+                if let Some(to) = dlv_doc::trim::next_edge(&edges, at, forward) {
+                    if let Some(player) = &mut self.player {
+                        player.note_activity(now);
+                        // The out point and the file's end are both *edges*
+                        // rather than frames: landing exactly on one shows
+                        // nothing, so the playhead stops a frame inside.
+                        let last = edges.last().copied().unwrap_or(0);
+                        player.seek_to(if to >= last { (to - 40_000).max(0) } else { to });
+                    }
+                    return;
+                }
+                // Nothing further that way: stay where we are rather than
+                // silently jumping to the end of the file.
+                return;
+            }
+        }
         let Some(player) = self.player.as_mut().filter(|p| p.kind().is_some()) else {
             return;
         };
@@ -2658,6 +2917,45 @@ impl App {
         }
     }
 
+    /// `↑` / `↓` — two readings of one key, decided by which mode is on.
+    ///
+    /// In preview mode it is **how loud this room is**: a listening level that
+    /// belongs to the session and is forgotten with it. In edit mode it is the
+    /// clip's **own gain**, an edit like any other — undoable, dirtying, and
+    /// written into the file that comes out. The preview plays it back either
+    /// way, so the two never disagree about what you are hearing.
+    fn volume_or_gain(&mut self, up: bool, now: Instant, held: bool) {
+        let editing = self.edit_mode
+            && self
+                .edit
+                .as_ref()
+                .is_some_and(|s| matches!(s.media, crate::edit::Media::Video | crate::edit::Media::Audio));
+        if !editing {
+            let cmd = if up { Command::VolumeUp } else { Command::VolumeDown };
+            self.transport(cmd, now, held);
+            return;
+        }
+        let Some(state) = &mut self.edit else { return };
+        // Key repeat coalesces into the step it started: holding `↑` is one
+        // gain change, not thirty undo steps.
+        if !held {
+            state.checkpoint();
+        } else {
+            state.saved = false;
+        }
+        let step = if up { GAIN_STEP } else { -GAIN_STEP };
+        state.doc.gain_db = (state.doc.gain_db + step).clamp(GAIN_MIN, GAIN_MAX);
+        let db = state.doc.gain_db;
+        self.toasts.notify(
+            if db == 0.0 {
+                "Gain 0.0 dB (source)".to_string()
+            } else {
+                format!("Gain {db:+.1} dB")
+            },
+            false,
+        );
+    }
+
     /// §5's layered Esc: whatever is most "on top" goes away first, and only a
     /// plain view quits.
     fn escape(&mut self, input: &gesture::Input) {
@@ -2673,8 +2971,8 @@ impl App {
         if self.export_dialog.take().is_some() {
             return;
         }
-        if self.help_open {
-            self.help_open = false;
+        if self.help.open {
+            self.help.close();
             return;
         }
         // Innermost edit thing first (a text field, a live drag, the crop
@@ -2926,6 +3224,48 @@ impl App {
 
     /// Turn key presses into commands through the keymap (§5). Returns the
     /// commands to run, in order.
+    /// The help sheet's own keyboard: type to filter, arrows and the wheel to
+    /// scroll, Esc to leave. `?` still closes it while nothing has been typed,
+    /// because that is the key that opened it and the hand is still on it.
+    fn route_help(&mut self, ctx: &egui::Context) {
+        /// One arrow press, in points. A row is 21 — three of them is a
+        /// comfortable step and still leaves context on screen.
+        const STEP: f32 = 63.0;
+        let (events, wheel) = ctx.input(|i| (i.events.clone(), i.smooth_scroll_delta.y));
+        for event in events {
+            match event {
+                egui::Event::Key { key, pressed: true, .. } => match key {
+                    egui::Key::Escape => {
+                        self.help.close();
+                        return;
+                    }
+                    egui::Key::Backspace => {
+                        self.help.query.pop();
+                        self.help.scroll = 0.0;
+                    }
+                    egui::Key::ArrowDown => self.help.scroll += STEP,
+                    egui::Key::ArrowUp => self.help.scroll -= STEP,
+                    egui::Key::PageDown => self.help.scroll += STEP * 4.0,
+                    egui::Key::PageUp => self.help.scroll -= STEP * 4.0,
+                    egui::Key::Home => self.help.scroll = 0.0,
+                    _ => {}
+                },
+                egui::Event::Text(text) => {
+                    if text == "?" && self.help.query.is_empty() {
+                        self.help.close();
+                        return;
+                    }
+                    self.help.query.push_str(&text);
+                    // A new query is a new list, and a list you are already
+                    // scrolled halfway down is not the list you just asked for.
+                    self.help.scroll = 0.0;
+                }
+                _ => {}
+            }
+        }
+        self.help.scroll = (self.help.scroll - wheel).max(0.0);
+    }
+
     fn route_keys(&mut self, ctx: &egui::Context) -> Vec<(Command, bool, Mods)> {
         let mut out = Vec::new();
         // While the rename field is up the keymap is bypassed entirely, so
@@ -2940,6 +3280,14 @@ impl App {
                 .as_ref()
                 .is_some_and(|s| s.text.is_some())
         {
+            return out;
+        }
+        // …and for the help sheet, which is a filter field the moment it is up.
+        // It swallows the keyboard whole: a sheet you can type into and a
+        // keymap that also reads what you type is a sheet where searching for
+        // "delete" deletes the file.
+        if self.help.open {
+            self.route_help(ctx);
             return out;
         }
         // The unsaved-edits question takes three keys: `s` saves and goes on
@@ -3156,6 +3504,9 @@ impl App {
             // moment it becomes a bypass has to arrive anyway.
             || self.press_started.is_some()
             || self.gestures.is_animating(now)
+            // A hover fading out after the pointer has left produces no input
+            // events of its own; without this the trail freezes half-lit.
+            || self.hovers.animating()
             || self.toasts.next_repaint(now).is_some()
             || self
                 .navigated_at
@@ -3176,6 +3527,10 @@ impl App {
 
         let input = self.gather_input(ui.ctx(), area);
         self.upload_neighbours(ui.ctx(), &input);
+        // Both are answered by whatever claims the pointer below; anything they
+        // are still holding from last frame is stale.
+        self.cursor = None;
+        self.bar_hot = None;
 
         // Gestures first: a drag that lands this frame should be reflected in
         // what this frame draws, not in the next one.
@@ -3187,6 +3542,12 @@ impl App {
         // in hand is an annotation, not a pan (`edit/mod.rs`). The `Pan` tool
         // is what hands it back.
         let claimed = self.edit_pointer(area, &input);
+        // The toolbar press is over once the button is up — including the case
+        // where the click that ended it also left edit mode, and `edit_pointer`
+        // will not run again to notice.
+        if !input.pointer_down {
+            self.bar_press = None;
+        }
         // A hold on the picture peels the edits off, in either mode. Decided
         // before the gesture machine runs so a bypassing hold is not also a
         // pan, and after `edit_pointer` so a tool's drag is never one.
@@ -3194,7 +3555,7 @@ impl App {
         if !claimed
             && !scrubbing
             && self.rename.is_none()
-            && !self.help_open
+            && !self.help.open
             && !self.is_audio_view()
         {
             for event in self.gestures.update(&input) {
@@ -3219,24 +3580,51 @@ impl App {
                 }
             }
         }
-        // A zoomed image advertises that it can be dragged, and says so harder
-        // while it is being dragged — but a tool in hand has already said what
-        // the pointer means, so edit mode keeps whatever it set.
-        if !claimed {
-            ui.ctx().set_cursor_icon(match self.gestures.phase() {
-                gesture::Phase::PanX
-                | gesture::Phase::PinchZoom
-                | gesture::Phase::PanYDismiss => egui::CursorIcon::Grabbing,
-                _ if self.gestures.is_zoomed() => egui::CursorIcon::Grab,
-                _ => egui::CursorIcon::Default,
-            });
-        } else if self
-            .edit
-            .as_ref()
-            .is_some_and(|s| s.tool.claims_drag() && s.tool != Tool::Crop)
-        {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+        // The cursor, decided once. Whatever claimed the pointer has already
+        // said what it wants (`self.cursor`); with nothing claiming it, a
+        // zoomed image advertises that it can be dragged and says so harder
+        // while it is being dragged.
+        let pointer_pos = input.pointer.map(|p| area.center() + egui::vec2(p.x, p.y));
+        if self.cursor.is_none() {
+            if let Some(pos) = pointer_pos {
+                // The rest of the chrome: a button is a button wherever it is.
+                let on_button = self.toasts.undo_hit(pos)
+                    || self
+                        .transport_hits
+                        .as_ref()
+                        .is_some_and(|h| h.glyph.contains(pos));
+                let on_bar = self
+                    .transport_hits
+                    .as_ref()
+                    .is_some_and(|h| h.bar.expand2(egui::vec2(4.0, 10.0)).contains(pos));
+                if on_button {
+                    self.cursor = Some(egui::CursorIcon::PointingHand);
+                } else if on_bar {
+                    self.cursor = Some(if self.scrub.is_some() {
+                        egui::CursorIcon::Grabbing
+                    } else {
+                        egui::CursorIcon::Grab
+                    });
+                }
+            }
         }
+        let cursor = self.cursor.unwrap_or(match self.gestures.phase() {
+            gesture::Phase::PanX | gesture::Phase::PinchZoom | gesture::Phase::PanYDismiss => {
+                egui::CursorIcon::Grabbing
+            }
+            _ if self.gestures.is_zoomed() => egui::CursorIcon::Grab,
+            _ => egui::CursorIcon::Default,
+        });
+        ui.ctx().set_cursor_icon(cursor);
+        // The hover and press fades, advanced once a frame off what the pointer
+        // is over and what it is holding down.
+        let hot = self.bar_hot;
+        let pressed = self
+            .bar_press
+            .filter(|_| input.pointer_down)
+            .map(|(hit, _, _)| hit)
+            .filter(|hit| Some(*hit) == hot);
+        self.hovers.tick(hot, pressed, input.now);
 
         commands.extend(self.route_keys(ui.ctx()));
         let scripted = self.debug.as_mut().and_then(|d| d.due(input.now));
@@ -3307,9 +3695,6 @@ impl App {
         self.tick_vector(&input);
         self.tick_grade();
         self.tick_preview_bake(ui.ctx());
-        let pointer_pos = input
-            .pointer
-            .map(|p| area.center() + egui::vec2(p.x, p.y));
         self.draw_content(&painter, area, input.now, pointer_pos, input.pointer_down);
         self.draw_overlays(ui, area, input.now);
     }
@@ -3479,6 +3864,10 @@ impl App {
             false => &neutral,
         };
         let grade: GradeParams = doc.grade;
+        // The gain is heard the same way the grade is seen: the preview *is*
+        // the edit, so nudging it in edit mode changes what comes out of the
+        // speakers immediately and a bypassing hold takes it back off.
+        let gain = doc.gain_factor();
         // In edit mode an animation's annotations are painted live over the
         // texture, so only the grade goes into it; in preview mode there is no
         // drag to keep up with and the whole document is baked in, which is
@@ -3495,6 +3884,7 @@ impl App {
         // export walks the file through the same call.
         let Some(gfx) = &mut self.gfx else { return };
         let Some(player) = &mut self.player else { return };
+        player.set_gain(gain);
         if let Some(frame) = player.frame(&gfx.device, &gfx.queue, &mut gfx.renderer, &grade) {
             self.image = Some(Texture {
                 _handle: None,
@@ -3810,7 +4200,7 @@ impl App {
             if let Some(state) = &self.edit {
                 ui::editbar::draw_border(&painter, area);
                 let bar = ui::editbar::layout(area, state, &painter);
-                ui::editbar::draw(&painter, &bar, state);
+                ui::editbar::draw(&painter, &bar, state, &self.hovers);
                 if state.grade_open {
                     ui::gradepanel::draw(&painter, area, state);
                 }
@@ -3840,11 +4230,11 @@ impl App {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            ui::export::draw(&painter, area, dialog, &name);
+            ui::export::draw(&painter, area, dialog, &name, &self.hovers);
         }
 
-        if self.help_open {
-            ui::help::draw(&painter, area, &self.keymap);
+        if self.help.open {
+            self.help.scroll = ui::help::draw(&painter, area, &self.keymap, &self.help);
         }
 
         if let Some(rename) = &mut self.rename {

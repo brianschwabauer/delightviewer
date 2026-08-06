@@ -7,8 +7,16 @@
 //! name is the versioned one `s` would have used, with the chosen extension,
 //! so the dialog can show exactly what is about to appear on disk.
 //!
-//! Keyboard-first: `←`/`→` change the format, `↑`/`↓` its quality, `Enter`
-//! exports, `Esc` cancels. Clicking a format row picks it too.
+//! Keyboard-first: `↑`/`↓` walk the format list, `←`/`→` change the selected
+//! format's one knob, `Enter` exports, `Esc` cancels. Up and down walk the
+//! list because the list *is* vertical — the arrows should point the way the
+//! selection moves, and the knob is the horizontal thing (more to the right).
+//!
+//! The pointer works too, with the same hover, press and cursor the toolbar
+//! has: a modal you can only drive from the keyboard is a modal that catches
+//! the hand that reached for the mouse. **Clicking a row exports it** —
+//! picking a format out of a list of formats is the whole question the dialog
+//! asks, and answering it and then reaching for Enter is one step too many.
 //!
 //! M5 gave it two more lists. A video offers mp4 and webm, an audio file its
 //! own five containers, and neither has a quality knob: §6 M5 fixes the
@@ -23,6 +31,7 @@ use egui::{Align2, Color32, CornerRadius, FontId, Painter, Rect, Stroke, StrokeK
 
 use crate::videoexport::{AudioOnly, Container};
 
+use super::hover::{pressed_rect, Hovers};
 use super::{card, ACCENT, CARD_PADDING, CARD_ROUNDING, FONT_SIZE, TEXT, TEXT_DIM};
 
 const WIDTH: f32 = 330.0;
@@ -187,11 +196,12 @@ impl ExportDialog {
         }
     }
 
+    /// `↑`/`↓` — walk the list, wrapping at both ends.
     pub fn step_row(&mut self, delta: i32) {
         self.row = (self.row as i32 + delta).rem_euclid(self.kinds().len() as i32) as usize;
     }
 
-    /// `↑`/`↓`. "More" always means "better looking, bigger file", which for
+    /// `←`/`→`. "More" always means "better looking, bigger file", which for
     /// avif means a *lower* crf — the dialog owns that inversion so nobody
     /// has to remember it.
     pub fn step_value(&mut self, delta: i32) {
@@ -262,11 +272,24 @@ pub fn covers(area: Rect, dialog: &ExportDialog, pos: egui::Pos2) -> bool {
 }
 
 /// `filename` is what would be written if Enter were pressed now.
-pub fn draw(painter: &Painter, area: Rect, dialog: &ExportDialog, filename: &str) {
+pub fn draw(
+    painter: &Painter,
+    area: Rect,
+    dialog: &ExportDialog,
+    filename: &str,
+    hovers: &Hovers,
+) {
     // A scrim: this is a modal, and the picture behind it is not what the eye
     // should be on.
-    painter.rect_filled(area, 0, Color32::from_rgba_unmultiplied(0, 0, 0, 110));
+    painter.rect_filled(area, 0, Color32::from_rgba_unmultiplied(0, 0, 0, 120));
     let panel = rect(area, dialog.kinds().len());
+    // Opaque under the usual card, like the help sheet: a modal asking a
+    // question should not have the answer's own picture showing through it.
+    painter.rect_filled(
+        panel,
+        CornerRadius::same(CARD_ROUNDING),
+        Color32::from_rgb(16, 16, 20),
+    );
     card(painter, panel);
 
     painter.text(
@@ -278,21 +301,36 @@ pub fn draw(painter: &Painter, area: Rect, dialog: &ExportDialog, filename: &str
     );
 
     for (i, kind) in dialog.kinds().iter().enumerate() {
-        let r = row_rect(panel, i);
         let selected = i == dialog.row;
+        let key = crate::ui::editbar::Hit::ExportRow(i);
+        let (hover, press) = (hovers.hover(key), hovers.press(key));
+        // The same press the toolbar's buttons wear: a fixed-pixel squeeze and
+        // a nudge down, snapped in and eased out (`ui::hover`).
+        let r = pressed_rect(row_rect(panel, i), press);
         if selected {
             painter.rect_filled(
                 r,
                 CornerRadius::same(6),
-                Color32::from_rgba_unmultiplied(126, 178, 255, 34),
+                Color32::from_rgba_unmultiplied(126, 178, 255, 34 + (24.0 * hover) as u8),
+            );
+        } else if hover > 0.0 {
+            painter.rect_filled(
+                r,
+                CornerRadius::same(6),
+                Color32::from_rgba_unmultiplied(255, 255, 255, (20.0 * hover) as u8),
             );
         }
+        let dim = Color32::from_rgb(
+            (TEXT_DIM.r() as f32 + (TEXT.r() - TEXT_DIM.r()) as f32 * hover) as u8,
+            (TEXT_DIM.g() as f32 + (TEXT.g() - TEXT_DIM.g()) as f32 * hover) as u8,
+            (TEXT_DIM.b() as f32 + (TEXT.b() - TEXT_DIM.b()) as f32 * hover) as u8,
+        );
         painter.text(
             egui::pos2(r.left() + CARD_PADDING / 2.0, r.center().y),
             Align2::LEFT_CENTER,
             *kind,
             FontId::proportional(FONT_SIZE),
-            if selected { TEXT } else { TEXT_DIM },
+            if selected { TEXT } else { dim },
         );
         if selected {
             if let Some(label) = dialog.value_label() {
@@ -321,10 +359,10 @@ pub fn draw(painter: &Painter, area: Rect, dialog: &ExportDialog, filename: &str
     painter.text(
         egui::pos2(panel.center().x, panel.bottom() - CARD_PADDING),
         Align2::CENTER_BOTTOM,
-        if matches!(dialog.media, Media::Still | Media::Animated) {
-            "⏴⏵ format · ⏶⏷ quality · Enter export · Esc cancel"
+        if dialog.value_label().is_some() {
+            "⏶⏷ format · ⏴⏵ quality · Enter or click to export · Esc cancel"
         } else {
-            "⏴⏵ format · Enter export · Esc cancel"
+            "⏶⏷ format · Enter or click to export · Esc cancel"
         },
         FontId::proportional(10.0),
         Color32::from_rgb(104, 104, 116),
@@ -354,6 +392,25 @@ mod tests {
             ExportDialog::new(Format::Avif { crf: 40, speed: 4 }).row,
             2
         );
+    }
+
+    /// The arrows point the way the thing they move goes: the list is vertical,
+    /// so `↑`/`↓` walk it, and the knob is "more to the right".
+    #[test]
+    fn up_and_down_walk_the_list_and_left_and_right_turn_the_knob() {
+        let mut d = ExportDialog::new(Format::Jpeg(JPEG_DEFAULT_QUALITY));
+        let before = d.quality;
+        // `step_row` is what the vertical arrows call, `step_value` the
+        // horizontal pair — the router wires them that way round, and swapping
+        // them is exactly the bug this test exists to catch.
+        d.step_row(1);
+        assert_eq!(d.row, 2, "down moves to the next format");
+        assert_eq!(d.quality, before, "walking the list must not touch a knob");
+        d.step_row(-1);
+        assert_eq!(d.row, 1);
+        d.step_value(1);
+        assert!(d.quality > before, "right is more");
+        assert_eq!(d.row, 1, "turning the knob must not move the list");
     }
 
     #[test]

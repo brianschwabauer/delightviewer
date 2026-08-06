@@ -11,6 +11,7 @@ pub mod editbar;
 pub mod export;
 pub mod gradepanel;
 pub mod help;
+pub mod hover;
 pub mod info;
 pub mod rename;
 pub mod toast;
@@ -51,12 +52,23 @@ pub fn card(painter: &egui::Painter, rect: egui::Rect) {
 /// Measure a line of text without drawing it — the overlays lay themselves out
 /// by hand, so they need this before they know how big a card to paint.
 pub fn text_width(painter: &egui::Painter, text: &str, size: f32) -> f32 {
+    text_width_in(painter, text, egui::FontId::proportional(size))
+}
+
+/// The same, in a named font.
+///
+/// The distinction is not pedantry: every shortcut on the chrome is *drawn*
+/// monospace and used to be *measured* proportional, and egui's monospace is
+/// the wider of the two — so every box sized around a key came out too narrow
+/// and the key printed over whatever was to its left.
+pub fn text_width_in(painter: &egui::Painter, text: &str, font: egui::FontId) -> f32 {
     painter
-        .layout_no_wrap(
-            text.to_string(),
-            egui::FontId::proportional(size),
-            Color32::WHITE,
-        )
+        .layout_no_wrap(text.to_string(), font, Color32::WHITE)
         .rect
         .width()
+}
+
+/// The font every keyboard shortcut on the chrome is drawn in.
+pub fn key_font(size: f32) -> egui::FontId {
+    egui::FontId::monospace(size)
 }

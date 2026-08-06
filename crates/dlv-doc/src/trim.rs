@@ -109,6 +109,45 @@ pub fn source_to_output(duration_us: i64, trim: Option<Range>, cuts: &[Range], t
     None
 }
 
+/// Every instant on the clip that an edit has marked, ascending and unique:
+/// the file's own two ends, the in and out points, and both edges of every
+/// cut. This is what `[` and `]` walk.
+///
+/// The clip's ends are always in the list, so the keys still do what they did
+/// before anything has been marked — jumping to the start and to the end.
+pub fn edges(duration_us: i64, trim: Option<Range>, cuts: &[Range]) -> Vec<i64> {
+    let duration = duration_us.max(0);
+    let mut out = vec![0, duration];
+    if let Some((a, b)) = trim {
+        out.push(a.clamp(0, duration));
+        out.push(b.clamp(0, duration));
+    }
+    for &(a, b) in cuts {
+        out.push(a.clamp(0, duration));
+        out.push(b.clamp(0, duration));
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// The next edge strictly after `at` (or strictly before it, going back).
+///
+/// Strict on purpose, and with a frame's worth of slack: a seek lands *near*
+/// where it was asked to, not exactly on it, so an edge the playhead is
+/// already parked on must not count as the next one or the key would stop
+/// working. `None` when there is nothing further that way.
+pub fn next_edge(edges: &[i64], at: i64, forward: bool) -> Option<i64> {
+    /// Half a frame at 24 fps — comfortably more than any seek's landing error
+    /// and comfortably less than any gap worth jumping.
+    const SLACK: i64 = 20_000;
+    if forward {
+        edges.iter().copied().find(|&e| e > at + SLACK)
+    } else {
+        edges.iter().rev().copied().find(|&e| e < at - SLACK)
+    }
+}
+
 // ── Keyframe snapping (§4.5's `C` stream-copy save) ────────────────────────
 
 /// Every keyframe presentation timestamp in an index, ascending. Pulled out
@@ -192,6 +231,36 @@ mod tests {
     fn nothing_set_keeps_the_whole_clip() {
         assert_eq!(kept_segments(D, None, &[]), vec![(0, D)]);
         assert_eq!(kept_duration(D, None, &[]), D);
+    }
+
+    /// `[` and `]` walk the marks. With nothing marked that is still the
+    /// clip's two ends, which is what they always did.
+    #[test]
+    fn the_edges_are_the_clip_ends_plus_every_mark() {
+        assert_eq!(edges(D, None, &[]), vec![0, D]);
+        assert_eq!(
+            edges(D, Some((500_000, 2_500_000)), &[(1_000_000, 1_200_000)]),
+            vec![0, 500_000, 1_000_000, 1_200_000, 2_500_000, D]
+        );
+        // Duplicates collapse: an in point at the file's start is one edge.
+        assert_eq!(edges(D, Some((0, D)), &[]), vec![0, D]);
+        // …and a mark past the end is clamped rather than escaping the clip.
+        assert_eq!(edges(D, Some((0, D * 2)), &[]), vec![0, D]);
+    }
+
+    #[test]
+    fn the_next_edge_is_strict_and_forgives_a_seek_landing_short() {
+        let e = edges(D, Some((500_000, 2_500_000)), &[(1_000_000, 1_200_000)]);
+        assert_eq!(next_edge(&e, 0, true), Some(500_000));
+        assert_eq!(next_edge(&e, 500_000, true), Some(1_000_000));
+        assert_eq!(next_edge(&e, 2_500_000, true), Some(D));
+        assert_eq!(next_edge(&e, D, true), None);
+        assert_eq!(next_edge(&e, D, false), Some(2_500_000));
+        assert_eq!(next_edge(&e, 0, false), None);
+        // A seek that landed 5 ms short of the edge it asked for must not
+        // count that edge as the next one — the key would stop moving.
+        assert_eq!(next_edge(&e, 995_000, true), Some(1_200_000));
+        assert_eq!(next_edge(&e, 1_005_000, false), Some(500_000));
     }
 
     #[test]

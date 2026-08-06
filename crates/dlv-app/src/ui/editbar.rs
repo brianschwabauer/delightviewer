@@ -1,4 +1,4 @@
-//! The edit-mode chrome (§6 M4): the mode indicator and the toolbar strip.
+//! The edit-mode chrome (§6 M4): the toolbar strip.
 //!
 //! Same surface as every other overlay (`ui/mod.rs`) — a near-opaque plate
 //! with a hairline edge, painted over the picture rather than reserving a
@@ -6,45 +6,57 @@
 //! toast is not, and it is the one overlay that does not fade: which tool is
 //! in your hand is a fact about the app, not an event that just happened.
 //!
-//! The indicator is both a chip on the strip and a hairline accent inset
-//! around the whole viewport — the border is what you notice out of the corner
-//! of your eye when you have forgotten which mode you are in, and the chip is
-//! what you read when you look.
+//! **A picture on the button, its name and key in a tooltip.** Every slot wore
+//! its shortcut letter next to its icon, which taught the keyboard at the cost
+//! of a strip of thirty small grey glyphs — legible one at a time and clutter
+//! all together. The letter moved into a tooltip that appears the instant the
+//! pointer lands on a button and fades with it, so the strip is pictures and
+//! the answer is still one hover away. The icons are painted, not typed: egui's
+//! default font has no tool glyphs, so [`icon`] draws each one out of lines and
+//! shapes.
 //!
-//! **Every tool wears a picture *and* its key.** The icon is what you find by
-//! looking; the letter beside it is what you use the second time, and having
-//! both on the button is what turns the first use into the second. They are
-//! painted, not typed: egui's default font has no tool glyphs, so [`icon`]
-//! draws each one out of lines and shapes at whatever size the slot is.
+//! **Every icon is drawn to the same *optical* size.** A filled 3×3 mosaic and
+//! a hairline circle in identical 16 px boxes do not look identical — the solid
+//! one reads bigger and the round one smaller. Each icon names its own weight
+//! to [`Nib::new`], which corrects for it, so the row reads as one set rather
+//! than as nine drawings that happen to be nearby.
+//!
+//! **Groups, not a row.** The strip reads left to right as *what mode am I in*
+//! → *what am I drawing with* → *what do I do with it*, and a hairline divider
+//! stands between each pair. Nine buttons in an undifferentiated line is a
+//! toolbar you have to read every time; five groups of two or three is one you
+//! learn the shape of.
+//!
+//! The one slot that is not a single tool is the **shape** slot: box, ellipse,
+//! highlighter, pen and text share it, Photoshop-style. It wears whichever of
+//! them was last used, a click picks that one up again, and pressing and
+//! holding — or clicking the caret — opens the list.
 
 use egui::{Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Stroke, StrokeKind, Vec2};
 
 use dlv_doc::edit::{StrokeSize, PALETTE};
 
-use crate::edit::{EditState, Tool};
+use crate::edit::{EditState, Media, Tool};
 
-use super::{card, text_width, ACCENT, MARGIN, TEXT, TEXT_DIM};
+use super::hover::{pressed_rect, Hovers};
+use super::{card, key_font, text_width, text_width_in, ACCENT, MARGIN, TEXT, TEXT_DIM};
 
 const HEIGHT: f32 = 42.0;
-/// The strip's own inner padding, and the inset the chip sits at. They are the
-/// same number on purpose: the "EDIT" chip has to have as much room to its
-/// left as it has above and below, or it reads as having fallen out of the
-/// plate.
+/// The strip's own inner padding, and the inset the close button sits at.
 const PAD: f32 = 8.0;
 /// A tool button: an icon and its key side by side, with room between them.
-const SLOT_W: f32 = 36.0;
+const SLOT_W: f32 = 30.0;
 const SLOT_H: f32 = 30.0;
 const ICON: f32 = 16.0;
-/// Between the icon and the key it wears — the gap that stopped the two
-/// reading as one smudge.
-const ICON_KEY_GAP: f32 = 4.0;
-const KEY_FONT: f32 = 9.5;
 const SWATCH: f32 = 18.0;
 const CARET_W: f32 = 8.0;
 const SIZE_SLOT: f32 = 24.0;
-/// Between buttons in the same group, and between groups.
+/// A slot that carries a dropdown caret as well as an icon.
+const MENU_SLOT_W: f32 = SLOT_W + CARET_W + 4.0;
+/// Between buttons in the same group, and between groups either side of a
+/// divider.
 const GAP: f32 = 4.0;
-const GROUP_GAP: f32 = 14.0;
+const GROUP_GAP: f32 = 9.0;
 /// The palette dropdown: three columns of three, under its button. Each cell
 /// is a swatch with the number key that reaches it printed *under* it — over
 /// it, the digit would be invisible on white and on yellow.
@@ -52,13 +64,26 @@ const MENU_COLS: usize = 3;
 const MENU_CELL: f32 = 26.0;
 const MENU_CELL_H: f32 = 34.0;
 const MENU_PAD: f32 = 6.0;
+/// A list-shaped dropdown (the shape picker, the save menu): icon, name, and
+/// the key that reaches it.
+const ROW_H: f32 = 26.0;
+const ROW_PAD: f32 = 8.0;
+const ROW_ICON: f32 = 14.0;
+const ROW_FONT: f32 = 11.5;
+/// Between a row's name and the shortcut on its right.
+const ROW_KEY_GAP: f32 = 22.0;
+/// The hover tooltip: what the strip stopped printing on every button.
+const TIP_FONT: f32 = 11.0;
+const TIP_KEY_FONT: f32 = 10.0;
+const TIP_PAD: f32 = 7.0;
+const TIP_H: f32 = 22.0;
+/// Between a tooltip's name and the key after it.
+const TIP_GAP: f32 = 8.0;
 
 /// The keys a document has that are not *tools* — they do something once
-/// rather than arming the pointer. §6 M5 left them as a line of text on the
-/// clip's toolbar ("i o in / out · X cut · g grade"), which is a legend, not a
-/// control: you could read it and not press it. They are buttons now, wearing
-/// the same icon-and-key face every tool does.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// rather than arming the pointer, except for the grade, which is a mode like
+/// any other and lives with the tools.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Action {
     SetIn,
     SetOut,
@@ -66,26 +91,76 @@ pub enum Action {
     Grade,
 }
 
-impl Action {
-    pub fn key(self) -> &'static str {
+/// A row of the save menu. Every one of these is a command the keyboard already
+/// has; the menu is where you find out that, and what its key is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SaveItem {
+    Save,
+    Overwrite,
+    Export,
+    Discard,
+    CopyImage,
+    Trash,
+}
+
+impl SaveItem {
+    pub fn label(self) -> &'static str {
         match self {
-            Action::SetIn => "i",
-            Action::SetOut => "o",
-            Action::Cut => "X",
-            Action::Grade => "g",
+            SaveItem::Save => "Save a new version",
+            SaveItem::Overwrite => "Overwrite in place",
+            SaveItem::Export => "Export…",
+            SaveItem::Discard => "Discard changes",
+            SaveItem::CopyImage => "Copy image",
+            SaveItem::Trash => "Move to trash",
         }
     }
 
+    pub fn key(self) -> &'static str {
+        match self {
+            SaveItem::Save => "s",
+            SaveItem::Overwrite => "S",
+            SaveItem::Export => "Ctrl+E",
+            SaveItem::Discard => "0",
+            SaveItem::CopyImage => "y",
+            SaveItem::Trash => "d",
+        }
+    }
+
+    /// The menu, for this kind of document. A clip has no picture to put on the
+    /// clipboard, so it does not offer to.
+    pub fn all_for(media: Media) -> &'static [SaveItem] {
+        match media {
+            Media::Still | Media::Animated => &[
+                SaveItem::Save,
+                SaveItem::Overwrite,
+                SaveItem::Export,
+                SaveItem::Discard,
+                SaveItem::CopyImage,
+                SaveItem::Trash,
+            ],
+            Media::Video | Media::Audio => &[
+                SaveItem::Save,
+                SaveItem::Overwrite,
+                SaveItem::Export,
+                SaveItem::Discard,
+                SaveItem::Trash,
+            ],
+        }
+    }
 }
 
 /// What a click on the strip meant.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Hit {
     Tool(Tool),
-    /// One of the one-shot keys — in/out, cut, grade.
+    /// The shape slot's caret — open or close the shape list.
+    ShapeMenu,
+    /// A row of that list.
+    Shape(Tool),
+    /// One of the one-shot keys — in/out, cut — or the grade mode.
     Action(Action),
-    /// The "EDIT" chip: the way back to preview mode with the pointer, since
-    /// the chip is the thing on screen that says which mode you are in.
+    /// The close button at the head of the strip — the way back to preview
+    /// mode with the pointer.
     Chip,
     /// Pick a colour, by palette index — from the dropdown, or from the button
     /// when it is the only swatch on show.
@@ -93,6 +168,20 @@ pub enum Hit {
     /// Open or close the palette dropdown.
     Palette,
     Size(StrokeSize),
+    /// The save button itself — a plain save.
+    Save,
+    /// Its caret.
+    SaveMenu,
+    /// A row of the save menu.
+    SaveAction(SaveItem),
+    /// A row of the **export dialog**, by index.
+    ///
+    /// Not on the strip at all — but `Hit` is the id space `ui::hover` keys
+    /// its fades on, and one tracker for all the chrome is what guarantees
+    /// only one control can be warm at a time. The dialog borrows a variant
+    /// rather than standing up a second `Hovers` that could disagree with this
+    /// one about where the pointer is.
+    ExportRow(usize),
 }
 
 /// The strip's geometry, computed once and used by both the painter and the
@@ -100,7 +189,13 @@ pub enum Hit {
 pub struct Layout {
     pub rect: Rect,
     pub chip: Rect,
+    /// Every slot in the modes group, in order. The shape slot carries whatever
+    /// shape is in hand, which is why this is a `Vec` and not a static list.
     pub tools: Vec<(Tool, Rect)>,
+    /// Which of `tools` is the shape slot, and the caret's own target inside it.
+    pub shape: Option<(usize, Rect)>,
+    pub shape_menu: Vec<(Tool, Rect)>,
+    pub shape_menu_rect: Option<Rect>,
     /// The one visible swatch — the colour in hand, and the dropdown's button.
     pub palette: Option<Rect>,
     /// The dropdown's cells, empty unless it is open.
@@ -109,95 +204,187 @@ pub struct Layout {
     /// menu at all".
     pub menu_rect: Option<Rect>,
     pub sizes: Vec<(StrokeSize, Rect)>,
-    /// The one-shot keys — in/out, cut, grade — as buttons.
+    /// The grade mode and the one-shot trim keys, as buttons.
     pub actions: Vec<(Action, Rect)>,
+    /// The save button, and the caret inside it.
+    pub save: Option<(Rect, Rect)>,
+    pub save_menu: Vec<(SaveItem, Rect)>,
+    pub save_menu_rect: Option<Rect>,
+    /// Where the group dividers are drawn — x positions inside the plate.
+    pub dividers: Vec<f32>,
 }
 
 /// The palette button's width: swatch, a gap, and the caret — laid out as
 /// three things in a row rather than a caret parked on top of the swatch.
 const PALETTE_W: f32 = PAD + SWATCH + 5.0 + CARET_W + PAD;
 
-/// The one-shot keys this document has, in toolbar order.
-fn actions_for(media: crate::edit::Media) -> &'static [Action] {
-    use crate::edit::Media;
+/// The grade, which is a mode, and travels with the tools rather than with the
+/// trim keys (`Action::Grade` is only an `Action` because it was one first).
+fn mode_actions(media: Media) -> &'static [Action] {
     match media {
-        // A still and an animated still have no duration to mark up; the
-        // grade is the one thing on this row they do have.
-        Media::Still | Media::Animated => &[Action::Grade],
-        Media::Video => &[Action::SetIn, Action::SetOut, Action::Cut, Action::Grade],
         // No picture to grade — an audio edit is its in and out and nothing
         // else.
-        Media::Audio => &[Action::SetIn, Action::SetOut, Action::Cut],
+        Media::Audio => &[],
+        _ => &[Action::Grade],
     }
 }
 
+/// The one-shot keys a duration has, as their own group.
+fn clip_actions(media: Media) -> &'static [Action] {
+    match media {
+        Media::Video | Media::Audio => &[Action::SetIn, Action::SetOut, Action::Cut],
+        Media::Still | Media::Animated => &[],
+    }
+}
+
+/// The width of the widest row in a list-shaped dropdown.
+fn rows_width(painter: &Painter, rows: &[(&str, &str)]) -> f32 {
+    let mut w: f32 = 0.0;
+    for (label, key) in rows {
+        w = w.max(
+            ROW_ICON
+                + ROW_PAD
+                + text_width(painter, label, ROW_FONT)
+                + ROW_KEY_GAP
+                + text_width_in(painter, key, key_font(ROW_FONT - 0.5)),
+        );
+    }
+    w + ROW_PAD * 2.0
+}
+
+/// A dropdown plate hanging under `button`, holding `n` rows of `width`, and
+/// nudged so it cannot run off either edge of `area`.
+fn dropdown(area: Rect, button: Rect, strip: Rect, width: f32, n: usize) -> Rect {
+    let height = ROW_H * n as f32 + MENU_PAD * 2.0;
+    let mut left = button.center().x - width / 2.0;
+    left = left.clamp(
+        area.left() + MARGIN,
+        (area.right() - MARGIN - width).max(area.left() + MARGIN),
+    );
+    Rect::from_min_size(
+        egui::pos2(left, strip.bottom() + 6.0),
+        Vec2::new(width, height),
+    )
+}
+
 pub fn layout(area: Rect, state: &EditState, painter: &Painter) -> Layout {
-    let tool_list = state.media.tools();
-    let action_list = actions_for(state.media);
+    let tool_list = state.media.toolbar(state.shape);
+    let modes = mode_actions(state.media);
+    let clips = clip_actions(state.media);
     let annots = state.media.has_annotations();
+    let shape_slot = state.media.shape_slot();
     let row_w = |n: usize, slot: f32| match n {
         0 => 0.0,
         n => n as f32 * slot + (n - 1) as f32 * GAP,
     };
-    let tools_w = row_w(tool_list.len(), SLOT_W);
-    let actions_w = row_w(action_list.len(), SLOT_W);
+    // The shape slot is wider than the rest of its group: it carries a caret.
+    let tools_w = row_w(tool_list.len(), SLOT_W)
+        + if shape_slot.is_some() { MENU_SLOT_W - SLOT_W } else { 0.0 };
+    let modes_w = match (tools_w, modes.len()) {
+        (_, 0) => tools_w,
+        (0.0, n) => row_w(n, SLOT_W),
+        (w, n) => w + GAP + row_w(n, SLOT_W),
+    };
+    let clips_w = row_w(clips.len(), SLOT_W);
     // One swatch, not nine: the colour you are drawing with, and a way to get
     // at the other eight. Almost every annotation anybody makes is red, and a
     // palette that is always open spends a third of the strip saying so.
-    let colors_w = if annots { PALETTE_W } else { 0.0 };
-    let sizes_w = if annots {
-        row_w(StrokeSize::ALL.len(), SIZE_SLOT)
+    let colors_w = if annots {
+        PALETTE_W + GAP + row_w(StrokeSize::ALL.len(), SIZE_SLOT)
     } else {
         0.0
     };
-    let chip_w = text_width(painter, "EDIT", 10.5) + PAD * 2.0;
+    let save_w = MENU_SLOT_W;
+    let chip_w = SLOT_W;
+
+    // Every group but the first is preceded by a divider, which costs a group
+    // gap either side of it.
+    let divider_cost = GROUP_GAP * 2.0 + 1.0;
+    let groups = [modes_w, clips_w, colors_w, save_w];
     let total = PAD * 2.0
         + chip_w
-        + if tools_w > 0.0 { GROUP_GAP + tools_w } else { 0.0 }
-        + if colors_w > 0.0 { GROUP_GAP + colors_w } else { 0.0 }
-        + if sizes_w > 0.0 { GAP + sizes_w } else { 0.0 }
-        + if actions_w > 0.0 { GROUP_GAP + actions_w } else { 0.0 };
+        + groups
+            .iter()
+            .map(|w| if *w > 0.0 { w + divider_cost } else { 0.0 })
+            .sum::<f32>();
     let rect = Rect::from_center_size(
         egui::pos2(area.center().x, area.top() + MARGIN + HEIGHT / 2.0),
         Vec2::new(total.min(area.width() - MARGIN * 2.0), HEIGHT),
     );
 
     let mut x = rect.left() + PAD;
-    // Equal margin on all four sides — the chip is inset by `PAD` from the
-    // left of the plate and by `PAD` from its top and bottom.
-    let chip = Rect::from_min_max(
-        egui::pos2(x, rect.top() + PAD),
-        egui::pos2(x + chip_w, rect.bottom() - PAD),
+    let chip = Rect::from_center_size(
+        egui::pos2(x + chip_w / 2.0, rect.center().y),
+        Vec2::new(chip_w, SLOT_H),
     );
     x += chip_w;
 
     let slot = |x: f32, w: f32| {
         Rect::from_center_size(egui::pos2(x + w / 2.0, rect.center().y), Vec2::new(w, SLOT_H))
     };
+    let mut dividers = Vec::with_capacity(4);
+    let mut divider = |x: &mut f32| {
+        *x += GROUP_GAP;
+        dividers.push(*x);
+        *x += 1.0 + GROUP_GAP;
+    };
 
+    // ── Modes: the tools, then the grade ────────────────────────────────────
     let mut tools = Vec::with_capacity(tool_list.len());
-    if !tool_list.is_empty() {
-        x += GROUP_GAP;
-        for &tool in tool_list {
-            tools.push((tool, slot(x, SLOT_W)));
+    let mut shape = None;
+    let mut actions = Vec::with_capacity(modes.len() + clips.len());
+    if modes_w > 0.0 {
+        divider(&mut x);
+        for (i, &tool) in tool_list.iter().enumerate() {
+            let w = if Some(i) == shape_slot { MENU_SLOT_W } else { SLOT_W };
+            let r = slot(x, w);
+            if Some(i) == shape_slot {
+                // The caret owns the right end of the slot; the rest of it is
+                // the shape itself.
+                shape = Some((
+                    i,
+                    Rect::from_min_max(
+                        egui::pos2(r.right() - PAD - CARET_W, r.top()),
+                        r.right_bottom(),
+                    ),
+                ));
+            }
+            tools.push((tool, r));
+            x += w + GAP;
+        }
+        for &action in modes {
+            actions.push((action, slot(x, SLOT_W)));
             x += SLOT_W + GAP;
         }
         x -= GAP;
     }
 
+    // ── The trim keys, as their own group ───────────────────────────────────
+    if clips_w > 0.0 {
+        divider(&mut x);
+        for &action in clips {
+            actions.push((action, slot(x, SLOT_W)));
+            x += SLOT_W + GAP;
+        }
+        x -= GAP;
+    }
+
+    // ── Colour and width ────────────────────────────────────────────────────
     let mut palette = None;
     let mut menu = Vec::new();
     let mut menu_rect = None;
     let mut sizes = Vec::new();
     if annots {
-        x += GROUP_GAP;
+        divider(&mut x);
         let button = slot(x, PALETTE_W);
         palette = Some(button);
         if state.palette_open {
             let rows = PALETTE.len().div_ceil(MENU_COLS);
             let plate = Rect::from_min_size(
-                egui::pos2(button.center().x - (MENU_CELL * MENU_COLS as f32) / 2.0 - MENU_PAD,
-                    rect.bottom() + 6.0),
+                egui::pos2(
+                    button.center().x - (MENU_CELL * MENU_COLS as f32) / 2.0 - MENU_PAD,
+                    rect.bottom() + 6.0,
+                ),
                 Vec2::new(
                     MENU_CELL * MENU_COLS as f32 + MENU_PAD * 2.0,
                     MENU_CELL_H * rows as f32 + MENU_PAD * 2.0,
@@ -227,31 +414,79 @@ pub fn layout(area: Rect, state: &EditState, painter: &Painter) -> Layout {
         x -= GAP;
     }
 
-    let mut actions = Vec::with_capacity(action_list.len());
-    if !action_list.is_empty() {
-        x += GROUP_GAP;
-        for &action in action_list {
-            actions.push((action, slot(x, SLOT_W)));
-            x += SLOT_W + GAP;
+    // ── Save, at the far end and on its own ─────────────────────────────────
+    divider(&mut x);
+    let save_button = slot(x, MENU_SLOT_W);
+    let save = Some((
+        save_button,
+        Rect::from_min_max(
+            egui::pos2(save_button.right() - PAD - CARET_W, save_button.top()),
+            save_button.right_bottom(),
+        ),
+    ));
+
+    // ── The two list-shaped dropdowns ───────────────────────────────────────
+    let mut shape_menu = Vec::new();
+    let mut shape_menu_rect = None;
+    if state.shape_menu_open {
+        if let Some((i, _)) = shape {
+            let rows: Vec<(&str, &str)> = Tool::SHAPES.iter().map(|t| (t.label(), t.key())).collect();
+            let plate = dropdown(
+                area,
+                tools[i].1,
+                rect,
+                rows_width(painter, &rows),
+                Tool::SHAPES.len(),
+            );
+            for (n, &tool) in Tool::SHAPES.iter().enumerate() {
+                shape_menu.push((tool, row_rect(plate, n)));
+            }
+            shape_menu_rect = Some(plate);
         }
+    }
+
+    let mut save_menu = Vec::new();
+    let mut save_menu_rect = None;
+    if state.save_menu_open {
+        let items = SaveItem::all_for(state.media);
+        let rows: Vec<(&str, &str)> = items.iter().map(|i| (i.label(), i.key())).collect();
+        let plate = dropdown(area, save_button, rect, rows_width(painter, &rows), items.len());
+        for (n, &item) in items.iter().enumerate() {
+            save_menu.push((item, row_rect(plate, n)));
+        }
+        save_menu_rect = Some(plate);
     }
 
     Layout {
         rect,
         chip,
         tools,
+        shape,
+        shape_menu,
+        shape_menu_rect,
         palette,
         menu,
         menu_rect,
         sizes,
         actions,
+        save,
+        save_menu,
+        save_menu_rect,
+        dividers,
     }
+}
+
+fn row_rect(plate: Rect, n: usize) -> Rect {
+    Rect::from_min_size(
+        egui::pos2(plate.left() + MENU_PAD, plate.top() + MENU_PAD + n as f32 * ROW_H),
+        Vec2::new(plate.width() - MENU_PAD * 2.0, ROW_H),
+    )
 }
 
 /// Which control `pos` landed on, if any.
 pub fn hit(layout: &Layout, pos: Pos2) -> Option<Hit> {
-    // The dropdown first: it hangs *below* the strip, so a hit test that
-    // started with the strip's own rect would never reach it.
+    // The dropdowns first: they hang *below* the strip, so a hit test that
+    // started with the strip's own rect would never reach them.
     for (i, r) in &layout.menu {
         if r.contains(pos) {
             return Some(Hit::Color(*i));
@@ -262,12 +497,41 @@ pub fn hit(layout: &Layout, pos: Pos2) -> Option<Hit> {
         // closes the menu out from under the pointer.
         return Some(Hit::Palette);
     }
+    for (tool, r) in &layout.shape_menu {
+        if r.contains(pos) {
+            return Some(Hit::Shape(*tool));
+        }
+    }
+    if layout.shape_menu_rect.is_some_and(|m| m.contains(pos)) {
+        return Some(Hit::ShapeMenu);
+    }
+    for (item, r) in &layout.save_menu {
+        if r.contains(pos) {
+            return Some(Hit::SaveAction(*item));
+        }
+    }
+    if layout.save_menu_rect.is_some_and(|m| m.contains(pos)) {
+        return Some(Hit::SaveMenu);
+    }
     if !layout.rect.contains(pos) {
         return None;
+    }
+    if let Some((_, caret)) = layout.shape {
+        if caret.contains(pos) {
+            return Some(Hit::ShapeMenu);
+        }
     }
     for (tool, r) in &layout.tools {
         if r.contains(pos) {
             return Some(Hit::Tool(*tool));
+        }
+    }
+    if let Some((button, caret)) = layout.save {
+        if caret.contains(pos) {
+            return Some(Hit::SaveMenu);
+        }
+        if button.contains(pos) {
+            return Some(Hit::Save);
         }
     }
     if layout.palette.is_some_and(|r| r.contains(pos)) {
@@ -283,8 +547,8 @@ pub fn hit(layout: &Layout, pos: Pos2) -> Option<Hit> {
             return Some(Hit::Action(*action));
         }
     }
-    // The chip last: it is the largest target on the strip and the least
-    // specific, so anything sitting on it wins first.
+    // The close button last: it is the least specific target on the strip, so
+    // anything sitting on it wins first.
     if layout.chip.contains(pos) {
         return Some(Hit::Chip);
     }
@@ -292,9 +556,12 @@ pub fn hit(layout: &Layout, pos: Pos2) -> Option<Hit> {
 }
 
 /// Does the strip cover `pos` at all? A drag that starts on the toolbar — or
-/// on the palette hanging off it — is not a drag on the picture.
+/// on a menu hanging off it — is not a drag on the picture.
 pub fn covers(layout: &Layout, pos: Pos2) -> bool {
-    layout.rect.contains(pos) || layout.menu_rect.is_some_and(|m| m.contains(pos))
+    layout.rect.contains(pos)
+        || layout.menu_rect.is_some_and(|m| m.contains(pos))
+        || layout.shape_menu_rect.is_some_and(|m| m.contains(pos))
+        || layout.save_menu_rect.is_some_and(|m| m.contains(pos))
 }
 
 /// The accent inset that says "edit mode" without being read.
@@ -307,36 +574,71 @@ pub fn draw_border(painter: &Painter, area: Rect) {
     );
 }
 
-pub fn draw(painter: &Painter, layout: &Layout, state: &EditState) {
+pub fn draw(painter: &Painter, layout: &Layout, state: &EditState, hovers: &Hovers) {
     card(painter, layout.rect);
 
-    // The chip.
-    painter.rect_filled(
+    for x in &layout.dividers {
+        painter.line_segment(
+            [
+                egui::pos2(*x, layout.rect.top() + 11.0),
+                egui::pos2(*x, layout.rect.bottom() - 11.0),
+            ],
+            Stroke::new(1.0, Color32::from_rgb(52, 52, 62)),
+        );
+    }
+
+    // The way out, as a close button. It was the word "EDIT" — first as a
+    // filled accent chip, which is exactly what an *active tool* wears, and
+    // then as a letter-spaced caption, which is better but is still a label
+    // sitting where a control goes, in the one spot on the strip that is not
+    // an icon. The border already says which mode you are in; this says how to
+    // leave it, and an X is how everything says that.
+    button_face(
+        painter,
         layout.chip,
-        CornerRadius::same(4),
-        Color32::from_rgba_unmultiplied(126, 178, 255, 38),
-    );
-    painter.text(
-        layout.chip.center(),
-        Align2::CENTER_CENTER,
-        "EDIT",
-        FontId::proportional(10.5),
-        ACCENT,
+        false,
+        hovers.hover(Hit::Chip),
+        hovers.press(Hit::Chip),
+        0.0,
+        close_icon,
     );
 
     // Tools: the picture and the key, boxed when active.
-    for (tool, r) in &layout.tools {
-        let active = *tool == state.tool;
-        button_face(painter, *r, active, tool.key(), |p, at, ink| {
-            icon(p, *tool, at, ink)
-        });
+    for (i, (tool, r)) in layout.tools.iter().enumerate() {
+        let is_shape = layout.shape.map(|(s, _)| s) == Some(i);
+        let target = Hit::Tool(*tool);
+        // The grade is a mode, and while it is on it is *the* mode: leaving the
+        // hand lit beside it would be two boxes claiming the same thing.
+        let active = *tool == state.tool && !state.grade_open;
+        let face = button_face(
+            painter,
+            *r,
+            active,
+            hovers.hover(target).max(if is_shape {
+                hovers.hover(Hit::ShapeMenu)
+            } else {
+                0.0
+            }),
+            hovers.press(target),
+            // The caret takes the right end of the shape slot, so its picture
+            // sits in what is left rather than in the middle of the whole slot.
+            if is_shape { CARET_W + 4.0 } else { 0.0 },
+            |p, at, ink| icon(p, *tool, at, ink),
+        );
+        if is_shape {
+            caret(
+                painter,
+                egui::pos2(face.right() - PAD - CARET_W / 2.0, face.center().y),
+                state.shape_menu_open,
+            );
+        }
     }
 
     // The colour in hand, as a button. A caret says there is more behind it —
-    // *beside* it, not on top of it: the caret used to be drawn inside the
-    // button's right inset while the swatch ran the button's whole width, and
-    // the two overlapped.
+    // *beside* it, not on top of it.
     if let Some(button) = layout.palette {
+        let button = pressed_rect(button, hovers.press(Hit::Palette));
+        plate(painter, button, false, hovers.hover(Hit::Palette));
         let c = PALETTE[state.color.min(PALETTE.len() - 1)].1;
         let sw = Rect::from_center_size(
             egui::pos2(button.left() + PAD + SWATCH / 2.0, button.center().y),
@@ -364,46 +666,79 @@ pub fn draw(painter: &Painter, layout: &Layout, state: &EditState) {
     // thicknesses, so the control shows the answer rather than spelling it.
     for (size, r) in &layout.sizes {
         let active = *size == state.size;
-        if active {
-            painter.rect_filled(
-                *r,
-                CornerRadius::same(5),
-                Color32::from_rgba_unmultiplied(126, 178, 255, 46),
-            );
-        }
+        let target = Hit::Size(*size);
+        let r = pressed_rect(*r, hovers.press(target));
+        plate(painter, r, active, hovers.hover(target));
         let radius = match size {
             StrokeSize::Small => 2.0,
             StrokeSize::Medium => 3.5,
             StrokeSize::Large => 5.0,
         };
-        painter.circle_filled(
-            r.center(),
-            radius,
-            if active { ACCENT } else { TEXT_DIM },
-        );
+        painter.circle_filled(r.center(), radius, if active { ACCENT } else { TEXT_DIM });
     }
 
-    // The one-shot keys. The grade button is "on" while its panel is up; the
-    // in/out and cut buttons are momentary and never latch.
+    // The grade mode and the one-shot keys. The grade button is "on" while its
+    // panel is up; the in/out and cut buttons are momentary and never latch.
     for (action, r) in &layout.actions {
         let active = *action == Action::Grade && state.grade_open
             || *action == Action::Cut && state.pending_cut.is_some();
-        button_face(painter, *r, active, action.key(), |p, at, ink| {
-            action_icon(p, *action, at, ink)
-        });
+        let target = Hit::Action(*action);
+        button_face(
+            painter,
+            *r,
+            active,
+            hovers.hover(target),
+            hovers.press(target),
+            0.0,
+            |p, at, ink| action_icon(p, *action, at, ink),
+        );
     }
+
+    // Save, at the far end: the one control that is not about *making* an edit.
+    if let Some((button, _)) = layout.save {
+        let face = button_face(
+            painter,
+            button,
+            false,
+            hovers.hover(Hit::Save).max(hovers.hover(Hit::SaveMenu)),
+            hovers.press(Hit::Save).max(hovers.press(Hit::SaveMenu)),
+            CARET_W + 4.0,
+            save_icon,
+        );
+        caret(
+            painter,
+            egui::pos2(face.right() - PAD - CARET_W / 2.0, face.center().y),
+            state.save_menu_open,
+        );
+    }
+
+    // The tooltip and the caption want the same strip of air under the bar, and
+    // the tooltip is the more specific answer — so it takes it, and the caption
+    // stands down while the pointer is on a button. Not drawn at all while a
+    // dropdown is open: the menu is already spelling out names and keys, in the
+    // same place this would land.
+    let menu_open = state.palette_open || state.shape_menu_open || state.save_menu_open;
+    let tip = match menu_open {
+        true => None,
+        false => hovers.hottest().and_then(|(hit, warmth)| {
+            let (name, key) = tip_for(hit, state)?;
+            Some((anchor_of(layout, hit)?, name, key, warmth))
+        }),
+    };
 
     // The tool's name and its stroke size, under the strip — the one place the
     // letters are spelled out, and it disappears with the strip.
-    if !layout.tools.is_empty() {
-        let mut caption = state.tool.label().to_string();
-        if state.media.has_annotations() {
+    if !layout.tools.is_empty() && tip.is_none() {
+        let mut caption = if state.grade_open {
+            "grade".to_string()
+        } else {
+            state.tool.label().to_string()
+        };
+        if state.media.has_annotations() && !state.grade_open {
             caption.push_str(&format!(" · {} stroke", state.size.name()));
         }
-        // The one key an animated still has that a photograph does not. It
-        // lives on the caption rather than in the strip's own row because the
-        // palette took that room, and it is a thing you read once.
-        if state.media == crate::edit::Media::Animated {
+        // The one key an animated still has that a photograph does not.
+        if state.media == Media::Animated {
             caption.push_str(" · Space freezes a frame");
         }
         // Drawn twice — a near-black copy one pixel down, then the real one.
@@ -424,15 +759,23 @@ pub fn draw(painter: &Painter, layout: &Layout, state: &EditState) {
         }
     }
 
-    // The dropdown, last, so it lands over the caption it covers.
-    if let Some(plate) = layout.menu_rect {
-        card(painter, plate);
+    // The dropdowns, last, so they land over the caption they cover.
+    if let Some(plate_rect) = layout.menu_rect {
+        card(painter, plate_rect);
         for (i, r) in &layout.menu {
             let c = PALETTE[*i].1;
             let sw = Rect::from_min_size(
                 egui::pos2(r.left() + 4.0, r.top() + 4.0),
                 Vec2::splat(MENU_CELL - 8.0),
             );
+            let warm = hovers.hover(Hit::Color(*i));
+            if warm > 0.0 {
+                painter.rect_filled(
+                    r.shrink(1.0),
+                    CornerRadius::same(5),
+                    Color32::from_rgba_unmultiplied(255, 255, 255, (16.0 * warm) as u8),
+                );
+            }
             painter.rect_filled(
                 sw,
                 CornerRadius::same(4),
@@ -465,87 +808,232 @@ pub fn draw(painter: &Painter, layout: &Layout, state: &EditState) {
             );
         }
     }
+
+    if let Some(plate_rect) = layout.shape_menu_rect {
+        card(painter, plate_rect);
+        for (tool, r) in &layout.shape_menu {
+            menu_row(
+                painter,
+                *r,
+                *tool == state.shape,
+                hovers.hover(Hit::Shape(*tool)),
+                hovers.press(Hit::Shape(*tool)),
+                tool.label(),
+                tool.key(),
+                |p, at, ink| icon(p, *tool, at, ink),
+            );
+        }
+    }
+
+    if let Some(plate_rect) = layout.save_menu_rect {
+        card(painter, plate_rect);
+        for (item, r) in &layout.save_menu {
+            menu_row(
+                painter,
+                *r,
+                false,
+                hovers.hover(Hit::SaveAction(*item)),
+                hovers.press(Hit::SaveAction(*item)),
+                item.label(),
+                item.key(),
+                |p, at, ink| save_item_icon(p, *item, at, ink),
+            );
+        }
+    }
+
+    // The tooltip last of all, over everything: it is the strip's answer to
+    // "what is this", and an answer another control could cover would be worse
+    // than none.
+    if let Some((anchor, name, key, warmth)) = tip {
+        tooltip(painter, layout.rect, anchor, &name, key, warmth);
+    }
 }
 
-/// One button on the strip: its box when it is on, its picture on the left,
-/// and the key that reaches it on the right — with real space between the two,
-/// which is the whole of what made the old strip read as clutter.
-fn button_face(
-    painter: &Painter,
-    r: Rect,
-    active: bool,
-    key: &str,
-    draw_icon: impl FnOnce(&Painter, Rect, Color32),
-) {
+/// What a control's tooltip says: its name, and the key that reaches it.
+///
+/// `None` for the controls that already say it themselves — a menu row is a
+/// name and a key printed in full, and hanging a tooltip off one would be the
+/// app reading its own list back.
+fn tip_for(hit: Hit, state: &EditState) -> Option<(String, &'static str)> {
+    Some(match hit {
+        Hit::Tool(tool) => (tool.label().to_string(), tool.key()),
+        Hit::ShapeMenu => ("shapes".to_string(), "hold"),
+        // The one place these names and keys are written down, now that the
+        // buttons no longer wear their letters.
+        Hit::Action(Action::Grade) => ("grade".to_string(), "g"),
+        Hit::Action(Action::SetIn) => ("set in point".to_string(), "i"),
+        Hit::Action(Action::SetOut) => ("set out point".to_string(), "o"),
+        Hit::Action(Action::Cut) => ("cut a range".to_string(), "X"),
+        Hit::Chip => ("leave edit mode".to_string(), "Tab"),
+        Hit::Palette => (
+            PALETTE[state.color.min(PALETTE.len() - 1)].0.to_string(),
+            "1 – 9",
+        ),
+        Hit::Size(size) => (format!("{} stroke", size.name()), "+ / −"),
+        Hit::Save => ("save a new version".to_string(), "s"),
+        Hit::SaveMenu => ("more actions".to_string(), "hold"),
+        Hit::Color(_) | Hit::Shape(_) | Hit::SaveAction(_) | Hit::ExportRow(_) => return None,
+    })
+}
+
+/// The rect a tooltip should point at.
+fn anchor_of(layout: &Layout, hit: Hit) -> Option<Rect> {
+    match hit {
+        Hit::Tool(tool) => layout.tools.iter().find(|(t, _)| *t == tool).map(|(_, r)| *r),
+        Hit::ShapeMenu => layout.shape.map(|(i, _)| layout.tools[i].1),
+        Hit::Action(action) => layout
+            .actions
+            .iter()
+            .find(|(a, _)| *a == action)
+            .map(|(_, r)| *r),
+        Hit::Chip => Some(layout.chip),
+        Hit::Palette => layout.palette,
+        Hit::Size(size) => layout.sizes.iter().find(|(s, _)| *s == size).map(|(_, r)| *r),
+        Hit::Save | Hit::SaveMenu => layout.save.map(|(r, _)| r),
+        _ => None,
+    }
+}
+
+/// One tooltip, under the strip, fading with the hover that owns it.
+fn tooltip(painter: &Painter, strip: Rect, anchor: Rect, name: &str, key: &str, warmth: f32) {
+    let alpha = warmth.clamp(0.0, 1.0);
+    if alpha <= 0.02 {
+        return;
+    }
+    let name_w = text_width(painter, name, TIP_FONT);
+    let key_w = if key.is_empty() {
+        0.0
+    } else {
+        text_width_in(painter, key, key_font(TIP_KEY_FONT)) + TIP_GAP
+    };
+    let width = name_w + key_w + TIP_PAD * 2.0;
+    let rect = Rect::from_min_size(
+        egui::pos2(anchor.center().x - width / 2.0, strip.bottom() + 6.0),
+        Vec2::new(width, TIP_H),
+    );
+    let fade = |c: Color32| {
+        Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (c.a() as f32 * alpha) as u8)
+    };
+    painter.rect_filled(
+        rect,
+        CornerRadius::same(5),
+        fade(Color32::from_rgba_unmultiplied(24, 24, 30, 244)),
+    );
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(5),
+        Stroke::new(1.0, fade(Color32::from_rgba_unmultiplied(58, 58, 70, 255))),
+        StrokeKind::Inside,
+    );
+    painter.text(
+        egui::pos2(rect.left() + TIP_PAD, rect.center().y),
+        Align2::LEFT_CENTER,
+        name,
+        FontId::proportional(TIP_FONT),
+        fade(TEXT),
+    );
+    if !key.is_empty() {
+        painter.text(
+            egui::pos2(rect.right() - TIP_PAD, rect.center().y),
+            Align2::RIGHT_CENTER,
+            key,
+            key_font(TIP_KEY_FONT),
+            fade(Color32::from_rgb(140, 168, 210)),
+        );
+    }
+}
+
+/// Blend two colours — the hover ramp, in the absence of a cascade.
+fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let lerp = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t) as u8;
+    Color32::from_rgb(lerp(a.r(), b.r()), lerp(a.g(), b.g()), lerp(a.b(), b.b()))
+}
+
+/// A button's backing: the accent box when it is on, a wash of white under the
+/// pointer, and nothing at all at rest.
+fn plate(painter: &Painter, r: Rect, active: bool, hover: f32) {
     if active {
         painter.rect_filled(
             r,
             CornerRadius::same(6),
-            Color32::from_rgba_unmultiplied(126, 178, 255, 46),
+            Color32::from_rgba_unmultiplied(126, 178, 255, 46 + (26.0 * hover) as u8),
+        );
+    } else if hover > 0.0 {
+        painter.rect_filled(
+            r,
+            CornerRadius::same(6),
+            Color32::from_rgba_unmultiplied(255, 255, 255, (20.0 * hover) as u8),
         );
     }
-    let ink = if active { ACCENT } else { TEXT_DIM };
-    // Icon left, key right — the icon is what the eye finds and the letter is
-    // what the hand remembers, and they have to be one target.
+}
+
+/// One button on the strip: its box and its picture, centred in whatever the
+/// caret has left it. Returns the rect it was actually drawn at, which a press
+/// has moved.
+///
+/// The shortcut letter that used to sit beside the icon is in the tooltip now
+/// ([`tooltip`]). Thirty small grey glyphs across one strip is the difference
+/// between a toolbar you read and a toolbar you recognize.
+fn button_face(
+    painter: &Painter,
+    r: Rect,
+    active: bool,
+    hover: f32,
+    press: f32,
+    reserved_right: f32,
+    draw_icon: impl FnOnce(&Painter, Rect, Color32),
+) -> Rect {
+    let r = pressed_rect(r, press);
+    plate(painter, r, active, hover);
+    let ink = if active {
+        ACCENT
+    } else {
+        mix(TEXT_DIM, TEXT, hover)
+    };
     let icon_at = Rect::from_center_size(
-        egui::pos2(r.left() + PAD * 0.6 + ICON / 2.0, r.center().y),
+        egui::pos2((r.left() + r.right() - reserved_right) / 2.0, r.center().y),
         Vec2::splat(ICON),
     );
     draw_icon(painter, icon_at, ink);
-    painter.text(
-        egui::pos2(icon_at.right() + ICON_KEY_GAP, r.center().y + 0.5),
-        Align2::LEFT_CENTER,
-        key,
-        FontId::proportional(KEY_FONT),
-        if active {
-            ACCENT
-        } else {
-            Color32::from_rgb(112, 112, 124)
-        },
-    );
+    r
 }
 
-/// A one-shot key's picture. Same rules as [`icon`]: literal, and legible at
-/// the size the slot gives it.
-pub fn action_icon(painter: &Painter, action: Action, r: Rect, ink: Color32) {
-    let stroke = Stroke::new(1.5, ink);
-    let c = r.center();
-    match action {
-        // The in and out points, as the brackets a transport already uses:
-        // a stem with two arms, and the kept side filled.
-        Action::SetIn | Action::SetOut => {
-            let inward = if action == Action::SetIn { 1.0 } else { -1.0 };
-            let x = if action == Action::SetIn { r.left() + 2.0 } else { r.right() - 2.0 };
-            painter.line_segment([egui::pos2(x, r.top()), egui::pos2(x, r.bottom())], stroke);
-            for y in [r.top(), r.bottom()] {
-                painter.line_segment([egui::pos2(x, y), egui::pos2(x + inward * 4.0, y)], stroke);
-            }
-            let kept = Rect::from_min_max(
-                egui::pos2(x.min(x + inward * r.width() * 0.55), c.y - 2.0),
-                egui::pos2(x.max(x + inward * r.width() * 0.55), c.y + 2.0),
-            );
-            painter.rect_filled(kept, CornerRadius::same(1), ink);
-        }
-        // A cut: the two blades of a pair of scissors crossing.
-        Action::Cut => {
-            painter.line_segment([r.left_top(), r.right_bottom()], stroke);
-            painter.line_segment([r.left_bottom(), r.right_top()], stroke);
-            painter.circle_stroke(egui::pos2(r.left() + 2.5, r.bottom() - 2.0), 2.0, stroke);
-            painter.circle_stroke(egui::pos2(r.left() + 2.5, r.top() + 2.0), 2.0, stroke);
-        }
-        // The grade: the half-filled circle every contrast control on earth
-        // is drawn as.
-        Action::Grade => {
-            let radius = r.width() / 2.0 - 1.0;
-            painter.circle_stroke(c, radius, stroke);
-            let mut half = Vec::with_capacity(10);
-            for i in 0..=8 {
-                let t = std::f32::consts::PI * (i as f32 / 8.0) - std::f32::consts::FRAC_PI_2;
-                half.push(egui::pos2(c.x + radius * t.cos(), c.y + radius * t.sin()));
-            }
-            painter.add(egui::Shape::convex_polygon(half, ink, Stroke::NONE));
-        }
-    }
+/// One row of a list-shaped dropdown: picture, name, and the key, which is the
+/// whole reason the menu is worth opening twice.
+#[allow(clippy::too_many_arguments)]
+fn menu_row(
+    painter: &Painter,
+    r: Rect,
+    active: bool,
+    hover: f32,
+    press: f32,
+    label: &str,
+    key: &str,
+    draw_icon: impl FnOnce(&Painter, Rect, Color32),
+) {
+    let r = pressed_rect(r, press);
+    plate(painter, r, active, hover);
+    let ink = if active { ACCENT } else { mix(TEXT_DIM, TEXT, hover) };
+    let icon_at = Rect::from_center_size(
+        egui::pos2(r.left() + ROW_PAD + ROW_ICON / 2.0, r.center().y),
+        Vec2::splat(ROW_ICON),
+    );
+    draw_icon(painter, icon_at, ink);
+    painter.text(
+        egui::pos2(icon_at.right() + ROW_PAD, r.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(ROW_FONT),
+        if active { ACCENT } else { mix(TEXT, TEXT, hover) },
+    );
+    painter.text(
+        egui::pos2(r.right() - ROW_PAD, r.center().y),
+        Align2::RIGHT_CENTER,
+        key,
+        key_font(ROW_FONT - 0.5),
+        mix(Color32::from_rgb(112, 112, 124), TEXT_DIM, hover),
+    );
 }
 
 /// The dropdown caret: pointing down when the menu is shut, up when it is open.
@@ -564,118 +1052,314 @@ fn caret(painter: &Painter, at: Pos2, open: bool) {
     }
 }
 
-/// One tool's picture, drawn to fill `r`.
-///
-/// Deliberately literal — an arrow is an arrow, a pen is a nib, the crop is
-/// two overlapping corners. At 13 px there is no room for cleverness, and a
-/// glyph nobody can name is worse than the letter it replaced.
-pub fn icon(painter: &Painter, tool: Tool, r: Rect, ink: Color32) {
-    let stroke = Stroke::new(1.4, ink);
-    let c = r.center();
-    match tool {
-        // A hand's job here is "no tool" — an open cross of arrows says
-        // "this drag moves the picture" more plainly than a hand does.
-        Tool::Pan => {
-            painter.line_segment([egui::pos2(c.x, r.top()), egui::pos2(c.x, r.bottom())], stroke);
-            painter.line_segment([egui::pos2(r.left(), c.y), egui::pos2(r.right(), c.y)], stroke);
-            for (dx, dy) in [(0.0, 1.0), (0.0, -1.0), (1.0, 0.0), (-1.0, 0.0)] {
-                let tip = egui::pos2(c.x + dx * r.width() / 2.0, c.y + dy * r.height() / 2.0);
-                let back = egui::pos2(tip.x - dx * 3.0, tip.y - dy * 3.0);
-                painter.line_segment([tip, egui::pos2(back.x - dy * 2.5, back.y - dx * 2.5)], stroke);
-                painter.line_segment([tip, egui::pos2(back.x + dy * 2.5, back.y + dx * 2.5)], stroke);
+// ── Icons ──────────────────────────────────────────────────────────────────
+//
+// Every picture on the strip is drawn in **unit space** — (0,0) top-left to
+// (1,1) bottom-right of its own box — through [`Nib`], so one drawing serves
+// the 16 px toolbar and the 14 px menu row and looks like itself in both. The
+// old icons mixed unit-ish shapes with literal pixel offsets (`r.left() + 3.0`),
+// which is why they all came out slightly different sizes and why none of them
+// survived a change of slot size.
+//
+// The second half of "the same size" is **optical**, not geometric: a solid
+// 3×3 mosaic filling a 16 px box reads distinctly bigger than a hairline circle
+// in the same box, and a circle reads smaller than the square it is inscribed
+// in. Each icon names its own weight below — the number that makes it *look*
+// the size of the rest.
+
+/// A pen for one icon: its box, already optically scaled, and a stroke sized to
+/// it. Coordinates are 0…1 in both axes.
+struct Nib<'a> {
+    p: &'a Painter,
+    r: Rect,
+    s: Stroke,
+    ink: Color32,
+}
+
+impl<'a> Nib<'a> {
+    /// `weight` is the optical correction — 1.0 fills the box, less shrinks it
+    /// about its centre.
+    fn new(p: &'a Painter, box_: Rect, weight: f32, ink: Color32) -> Nib<'a> {
+        let r = Rect::from_center_size(box_.center(), box_.size() * weight);
+        Nib {
+            p,
+            r,
+            // Scaled with the box, floored where a hairline would disappear.
+            s: Stroke::new((r.width() / 11.0).max(1.1), ink),
+            ink,
+        }
+    }
+
+    fn at(&self, x: f32, y: f32) -> Pos2 {
+        egui::pos2(
+            self.r.left() + x * self.r.width(),
+            self.r.top() + y * self.r.height(),
+        )
+    }
+
+    fn line(&self, a: (f32, f32), b: (f32, f32)) {
+        self.p
+            .line_segment([self.at(a.0, a.1), self.at(b.0, b.1)], self.s);
+    }
+
+    /// An open path through every point.
+    fn path(&self, pts: &[(f32, f32)]) {
+        let pts: Vec<Pos2> = pts.iter().map(|(x, y)| self.at(*x, *y)).collect();
+        self.p.add(egui::Shape::line(pts, self.s));
+    }
+
+    /// A closed outline, or a solid shape when `fill`.
+    fn poly(&self, pts: &[(f32, f32)], fill: bool) {
+        let pts: Vec<Pos2> = pts.iter().map(|(x, y)| self.at(*x, *y)).collect();
+        let (fill_c, stroke) = match fill {
+            true => (self.ink, Stroke::NONE),
+            false => (Color32::TRANSPARENT, self.s),
+        };
+        self.p
+            .add(egui::Shape::convex_polygon(pts, fill_c, stroke));
+    }
+
+    fn rect(&self, a: (f32, f32), b: (f32, f32), fill: bool) {
+        let r = Rect::from_two_pos(self.at(a.0, a.1), self.at(b.0, b.1));
+        match fill {
+            true => {
+                self.p.rect_filled(r, CornerRadius::same(1), self.ink);
+            }
+            false => {
+                self.p
+                    .rect_stroke(r, CornerRadius::same(1), self.s, StrokeKind::Middle);
             }
         }
+    }
+
+    /// A circle of `radius` in units of the box's width.
+    fn circle(&self, c: (f32, f32), radius: f32, fill: bool) {
+        let at = self.at(c.0, c.1);
+        let radius = radius * self.r.width();
+        match fill {
+            true => self.p.circle_filled(at, radius, self.ink),
+            false => self.p.circle_stroke(at, radius, self.s),
+        };
+    }
+
+    /// An arc, as a polyline, `from`→`to` radians about `c`.
+    fn arc(&self, c: (f32, f32), radius: f32, from: f32, to: f32) -> Vec<(f32, f32)> {
+        (0..=16)
+            .map(|i| {
+                let t = from + (to - from) * (i as f32 / 16.0);
+                (c.0 + radius * t.cos(), c.1 + radius * t.sin())
+            })
+            .collect()
+    }
+}
+
+/// One tool's picture, drawn to fill `r`.
+///
+/// Deliberately literal — a pointer is a pointer, the crop is two overlapping
+/// corners. At 16 px there is no room for cleverness, and a glyph nobody can
+/// name is worse than the letter it replaced.
+pub fn icon(painter: &Painter, tool: Tool, r: Rect, ink: Color32) {
+    match tool {
+        // The pointer, drawn as a pointer. This slot is "no tool" — the state
+        // every other program calls the arrow or the selection cursor — and a
+        // cross of arrows said "move the picture", which is only half of what
+        // it does. The mouse cursor is the one picture nobody has to be taught.
+        Tool::Pan => {
+            let n = Nib::new(painter, r, 1.0, ink);
+            n.poly(
+                &[
+                    (0.16, 0.02),
+                    (0.16, 0.84),
+                    (0.36, 0.64),
+                    (0.50, 0.98),
+                    (0.66, 0.90),
+                    (0.52, 0.58),
+                    (0.80, 0.54),
+                ],
+                false,
+            );
+        }
         Tool::Arrow => {
-            let from = r.left_bottom();
-            let to = r.right_top();
-            painter.line_segment([from, to], stroke);
+            let n = Nib::new(painter, r, 0.98, ink);
+            n.line((0.06, 0.94), (0.94, 0.06));
             // The head, as two barbs off the tip — a filled triangle at this
             // size is a smudge.
-            painter.line_segment([to, egui::pos2(to.x - 5.0, to.y)], stroke);
-            painter.line_segment([to, egui::pos2(to.x, to.y + 5.0)], stroke);
+            n.line((0.94, 0.06), (0.94, 0.42));
+            n.line((0.94, 0.06), (0.58, 0.06));
         }
         Tool::Box => {
-            painter.rect_stroke(r.shrink(1.0), CornerRadius::same(1), stroke, StrokeKind::Middle);
+            let n = Nib::new(painter, r, 0.86, ink);
+            n.rect((0.0, 0.0), (1.0, 1.0), false);
         }
         Tool::Ellipse => {
-            painter.circle_stroke(c, r.width() / 2.0 - 1.0, stroke);
+            // A circle inscribed in a square reads smaller than the square, so
+            // it gets the whole box where the square gives up a tenth of it.
+            let n = Nib::new(painter, r, 0.98, ink);
+            n.circle((0.5, 0.5), 0.5, false);
         }
-        // A marker stroke: a fat translucent bar under a thin baseline.
+        // A highlighter: the marker itself — a chisel nib at the bottom left, a
+        // barrel leaning up to the right, and the wet band it has just laid
+        // down. The first attempt was the band alone, which is a filled
+        // rectangle with a line under it and reads as one.
         Tool::Highlight => {
+            let n = Nib::new(painter, r, 1.0, ink);
+            // The band it has just laid down, in the tool's own colour at a
+            // marker's opacity — the half of the picture that says *highlight*
+            // rather than *pen*.
             painter.rect_filled(
-                Rect::from_min_max(
-                    egui::pos2(r.left(), c.y - 3.0),
-                    egui::pos2(r.right(), c.y + 2.0),
-                ),
+                Rect::from_two_pos(n.at(0.0, 0.90), n.at(1.0, 1.0)),
                 CornerRadius::same(1),
-                Color32::from_rgba_unmultiplied(ink.r(), ink.g(), ink.b(), 110),
+                Color32::from_rgba_unmultiplied(ink.r(), ink.g(), ink.b(), 150),
             );
-            painter.line_segment(
-                [egui::pos2(r.left(), r.bottom()), egui::pos2(r.right(), r.bottom())],
-                stroke,
+            // The barrel: a parallelogram leaning up to the right…
+            n.poly(
+                &[(0.18, 0.54), (0.60, 0.06), (0.86, 0.28), (0.44, 0.76)],
+                false,
+            );
+            // …and the chisel nib carrying on out of it, solid, into the band.
+            n.poly(
+                &[(0.18, 0.54), (0.44, 0.76), (0.30, 0.88), (0.04, 0.66)],
+                true,
             );
         }
         // A squiggle — the one tool whose output *is* its icon.
         Tool::Pen => {
-            let pts: Vec<Pos2> = (0..=8)
+            let n = Nib::new(painter, r, 1.0, ink);
+            let pts: Vec<(f32, f32)> = (0..=12)
                 .map(|i| {
-                    let t = i as f32 / 8.0;
-                    egui::pos2(
-                        r.left() + r.width() * t,
-                        c.y - (t * std::f32::consts::TAU).sin() * r.height() * 0.34,
-                    )
+                    let t = i as f32 / 12.0;
+                    (t, 0.5 - (t * std::f32::consts::TAU).sin() * 0.34)
                 })
                 .collect();
-            painter.add(egui::Shape::line(pts, stroke));
+            n.path(&pts);
         }
-        // A serif T: the letter, drawn, so it cannot be mistaken for the key
-        // beside it.
+        // A serif T: the letter, drawn, so it cannot be mistaken for a glyph
+        // the font happened to have.
         Tool::Text => {
-            painter.line_segment([r.left_top(), r.right_top()], stroke);
-            painter.line_segment([egui::pos2(c.x, r.top()), egui::pos2(c.x, r.bottom())], stroke);
-            painter.line_segment(
-                [egui::pos2(c.x - 3.0, r.bottom()), egui::pos2(c.x + 3.0, r.bottom())],
-                stroke,
-            );
+            let n = Nib::new(painter, r, 0.88, ink);
+            n.line((0.04, 0.04), (0.96, 0.04));
+            n.line((0.5, 0.04), (0.5, 0.96));
+            n.line((0.25, 0.96), (0.75, 0.96));
         }
         // A checkerboard: mosaic, at the smallest size that still reads as one.
+        // Solid ink over most of its box, so it takes the largest correction
+        // on the strip.
         Tool::Pixelate => {
-            let n = 3;
-            let cell = r.width() / n as f32;
-            for row in 0..n {
-                for col in 0..n {
+            let n = Nib::new(painter, r, 0.82, ink);
+            for row in 0..3 {
+                for col in 0..3 {
                     if (row + col) % 2 == 0 {
-                        painter.rect_filled(
-                            Rect::from_min_size(
-                                egui::pos2(r.left() + col as f32 * cell, r.top() + row as f32 * cell),
-                                Vec2::splat(cell),
-                            ),
-                            0,
-                            ink,
-                        );
+                        let (x, y) = (col as f32 / 3.0, row as f32 / 3.0);
+                        n.rect((x, y), (x + 1.0 / 3.0, y + 1.0 / 3.0), true);
                     }
                 }
             }
         }
         // The photographer's two Ls.
         Tool::Crop => {
-            let (a, b) = (r.shrink(0.5), r.shrink(0.5));
-            painter.line_segment(
-                [egui::pos2(a.left() + 3.0, a.top()), egui::pos2(a.left() + 3.0, a.bottom() - 3.0)],
-                stroke,
-            );
-            painter.line_segment(
-                [egui::pos2(a.left() + 3.0, a.bottom() - 3.0), egui::pos2(a.right(), a.bottom() - 3.0)],
-                stroke,
-            );
-            painter.line_segment(
-                [egui::pos2(b.left(), b.top() + 3.0), egui::pos2(b.right() - 3.0, b.top() + 3.0)],
-                stroke,
-            );
-            painter.line_segment(
-                [egui::pos2(b.right() - 3.0, b.top() + 3.0), egui::pos2(b.right() - 3.0, b.bottom())],
-                stroke,
-            );
+            let n = Nib::new(painter, r, 0.98, ink);
+            n.path(&[(0.26, 0.0), (0.26, 0.74), (1.0, 0.74)]);
+            n.path(&[(0.0, 0.26), (0.74, 0.26), (0.74, 1.0)]);
+        }
+    }
+}
+
+/// A one-shot key's picture. Same rules as [`icon`].
+pub fn action_icon(painter: &Painter, action: Action, r: Rect, ink: Color32) {
+    match action {
+        // The in and out points, as the brackets a transport already uses:
+        // a stem with two arms, and the kept side filled.
+        Action::SetIn | Action::SetOut => {
+            let n = Nib::new(painter, r, 0.92, ink);
+            // Drawn as the in point and mirrored for the out one, so the pair
+            // cannot drift apart.
+            let m = |x: f32| if action == Action::SetIn { x } else { 1.0 - x };
+            n.path(&[(m(0.34), 0.0), (m(0.05), 0.0), (m(0.05), 1.0), (m(0.34), 1.0)]);
+            n.rect((m(0.05), 0.40), (m(0.72), 0.60), true);
+        }
+        // A cut: the two blades of a pair of scissors crossing.
+        Action::Cut => {
+            let n = Nib::new(painter, r, 0.95, ink);
+            n.line((0.28, 0.26), (1.0, 0.80));
+            n.line((0.28, 0.74), (1.0, 0.20));
+            n.circle((0.15, 0.15), 0.14, false);
+            n.circle((0.15, 0.85), 0.14, false);
+        }
+        // The grade: the half-filled circle every contrast control on earth
+        // is drawn as.
+        Action::Grade => {
+            let n = Nib::new(painter, r, 0.94, ink);
+            n.circle((0.5, 0.5), 0.5, false);
+            let mut half = n.arc((0.5, 0.5), 0.5, -std::f32::consts::FRAC_PI_2, std::f32::consts::FRAC_PI_2);
+            half.push((0.5, 1.0));
+            n.poly(&half, true);
+        }
+    }
+}
+
+/// The way out of edit mode: an X. Slightly smaller than the rest — two
+/// crossing strokes corner to corner is the widest a 16 px box can be drawn in,
+/// and at full size it would tower over the pictures beside it.
+pub fn close_icon(painter: &Painter, r: Rect, ink: Color32) {
+    let n = Nib::new(painter, r, 0.80, ink);
+    n.line((0.0, 0.0), (1.0, 1.0));
+    n.line((1.0, 0.0), (0.0, 1.0));
+}
+
+/// The save button's picture: an arrow coming down into a tray. A floppy disk
+/// is the traditional answer and nobody under forty has held one.
+pub fn save_icon(painter: &Painter, r: Rect, ink: Color32) {
+    let n = Nib::new(painter, r, 0.96, ink);
+    n.line((0.5, 0.0), (0.5, 0.62));
+    n.line((0.5, 0.62), (0.26, 0.38));
+    n.line((0.5, 0.62), (0.74, 0.38));
+    n.path(&[(0.04, 0.66), (0.04, 1.0), (0.96, 1.0), (0.96, 0.66)]);
+}
+
+/// A save-menu row's picture.
+pub fn save_item_icon(painter: &Painter, item: SaveItem, r: Rect, ink: Color32) {
+    match item {
+        SaveItem::Save => save_icon(painter, r, ink),
+        // The same arrow, landing on a line that is already there.
+        SaveItem::Overwrite => {
+            let n = Nib::new(painter, r, 0.96, ink);
+            n.line((0.5, 0.0), (0.5, 0.56));
+            n.line((0.5, 0.56), (0.26, 0.32));
+            n.line((0.5, 0.56), (0.74, 0.32));
+            n.rect((0.04, 0.80), (0.96, 0.96), true);
+        }
+        // An arrow leaving a tray.
+        SaveItem::Export => {
+            let n = Nib::new(painter, r, 0.96, ink);
+            n.path(&[(0.04, 0.44), (0.04, 1.0), (0.96, 1.0), (0.96, 0.44)]);
+            n.line((0.5, 0.74), (0.5, 0.06));
+            n.line((0.5, 0.06), (0.26, 0.30));
+            n.line((0.5, 0.06), (0.74, 0.30));
+        }
+        // An undo arc — "put it back the way it was".
+        SaveItem::Discard => {
+            let n = Nib::new(painter, r, 0.94, ink);
+            let arc = n.arc((0.5, 0.54), 0.44, -2.5, 2.0);
+            n.path(&arc);
+            if let Some(&(hx, hy)) = arc.first() {
+                n.line((hx, hy), (hx + 0.02, hy + 0.30));
+                n.line((hx, hy), (hx + 0.28, hy + 0.06));
+            }
+        }
+        // Two sheets, offset.
+        SaveItem::CopyImage => {
+            let n = Nib::new(painter, r, 0.94, ink);
+            n.rect((0.0, 0.0), (0.72, 0.72), false);
+            n.rect((0.28, 0.28), (1.0, 1.0), false);
+        }
+        // A bin: a lid, a body, and two ribs.
+        SaveItem::Trash => {
+            let n = Nib::new(painter, r, 0.94, ink);
+            n.line((0.0, 0.20), (1.0, 0.20));
+            n.line((0.36, 0.04), (0.64, 0.04));
+            n.line((0.36, 0.04), (0.36, 0.20));
+            n.line((0.64, 0.04), (0.64, 0.20));
+            n.path(&[(0.14, 0.20), (0.20, 1.0), (0.80, 1.0), (0.86, 0.20)]);
         }
     }
 }
@@ -700,10 +1384,15 @@ mod tests {
     /// this is really a check that the layout is self-consistent.
     #[test]
     fn every_slot_is_hit_at_its_own_centre() {
-        let state = EditState::new(Path::new("/tmp/x.png"), crate::edit::Media::Still);
+        let state = EditState::new(Path::new("/tmp/x.png"), Media::Still);
         let layout = laid_out(&state);
-        for (tool, r) in &layout.tools {
+        for (i, (tool, r)) in layout.tools.iter().enumerate() {
+            // The shape slot's centre is the shape, not its caret.
             assert_eq!(hit(&layout, r.center()), Some(Hit::Tool(*tool)), "{tool:?}");
+            if layout.shape.map(|(s, _)| s) == Some(i) {
+                let caret = layout.shape.expect("shape").1;
+                assert_eq!(hit(&layout, caret.center()), Some(Hit::ShapeMenu));
+            }
         }
         for (size, r) in &layout.sizes {
             assert_eq!(hit(&layout, r.center()), Some(Hit::Size(*size)), "{size:?}");
@@ -713,7 +1402,10 @@ mod tests {
         }
         let palette = layout.palette.expect("palette button");
         assert_eq!(hit(&layout, palette.center()), Some(Hit::Palette));
-        // The chip is the way out of edit mode with the pointer.
+        let (save, save_caret) = layout.save.expect("save button");
+        assert_eq!(hit(&layout, save.left_center() + Vec2::new(6.0, 0.0)), Some(Hit::Save));
+        assert_eq!(hit(&layout, save_caret.center()), Some(Hit::SaveMenu));
+        // The label is the way out of edit mode with the pointer.
         assert_eq!(hit(&layout, layout.chip.center()), Some(Hit::Chip));
         // …and nothing outside the strip is a hit.
         assert_eq!(hit(&layout, egui::pos2(600.0, 400.0)), None);
@@ -725,12 +1417,7 @@ mod tests {
     /// overlap — the crowding fix is only a fix if the boxes really are apart.
     #[test]
     fn no_two_controls_overlap_and_all_of_them_fit() {
-        for media in [
-            crate::edit::Media::Still,
-            crate::edit::Media::Animated,
-            crate::edit::Media::Video,
-            crate::edit::Media::Audio,
-        ] {
+        for media in [Media::Still, Media::Animated, Media::Video, Media::Audio] {
             let state = EditState::new(Path::new("/tmp/x"), media);
             let layout = laid_out(&state);
             let mut boxes = vec![layout.chip];
@@ -738,6 +1425,7 @@ mod tests {
             boxes.extend(layout.palette);
             boxes.extend(layout.sizes.iter().map(|(_, r)| *r));
             boxes.extend(layout.actions.iter().map(|(_, r)| *r));
+            boxes.extend(layout.save.map(|(r, _)| r));
             for (i, a) in boxes.iter().enumerate() {
                 assert!(
                     layout.rect.contains_rect(*a),
@@ -745,17 +1433,17 @@ mod tests {
                     layout.rect
                 );
                 for b in &boxes[i + 1..] {
-                    assert!(
-                        !a.intersects(*b),
-                        "{media:?}: {a:?} overlaps {b:?}"
-                    );
+                    assert!(!a.intersects(*b), "{media:?}: {a:?} overlaps {b:?}");
                 }
             }
-            // The chip is inset by the same amount on all three sides it
-            // touches — the equal-margin fix.
+            // The close button is inset by the strip's own padding and sits on
+            // the same centre line as every other slot — it is a button now,
+            // not a label, and it has to sit in the row like one.
             assert!((layout.chip.left() - layout.rect.left() - PAD).abs() < 0.01);
-            assert!((layout.chip.top() - layout.rect.top() - PAD).abs() < 0.01);
-            assert!((layout.rect.bottom() - layout.chip.bottom() - PAD).abs() < 0.01);
+            assert!((layout.chip.center().y - layout.rect.center().y).abs() < 0.01);
+            assert_eq!(layout.chip.height(), SLOT_H);
+            // …and every group but the label's is fenced off by a divider.
+            assert!(!layout.dividers.is_empty(), "{media:?}");
         }
     }
 
@@ -763,7 +1451,7 @@ mod tests {
     /// nine — laid out *below* the strip, where the hit test still finds them.
     #[test]
     fn the_palette_opens_into_nine_swatches_below_the_strip() {
-        let mut state = EditState::new(Path::new("/tmp/x.png"), crate::edit::Media::Still);
+        let mut state = EditState::new(Path::new("/tmp/x.png"), Media::Still);
         let shut = laid_out(&state);
         assert!(shut.menu.is_empty());
         assert!(shut.menu_rect.is_none());
@@ -781,31 +1469,75 @@ mod tests {
         assert!((open.rect.width() - shut.rect.width()).abs() < 0.01);
     }
 
-    /// A clip's toolbar is two tools and no palette, and an audio file's is
-    /// neither — but both still lay out and still hit-test cleanly. A clip's
-    /// one-shot keys are *buttons*, which is what §6 M5's line of hint text
-    /// became.
+    /// The shape slot: five tools in one button, and the list that reaches the
+    /// other four. It wears whichever one is in hand, so the strip says what
+    /// pressing it would do.
     #[test]
-    fn a_clip_gets_a_shorter_toolbar_and_its_own_buttons() {
+    fn the_shape_slot_carries_the_last_shape_and_opens_a_list() {
+        let mut state = EditState::new(Path::new("/tmp/x.png"), Media::Still);
+        assert_eq!(state.shape, Tool::Box);
+        let shut = laid_out(&state);
+        let (i, _) = shut.shape.expect("shape slot");
+        assert_eq!(shut.tools[i].0, Tool::Box);
+        assert!(shut.shape_menu.is_empty());
+
+        state.shape = Tool::Highlight;
+        state.shape_menu_open = true;
+        let open = laid_out(&state);
+        let (i, _) = open.shape.expect("shape slot");
+        assert_eq!(open.tools[i].0, Tool::Highlight);
+        assert_eq!(open.shape_menu.len(), Tool::SHAPES.len());
+        let plate = open.shape_menu_rect.expect("plate");
+        assert!(plate.top() >= open.rect.bottom());
+        for (tool, r) in &open.shape_menu {
+            assert_eq!(hit(&open, r.center()), Some(Hit::Shape(*tool)), "{tool:?}");
+            assert!(covers(&open, r.center()));
+        }
+        // Opening the list does not resize the strip under the pointer.
+        assert!((open.rect.width() - shut.rect.width()).abs() < 0.01);
+    }
+
+    /// The save menu spells out its own shortcuts, and offers the clipboard
+    /// only where there is a picture to put on it.
+    #[test]
+    fn the_save_menu_lists_every_shortcut_and_skips_copy_for_a_clip() {
+        let mut state = EditState::new(Path::new("/tmp/x.png"), Media::Still);
+        state.save_menu_open = true;
+        let open = laid_out(&state);
+        let items: Vec<SaveItem> = open.save_menu.iter().map(|(i, _)| *i).collect();
+        assert!(items.contains(&SaveItem::CopyImage));
+        for (item, r) in &open.save_menu {
+            assert_eq!(hit(&open, r.center()), Some(Hit::SaveAction(*item)));
+            assert!(!item.key().is_empty(), "{item:?} has no shortcut to show");
+        }
+
+        let mut clip = EditState::new(Path::new("/tmp/x.mp4"), Media::Video);
+        clip.save_menu_open = true;
+        let open = laid_out(&clip);
+        let items: Vec<SaveItem> = open.save_menu.iter().map(|(i, _)| *i).collect();
+        assert!(!items.contains(&SaveItem::CopyImage), "a clip has no image");
+        assert!(items.contains(&SaveItem::Save));
+    }
+
+    /// A clip's toolbar is two tools and no palette, and an audio file's is
+    /// neither — but both still lay out and still hit-test cleanly. The trim
+    /// keys are their own group, and the grade travels with the tools.
+    #[test]
+    fn a_clip_gets_a_shorter_toolbar_and_its_own_groups() {
         for (media, tools, has_palette, actions) in [
             (
-                crate::edit::Media::Video,
+                Media::Video,
                 2,
                 false,
-                vec![Action::SetIn, Action::SetOut, Action::Cut, Action::Grade],
+                vec![Action::Grade, Action::SetIn, Action::SetOut, Action::Cut],
             ),
             (
-                crate::edit::Media::Audio,
+                Media::Audio,
                 0,
                 false,
                 vec![Action::SetIn, Action::SetOut, Action::Cut],
             ),
-            (
-                crate::edit::Media::Still,
-                Tool::ALL.len(),
-                true,
-                vec![Action::Grade],
-            ),
+            (Media::Still, 5, true, vec![Action::Grade]),
         ] {
             let state = EditState::new(Path::new("/tmp/x.mp4"), media);
             let layout = laid_out(&state);
@@ -817,6 +1549,15 @@ mod tests {
                 actions,
                 "{media:?}"
             );
+            // The grade sits with the crop, before the trim keys — §the
+            // "grading should be next to cropping" rule.
+            if let (Some(crop), Some(grade)) = (
+                layout.tools.iter().find(|(t, _)| *t == Tool::Crop),
+                layout.actions.iter().find(|(a, _)| *a == Action::Grade),
+            ) {
+                assert!(grade.1.left() > crop.1.right());
+                assert!(grade.1.left() - crop.1.right() < GROUP_GAP);
+            }
             for (tool, r) in &layout.tools {
                 assert_eq!(hit(&layout, r.center()), Some(Hit::Tool(*tool)), "{tool:?}");
             }
@@ -838,6 +1579,104 @@ mod tests {
             }
             for action in [Action::SetIn, Action::SetOut, Action::Cut, Action::Grade] {
                 action_icon(ui.painter(), action, at, TEXT);
+            }
+            for item in SaveItem::all_for(Media::Still) {
+                save_item_icon(ui.painter(), *item, at, TEXT);
+            }
+        });
+    }
+
+    /// Every control the pointer can land on has a tooltip *and* something to
+    /// point it at — the strip stopped printing its keys on its buttons, so a
+    /// control with no tip is a control whose shortcut is now unfindable.
+    #[test]
+    fn every_button_has_a_tooltip_pointing_at_itself() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            for media in [Media::Still, Media::Animated, Media::Video, Media::Audio] {
+                let state = EditState::new(Path::new("/tmp/x"), media);
+                let area = Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(875.0, 600.0));
+                let layout = super::layout(area, &state, ui.painter());
+                let mut targets: Vec<Hit> = vec![Hit::Chip, Hit::Save, Hit::SaveMenu];
+                targets.extend(layout.tools.iter().map(|(t, _)| Hit::Tool(*t)));
+                targets.extend(layout.actions.iter().map(|(a, _)| Hit::Action(*a)));
+                targets.extend(layout.sizes.iter().map(|(s, _)| Hit::Size(*s)));
+                targets.extend(layout.palette.map(|_| Hit::Palette));
+                targets.extend(layout.shape.map(|_| Hit::ShapeMenu));
+                for hit in targets {
+                    let tip = tip_for(hit, &state);
+                    assert!(tip.is_some(), "{media:?}: {hit:?} has no tooltip");
+                    assert!(
+                        anchor_of(&layout, hit).is_some(),
+                        "{media:?}: {hit:?} has nothing to point at"
+                    );
+                    let (name, _) = tip.expect("tip");
+                    assert!(!name.is_empty(), "{hit:?} has an empty name");
+                }
+                // A menu row names itself in full; a tooltip over it would be
+                // the app reading its own list back.
+                assert!(tip_for(Hit::Shape(Tool::Pen), &state).is_none());
+                assert!(tip_for(Hit::SaveAction(SaveItem::Trash), &state).is_none());
+            }
+        });
+    }
+
+    /// A shortcut is drawn monospace and must be *measured* monospace, or every
+    /// box sized around one comes out too narrow and the key prints over what is
+    /// to its left — which is exactly what "small stroke" and "+ / −" did.
+    #[test]
+    fn a_shortcut_is_measured_in_the_font_it_is_drawn_in() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            let p = ui.painter();
+            for key in ["+ / −", "Ctrl+E", "1 – 9", "Tab"] {
+                let mono = text_width_in(p, key, key_font(TIP_KEY_FONT));
+                let prop = text_width(p, key, TIP_KEY_FONT);
+                assert!(
+                    mono >= prop,
+                    "{key}: monospace {mono} is not the wider measure ({prop})"
+                );
+                // The tooltip's own arithmetic: name, gap, key, padding either
+                // side — and the key has to start clear of the name.
+                let name = "small stroke";
+                let width = text_width(p, name, TIP_FONT) + mono + TIP_GAP + TIP_PAD * 2.0;
+                let name_end = TIP_PAD + text_width(p, name, TIP_FONT);
+                let key_start = width - TIP_PAD - mono;
+                assert!(key_start >= name_end, "{key}: {key_start} < {name_end}");
+            }
+        });
+    }
+
+    /// The tooltip draws, and the caption stands down for it — they want the
+    /// same strip of air under the bar.
+    #[test]
+    fn the_tooltip_takes_the_captions_place() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            let state = EditState::new(Path::new("/tmp/x.png"), Media::Still);
+            let area = Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(875.0, 600.0));
+            let layout = super::layout(area, &state, ui.painter());
+            let mut hovers = Hovers::new();
+            hovers.tick(Some(Hit::Tool(Tool::Crop)), None, std::time::Instant::now());
+            assert_eq!(hovers.hottest(), Some((Hit::Tool(Tool::Crop), 1.0)));
+            draw(ui.painter(), &layout, &state, &hovers);
+        });
+    }
+
+    /// The whole strip draws, in every mode and with every menu open — the one
+    /// test that would catch a painter panic on a shape nobody laid out.
+    #[test]
+    fn the_strip_draws_with_its_menus_open() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            for media in [Media::Still, Media::Animated, Media::Video, Media::Audio] {
+                let mut state = EditState::new(Path::new("/tmp/x"), media);
+                state.palette_open = true;
+                state.shape_menu_open = true;
+                state.save_menu_open = true;
+                let area = Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(875.0, 600.0));
+                let layout = super::layout(area, &state, ui.painter());
+                draw(ui.painter(), &layout, &state, &Hovers::new());
             }
         });
     }

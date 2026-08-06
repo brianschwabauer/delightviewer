@@ -58,8 +58,15 @@ pub fn slide_duration(viewport_width: f32) -> Duration {
 const DELTA_LINE_MULTIPLIER: f32 = 8.0;
 const DELTA_PAGE_MULTIPLIER: f32 = 24.0;
 const MAX_WHEEL_DELTA: f32 = 24.0;
-/// Wheel zoom factor: `scrollScale = 1 − dy · 0.03`.
-const WHEEL_ZOOM_RATE: f32 = 0.03;
+/// Wheel zoom rate, as an exponent: one normalized point of wheel travel
+/// multiplies the scale by `e^0.045`.
+///
+/// It used to be the Carousel's `1 − dy · 0.03`, which is a *linear* read of a
+/// multiplicative control: at 400 % the same notch buys a smaller fraction of
+/// what the eye is looking at than it did at 100 %, and the wheel feels like it
+/// is running out of road. An exponential is the same *ratio* per notch at
+/// every zoom, which is what "linear" means to the hand.
+const WHEEL_ZOOM_RATE: f32 = 0.045;
 /// Keyboard `=`/`-` step, anchored at the viewport centre (§4.3).
 const KEY_ZOOM_STEP: f32 = 1.25;
 /// A double-click is two clicks inside this window (Carousel: 300 ms).
@@ -77,9 +84,14 @@ const TAP_MAX_VELOCITY: f32 = 0.5;
 pub const DISMISS_FRACTION: f32 = 0.25;
 /// The floor, for a window too short for the fraction to be a real gesture.
 pub const DISMISS_DISTANCE_MIN: f32 = 60.0;
+/// The ceiling. A quarter of a 1440 px screen is 360 px of dragging to close a
+/// window, which is a workout rather than a gesture — past 200 px the fraction
+/// has stopped meaning "far enough that you meant it" and started meaning
+/// "further than your wrist travels".
+pub const DISMISS_DISTANCE_MAX: f32 = 200.0;
 
 pub fn dismiss_distance(viewport: Vec2) -> f32 {
-    (viewport.y * DISMISS_FRACTION).max(DISMISS_DISTANCE_MIN)
+    (viewport.y * DISMISS_FRACTION).clamp(DISMISS_DISTANCE_MIN, DISMISS_DISTANCE_MAX)
 }
 const DISMISS_VELOCITY: f32 = 2.0;
 /// The Carousel's `DISMISS_THRESHOLD`: the drop over which the dismiss's
@@ -394,8 +406,12 @@ pub enum WheelUnit {
 }
 
 /// The wheel's zoom factor for a normalized `dy`.
+///
+/// `e^(−dy · rate)`, so the factor is a pure ratio: two notches are exactly one
+/// notch squared, whichever zoom they are pressed at, and a notch back out
+/// undoes a notch in to the pixel.
 pub fn wheel_zoom_factor(dy: f32) -> f32 {
-    1.0 - dy * WHEEL_ZOOM_RATE
+    (-dy * WHEEL_ZOOM_RATE).exp()
 }
 
 /// The momentum fling: `min(3000, |v| · 300) · sign(v)`, in screen points.
@@ -889,8 +905,15 @@ impl Gestures {
         self.wheel_nav = 0.0;
 
         let anchor = input.pointer.unwrap_or(Vec2::ZERO);
-        let target = rubber_band_scale(self.view.scale, wheel_zoom_factor(dy));
-        self.set_zoom(target, anchor, fitted, input, WHEEL_DURATION);
+        // Compound against where the *last* notch was headed, not against where
+        // the blend has got to so far. Rolling the wheel faster than the 300 ms
+        // ease can keep up used to lose most of the travel — every event read a
+        // scale that was still catching up to the one before it, so ten fast
+        // notches zoomed less than ten slow ones. The animation is presentation;
+        // the target is the state.
+        let base = self.anim.map(|a| a.to).unwrap_or(self.view);
+        let target = rubber_band_scale(base.scale, wheel_zoom_factor(dy));
+        self.set_zoom_from(base, target, anchor, fitted, input, WHEEL_DURATION);
     }
 
     /// Animate toward `target_scale` anchored at `anchor`, then spring back if
@@ -903,7 +926,21 @@ impl Gestures {
         input: &Input,
         duration: Duration,
     ) {
-        let mut to = zoom_about(self.view, target_scale, anchor);
+        self.set_zoom_from(self.view, target_scale, anchor, fitted, input, duration);
+    }
+
+    /// The same, but anchored on a view that is not necessarily the one on
+    /// screen — the wheel compounds against its own pending target.
+    fn set_zoom_from(
+        &mut self,
+        from: View,
+        target_scale: f32,
+        anchor: Vec2,
+        fitted: Vec2,
+        input: &Input,
+        duration: Duration,
+    ) {
+        let mut to = zoom_about(from, target_scale, anchor);
         to.pan = clamp_pan(to.pan, fitted, input.viewport, to.scale);
         if to.scale < 1.0 {
             // Under fit: ease toward the rubber-banded target like any other
@@ -1439,8 +1476,23 @@ mod tests {
         // deltaY is negative when scrolling up on every device here.
         assert!(wheel_zoom_factor(-8.0) > 1.0);
         assert!(wheel_zoom_factor(8.0) < 1.0);
-        // The exact Carousel constant: 1 - dy * 0.03.
-        assert!((wheel_zoom_factor(10.0) - 0.7).abs() < 1e-6);
+        // e^(−dy · rate), which is what makes the ratio the same at every zoom:
+        // two notches are one notch squared…
+        let one = wheel_zoom_factor(-8.0);
+        assert!((wheel_zoom_factor(-16.0) - one * one).abs() < 1e-4);
+        // …and a notch back out is exactly the inverse of a notch in.
+        assert!((wheel_zoom_factor(8.0) * one - 1.0).abs() < 1e-5);
+        // And it is a bigger step than the old linear rule's 1.24 per notch.
+        assert!(one > 1.35, "got {one}");
+    }
+
+    /// A quarter of the window, floored for a short one and capped for a tall
+    /// one — 25 % of a 1440 px screen is further than a dismiss should ever ask.
+    #[test]
+    fn the_dismiss_distance_is_a_quarter_of_the_window_within_bounds() {
+        assert!((dismiss_distance(Vec2::new(875.0, 600.0)) - 150.0).abs() < 0.01);
+        assert_eq!(dismiss_distance(Vec2::new(875.0, 200.0)), DISMISS_DISTANCE_MIN);
+        assert_eq!(dismiss_distance(Vec2::new(2560.0, 1440.0)), DISMISS_DISTANCE_MAX);
     }
 
     #[test]

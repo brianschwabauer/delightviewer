@@ -227,6 +227,8 @@ pub struct Plan {
     pub fps: (u32, u32),
     pub has_video: bool,
     pub has_audio: bool,
+    /// The edit's audio gain in decibels; `0.0` leaves the sound alone.
+    pub gain_db: f32,
     pub container: Container,
     pub mode: Mode,
 }
@@ -289,34 +291,50 @@ pub fn secs(us: i64) -> String {
     format!("{:.6}", us.max(0) as f64 / 1e6)
 }
 
-/// The `atrim`/`concat` chain that keeps `segments` of input stream `input`,
-/// producing `[aout]`. `None` when there is nothing to trim away.
+/// The `atrim`/`concat`/`volume` chain that keeps `segments` of input stream
+/// `input` at `gain_db`, producing `[aout]`. `None` when neither the duration
+/// nor the level is being changed — an empty `segments` means "keep all of it".
 ///
 /// `asetpts=N/SR/TB` after each `atrim` is what makes `concat` join them: an
 /// `atrim`ed stream keeps its original timestamps, and concatenating two
 /// streams that both start at 2 s produces two seconds of silence.
-pub fn audio_filter(segments: &[Range], input: usize) -> Option<String> {
-    if segments.is_empty() {
+///
+/// The gain rides on the end of the same chain rather than in a separate `-af`:
+/// `-filter_complex` and `-af` cannot both feed one output, so a gain-only save
+/// still builds a chain — one with nothing in it but the gain.
+pub fn audio_filter(segments: &[Range], input: usize, gain_db: f32) -> Option<String> {
+    if segments.is_empty() && gain_db == 0.0 {
         return None;
     }
-    let mut parts = Vec::with_capacity(segments.len() + 1);
-    for (i, (a, b)) in segments.iter().enumerate() {
-        parts.push(format!(
-            "[{input}:a]atrim=start={}:end={},asetpts=N/SR/TB[a{i}]",
-            secs(*a),
-            secs(*b)
-        ));
+    let mut parts = Vec::with_capacity(segments.len() + 2);
+    // The pad the gain reads, and — with no gain — the chain's own output.
+    let last = if gain_db == 0.0 { "aout" } else { "acut" };
+    match segments.len() {
+        // Gain only: the source stream goes straight into the volume filter.
+        0 => parts.push(format!("[{input}:a]anull[{last}]")),
+        _ => {
+            for (i, (a, b)) in segments.iter().enumerate() {
+                parts.push(format!(
+                    "[{input}:a]atrim=start={}:end={},asetpts=N/SR/TB[a{i}]",
+                    secs(*a),
+                    secs(*b)
+                ));
+            }
+            if segments.len() == 1 {
+                // One segment needs no concat — rename its pad instead of
+                // building a one-input concat filter that does nothing.
+                parts[0] = parts[0].replace("[a0]", &format!("[{last}]"));
+            } else {
+                let inputs: String = (0..segments.len()).map(|i| format!("[a{i}]")).collect();
+                parts.push(format!(
+                    "{inputs}concat=n={}:v=0:a=1[{last}]",
+                    segments.len()
+                ));
+            }
+        }
     }
-    if segments.len() == 1 {
-        // One segment needs no concat — rename its pad instead of building a
-        // one-input concat filter that does nothing.
-        parts[0] = parts[0].replace("[a0]", "[aout]");
-    } else {
-        let inputs: String = (0..segments.len()).map(|i| format!("[a{i}]")).collect();
-        parts.push(format!(
-            "{inputs}concat=n={}:v=0:a=1[aout]",
-            segments.len()
-        ));
+    if gain_db != 0.0 {
+        parts.push(format!("[{last}]volume={gain_db:.2}dB[aout]"));
     }
     Some(parts.join(";"))
 }
@@ -350,8 +368,11 @@ pub fn exact_args(plan: &Plan, dest: &Path) -> Vec<String> {
         a.push(plan.src.to_string_lossy().into_owned());
     }
 
-    let filter = if plan.has_audio && !plan.is_whole() {
-        audio_filter(&plan.segments, audio_input)
+    let filter = if plan.has_audio {
+        // An untrimmed save passes no segments at all, so a gain-only chain is
+        // a `volume` and nothing else.
+        let segments: &[Range] = if plan.is_whole() { &[] } else { &plan.segments };
+        audio_filter(segments, audio_input, plan.gain_db)
     } else {
         None
     };
@@ -727,6 +748,7 @@ mod tests {
             fps: (25, 1),
             has_video: true,
             has_audio: true,
+            gain_db: 0.0,
             container: Container::Mp4,
             mode: Mode::Exact,
         }
@@ -746,7 +768,7 @@ mod tests {
 
     #[test]
     fn one_kept_range_needs_no_concat() {
-        let f = audio_filter(&[(500_000, 2_500_000)], 1).expect("filter");
+        let f = audio_filter(&[(500_000, 2_500_000)], 1, 0.0).expect("filter");
         assert_eq!(
             f,
             "[1:a]atrim=start=0.500000:end=2.500000,asetpts=N/SR/TB[aout]"
@@ -756,7 +778,8 @@ mod tests {
 
     #[test]
     fn several_kept_ranges_concat_in_order() {
-        let f = audio_filter(&[(0, 1_000_000), (2_000_000, 3_000_000)], 1).expect("filter");
+        let f =
+            audio_filter(&[(0, 1_000_000), (2_000_000, 3_000_000)], 1, 0.0).expect("filter");
         assert!(f.contains("[1:a]atrim=start=0.000000:end=1.000000,asetpts=N/SR/TB[a0]"));
         assert!(f.contains("[1:a]atrim=start=2.000000:end=3.000000,asetpts=N/SR/TB[a1]"));
         assert!(f.ends_with("[a0][a1]concat=n=2:v=0:a=1[aout]"));
@@ -764,7 +787,32 @@ mod tests {
 
     #[test]
     fn no_segments_means_no_filter() {
-        assert!(audio_filter(&[], 1).is_none());
+        assert!(audio_filter(&[], 1, 0.0).is_none());
+    }
+
+    /// A gain with no trim is a chain of its own — there is no `-af` to put it
+    /// on once `-filter_complex` is in the argument list.
+    #[test]
+    fn a_gain_alone_still_builds_a_chain() {
+        let f = audio_filter(&[], 1, 6.0).expect("filter");
+        assert_eq!(f, "[1:a]anull[acut];[acut]volume=6.00dB[aout]");
+        // …and with a trim it rides on the end of the trim's own chain.
+        let f = audio_filter(&[(0, 1_000_000)], 1, -3.5).expect("filter");
+        assert!(f.ends_with("[acut];[acut]volume=-3.50dB[aout]"));
+        assert!(f.starts_with("[1:a]atrim=start=0.000000:end=1.000000"));
+    }
+
+    /// The whole point of the field: an untrimmed clip whose gain was nudged
+    /// still gets its audio rewritten, where before it was mapped straight
+    /// across and the edit was silently dropped.
+    #[test]
+    fn an_untrimmed_save_with_a_gain_filters_the_audio() {
+        let mut p = plan();
+        p.segments = vec![(0, 3_000_000)];
+        p.gain_db = 4.0;
+        let s = joined(&exact_args(&p, Path::new("/f/out.part")));
+        assert!(s.contains("-filter_complex [1:a]anull[acut];[acut]volume=4.00dB[aout]"));
+        assert!(s.contains("-map [aout]"));
     }
 
     #[test]
@@ -1016,6 +1064,7 @@ mod tests {
             fps: (25, 1),
             has_video: true,
             has_audio: true,
+            gain_db: 0.0,
             container: Container::Mp4,
             mode: Mode::Exact,
         }

@@ -37,7 +37,7 @@ use crate::gesture::{fit_size, Vec2, View};
 
 /// The tools on the toolbar, in toolbar order (§5's `a b e p t x c`, plus the
 /// highlighter and the hand).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Tool {
     /// No tool: drags pan the picture, exactly as they do in view mode. Not in
     /// §5 — see the progress log — but edit mode has to keep the gesture layer
@@ -54,7 +54,14 @@ pub enum Tool {
 }
 
 impl Tool {
-    /// Toolbar order.
+    /// Every tool there is, in the order §5 lists them.
+    ///
+    /// No longer the *toolbar* — five of these share one slot now
+    /// ([`Tool::SHAPES`], and see [`Media::toolbar`]) — so nothing in the app
+    /// walks this list any more. It stays because it is the definition of
+    /// "every tool", which is what the sweeps that check each one has an icon,
+    /// a key and a cursor are written against.
+    #[allow(dead_code)]
     pub const ALL: &'static [Tool] = &[
         Tool::Pan,
         Tool::Arrow,
@@ -66,6 +73,28 @@ impl Tool {
         Tool::Pixelate,
         Tool::Crop,
     ];
+
+    /// The five tools that share the toolbar's one **shape** slot, in the order
+    /// its dropdown lists them.
+    ///
+    /// They are the tools you reach for occasionally and then not again for an
+    /// hour: five separate buttons spent a third of the strip on the tail of
+    /// the distribution, and the arrow — which is most of what anybody draws —
+    /// was one of nine identical boxes rather than the second thing on the bar.
+    /// Photoshop's answer, and this one: one slot, wearing whichever of them
+    /// you used last.
+    pub const SHAPES: &'static [Tool] = &[
+        Tool::Box,
+        Tool::Ellipse,
+        Tool::Highlight,
+        Tool::Pen,
+        Tool::Text,
+    ];
+
+    /// Does this tool live in the shape slot?
+    pub fn is_shape(self) -> bool {
+        Tool::SHAPES.contains(&self)
+    }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -101,6 +130,27 @@ impl Tool {
     pub fn claims_drag(self) -> bool {
         self != Tool::Pan
     }
+
+    /// What the pointer looks like with this tool in hand (`delightful-ui` §2:
+    /// a wrong or missing cursor reads as broken). The crop's own handles say
+    /// more than this does and override it (`crop::Handle::cursor`).
+    pub fn cursor(self) -> egui::CursorIcon {
+        match self {
+            // Not a tool: the picture is the thing being handled.
+            Tool::Pan => egui::CursorIcon::Grab,
+            // Everything drawn by dragging a rectangle out of a corner, which
+            // is what a crosshair means everywhere else.
+            Tool::Arrow | Tool::Box | Tool::Ellipse | Tool::Highlight | Tool::Pen => {
+                egui::CursorIcon::Crosshair
+            }
+            // A caret, because a click here starts typing.
+            Tool::Text => egui::CursorIcon::Text,
+            // The spreadsheet cell cursor: a crosshair that says "a region of
+            // this grid", which is exactly what a mosaic is.
+            Tool::Pixelate => egui::CursorIcon::Cell,
+            Tool::Crop => egui::CursorIcon::Crosshair,
+        }
+    }
 }
 
 /// What edit mode is open on — which decides which tools exist (§6 M5).
@@ -125,12 +175,34 @@ pub enum Media {
 }
 
 impl Media {
-    /// The toolbar, for this kind of document.
-    pub fn tools(self) -> &'static [Tool] {
+    /// Can this document be drawn on with `tool` at all? A key that names a
+    /// tool this document does not have means nothing here — it is not a
+    /// mis-press to complain about.
+    pub fn allows(self, tool: Tool) -> bool {
         match self {
-            Media::Still | Media::Animated => Tool::ALL,
-            Media::Video => &[Tool::Pan, Tool::Crop],
-            Media::Audio => &[],
+            Media::Still | Media::Animated => true,
+            Media::Video => matches!(tool, Tool::Pan | Tool::Crop),
+            Media::Audio => false,
+        }
+    }
+
+    /// The toolbar's slots, in order, with the shape slot standing in for
+    /// whichever of [`Tool::SHAPES`] is in hand.
+    pub fn toolbar(self, shape: Tool) -> Vec<Tool> {
+        match self {
+            Media::Still | Media::Animated => {
+                vec![Tool::Pan, Tool::Arrow, shape, Tool::Pixelate, Tool::Crop]
+            }
+            Media::Video => vec![Tool::Pan, Tool::Crop],
+            Media::Audio => Vec::new(),
+        }
+    }
+
+    /// Which slot of [`Media::toolbar`] is the shape slot, if any.
+    pub fn shape_slot(self) -> Option<usize> {
+        match self {
+            Media::Still | Media::Animated => Some(2),
+            _ => None,
         }
     }
 
@@ -171,6 +243,14 @@ pub struct EditState {
     pub doc: EditDoc,
     pub history: History,
     pub tool: Tool,
+    /// The last shape used, which is what the toolbar's one shape slot wears
+    /// and what clicking it picks up. Defaults to the box.
+    pub shape: Tool,
+    /// Is the shape slot's dropdown showing? Opened by the caret, or by
+    /// pressing and holding the slot itself.
+    pub shape_menu_open: bool,
+    /// Is the save button's dropdown showing?
+    pub save_menu_open: bool,
     /// Index into [`PALETTE`].
     pub color: usize,
     /// Is the palette dropdown showing? The toolbar wears one swatch — the one
@@ -211,6 +291,9 @@ impl EditState {
                 Media::Still | Media::Animated => Tool::Arrow,
                 _ => Tool::Pan,
             },
+            shape: Tool::Box,
+            shape_menu_open: false,
+            save_menu_open: false,
             color: 0,
             palette_open: false,
             size: StrokeSize::default(),
@@ -283,6 +366,14 @@ impl EditState {
         !self.saved && !self.doc.is_clean()
     }
 
+    /// Shut every dropdown on the strip. They are mutually exclusive — two
+    /// open menus over one small window is two menus you have to dismiss.
+    pub fn close_menus(&mut self) {
+        self.palette_open = false;
+        self.shape_menu_open = false;
+        self.save_menu_open = false;
+    }
+
     /// `+`/`-` — one step along small → medium → large.
     pub fn set_size(&mut self, delta: i32) {
         self.size = self.size.step(delta);
@@ -292,8 +383,8 @@ impl EditState {
     /// Returns false when there was nothing to cancel and Esc should fall
     /// through to leaving edit mode.
     pub fn cancel(&mut self) -> bool {
-        if self.palette_open {
-            self.palette_open = false;
+        if self.palette_open || self.shape_menu_open || self.save_menu_open {
+            self.close_menus();
             return true;
         }
         if self.text.take().is_some() {
@@ -515,7 +606,13 @@ mod tests {
     /// is that annotating a gif is not a different editor.
     #[test]
     fn an_animated_still_gets_the_whole_still_toolbar() {
-        assert_eq!(Media::Animated.tools(), Media::Still.tools());
+        assert_eq!(
+            Media::Animated.toolbar(Tool::Box),
+            Media::Still.toolbar(Tool::Box)
+        );
+        for &tool in Tool::ALL {
+            assert!(Media::Animated.allows(tool), "{tool:?}");
+        }
         assert!(Media::Animated.has_annotations());
         assert_eq!(
             Media::from_kind(dlv_doc::DocKind::AnimatedStill),
@@ -525,8 +622,43 @@ mod tests {
         let s = EditState::new(Path::new("/tmp/x.gif"), Media::Animated);
         assert_eq!(s.tool, Tool::Arrow);
         // A clip is still the short toolbar, and a document is still nothing.
-        assert_eq!(Media::Video.tools().len(), 2);
+        assert_eq!(Media::Video.toolbar(Tool::Box).len(), 2);
+        assert!(!Media::Video.allows(Tool::Arrow));
+        assert!(Media::Video.allows(Tool::Crop));
         assert!(!Media::Video.has_annotations());
+        assert!(Media::Audio.toolbar(Tool::Box).is_empty());
+    }
+
+    /// The five shapes share one slot, and the slot is where the toolbar puts
+    /// whichever of them is in hand.
+    #[test]
+    fn the_shape_slot_holds_five_tools_and_the_bar_shows_the_last_one() {
+        assert_eq!(Tool::SHAPES.len(), 5);
+        for &tool in Tool::SHAPES {
+            assert!(tool.is_shape(), "{tool:?}");
+        }
+        for &tool in &[Tool::Pan, Tool::Arrow, Tool::Pixelate, Tool::Crop] {
+            assert!(!tool.is_shape(), "{tool:?} must keep its own slot");
+        }
+        let slot = Media::Still.shape_slot().expect("a still has a shape slot");
+        assert_eq!(Media::Still.toolbar(Tool::Pen)[slot], Tool::Pen);
+        assert_eq!(Media::Video.shape_slot(), None);
+    }
+
+    /// Every tool says what the pointer should look like — the missing cursor
+    /// is what made the edit layer feel like a picture you could not touch.
+    #[test]
+    fn every_tool_names_a_cursor() {
+        use egui::CursorIcon;
+        assert_eq!(Tool::Pan.cursor(), CursorIcon::Grab);
+        assert_eq!(Tool::Text.cursor(), CursorIcon::Text);
+        assert_eq!(Tool::Arrow.cursor(), CursorIcon::Crosshair);
+        assert_eq!(Tool::Pixelate.cursor(), CursorIcon::Cell);
+        // Nothing falls back to the plain arrow: that is the "no tool" answer,
+        // and the pan tool is the only slot that means it.
+        for &tool in Tool::ALL {
+            assert_ne!(tool.cursor(), CursorIcon::Default, "{tool:?}");
+        }
     }
 
     /// The stroke is three presets, and it is measured against the picture —
@@ -556,6 +688,10 @@ mod tests {
     #[test]
     fn escape_cancels_innermost_first() {
         let mut s = EditState::new(Path::new("/tmp/x.png"), Media::Still);
+        // A menu is the outermost thing of all — Esc shuts it and nothing else.
+        s.save_menu_open = true;
+        assert!(s.cancel());
+        assert!(!s.save_menu_open);
         s.grade_open = true;
         s.text = Some(TextEntry {
             at: Point::default(),

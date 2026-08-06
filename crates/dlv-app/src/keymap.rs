@@ -270,7 +270,13 @@ impl Keymap {
         }
     }
 
-    /// First binding for a command (for the help overlay), preferring Global.
+    /// The binding to *advertise* for a command, in the help overlay.
+    ///
+    /// The easiest one to press wins: fewest chords, then fewest modifiers,
+    /// and only then the Global one. A command bound both to `↑` in view mode
+    /// and to `Shift`+`↑` everywhere should be taught as `↑` — the shifted
+    /// form exists for the contexts where the plain key is spoken for, which
+    /// is not something a help sheet needs to explain.
     pub fn binding_label(&self, cmd: Command) -> Option<String> {
         let fmt = |e: &Entry| {
             e.seq
@@ -279,10 +285,22 @@ impl Keymap {
                 .collect::<Vec<_>>()
                 .join(" ")
         };
+        let mods = |e: &Entry| {
+            e.seq
+                .iter()
+                .map(|c| c.mods.ctrl as u8 + c.mods.shift as u8 + c.mods.alt as u8)
+                .sum::<u8>()
+        };
         self.entries
             .iter()
             .filter(|e| e.cmd == cmd)
-            .min_by_key(|e| if e.context == Context::Global { 0 } else { 1 })
+            .min_by_key(|e| {
+                (
+                    e.seq.len(),
+                    mods(e),
+                    if e.context == Context::Global { 0 } else { 1 },
+                )
+            })
             .map(fmt)
     }
 
@@ -331,6 +349,12 @@ impl Keymap {
         // ── View (§5) ───────────────────────────────────────────────────────
         reg(View, vec![Chord::plain(Key::ArrowLeft)], Command::PrevSibling);
         reg(View, vec![Chord::plain(Key::ArrowRight)], Command::NextSibling);
+        // Left/right walks the folder, so up/down is the volume — the pairing
+        // every media player on the machine already has, and the axis was
+        // unbound. `Shift`+ the same arrows stays bound globally, for the
+        // contexts (a PDF's pages) where the plain ones are spoken for.
+        reg(View, vec![Chord::plain(Key::ArrowUp)], Command::VolumeUp);
+        reg(View, vec![Chord::plain(Key::ArrowDown)], Command::VolumeDown);
         // `g` opens the grade panel from view mode, the same way `c` opens the
         // crop from view mode — reaching for a control *is* the request to
         // edit, and having to press Tab first is a step that carries no
@@ -838,6 +862,36 @@ mod tests {
                 "{chord:?}"
             );
         }
+    }
+
+    /// Up and down are the volume, plainly — the axis left/right does not use.
+    /// The shifted forms stay bound globally for the contexts where the plain
+    /// arrows already mean something (a PDF's pages, the grade panel's rows),
+    /// but the help sheet teaches the easy one.
+    #[test]
+    fn the_arrows_are_the_volume_and_the_help_teaches_the_unshifted_form() {
+        let km = Keymap::default_bindings();
+        let view = [Context::View, Context::Global];
+        assert_eq!(
+            km.lookup(&view, &[], Chord::plain(Key::ArrowUp)),
+            Lookup::Match(Command::VolumeUp)
+        );
+        assert_eq!(
+            km.lookup(&view, &[], Chord::plain(Key::ArrowDown)),
+            Lookup::Match(Command::VolumeDown)
+        );
+        assert_eq!(km.binding_label(Command::VolumeUp).as_deref(), Some("⏶"));
+        // A PDF still owns them for its pages, which is why the shifted pair
+        // has to keep existing.
+        let pdf = [Context::Pdf, Context::View, Context::Global];
+        assert_eq!(
+            km.lookup(&pdf, &[], Chord::plain(Key::ArrowUp)),
+            Lookup::Match(Command::PageUp)
+        );
+        assert_eq!(
+            km.lookup(&pdf, &[], Chord::shift(Key::ArrowUp)),
+            Lookup::Match(Command::VolumeUp)
+        );
     }
 
     /// The crop nudge: an arrow with any of the three modifiers is a crop

@@ -58,15 +58,18 @@ keys:
   ?             show the full keymap
   q, Esc        quit
   ←/→, gg/G     previous / next file, first / last
+  ↑/↓           volume — in edit mode, the clip's own gain
   =/-, 0, 1, 2  zoom, fit, 100%, 200%
   k, Space      play / pause · j / l shuttle · , / . frame step
+  [ / ]         jump to the previous / next mark (in, out, cut edges)
   i             info panel
   y / Y         copy image / copy path
   d / u         trash / undo · D delete permanently
   r / R         rename · rename from scratch (keeps the extension)
   Tab, a b e …  edit mode — Tab toggles it, and any tool key enters it:
-                a b e h p t x arrow/box/ellipse/highlight/pen/text/
-                pixelate · c crop · v pan · g grade
+                v pan · a arrow · c crop · x pixelate · g grade
+                b e h p t box/ellipse/highlight/pen/text — one toolbar
+                slot, wearing the last one used (hold it for the list)
                 1-9 colour · +/- stroke size · 0 reset all edits
                 u / Ctrl+r undo / redo
                 video: i/o trim in/out · X cut range

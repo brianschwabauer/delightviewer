@@ -153,7 +153,7 @@ pub const WIDTH_DEFAULT: f32 = 7.0;
 /// of the same shape whatever its pixel count — and three choices is the whole
 /// control, because a number nobody can predict the look of is worse than a
 /// default that is right almost every time.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum StrokeSize {
     Small,
     #[default]
@@ -362,6 +362,11 @@ pub struct EditDoc {
     pub trim: Option<(i64, i64)>,
     /// Ranges removed from the middle (§6 M5's `X`), in source microseconds.
     pub cuts: Vec<(i64, i64)>,
+    /// Audio gain, in decibels. `0.0` — the `Default` — is the source's own
+    /// level, which is why the field is dB rather than a multiplier: the
+    /// identity has to be the zero value or every `EditDoc::default()` in the
+    /// app would have to know about it.
+    pub gain_db: f32,
 }
 
 impl EditDoc {
@@ -373,6 +378,13 @@ impl EditDoc {
             && self.grade.is_identity()
             && self.trim.is_none()
             && self.cuts.is_empty()
+            && self.gain_db == 0.0
+    }
+
+    /// The gain as a linear multiplier — what a mixer wants, and what ffmpeg's
+    /// `volume` filter takes when it is not given a `dB` suffix.
+    pub fn gain_factor(&self) -> f32 {
+        10.0f32.powf(self.gain_db / 20.0)
     }
 
     /// A one-line summary for the "unsaved edits" toast.
@@ -396,6 +408,9 @@ impl EditDoc {
             0 => {}
             1 => parts.push("1 cut".to_string()),
             n => parts.push(format!("{n} cuts")),
+        }
+        if self.gain_db != 0.0 {
+            parts.push(format!("{:+.1} dB", self.gain_db));
         }
         parts.join(", ")
     }
