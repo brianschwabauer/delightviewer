@@ -672,11 +672,14 @@ mod tests {
         let dest = saver.reserve_ext(&source, "png");
 
         let mut edit = EditDoc::default();
-        edit.annots.push(AnnotOp::Rect {
-            rect: Rect { x0: 4.0, y0: 4.0, x1: 28.0, y1: 20.0 },
-            style: Style::default(),
-            angle: 0.0,
-        });
+        edit.annots.push(
+            AnnotOp::Rect {
+                rect: Rect { x0: 4.0, y0: 4.0, x1: 28.0, y1: 20.0 },
+                style: Style::default(),
+                angle: 0.0,
+            }
+            .into(),
+        );
         saver.submit(Job::Still(StillJob {
             dest: dest.clone(),
             format: Format::Png,

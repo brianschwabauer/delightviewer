@@ -16,12 +16,14 @@
 //!
 //! Edit mode targets **stills**, since M5 **video and audio**, and since M6
 //! **animated stills**. `Tab` on a document still says so and stays in view
-//! mode (annotating a PDF page is M3's-handoff's problem). On a clip the tools
-//! that make sense make sense: the grade and the crop preview live through the
-//! frame shader, and `i`/`o`/`X` cut it down — see [`trim`]. On an animated
-//! still **every** still tool is available and the picture keeps moving: the
-//! ops are stored once, in source pixels, and the bake puts them on every
-//! frame identically (`dlv_doc::animsave`).
+//! mode (annotating a PDF page is M3's-handoff's problem). On a clip the grade
+//! and the crop preview live through the frame shader and `i`/`o`/`;`/`'` cut
+//! it down — see [`trim`] — and the full still tool set draws on it too, each
+//! mark anchored at the playhead for as long as the editbar's slider says
+//! ([`EditState::new_span`]). On an animated still **every** still tool is
+//! available and the picture keeps moving: the ops are stored once, in source
+//! pixels, and the bake puts them on every frame identically
+//! (`dlv_doc::animsave`).
 
 pub mod annotate;
 pub mod crop;
@@ -30,7 +32,10 @@ pub mod trim;
 
 use std::path::{Path, PathBuf};
 
-use dlv_doc::edit::{AnnotOp, EditDoc, History, Point, Rect, Style, StrokeSize, PALETTE};
+use dlv_doc::edit::{
+    Annot, AnnotOp, EditDoc, History, Point, Rect, Span, Style, StrokeSize,
+    ANNOT_DURATION_DEFAULT_US, ANNOT_DURATION_MAX_US, ANNOT_DURATION_MIN_US, PALETTE,
+};
 use dlv_doc::Orientation;
 
 use crate::gesture::{fit_size, Vec2, View};
@@ -155,12 +160,15 @@ impl Tool {
 
 /// What edit mode is open on — which decides which tools exist (§6 M5).
 ///
-/// A clip gets the crop and the grade and the trim keys, and **not** the
-/// annotation tools: an arrow drawn on frame 40 is a question this viewer does
-/// not answer (does it stay for the whole clip? follow the subject?), and
-/// offering a tool whose result is silently dropped at save time would be
-/// worse than not offering it. An audio file has no picture at all, so it gets
-/// the trim keys and nothing else.
+/// A clip gets the crop, the grade, the trim keys **and**, since the video
+/// annotations, the whole still tool set. M5 refused them on a model question
+/// rather than a technical one — "does the arrow stay for the whole clip? does
+/// it follow the subject?" — and the answer is neither: an annotation on a
+/// clip is a static overlay anchored at the playhead, lasting [`TimeSpan`]'s
+/// worth of seconds and then gone. An audio file has no picture at all, so it
+/// gets the trim keys and nothing else.
+///
+/// [`TimeSpan`]: dlv_doc::edit::Span
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Media {
     Still,
@@ -177,23 +185,19 @@ pub enum Media {
 impl Media {
     /// Can this document be drawn on with `tool` at all? A key that names a
     /// tool this document does not have means nothing here — it is not a
-    /// mis-press to complain about.
-    pub fn allows(self, tool: Tool) -> bool {
-        match self {
-            Media::Still | Media::Animated => true,
-            Media::Video => matches!(tool, Tool::Pan | Tool::Crop),
-            Media::Audio => false,
-        }
+    /// mis-press to complain about. Only a sound file has none of them: since
+    /// the video annotations, everything with a picture takes every tool.
+    pub fn allows(self, _tool: Tool) -> bool {
+        self != Media::Audio
     }
 
     /// The toolbar's slots, in order, with the shape slot standing in for
     /// whichever of [`Tool::SHAPES`] is in hand.
     pub fn toolbar(self, shape: Tool) -> Vec<Tool> {
         match self {
-            Media::Still | Media::Animated => {
+            Media::Still | Media::Animated | Media::Video => {
                 vec![Tool::Pan, Tool::Arrow, shape, Tool::Pixelate, Tool::Crop]
             }
-            Media::Video => vec![Tool::Pan, Tool::Crop],
             Media::Audio => Vec::new(),
         }
     }
@@ -201,14 +205,20 @@ impl Media {
     /// Which slot of [`Media::toolbar`] is the shape slot, if any.
     pub fn shape_slot(self) -> Option<usize> {
         match self {
-            Media::Still | Media::Animated => Some(2),
-            _ => None,
+            Media::Still | Media::Animated | Media::Video => Some(2),
+            Media::Audio => None,
         }
     }
 
     /// Does the palette and the stroke width mean anything here?
     pub fn has_annotations(self) -> bool {
-        matches!(self, Media::Still | Media::Animated)
+        !matches!(self, Media::Audio)
+    }
+
+    /// Does an annotation drawn here get a time window — and therefore does the
+    /// editbar carry the slider that sets how long one lasts?
+    pub fn is_timed(self) -> bool {
+        matches!(self, Media::Video)
     }
 
     pub fn from_kind(kind: dlv_doc::DocKind) -> Media {
@@ -326,9 +336,37 @@ pub struct EditState {
     /// (§6 M5). Not part of the document: it is a half-typed gesture, and it
     /// must not land on the undo stack.
     pub pending_cut: Option<i64>,
+    /// Where the playhead is and where the clip ends, restated every frame from
+    /// the transport ([`EditState::set_clock`]). `None` for everything with no
+    /// time axis, which is what makes a still's annotations timeless.
+    pub clock: Option<Clock>,
+    /// How long a **new** annotation lasts, in microseconds — the editbar's
+    /// scrubbable number. Only new ones: once an annotation exists its window
+    /// is a fact about the document, and changing this must not reach back and
+    /// alter six marks you already placed.
+    pub annot_duration_us: i64,
+    /// The number being *typed* into that control, when it has been clicked
+    /// rather than dragged. Live text, so it holds whatever is half-entered —
+    /// [`dlv_doc::edit`]'s value only moves when it commits.
+    pub duration_field: Option<DurationField>,
     /// True once the current document has been written to a file, so leaving
     /// does not nag about edits that are already on disk.
     pub saved: bool,
+}
+
+/// The duration control, being typed into.
+pub struct DurationField {
+    pub text: String,
+    /// Take focus on the first frame, as the rename and annotation fields do.
+    pub fresh: bool,
+}
+
+/// The transport, as the edit layer needs it: where the playhead is, and where
+/// the clip ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Clock {
+    pub now_us: i64,
+    pub end_us: i64,
 }
 
 impl EditState {
@@ -339,11 +377,12 @@ impl EditState {
             doc: EditDoc::default(),
             history: History::new(),
             // Arrow is the tool a screenshot annotator reaches for first, and
-            // it is satty's default too — but a clip has no arrow, and lands
-            // on the hand instead.
+            // it is satty's default too — on a clip as much as on a still,
+            // since a clip has an arrow now. A sound file has no tools, so it
+            // lands on the hand.
             tool: match media {
-                Media::Still | Media::Animated => Tool::Arrow,
-                _ => Tool::Pan,
+                Media::Audio => Tool::Pan,
+                _ => Tool::Arrow,
             },
             shape: Tool::Box,
             shape_menu_open: false,
@@ -360,8 +399,85 @@ impl EditState {
             crop: None,
             text: None,
             pending_cut: None,
+            clock: None,
+            annot_duration_us: ANNOT_DURATION_DEFAULT_US,
+            duration_field: None,
             saved: true,
         }
+    }
+
+    /// Restate the transport. Called once a frame while edit mode — or preview
+    /// mode's overlay — is open on a clip, so no path into the mode can forget
+    /// to say what time it is.
+    pub fn set_clock(&mut self, clock: Option<Clock>) {
+        self.clock = clock;
+    }
+
+    /// The playhead, for everything that asks "is this one on screen".
+    pub fn now_us(&self) -> Option<i64> {
+        self.clock.map(|c| c.now_us)
+    }
+
+    /// The window an annotation committed **right now** would get. `None` on a
+    /// document with no clock, which is every still.
+    pub fn new_span(&self) -> Option<Span> {
+        self.clock
+            .map(|c| Span::at(c.now_us, self.annot_duration_us, c.end_us))
+    }
+
+    /// Drop anything from the selection that the playhead has run past. The
+    /// handles of a mark that is no longer on screen are handles on nothing.
+    pub fn prune_selection(&mut self) {
+        let now = self.now_us();
+        let annots = &self.doc.annots;
+        self.selected
+            .retain(|i| annots.get(*i).is_some_and(|a| a.visible_at(now)));
+        if self.selected.is_empty() {
+            self.grab = None;
+        }
+    }
+
+    /// How long the next annotation lasts, held to the range the control
+    /// offers — what a scrub and a typed number both land on.
+    pub fn set_annot_duration(&mut self, us: i64) {
+        self.annot_duration_us = us.clamp(ANNOT_DURATION_MIN_US, ANNOT_DURATION_MAX_US);
+    }
+
+    /// Is a field on this session taking the keyboard?
+    ///
+    /// While one is, the keymap stands down entirely (`App::route_keys`): `q`
+    /// has to type a `q` into a note, and — the reason this now covers two
+    /// fields rather than one — `1`–`9` is the colour palette, so typing "12"
+    /// into a field of digits would otherwise repaint the strip twice on its
+    /// way to a number.
+    pub fn claims_keyboard(&self) -> bool {
+        self.text.is_some() || self.duration_field.is_some()
+    }
+
+    /// Click the number: open it for typing, primed with what it says now, so
+    /// the first keystroke can replace the whole of it.
+    pub fn open_duration_field(&mut self) {
+        self.duration_field = Some(DurationField {
+            text: (self.annot_duration_us / 1_000_000).to_string(),
+            fresh: true,
+        });
+    }
+
+    /// Close the field, taking what was typed if it parses. Garbage puts the
+    /// old number back — the one thing a field of digits must never do is
+    /// silently mean a number nobody typed.
+    ///
+    /// `keep` is false for Esc, which discards whatever is in it.
+    pub fn close_duration_field(&mut self, keep: bool) -> bool {
+        let Some(field) = self.duration_field.take() else {
+            return false;
+        };
+        if keep {
+            if let Some(us) = crate::ui::editbar::parse_duration(&field.text) {
+                self.set_annot_duration(us);
+            }
+        }
+        true
     }
 
     /// The stroke width, in source pixels, for a picture of this size — see
@@ -388,12 +504,19 @@ impl EditState {
         self.saved = false;
     }
 
+    /// Land a finished annotation, with the window the clock says it gets.
+    ///
+    /// **The window is taken here, at the commit**, not at the press that
+    /// started the drag: a shape's anchor is the moment it became a shape, and
+    /// for the one op that is typed rather than dragged — text — the commit is
+    /// the only moment there is. One rule for all seven.
     pub fn push(&mut self, op: AnnotOp) {
         if op.is_degenerate() {
             return;
         }
+        let shown = self.new_span();
         self.checkpoint();
-        self.doc.annots.push(op);
+        self.doc.annots.push(Annot { op, shown });
     }
 
     pub fn undo(&mut self) -> bool {
@@ -498,6 +621,13 @@ impl EditState {
     pub fn cancel(&mut self) -> bool {
         if self.palette_open || self.shape_menu_open || self.save_menu_open {
             self.close_menus();
+            return true;
+        }
+        // The duration field is the innermost thing on the strip, and — unlike
+        // the text annotation below it — Esc **discards** what is in it. Half
+        // a number is not worth keeping, and there is nothing to lose: the old
+        // duration is still there.
+        if self.close_duration_field(false) {
             return true;
         }
         // **Text is always committed.** Esc leaves the field, it does not
@@ -759,12 +889,10 @@ mod tests {
         // …and it opens on the arrow, like a screenshot does.
         let s = EditState::new(Path::new("/tmp/x.gif"), Media::Animated);
         assert_eq!(s.tool, Tool::Arrow);
-        // A clip is still the short toolbar, and a document is still nothing.
-        assert_eq!(Media::Video.toolbar(Tool::Box).len(), 2);
-        assert!(!Media::Video.allows(Tool::Arrow));
-        assert!(Media::Video.allows(Tool::Crop));
-        assert!(!Media::Video.has_annotations());
+        // A sound file has no picture, so it has no tools at all.
         assert!(Media::Audio.toolbar(Tool::Box).is_empty());
+        assert!(!Media::Audio.allows(Tool::Arrow));
+        assert!(!Media::Audio.has_annotations());
     }
 
     /// The five shapes share one slot, and the slot is where the toolbar puts
@@ -780,7 +908,7 @@ mod tests {
         }
         let slot = Media::Still.shape_slot().expect("a still has a shape slot");
         assert_eq!(Media::Still.toolbar(Tool::Pen)[slot], Tool::Pen);
-        assert_eq!(Media::Video.shape_slot(), None);
+        assert_eq!(Media::Audio.shape_slot(), None);
     }
 
     /// Every tool says what the pointer should look like — the missing cursor
@@ -873,5 +1001,171 @@ mod tests {
         assert!(s.doc.annots.is_empty());
         assert!(s.redo());
         assert_eq!(s.doc.annots.len(), 1);
+    }
+
+    // ── Annotations on a clip ──────────────────────────────────────────────
+
+    fn clip(now_us: i64) -> EditState {
+        let mut s = EditState::new(Path::new("/tmp/x.mp4"), Media::Video);
+        s.set_clock(Some(Clock {
+            now_us,
+            end_us: 10_000_000,
+        }));
+        s
+    }
+
+    fn a_box() -> AnnotOp {
+        AnnotOp::Rect {
+            rect: Rect::from_size(50.0, 40.0),
+            style: Style::default(),
+            angle: 0.0,
+        }
+    }
+
+    /// A mark on a clip is anchored at the playhead and lasts the slider's
+    /// duration; a mark on a picture with no clock lasts forever.
+    #[test]
+    fn an_annotation_on_a_clip_is_anchored_at_the_playhead() {
+        let mut s = clip(2_000_000);
+        assert_eq!(s.annot_duration_us, ANNOT_DURATION_DEFAULT_US);
+        s.push(a_box());
+        let span = s.doc.annots[0].shown.expect("a clip's mark carries a window");
+        assert_eq!((span.start_us, span.end_us), (2_000_000, 7_000_000));
+
+        // The same push on a still is timeless — the image paths do not know
+        // about time and must not start carrying one.
+        let mut still = EditState::new(Path::new("/tmp/x.png"), Media::Still);
+        still.push(a_box());
+        assert!(still.doc.annots[0].shown.is_none());
+        assert!(still.new_span().is_none());
+    }
+
+    /// The slider sets the duration for **future** marks only. Once a window
+    /// exists it is a fact about the document.
+    #[test]
+    fn the_duration_slider_only_reaches_the_next_annotation() {
+        let mut s = clip(0);
+        s.push(a_box());
+        s.set_annot_duration(12_000_000);
+        s.clock = Some(Clock {
+            now_us: 1_000_000,
+            end_us: 10_000_000,
+        });
+        s.push(a_box());
+        assert_eq!(s.doc.annots[0].shown.expect("first").duration_us(), 5_000_000);
+        assert_eq!(
+            s.doc.annots[1].shown.expect("second").duration_us(),
+            9_000_000, // clamped to the clip's end, not the twelve asked for
+        );
+        // …and the slider is held to its own ends.
+        s.set_annot_duration(0);
+        assert_eq!(s.annot_duration_us, ANNOT_DURATION_MIN_US);
+        s.set_annot_duration(i64::MAX);
+        assert_eq!(s.annot_duration_us, ANNOT_DURATION_MAX_US);
+    }
+
+    /// The playhead running past a mark takes it off the screen — and the
+    /// selection with it, because handles on something invisible are handles
+    /// on nothing.
+    #[test]
+    fn the_selection_lets_go_of_a_mark_the_playhead_has_run_past() {
+        let mut s = clip(1_000_000);
+        s.push(a_box());
+        s.select_only(0);
+        s.grab = None;
+        assert!(s.doc.annots[0].visible_at(s.now_us()));
+        s.prune_selection();
+        assert_eq!(s.selected, vec![0]);
+
+        s.set_clock(Some(Clock {
+            now_us: 9_000_000,
+            end_us: 10_000_000,
+        }));
+        assert!(!s.doc.annots[0].visible_at(s.now_us()));
+        s.prune_selection();
+        assert!(s.selected.is_empty(), "an invisible mark stayed selected");
+        // It is still in the document — out of sight is not deleted.
+        assert_eq!(s.doc.annots.len(), 1);
+    }
+
+    /// Undo and redo walk a clip's annotations exactly as they walk a still's,
+    /// windows and all — the snapshot stack never had to learn about time.
+    #[test]
+    fn undo_puts_a_clips_annotation_back_with_its_window() {
+        let mut s = clip(3_000_000);
+        s.push(a_box());
+        assert!(s.is_dirty());
+        assert_eq!(s.doc.summary(), "1 annotation");
+        assert!(s.undo());
+        assert!(s.doc.annots.is_empty());
+        assert!(s.redo());
+        assert_eq!(
+            s.doc.annots[0].shown.expect("window").start_us,
+            3_000_000
+        );
+    }
+
+    /// Clicking the number opens it primed with what it already says; Enter
+    /// takes what was typed, Esc and garbage both put the old number back.
+    #[test]
+    fn the_duration_field_commits_on_enter_and_reverts_on_anything_else() {
+        let mut s = clip(0);
+        assert!(!s.close_duration_field(true), "nothing open to close");
+
+        s.open_duration_field();
+        assert_eq!(
+            s.duration_field.as_ref().expect("open").text,
+            "5",
+            "it opens on the value it is showing"
+        );
+        s.duration_field.as_mut().expect("open").text = "12".into();
+        assert!(s.close_duration_field(true));
+        assert_eq!(s.annot_duration_us, 12_000_000);
+        assert!(s.duration_field.is_none());
+
+        // Esc: whatever was typed is dropped.
+        s.open_duration_field();
+        s.duration_field.as_mut().expect("open").text = "3".into();
+        assert!(s.close_duration_field(false));
+        assert_eq!(s.annot_duration_us, 12_000_000);
+
+        // Committed garbage is the old number too — a field of digits must
+        // never quietly mean a number nobody typed.
+        s.open_duration_field();
+        s.duration_field.as_mut().expect("open").text = "later".into();
+        assert!(s.close_duration_field(true));
+        assert_eq!(s.annot_duration_us, 12_000_000);
+
+        // …and out of range clamps rather than reverting.
+        s.open_duration_field();
+        s.duration_field.as_mut().expect("open").text = "900".into();
+        assert!(s.close_duration_field(true));
+        assert_eq!(s.annot_duration_us, ANNOT_DURATION_MAX_US);
+    }
+
+    /// Esc unwinds the field before anything else on the strip — it is the
+    /// innermost thing there is — and it is the one field Esc *discards*.
+    #[test]
+    fn escape_closes_the_duration_field_first() {
+        let mut s = clip(0);
+        s.grade_open = true;
+        s.select_only(0);
+        s.open_duration_field();
+        s.duration_field.as_mut().expect("open").text = "20".into();
+        assert!(s.cancel());
+        assert!(s.duration_field.is_none());
+        assert_eq!(s.annot_duration_us, ANNOT_DURATION_DEFAULT_US, "Esc kept it");
+        // …and the things under it are still there for the next press.
+        assert!(s.grade_open);
+    }
+
+    /// Only a clip has a duration to give a mark, so only a clip carries the
+    /// number.
+    #[test]
+    fn only_a_clip_is_timed() {
+        assert!(Media::Video.is_timed());
+        for media in [Media::Still, Media::Animated, Media::Audio] {
+            assert!(!media.is_timed(), "{media:?}");
+        }
     }
 }

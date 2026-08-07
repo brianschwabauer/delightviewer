@@ -40,7 +40,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
-use dlv_doc::edit::Rect;
+use dlv_doc::edit::{Annot, Rect};
 use dlv_doc::grade::GradeParams;
 use dlv_doc::trim::{self, Range};
 
@@ -321,6 +321,12 @@ pub struct Plan {
     pub duration_us: i64,
     pub crop: Option<Rect>,
     pub grade: GradeParams,
+    /// The annotations, each with the stretch of **source** time it is on
+    /// screen for. The walk draws the ones whose window covers each decoded
+    /// frame's own pts, which is why trim and cuts need no special case: a
+    /// frame that survives them arrives here carrying its original timestamp,
+    /// so the file shows exactly what the preview showed at that moment.
+    pub annots: Vec<Annot>,
     /// Source frame size, in pixels.
     pub source_size: (u32, u32),
     /// Source frame rate as a rational, for the rawvideo input.
@@ -376,6 +382,15 @@ impl Plan {
             w as f32 / sw.max(1) as f32,
             h as f32 / sh.max(1) as f32,
         ]
+    }
+
+    /// The annotations on screen at `pts_us`, in drawing order.
+    pub fn annots_at(&self, pts_us: i64) -> Vec<&dlv_doc::edit::AnnotOp> {
+        self.annots
+            .iter()
+            .filter(|a| a.visible_at(Some(pts_us)))
+            .map(|a| &a.op)
+            .collect()
     }
 
     pub fn kept_us(&self) -> i64 {
@@ -752,6 +767,8 @@ fn walk(
     let mut dec = dv_media::VideoDecoder::open(&plan.src)
         .map_err(|e| format!("opening {}: {e}", plan.src.display()))?;
     let window = plan.window();
+    let (ox, oy, _, _) = plan.crop_pixels();
+    let (w, h) = plan.output_size();
     let expected = plan.expected_frames().max(1);
     let mut written = 0u64;
     let mut last_reported = -1.0f32;
@@ -774,6 +791,20 @@ fn walk(
                 break;
             }
             let rgba = renderer.render(&frame, window, &plan.grade)?;
+            // The annotations go on last, on the CPU, through the still bake's
+            // own rasterizer — the same tiny-skia path a screenshot and a gif
+            // take, so an arrow on a clip is the same arrow. The shader has
+            // already cropped, so they are drawn into the crop's own frame
+            // (`annotate_region`).
+            let ops = plan.annots_at(frame.pts_us);
+            let annotated;
+            let rgba: &[u8] = if ops.is_empty() {
+                rgba
+            } else {
+                annotated = dlv_doc::save::annotate_region(w, h, rgba.to_vec(), ox, oy, &ops)
+                    .map_err(|e| format!("drawing the annotations: {e}"))?;
+                &annotated
+            };
             stdin
                 .write_all(rgba)
                 .map_err(|e| format!("piping a frame to ffmpeg: {e}"))?;
@@ -935,6 +966,7 @@ mod tests {
             duration_us: 3_000_000,
             crop: None,
             grade: GradeParams::default(),
+            annots: Vec::new(),
             source_size: (320, 240),
             fps: (25, 1),
             has_video: true,
@@ -1222,6 +1254,97 @@ mod tests {
         assert_eq!(p.window(), [0.0, 0.0, 1.0, 1.0]);
     }
 
+    /// The walk asks one question per frame, and this is it: which marks does
+    /// this frame's own pts fall inside?
+    #[test]
+    fn the_walk_draws_only_the_annotations_that_cover_the_frame() {
+        use dlv_doc::edit::{Annot, AnnotOp, Point, Span, Style};
+
+        let arrow = |x: f32| AnnotOp::Arrow {
+            from: Point::new(x, 0.0),
+            to: Point::new(x + 40.0, 40.0),
+            style: Style::default(),
+        };
+        let mut p = plan();
+        p.annots = vec![
+            Annot::timed(
+                arrow(0.0),
+                Span {
+                    start_us: 0,
+                    end_us: 1_000_000,
+                },
+            ),
+            Annot::timed(
+                arrow(100.0),
+                Span {
+                    start_us: 900_000,
+                    end_us: 2_500_000,
+                },
+            ),
+        ];
+        assert_eq!(p.annots_at(0).len(), 1);
+        assert_eq!(p.annots_at(950_000).len(), 2);
+        // Half-open at the end: the frame a window stops on is already past it.
+        assert_eq!(p.annots_at(1_000_000).len(), 1);
+        assert_eq!(p.annots_at(2_400_000).len(), 1);
+        assert!(p.annots_at(2_500_000).is_empty());
+        assert!(p.annots_at(9_000_000).is_empty());
+    }
+
+    /// **The trim/cut interaction.** A window is in source time and the walk
+    /// reads each decoded frame's own source pts, so a mark shows over exactly
+    /// the source moments it covers — however the clip is cut down around it. A
+    /// mark that lives entirely inside a removed range simply never appears.
+    #[test]
+    fn a_window_survives_a_trim_and_falls_into_a_cut() {
+        use dlv_doc::edit::{Annot, AnnotOp, Rect as ARect, Span, Style};
+
+        let mark = |a, b| {
+            Annot::timed(
+                AnnotOp::Rect {
+                    rect: ARect::from_size(20.0, 20.0),
+                    style: Style::default(),
+                    angle: 0.0,
+                },
+                Span {
+                    start_us: a,
+                    end_us: b,
+                },
+            )
+        };
+        let mut p = plan();
+        // Trimmed to 0.5–2.5 s with 1.2–1.6 s cut out of the middle.
+        p.segments = trim::kept_segments(3_000_000, Some((500_000, 2_500_000)), &[(
+            1_200_000, 1_600_000,
+        )]);
+        assert_eq!(p.segments, vec![(500_000, 1_200_000), (1_600_000, 2_500_000)]);
+        p.annots = vec![
+            mark(0, 400_000),                 // before the in point
+            mark(600_000, 1_100_000),         // inside the first kept span
+            mark(1_250_000, 1_500_000),       // wholly inside the cut
+            mark(1_500_000, 1_800_000),       // straddling the cut's far edge
+            mark(2_600_000, 2_900_000),       // after the out point
+        ];
+
+        // What the walk would draw, frame by frame, over the frames it keeps.
+        let drawn = |t: i64| p.annots_at(t).len();
+        assert_eq!(drawn(700_000), 1);
+        assert_eq!(drawn(1_050_000), 1);
+        assert_eq!(drawn(1_150_000), 0); // its window ran out before the cut did
+        assert_eq!(drawn(1_700_000), 1); // the straddling one, on its kept half
+        assert_eq!(drawn(2_000_000), 0);
+        // The three that no kept frame can reach never get drawn at all: no
+        // frame at 0.2 s, 1.3 s or 2.7 s is written.
+        for (a, b) in &p.segments {
+            for t in [0, 200_000, 1_300_000, 2_700_000] {
+                assert!(t < *a || t >= *b, "{t} should not be in a kept segment");
+            }
+        }
+        // …and the mark inside the cut is only ever visible where nothing is
+        // written, which is the same statement said from its own side.
+        assert_eq!(drawn(1_300_000), 1);
+    }
+
     #[test]
     fn the_frame_estimate_follows_the_kept_length() {
         let p = plan();
@@ -1331,6 +1454,7 @@ mod tests {
             duration_us: 3_000_000,
             crop: None,
             grade: GradeParams::default(),
+            annots: Vec::new(),
             source_size: (320, 240),
             fps: (25, 1),
             has_video: true,
@@ -1396,6 +1520,56 @@ mod tests {
         assert!(
             (bright - 197.0).abs() < 4.0,
             "+1 stop of exposure on 144 should be ~197, got {bright:.1}"
+        );
+    }
+
+    /// §the video annotations: a mark reaches the **file**, on the frames its
+    /// window covers and on no others. The one test that runs the whole path —
+    /// the shader, the tiny-skia rasterizer and ffmpeg — end to end.
+    #[test]
+    fn an_annotation_reaches_only_the_frames_its_window_covers() {
+        use dlv_doc::edit::{Annot, AnnotOp, Rect as ARect, Span, Style};
+
+        if !have_ffmpeg() {
+            eprintln!("an_annotation_reaches: no ffmpeg — skipped");
+            return;
+        }
+        let Some((device, queue)) = headless() else {
+            eprintln!("an_annotation_reaches: no wgpu adapter — skipped");
+            return;
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src = fixture(dir.path());
+        let dest = dir.path().join("clip-annot.mp4");
+        let mut plan = base_plan(&src, dest.clone(), vec![(0, 1_000_000)]);
+        // A red box whose stroke is wide enough to fill the frame, up for the
+        // first half second only.
+        plan.annots = vec![Annot::timed(
+            AnnotOp::Rect {
+                rect: ARect::from_size(320.0, 240.0),
+                style: Style {
+                    color: [255, 0, 0, 255],
+                    width: 400.0,
+                },
+                angle: 0.0,
+            },
+            Span {
+                start_us: 0,
+                end_us: 500_000,
+            },
+        )];
+        run(&plan, Some(&device), Some(&queue), &mut |_| true).expect("the annotated export");
+
+        let mean_red = |rgb: &[u8]| {
+            let n = (rgb.len() / 3).max(1) as f64;
+            rgb.chunks_exact(3).map(|p| p[0] as f64).sum::<f64>() / n
+        };
+        let early = mean_red(&frame_rgb(&dest, 0.2, dir.path()));
+        let late = mean_red(&frame_rgb(&dest, 0.8, dir.path()));
+        assert!(early > 200.0, "the mark is not on the early frame: {early:.1}");
+        assert!(
+            (late - 144.0).abs() < 6.0,
+            "the mark outlived its window: {late:.1}"
         );
     }
 

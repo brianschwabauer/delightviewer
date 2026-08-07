@@ -129,12 +129,43 @@ pub struct Marks<'a> {
     pub doc: &'a dlv_doc::edit::EditDoc,
     /// The first `X` press, waiting for its second.
     pub pending_cut: Option<i64>,
+    /// Is edit mode open? Edit mode draws the trim, the cuts and the in/out
+    /// brackets; **preview mode draws only the annotation lane**, because the
+    /// annotations are the one edit preview mode is already showing — they are
+    /// painted over the frame there exactly as they are in edit mode, so a
+    /// timeline that did not say where they were would be the one surface
+    /// disagreeing with the picture. The trim and the cuts stay edit-only
+    /// because preview mode plays the *whole* clip and marks for a shortening
+    /// it is not performing would be marks about nothing on screen.
+    pub editing: bool,
 }
 
 /// How tall the edit bands are: enough to read as a region of the clip rather
 /// than as a thicker bit of track, and short enough to sit under the handle.
 const BAND_H: f32 = 14.0;
 const CUT_COLOR: Color32 = Color32::from_rgb(146, 52, 52);
+
+/// The annotation lane: where the stretches that carry a mark are drawn, and
+/// how they are told apart from everything else on the bar.
+///
+/// **Its own lane, below the band.** Every existing mark straddles the track's
+/// own centre line — the trim dims it, a cut strikes through it, the brackets
+/// stand across it — because all three are statements about *which frames get
+/// written*. An annotation is not: the frames are all still there, something is
+/// merely drawn on some of them. So it gets a lane of its own under the band,
+/// where nothing else lives, in a dim accent at a third of the band's height:
+/// distinct from the in/out brackets (same hue, but those are 2 px verticals
+/// across the band) by position, thickness and weight all three.
+const LANE_GAP: f32 = 4.0;
+const LANE_H: f32 = 2.5;
+/// The count badge, for a merged stretch holding more than one mark. Sized so
+/// it sits between the band's bottom edge and the strip's — it is the one thing
+/// in this lane that needs height, and there is exactly enough.
+const COUNT_H: f32 = 8.0;
+const COUNT_FONT: f32 = 8.0;
+/// A stretch narrower than this has no room for a badge, and a numeral spilling
+/// out of its own range would be a numeral pointing at the wrong seconds.
+const COUNT_MIN_W: f32 = 13.0;
 
 /// Where the strip's controls landed, so the pointer layer can claim exactly
 /// the bar as a scrubber and exactly the glyph as a button.
@@ -346,53 +377,100 @@ pub fn draw(
                 egui::pos2(at(to).max(at(from) + 1.5), mid + BAND_H / 2.0),
             )
         };
-        let (in_us, out_us) = marks
-            .doc
-            .trim
-            .map_or((0, duration), |(x, y)| (x.min(y), x.max(y)));
-        // The ends that will not be written: darkened, so what survives is
-        // what is *lit*.
-        for (from, to) in [(0, in_us), (out_us, duration)] {
-            if to > from {
+        // ── The annotation lane, under the band ────────────────────────────
+        //
+        // Drawn first of the marks, so a bracket or a cut edge that happens to
+        // land on the same pixel column is the thing on top: the annotation is
+        // the quietest statement here and it stands down for the loud ones.
+        let lane_mid = mid + BAND_H / 2.0 + LANE_GAP;
+        for (span, count) in marks.doc.annot_ranges() {
+            let (x0, x1) = (at(span.start_us), at(span.end_us));
+            let x1 = x1.max(x0 + 2.0);
+            painter.rect_filled(
+                Rect::from_min_max(
+                    egui::pos2(x0, lane_mid - LANE_H / 2.0),
+                    egui::pos2(x1, lane_mid + LANE_H / 2.0),
+                ),
+                CornerRadius::same(1),
+                a(ACCENT, 0.62),
+            );
+            // How many, but only when there is more than one and there is room
+            // to say so — one mark needs no badge saying "1", and that is most
+            // of them.
+            if count > 1 && x1 - x0 >= COUNT_MIN_W {
+                let label = count.to_string();
+                let w = crate::ui::text_width(painter, &label, COUNT_FONT).max(4.0);
+                let badge = Rect::from_center_size(
+                    egui::pos2((x0 + x1) / 2.0, lane_mid),
+                    egui::vec2(w + 7.0, COUNT_H),
+                );
                 painter.rect_filled(
-                    band(from, to),
-                    CornerRadius::same(2),
-                    a(Color32::BLACK, 0.62),
+                    badge,
+                    CornerRadius::same((COUNT_H / 2.0) as u8),
+                    a(ACCENT, 0.85),
+                );
+                painter.text(
+                    badge.center(),
+                    Align2::CENTER_CENTER,
+                    &label,
+                    FontId::proportional(COUNT_FONT),
+                    a(Color32::from_rgb(16, 16, 22), 1.0),
                 );
             }
         }
-        // Cuts on top, so an explicit removal reads as a removal rather than
-        // as an absence. Only the part inside the trim bites, so only that
-        // part is drawn.
-        for (x, y) in &marks.doc.cuts {
-            let (from, to) = ((*x.min(y)).max(in_us), (*y.max(x)).min(out_us));
-            if to > from {
-                painter.rect_filled(band(from, to), CornerRadius::same(2), a(CUT_COLOR, 1.0));
-            }
-        }
-        // The in/out brackets, only once they have been moved off the file's
-        // own edges.
-        if marks.doc.trim.is_some() {
-            for (x, dir) in [(at(in_us), 1.0f32), (at(out_us), -1.0)] {
-                let stroke = egui::Stroke::new(2.0, a(ACCENT, 1.0));
-                let (top, bottom) = (mid - BAND_H / 2.0, mid + BAND_H / 2.0);
-                painter.line_segment([egui::pos2(x, top), egui::pos2(x, bottom)], stroke);
-                for y in [top + 1.0, bottom - 1.0] {
-                    painter.line_segment([egui::pos2(x, y), egui::pos2(x + dir * 5.0, y)], stroke);
+        // Everything below is edit mode's own — see [`Marks::editing`].
+        if marks.editing {
+            let (in_us, out_us) = marks
+                .doc
+                .trim
+                .map_or((0, duration), |(x, y)| (x.min(y), x.max(y)));
+            // The ends that will not be written: darkened, so what survives is
+            // what is *lit*.
+            for (from, to) in [(0, in_us), (out_us, duration)] {
+                if to > from {
+                    painter.rect_filled(
+                        band(from, to),
+                        CornerRadius::same(2),
+                        a(Color32::BLACK, 0.62),
+                    );
                 }
             }
-        }
-        // The pending `X` mark, dashed so it does not read as a committed edge.
-        if let Some(mark) = marks.pending_cut {
-            let x = at(mark);
-            let mut y = mid - BAND_H / 2.0;
-            while y < mid + BAND_H / 2.0 {
-                let end = (y + 3.0).min(mid + BAND_H / 2.0);
-                painter.line_segment(
-                    [egui::pos2(x, y), egui::pos2(x, end)],
-                    egui::Stroke::new(2.0, a(crate::ui::DANGER, 1.0)),
-                );
-                y += 6.0;
+            // Cuts on top, so an explicit removal reads as a removal rather than
+            // as an absence. Only the part inside the trim bites, so only that
+            // part is drawn.
+            for (x, y) in &marks.doc.cuts {
+                let (from, to) = ((*x.min(y)).max(in_us), (*y.max(x)).min(out_us));
+                if to > from {
+                    painter.rect_filled(band(from, to), CornerRadius::same(2), a(CUT_COLOR, 1.0));
+                }
+            }
+            // The in/out brackets, only once they have been moved off the file's
+            // own edges.
+            if marks.doc.trim.is_some() {
+                for (x, dir) in [(at(in_us), 1.0f32), (at(out_us), -1.0)] {
+                    let stroke = egui::Stroke::new(2.0, a(ACCENT, 1.0));
+                    let (top, bottom) = (mid - BAND_H / 2.0, mid + BAND_H / 2.0);
+                    painter.line_segment([egui::pos2(x, top), egui::pos2(x, bottom)], stroke);
+                    for y in [top + 1.0, bottom - 1.0] {
+                        painter.line_segment(
+                            [egui::pos2(x, y), egui::pos2(x + dir * 5.0, y)],
+                            stroke,
+                        );
+                    }
+                }
+            }
+            // The pending `X` mark, dashed so it does not read as a committed edge.
+            if let Some(mark) = marks.pending_cut {
+                let x = at(mark);
+                let mut y = mid - BAND_H / 2.0;
+                while y < mid + BAND_H / 2.0 {
+                    let end = (y + 3.0).min(mid + BAND_H / 2.0);
+                    painter.line_segment(
+                        [egui::pos2(x, y), egui::pos2(x, end)],
+                        egui::Stroke::new(2.0, a(crate::ui::DANGER, 1.0)),
+                    );
+                    y += 6.0;
+                }
             }
         }
     }
@@ -498,6 +576,92 @@ mod tests {
         // The track leaves room at each end for the handle to stretch into,
         // rather than pushing it over the timecode beside it.
         const { assert!(OVERSHOOT_ROOM + 7.5 / 2.0 >= MAX_OVERSHOOT * 0.8) };
+    }
+
+    /// The annotation lane has a lane of its own: clear of the edit band that
+    /// holds the trim, the cuts and the in/out brackets, and inside the strip.
+    /// Position is what tells it apart from the brackets, which are the same
+    /// accent hue, so the clearance is the design.
+    #[test]
+    fn the_annotation_lane_is_clear_of_the_band_and_inside_the_strip() {
+        let half_strip = HEIGHT / 2.0;
+        let lane_mid = BAND_H / 2.0 + LANE_GAP;
+        // Below the band…
+        assert!(lane_mid - LANE_H / 2.0 >= BAND_H / 2.0, "{lane_mid}");
+        // …and the count badge, which is the tall part, still fits between the
+        // band's bottom edge and the strip's.
+        assert!(lane_mid - COUNT_H / 2.0 >= BAND_H / 2.0 - 0.01, "{lane_mid}");
+        assert!(lane_mid + COUNT_H / 2.0 <= half_strip + 0.01, "{lane_mid}");
+        // The lane is a hairline beside the band, not a second band.
+        const { assert!(LANE_H < BAND_H / 4.0) };
+    }
+
+    /// The strip draws with marks in both modes and with every kind of edit on
+    /// it at once — the one test that would catch a painter panic on a lane
+    /// nobody laid out. Preview mode passes `editing: false` and gets the lane
+    /// alone.
+    #[test]
+    fn the_strip_draws_the_lane_in_both_modes() {
+        use dlv_doc::edit::{Annot, AnnotOp, EditDoc, Rect as ARect, Span, Style};
+
+        let mark = |a, b| {
+            Annot::timed(
+                AnnotOp::Rect {
+                    rect: ARect::from_size(10.0, 10.0),
+                    style: Style::default(),
+                    angle: 0.0,
+                },
+                Span {
+                    start_us: a,
+                    end_us: b,
+                },
+            )
+        };
+        let doc = EditDoc {
+            // Two that merge into a counted stretch, one alone, and one so
+            // short it can only ever be the two-pixel minimum.
+            annots: vec![
+                mark(0, 2_000_000),
+                mark(1_000_000, 3_000_000),
+                mark(6_000_000, 8_000_000),
+                mark(9_000_000, 9_001_000),
+            ],
+            trim: Some((500_000, 9_500_000)),
+            cuts: vec![(4_000_000, 5_000_000)],
+            ..Default::default()
+        };
+        assert_eq!(doc.annot_ranges().len(), 3);
+        let state = TransportState {
+            position_us: 2_000_000,
+            duration_us: 10_000_000,
+            playing: false,
+            rate: 1.0,
+            muted: false,
+            volume: 1.0,
+        };
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            let area = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(875.0, 600.0));
+            for editing in [true, false] {
+                let hits = draw(
+                    ui.painter(),
+                    area,
+                    &state,
+                    1.0,
+                    None,
+                    Grab::default(),
+                    Some(Marks {
+                        doc: &doc,
+                        pending_cut: Some(7_000_000),
+                        editing,
+                    }),
+                );
+                let hits = hits.expect("the strip lays out at 875 px");
+                // The lane lives inside the strip whichever mode drew it.
+                let strip = rect(area);
+                assert!(strip.contains_rect(hits.bar));
+            }
+        });
     }
 
     #[test]

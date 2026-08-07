@@ -91,6 +91,15 @@ const BYPASS_HOLD: Duration = Duration::from_millis(220);
 /// enough that the hold does not feel like waiting.
 const MENU_HOLD: Duration = Duration::from_millis(320);
 
+/// A press on the annotation-duration number, from the moment it went down.
+/// The same press means two things — a scrub or a click that opens the field —
+/// and `moved` is which one it has turned out to be.
+struct DurationScrub {
+    from_x: f32,
+    from_us: i64,
+    moved: bool,
+}
+
 /// One `↑`/`↓` step on a clip's gain, in decibels, and the range it is held
 /// to. A decibel is the unit the ear hears in; ±24 is as far as any sane
 /// recording needs pushing and −30 is quiet enough to be a fade to nothing.
@@ -823,6 +832,10 @@ pub struct App {
     /// A press being held on the toolbar: what it landed on, when it started,
     /// and whether holding it has already opened that control's dropdown.
     bar_press: Option<(ui::editbar::Hit, Instant, bool)>,
+    /// A press being held on the annotation-duration number: where it started,
+    /// what the value was then, and whether it has travelled far enough to be
+    /// a scrub rather than a click.
+    duration_scrub: Option<DurationScrub>,
     /// The cursor whatever claimed the pointer this frame asked for. `None`
     /// falls back to the gesture layer's own answer (`frame`).
     cursor: Option<egui::CursorIcon>,
@@ -916,6 +929,7 @@ impl App {
             hovers: ui::hover::Hovers::new(),
             bar_hot: None,
             bar_press: None,
+            duration_scrub: None,
             cursor: None,
             toasts: ui::toast::Toasts::new(),
             meta: None,
@@ -2219,6 +2233,36 @@ impl App {
         Some((*info, at.clamp(0, info.duration_us.max(0))))
     }
 
+    /// Is the annotation-duration number open for typing? While it is, it owns
+    /// the keyboard (`route_keys`).
+    fn editing_duration(&self) -> bool {
+        self.edit_mode
+            && self
+                .edit
+                .as_ref()
+                .is_some_and(|s| s.duration_field.is_some())
+    }
+
+    /// Tell the edit session what time it is.
+    ///
+    /// Restated every frame rather than at the `Tab`, for the reason the swipe
+    /// rule is: there is then no path into or out of edit mode, and no seek,
+    /// that can leave the annotations reading the playhead of a moment ago. A
+    /// document with no transport gets `None`, which is what makes every
+    /// annotation on it timeless.
+    fn sync_edit_clock(&mut self) {
+        let clock = self.edit_clip().map(|(info, at)| crate::edit::Clock {
+            now_us: at,
+            end_us: info.duration_us.max(0),
+        });
+        if let Some(state) = &mut self.edit {
+            state.set_clock(clock);
+            // A mark the playhead has run past is no longer on screen, so it
+            // cannot still be wearing handles.
+            state.prune_selection();
+        }
+    }
+
     /// Where the picture is on screen this frame, and which part of it is
     /// showing — see `edit/mod.rs`. `None` when there is nothing to map onto.
     /// The crop the *preview* is showing through, which is the document's crop
@@ -2275,10 +2319,11 @@ impl App {
             // texture (`AnimState::tick`), so by the time anything draws it,
             // it already carries everything.
             Some(DocKind::AnimatedStill) => true,
-            // A clip has no CPU bake: its grade rides the frame shader and
-            // its crop is still a window on the source. Annotations were
-            // never saved on a clip, so there is nothing else to be honest
-            // about (§6 M5).
+            // A clip has no CPU bake: its grade rides the frame shader and its
+            // crop is still a window on the source, and its annotations are
+            // painted over the top by egui — in preview mode as in edit mode,
+            // because only the frames the walk writes ever carry them in
+            // pixels.
             _ => false,
         }
     }
@@ -2479,6 +2524,70 @@ impl App {
                         self.editbar_action(hit, input.now);
                     }
                 }
+                // ── The scrubbable number ───────────────────────────────────
+                //
+                // One press means two things, told apart by whether it moves:
+                // a press that travels is a scrub, a press that does not is a
+                // click and opens the field for typing. Exactly the shape the
+                // shape slot and the save button already use for press-versus-
+                // hold, with distance standing in for time.
+                if let Some(scrub) = &mut self.duration_scrub {
+                    if pointer.down {
+                        let dx = pos.x - scrub.from_x;
+                        if dx.abs() >= ui::editbar::DURATION_SCRUB_THRESHOLD {
+                            scrub.moved = true;
+                        }
+                        if scrub.moved {
+                            let next = ui::editbar::duration_scrubbed(scrub.from_us, dx);
+                            if let Some(state) = &mut self.edit {
+                                state.set_annot_duration(next);
+                            }
+                        }
+                    }
+                    self.cursor = Some(egui::CursorIcon::ResizeHorizontal);
+                } else if over == Some(ui::editbar::Hit::Duration) {
+                    // The double-arrow that says "drag me sideways" — the one
+                    // cursor a scrubbable number is recognized by.
+                    self.cursor = Some(match self.editing_duration() {
+                        true => egui::CursorIcon::Text,
+                        false => egui::CursorIcon::ResizeHorizontal,
+                    });
+                }
+                if pointer.pressed && over == Some(ui::editbar::Hit::Duration) {
+                    let from_us = self
+                        .edit
+                        .as_ref()
+                        .map(|s| s.annot_duration_us)
+                        .unwrap_or_default();
+                    self.duration_scrub = Some(DurationScrub {
+                        from_x: pos.x,
+                        from_us,
+                        moved: false,
+                    });
+                }
+                if pointer.released {
+                    if let Some(scrub) = self.duration_scrub.take() {
+                        // Never travelled: it was a click, and a click on a
+                        // number means "let me type one".
+                        if !scrub.moved && over == Some(ui::editbar::Hit::Duration) {
+                            if let Some(state) = &mut self.edit {
+                                if state.duration_field.is_none() {
+                                    annotate::commit_text(state);
+                                    state.close_menus();
+                                    state.open_duration_field();
+                                }
+                            }
+                        }
+                    }
+                }
+                // A press on any *other* control lands what is in the field —
+                // the same "click away to stop typing" the annotation field
+                // has, and the reason this one needs no close button.
+                if pointer.pressed && over != Some(ui::editbar::Hit::Duration) {
+                    if let Some(state) = &mut self.edit {
+                        state.close_duration_field(true);
+                    }
+                }
                 // The hold itself, measured while the button is still down.
                 if pointer.down {
                     if let Some((hit, at, opened)) = self.bar_press {
@@ -2529,6 +2638,7 @@ impl App {
             if pointer.pressed {
                 if let Some(state) = &mut self.edit {
                     state.close_menus();
+                    state.close_duration_field(true);
                 }
             }
         }
@@ -2712,6 +2822,10 @@ impl App {
                     state.save_menu_open = !open;
                 }
             }
+            // A value dragged rather than an action fired: the press only starts
+            // the gesture, and the block below reads the pointer's x against the
+            // track for as long as it is held.
+            Hit::Duration => {}
             // The export dialog's own rows are picked where they are hit
             // (`edit_pointer`); this is only the toolbar's dispatcher.
             Hit::ExportRow(_) => {}
@@ -3385,7 +3499,11 @@ impl App {
             return;
         };
         let Some(state) = &self.edit else { return };
-        let (src, edit) = (state.path.clone(), state.doc.clone());
+        let (src, mut edit) = (state.path.clone(), state.doc.clone());
+        // One frame is one moment, so it carries the annotations that are on
+        // screen at that moment and no others. The still bake has no clock to
+        // ask, which is why the filtering happens here.
+        edit.annots.retain(|a| a.visible_at(Some(at)));
         let Some((device, queue)) = self
             .gfx
             .as_ref()
@@ -3467,12 +3585,6 @@ impl App {
         let Some(state) = &self.edit else { return };
         let path = state.path.clone();
         let doc = state.doc.clone();
-        if !doc.annots.is_empty() {
-            self.toasts.notify(
-                "Annotations on a clip are not saved (§6 M5)".to_string(),
-                true,
-            );
-        }
         let segments = dlv_doc::trim::kept_segments(info.duration_us, doc.trim, &doc.cuts);
         if segments.is_empty() {
             self.toasts
@@ -3494,6 +3606,10 @@ impl App {
             duration_us: info.duration_us,
             crop: doc.crop,
             grade: doc.grade,
+            // Each one carries its own window, in source microseconds — the
+            // same clock `segments` are cut on, so a frame that survives the
+            // trim carries whatever was over it when it was previewed.
+            annots: doc.annots.clone(),
             source_size: (info.width.max(2), info.height.max(2)),
             fps: info.fps,
             has_video,
@@ -4542,8 +4658,15 @@ impl App {
             self.route_save_as(ctx);
             return out;
         }
-        // Same for the text-annotation field: `q` types a q.
-        if self.edit_mode && self.edit.as_ref().is_some_and(|s| s.text.is_some()) {
+        // Same for the strip's own fields — the text annotation, and the
+        // duration number once it has been clicked open (`claims_keyboard`):
+        // `q` types a q, and `1` types a 1 rather than picking red.
+        if self.edit_mode
+            && self
+                .edit
+                .as_ref()
+                .is_some_and(crate::edit::EditState::claims_keyboard)
+        {
             return out;
         }
         // …and for the help sheet, which is a filter field the moment it is up.
@@ -4781,6 +4904,7 @@ impl App {
         // Re-stated every frame rather than at the `Tab`, so there is no path
         // into or out of the mode that can forget to say it.
         self.gestures.set_swipe_navigates(!self.edit_mode);
+        self.sync_edit_clock();
         self.upload_neighbours(ui.ctx(), &input);
         // Both are answered by whatever claims the pointer below; anything they
         // are still holding from last frame is stale.
@@ -5521,10 +5645,20 @@ impl App {
             };
             // The trim is drawn *into* the position bar rather than onto a
             // second timeline above it (§the one-instrument rule).
+            //
+            // Handed over in **preview mode too**, where it draws the
+            // annotation lane and nothing else (`Marks::editing`): preview
+            // mode already paints the annotations themselves over the frame,
+            // so the timeline saying where they are is the same statement
+            // twice rather than a new one.
             let marks = self
                 .edit
                 .as_ref()
-                .filter(|_| self.edit_mode && self.edit_clip().is_some())
+                .filter(|state| {
+                    self.edit_clip().is_some()
+                        && (self.edit_mode
+                            || (self.showing_edits() && !state.doc.annots.is_empty()))
+                })
                 .map(|state| (state.doc.clone(), state.pending_cut));
             // In edit mode the strip is the instrument, so it does not fade:
             // a timeline you are cutting must not go away because you stopped
@@ -5549,6 +5683,7 @@ impl App {
                         .map(|(doc, pending_cut)| ui::transport::Marks {
                             doc,
                             pending_cut: *pending_cut,
+                            editing: edit_mode,
                         }),
                 );
             }
@@ -5620,6 +5755,76 @@ impl App {
             }
         } else if response.has_focus() {
             response.surrender_focus();
+        }
+    }
+
+    /// The annotation-duration number, being typed into.
+    ///
+    /// A real `TextEdit`, like the rename field and the text annotation, for
+    /// the same reason all three are: a caret, a selection and an IME are not
+    /// worth hand-rolling. Its **plate and accent border are painted by the
+    /// strip** (`ui::editbar::draw`), so the field lands inside the control's
+    /// own box rather than as a second box over it; this only puts the digits
+    /// and the caret in. Enter commits, Esc discards — both read off the
+    /// widget's own response so they cannot fight the keymap, which is not
+    /// listening anyway (`editing_duration`).
+    fn draw_duration_field(&mut self, ui: &mut egui::Ui, area: egui::Rect) {
+        if !self.editing_duration() {
+            return;
+        }
+        // The layout is recomputed rather than threaded through: it is pure
+        // arithmetic over `area` and the session, and borrowing it across the
+        // mutable borrow below would be the only reason to hold on to it.
+        let control = {
+            let painter = ui.painter().clone();
+            let Some(state) = &self.edit else { return };
+            match ui::editbar::layout(area, state, &painter).duration {
+                Some(r) => r,
+                None => return,
+            }
+        };
+        let Some(state) = &mut self.edit else { return };
+        let Some(field) = &mut state.duration_field else {
+            return;
+        };
+        let response = ui.put(
+            control,
+            egui::TextEdit::singleline(&mut field.text)
+                .font(egui::FontId::proportional(11.5))
+                .horizontal_align(egui::Align::Center)
+                .vertical_align(egui::Align::Center)
+                .margin(egui::Margin::ZERO)
+                .frame(egui::Frame::NONE)
+                .desired_width(f32::INFINITY),
+        );
+        if field.fresh {
+            field.fresh = false;
+            response.request_focus();
+            // Opened with the whole number selected, so the first digit typed
+            // replaces it — which is what "click the number and type 12"
+            // means, and what every scrubbable field does.
+            if let Some(mut s) = egui::TextEdit::load_state(ui.ctx(), response.id) {
+                let n = field.text.chars().count();
+                s.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                    egui::text::CCursor::new(0),
+                    egui::text::CCursor::new(n),
+                )));
+                s.store(ui.ctx(), response.id);
+            }
+        }
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            state.close_duration_field(false);
+            return;
+        }
+        if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            state.close_duration_field(true);
+            return;
+        }
+        // Focus lost some other way — a click elsewhere is handled by the
+        // pointer layer, which commits; anything else keeps the keys landing
+        // here rather than in a keymap that has already stood down.
+        if response.lost_focus() {
+            response.request_focus();
         }
     }
 
@@ -5838,6 +6043,7 @@ impl App {
                 }
             }
             self.draw_text_field(ui, area, now);
+            self.draw_duration_field(ui, area);
         }
 
         // A clip's toast sits above the transport strip: that strip's position
@@ -6379,7 +6585,8 @@ mod tests {
                 },
                 style: Style::default(),
                 angle: 0.0,
-            }],
+            }
+            .into()],
             ..Default::default()
         };
         // Edit mode leaves the frame at its own size: the crop is a window and

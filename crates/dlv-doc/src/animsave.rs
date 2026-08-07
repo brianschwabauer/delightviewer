@@ -706,7 +706,7 @@ mod tests {
                     width: 3.0,
                 },
                 angle: 0.0,
-            }],
+            }.into()],
             ..Default::default()
         };
         let mut edge: Option<[u8; 4]> = None;
@@ -744,7 +744,7 @@ mod tests {
                     width: 6.0,
                 },
                 angle: 0.0,
-            }],
+            }.into()],
             crop: Some(Rect { x0: 10.0, y0: 8.0, x1: 130.0, y1: 100.0 }),
             ..Default::default()
         }
@@ -841,7 +841,7 @@ mod tests {
                     width: 7.0,
                 },
                 angle: 0.0,
-            }],
+            }.into()],
             ..Default::default()
         };
         // The premise: this is a document with nothing else in it.

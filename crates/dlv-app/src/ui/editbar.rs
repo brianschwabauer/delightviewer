@@ -51,6 +51,30 @@ const ICON: f32 = 16.0;
 const SWATCH: f32 = 18.0;
 const CARET_W: f32 = 8.0;
 const SIZE_SLOT: f32 = 24.0;
+/// The annotation-duration control (video only): the number of seconds, and
+/// nothing else.
+///
+/// It was a track with a knob, which cost a third again of the strip's width to
+/// say one small integer. A **scrubbable number** — drag it sideways to change
+/// it, click it to type one — is the same control in the space of its own
+/// value, and it is what every motion tool (After Effects, Blender, Figma) puts
+/// a number in. The tradeoff it makes is that the range is no longer *visible*:
+/// a track shows you that 5 is near the bottom of what is on offer and this
+/// does not. On a control whose whole job is "five seconds, or some other small
+/// number of seconds", that was never the question being asked.
+const DURATION_PAD: f32 = 7.0;
+const DURATION_FONT: f32 = 11.5;
+/// The widest label the control ever wears, so the strip does not shift under
+/// the pointer as the number changes width.
+const DURATION_WIDEST: &str = "30 s";
+/// How far the pointer travels for one second of duration. Six pixels puts the
+/// whole 1–30 s range inside 174 px of drag — a comfortable flick — while
+/// keeping a single second reachable without a steady hand.
+pub const DURATION_PX_PER_SECOND: f32 = 6.0;
+/// How far a press has to travel before it is a scrub and not a click that
+/// wobbled. The same idea, and nearly the same number, as `annotate`'s
+/// `MOVE_THRESHOLD`.
+pub const DURATION_SCRUB_THRESHOLD: f32 = 3.0;
 /// A slot that carries a dropdown caret as well as an icon.
 const MENU_SLOT_W: f32 = SLOT_W + CARET_W + 4.0;
 /// The save control is a **split button**: a save half and a menu half, two
@@ -217,6 +241,9 @@ pub enum Hit {
     /// Open or close the palette dropdown.
     Palette,
     Size(StrokeSize),
+    /// The slider that says how long the **next** annotation lasts. Only a clip
+    /// has one; nothing else on the strip has a value you can drag.
+    Duration,
     /// The save button itself — a plain save.
     Save,
     /// Its caret.
@@ -253,6 +280,8 @@ pub struct Layout {
     /// menu at all".
     pub menu_rect: Option<Rect>,
     pub sizes: Vec<(StrokeSize, Rect)>,
+    /// The annotation-duration slider's whole control, on a clip.
+    pub duration: Option<Rect>,
     /// The grade mode and the one-shot trim keys, as buttons.
     pub actions: Vec<(Action, Rect)>,
     /// The save half of the split button, and the menu half beside it.
@@ -284,6 +313,51 @@ fn clip_actions(media: Media) -> &'static [Action] {
         Media::Video | Media::Audio => &[Action::SetIn, Action::SetOut, Action::Cut],
         Media::Still | Media::Animated => &[],
     }
+}
+
+/// The duration a scrub that started at `from_us` and has travelled `dx`
+/// screen points reaches — snapped to whole seconds and held to the range.
+///
+/// Snapped, because a duration nobody can hit twice is a duration you cannot
+/// compare two annotations by, and a third of a second is not a distinction
+/// anybody makes about how long an arrow stays up.
+pub fn duration_scrubbed(from_us: i64, dx: f32) -> i64 {
+    let secs = (from_us as f64 / 1e6).round() + (dx / DURATION_PX_PER_SECOND).round() as f64;
+    clamp_duration((secs * 1e6) as i64)
+}
+
+/// Hold a duration to the range the control offers.
+pub fn clamp_duration(us: i64) -> i64 {
+    us.clamp(
+        dlv_doc::edit::ANNOT_DURATION_MIN_US,
+        dlv_doc::edit::ANNOT_DURATION_MAX_US,
+    )
+}
+
+/// What a typed duration means, in microseconds — `None` when it means
+/// nothing, which is the signal to put the old value back.
+///
+/// Deliberately forgiving about the unit and the spacing (`12`, `12s`, `12 S`)
+/// and deliberately unforgiving about everything else: a field that guesses at
+/// `1x2` is a field that sets a duration you did not ask for. A number outside
+/// the range is *clamped* rather than rejected — typing 60 plainly means "as
+/// long as it goes", which is not the same mistake as typing a word.
+pub fn parse_duration(text: &str) -> Option<i64> {
+    let t = text.trim().trim_end_matches(['s', 'S']).trim();
+    if t.is_empty() {
+        return None;
+    }
+    let secs: f64 = t.parse().ok()?;
+    if !secs.is_finite() {
+        return None;
+    }
+    Some(clamp_duration((secs.round() * 1e6) as i64))
+}
+
+/// The number the control prints: whole seconds, with the unit, because "5"
+/// alone on a toolbar is a quantity of nothing.
+pub fn duration_label(us: i64) -> String {
+    format!("{} s", (us as f64 / 1e6).round() as i64)
 }
 
 /// The width of the widest row in a list-shaped dropdown.
@@ -338,8 +412,15 @@ pub fn layout(area: Rect, state: &EditState, painter: &Painter) -> Layout {
     // One swatch, not nine: the colour you are drawing with, and a way to get
     // at the other eight. Almost every annotation anybody makes is red, and a
     // palette that is always open spends a third of the strip saying so.
+    let timed = state.media.is_timed();
+    // Sized to the widest number it can ever wear, so the strip does not shift
+    // sideways under the pointer as the value is scrubbed.
+    let duration_w = text_width(painter, DURATION_WIDEST, DURATION_FONT) + DURATION_PAD * 2.0;
     let colors_w = if annots {
-        PALETTE_W + GAP + row_w(StrokeSize::ALL.len(), SIZE_SLOT)
+        PALETTE_W
+            + GAP
+            + row_w(StrokeSize::ALL.len(), SIZE_SLOT)
+            + if timed { GAP + duration_w } else { 0.0 }
     } else {
         0.0
     };
@@ -423,6 +504,7 @@ pub fn layout(area: Rect, state: &EditState, painter: &Painter) -> Layout {
     let mut menu = Vec::new();
     let mut menu_rect = None;
     let mut sizes = Vec::new();
+    let mut duration = None;
     if annots {
         divider(&mut x);
         let button = slot(x, PALETTE_W);
@@ -461,6 +543,15 @@ pub fn layout(area: Rect, state: &EditState, painter: &Painter) -> Layout {
             x += SIZE_SLOT + GAP;
         }
         x -= GAP;
+
+        // How long the mark lasts is the same kind of question as how thick and
+        // what colour it is, so it stands in the same group rather than behind
+        // a divider of its own.
+        if timed {
+            x += GAP;
+            duration = Some(slot(x, duration_w));
+            x += duration_w;
+        }
     }
 
     // ── Save, at the far end and on its own ─────────────────────────────────
@@ -513,6 +604,7 @@ pub fn layout(area: Rect, state: &EditState, painter: &Painter) -> Layout {
         menu,
         menu_rect,
         sizes,
+        duration,
         actions,
         save,
         save_menu,
@@ -586,6 +678,9 @@ pub fn hit(layout: &Layout, pos: Pos2) -> Option<Hit> {
         if r.contains(pos) {
             return Some(Hit::Size(*size));
         }
+    }
+    if layout.duration.is_some_and(|r| r.contains(pos)) {
+        return Some(Hit::Duration);
     }
     for (action, r) in &layout.actions {
         if r.contains(pos) {
@@ -720,6 +815,50 @@ pub fn draw(painter: &Painter, layout: &Layout, state: &EditState, hovers: &Hove
             StrokeSize::Large => 5.0,
         };
         painter.circle_filled(r.center(), radius, if active { ACCENT } else { TEXT_DIM });
+    }
+
+    // How long the next annotation lasts, on a clip: the number, scrubbable.
+    // The only control here that carries a *value* rather than a state, so the
+    // only one that prints one.
+    if let Some(control) = layout.duration {
+        let typing = state.duration_field.is_some();
+        let warm = hovers.hover(Hit::Duration);
+        if typing {
+            // **Being in a field has to look like being in a field** — the
+            // same plate and accent border the text annotation wears while the
+            // keyboard is going into it. The digits themselves are drawn by
+            // the widget (`App::draw_duration_field`).
+            painter.rect_filled(
+                control,
+                CornerRadius::same(PLATE_ROUND),
+                Color32::from_black_alpha(130),
+            );
+            painter.rect_stroke(
+                control,
+                CornerRadius::same(PLATE_ROUND),
+                Stroke::new(1.5, ACCENT),
+                StrokeKind::Middle,
+            );
+        } else {
+            plate(painter, control, false, warm);
+            painter.text(
+                control.center(),
+                Align2::CENTER_CENTER,
+                duration_label(state.annot_duration_us),
+                FontId::proportional(DURATION_FONT),
+                mix(TEXT_DIM, TEXT, warm),
+            );
+            // A hairline under the number: the convention that says "this
+            // digit is draggable" everywhere a scrubbable value exists, and
+            // the only thing on the strip that tells you so before you try.
+            painter.line_segment(
+                [
+                    egui::pos2(control.left() + DURATION_PAD, control.bottom() - 7.0),
+                    egui::pos2(control.right() - DURATION_PAD, control.bottom() - 7.0),
+                ],
+                Stroke::new(1.0, mix(Color32::from_rgb(72, 72, 84), ACCENT, warm)),
+            );
+        }
     }
 
     // The grade mode and the one-shot keys. The grade button is "on" while its
@@ -916,6 +1055,17 @@ fn tip_for(hit: Hit, state: &EditState) -> Option<(String, &'static str)> {
             "1 – 9",
         ),
         Hit::Size(size) => (format!("{} stroke", size.name()), "+ / −"),
+        // The one control with no key: it sets a *number*, and the strip has
+        // no spare pair of keys that would not shadow the transport. Both of
+        // its gestures are in the tip, because neither is discoverable from a
+        // number sitting on a toolbar.
+        Hit::Duration => (
+            format!(
+                "new annotations last {} · click to type",
+                duration_label(state.annot_duration_us)
+            ),
+            "drag",
+        ),
         Hit::Save => ("save a new version".to_string(), "s"),
         Hit::SaveMenu => ("more actions".to_string(), "hold"),
         Hit::Color(_) | Hit::Shape(_) | Hit::SaveAction(_) | Hit::ExportRow(_) => return None,
@@ -935,6 +1085,7 @@ fn anchor_of(layout: &Layout, hit: Hit) -> Option<Rect> {
         Hit::Chip => Some(layout.chip),
         Hit::Palette => layout.palette,
         Hit::Size(size) => layout.sizes.iter().find(|(s, _)| *s == size).map(|(_, r)| *r),
+        Hit::Duration => layout.duration,
         Hit::Save => layout.save.map(|(r, _)| r),
         Hit::SaveMenu => layout.save.map(|(_, r)| r),
         _ => None,
@@ -1511,6 +1662,7 @@ mod tests {
             boxes.extend(layout.tools.iter().map(|(_, r)| *r));
             boxes.extend(layout.palette);
             boxes.extend(layout.sizes.iter().map(|(_, r)| *r));
+            boxes.extend(layout.duration);
             boxes.extend(layout.actions.iter().map(|(_, r)| *r));
             boxes.extend(layout.save.map(|(r, _)| r));
             boxes.extend(layout.save.map(|(_, r)| r));
@@ -1645,16 +1797,17 @@ mod tests {
         assert_eq!(anchor_of(&layout, Hit::SaveMenu), Some(caret));
     }
 
-    /// A clip's toolbar is two tools and no palette, and an audio file's is
-    /// neither — but both still lay out and still hit-test cleanly. The trim
-    /// keys are their own group, and the grade travels with the tools.
+    /// A clip carries the whole tool set *and* the trim keys — the annotation
+    /// tools arrived with the time window — while an audio file has neither a
+    /// tool nor a palette. Both still lay out and still hit-test cleanly. The
+    /// trim keys are their own group, and the grade travels with the tools.
     #[test]
-    fn a_clip_gets_a_shorter_toolbar_and_its_own_groups() {
+    fn a_clip_carries_the_whole_toolbar_and_its_own_groups() {
         for (media, tools, has_palette, actions) in [
             (
                 Media::Video,
-                2,
-                false,
+                5,
+                true,
                 vec![Action::Grade, Action::SetIn, Action::SetOut, Action::Cut],
             ),
             (
@@ -1728,6 +1881,7 @@ mod tests {
                 targets.extend(layout.actions.iter().map(|(a, _)| Hit::Action(*a)));
                 targets.extend(layout.sizes.iter().map(|(s, _)| Hit::Size(*s)));
                 targets.extend(layout.palette.map(|_| Hit::Palette));
+                targets.extend(layout.duration.map(|_| Hit::Duration));
                 targets.extend(layout.shape.map(|_| Hit::ShapeMenu));
                 for hit in targets {
                     let tip = tip_for(hit, &state);
@@ -1805,5 +1959,97 @@ mod tests {
                 draw(ui.painter(), &layout, &state, &Hovers::new());
             }
         });
+    }
+
+    /// The duration number is a clip's alone, it is compact, and both of its
+    /// gestures land: a drag walks it in whole seconds, a click opens it for
+    /// typing.
+    #[test]
+    fn the_duration_number_belongs_to_a_clip_and_is_scrubbable() {
+        use dlv_doc::edit::{
+            ANNOT_DURATION_DEFAULT_US, ANNOT_DURATION_MAX_US, ANNOT_DURATION_MIN_US,
+        };
+
+        for media in [Media::Still, Media::Animated, Media::Audio] {
+            let state = EditState::new(Path::new("/tmp/x"), media);
+            assert!(laid_out(&state).duration.is_none(), "{media:?}");
+        }
+        let state = EditState::new(Path::new("/tmp/x.mp4"), Media::Video);
+        let layout = laid_out(&state);
+        let control = layout.duration.expect("a clip has the number");
+        assert_eq!(hit(&layout, control.center()), Some(Hit::Duration));
+        assert!(layout.rect.contains_rect(control));
+        // Compact: the number and its padding, not a track. The old slider was
+        // 104 px wide and this is the whole point of replacing it.
+        assert!(control.width() < 46.0, "{} px is not compact", control.width());
+        // …and it does not resize as the value changes, or the strip would
+        // shift sideways under the pointer mid-scrub.
+        let mut wide = EditState::new(Path::new("/tmp/x.mp4"), Media::Video);
+        wide.set_annot_duration(ANNOT_DURATION_MAX_US);
+        let widest = laid_out(&wide).duration.expect("the number");
+        assert!((widest.width() - control.width()).abs() < 0.01);
+
+        // The scrub: right adds seconds, left takes them away, and it snaps.
+        let d = ANNOT_DURATION_DEFAULT_US;
+        assert_eq!(duration_scrubbed(d, 0.0), d);
+        assert_eq!(
+            duration_scrubbed(d, DURATION_PX_PER_SECOND * 3.0),
+            d + 3_000_000
+        );
+        assert_eq!(
+            duration_scrubbed(d, -DURATION_PX_PER_SECOND * 2.0),
+            d - 2_000_000
+        );
+        // Half a step still lands on a whole second rather than between two.
+        assert_eq!(
+            duration_scrubbed(d, DURATION_PX_PER_SECOND * 1.4),
+            d + 1_000_000
+        );
+        // Both ends hold, however far the drag runs.
+        assert_eq!(duration_scrubbed(d, -9999.0), ANNOT_DURATION_MIN_US);
+        assert_eq!(duration_scrubbed(d, 9999.0), ANNOT_DURATION_MAX_US);
+        // A scrub is measured from where the press started, so it is
+        // reversible while it stays inside the range: back to the start is
+        // back to the value.
+        for dx in [-12.0f32, -7.0, 7.0, 12.0] {
+            assert_eq!(duration_scrubbed(duration_scrubbed(d, dx), -dx), d, "{dx}");
+        }
+        // The threshold that tells a scrub from a click is small enough that a
+        // deliberate drag is never mistaken for a click…
+        const { assert!(DURATION_SCRUB_THRESHOLD < DURATION_PX_PER_SECOND) };
+
+        assert_eq!(duration_label(ANNOT_DURATION_DEFAULT_US), "5 s");
+        assert_eq!(duration_label(ANNOT_DURATION_MAX_US), "30 s");
+
+        // …and the tooltip teaches both gestures, since a number on a toolbar
+        // advertises neither.
+        let (name, key) = tip_for(Hit::Duration, &state).expect("a tooltip");
+        assert!(name.contains("5 s") && name.contains("type"), "{name}");
+        assert_eq!(key, "drag");
+        assert_eq!(anchor_of(&layout, Hit::Duration), Some(control));
+    }
+
+    /// What a typed duration means. Forgiving about the unit, unforgiving
+    /// about everything else, and clamping rather than refusing a number that
+    /// is merely too big.
+    #[test]
+    fn a_typed_duration_parses_clamps_or_refuses() {
+        use dlv_doc::edit::{ANNOT_DURATION_MAX_US, ANNOT_DURATION_MIN_US};
+
+        assert_eq!(parse_duration("12"), Some(12_000_000));
+        assert_eq!(parse_duration("12s"), Some(12_000_000));
+        assert_eq!(parse_duration(" 12 S "), Some(12_000_000));
+        // Whole seconds are the only resolution the control has.
+        assert_eq!(parse_duration("12.4"), Some(12_000_000));
+        assert_eq!(parse_duration("12.6"), Some(13_000_000));
+        // Out of range is plainly "as far as it goes", not a mistake.
+        assert_eq!(parse_duration("900"), Some(ANNOT_DURATION_MAX_US));
+        assert_eq!(parse_duration("0"), Some(ANNOT_DURATION_MIN_US));
+        assert_eq!(parse_duration("-4"), Some(ANNOT_DURATION_MIN_US));
+        // Anything that is not a number means nothing, and the caller puts the
+        // old value back.
+        for junk in ["", "   ", "s", "1x2", "abc", "1 2", "nan", "inf"] {
+            assert_eq!(parse_duration(junk), None, "{junk:?} parsed");
+        }
     }
 }

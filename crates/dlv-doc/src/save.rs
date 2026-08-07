@@ -114,11 +114,14 @@ pub fn bake(
     // 2. Orientation into the pixels.
     let (w, h, pixels) = orient(width, height, &pixels, orientation);
 
-    // 3. Annotations, at source resolution.
+    // 3. Annotations, at source resolution. Every one in the list, whatever
+    // window it carries: a still has no clock to compare one against, and a
+    // caller saving one frame out of something that *does* — `Alt`+`s` on a
+    // clip — has already picked the moment and filtered the list to it.
     let pixels = if edit.annots.is_empty() {
         pixels
     } else {
-        rasterize(w, h, pixels, &edit.annots)?
+        rasterize(w, h, pixels, &edit.ops_at(None))?
     };
 
     // 4. Crop.
@@ -370,7 +373,7 @@ fn orient(w: u32, h: u32, rgba: &[u8], orientation: Orientation) -> (u32, u32, V
 // ── Annotation rasterization ───────────────────────────────────────────────
 
 /// Draw every op onto the picture at source resolution.
-fn rasterize(w: u32, h: u32, rgba: Vec<u8>, annots: &[AnnotOp]) -> Result<Vec<u8>> {
+fn rasterize(w: u32, h: u32, rgba: Vec<u8>, annots: &[&AnnotOp]) -> Result<Vec<u8>> {
     let mut pixmap = to_pixmap(w, h, &rgba)?;
     for op in annots {
         if op.is_degenerate() {
@@ -379,6 +382,39 @@ fn rasterize(w: u32, h: u32, rgba: Vec<u8>, annots: &[AnnotOp]) -> Result<Vec<u8
         draw_op(&mut pixmap, op);
     }
     Ok(from_pixmap(&pixmap))
+}
+
+/// Draw `ops` onto a buffer that is only **part** of the picture: the `w × h`
+/// region whose top-left source pixel is `(x, y)`.
+///
+/// This is the video bake's entry point (§6 M5's frame walk), where the grade
+/// and the crop have already happened on the GPU. Step 4 of the order at the
+/// top of this file — crop last — is not broken by it: a crop selects a
+/// sub-rectangle of the pixel grid and resamples nothing, so annotating and
+/// then cropping and cropping and then annotating with the origin subtracted
+/// are the same picture, down to the pixel. The frame shader's window samples
+/// exactly `w × h` source pixels (`videoexport::Plan::window`), so the map is a
+/// translation and not a scale.
+pub fn annotate_region(
+    w: u32,
+    h: u32,
+    rgba: Vec<u8>,
+    x: u32,
+    y: u32,
+    ops: &[&AnnotOp],
+) -> Result<Vec<u8>> {
+    if ops.is_empty() {
+        return Ok(rgba);
+    }
+    let moved: Vec<AnnotOp> = ops
+        .iter()
+        .map(|op| {
+            let mut op = (*op).clone();
+            op.translate(-(x as f32), -(y as f32));
+            op
+        })
+        .collect();
+    rasterize(w, h, rgba, &moved.iter().collect::<Vec<_>>())
 }
 
 fn to_pixmap(w: u32, h: u32, rgba: &[u8]) -> Result<tiny_skia::Pixmap> {
@@ -759,7 +795,7 @@ mod tests {
         let style = Style { color: PALETTE[0].1, width: 3.0 };
         let bake_at = |angle: f32| {
             let doc = EditDoc {
-                annots: vec![AnnotOp::Rect { rect, style, angle }],
+                annots: vec![AnnotOp::Rect { rect, style, angle }.into()],
                 ..Default::default()
             };
             bake(100, 100, &canvas(100, 100, 130), Orientation::Normal, &doc).unwrap()
@@ -795,7 +831,7 @@ mod tests {
                 rect,
                 block: 8.0,
                 angle: FRAC_PI_4,
-            }],
+            }.into()],
             ..Default::default()
         };
         let baked = bake(100, 100, &src, Orientation::Normal, &doc).unwrap();
@@ -808,6 +844,58 @@ mod tests {
         assert_eq!(px(&baked, 32, 32)[0], 40);
         // …as is everything outside both. (Even columns are the dark stripe.)
         assert_eq!(px(&baked, 6, 6)[0], 40);
+    }
+
+    /// The video bake's entry point: annotating a *region* of the picture must
+    /// land the same pixels as annotating the whole of it and then cropping —
+    /// the invariant that lets the frame walk crop on the GPU and annotate on
+    /// the CPU without the two orders disagreeing.
+    #[test]
+    fn annotating_a_region_matches_annotating_and_then_cropping() {
+        let crop = Rect {
+            x0: 20.0,
+            y0: 10.0,
+            x1: 80.0,
+            y1: 70.0,
+        };
+        let op = AnnotOp::Rect {
+            rect: Rect {
+                x0: 30.0,
+                y0: 20.0,
+                x1: 70.0,
+                y1: 50.0,
+            },
+            style: Style {
+                color: [0, 0, 255, 255],
+                width: 4.0,
+            },
+            angle: 0.0,
+        };
+        let mut edit = EditDoc::default();
+        edit.annots.push(op.clone().into());
+        edit.crop = Some(crop);
+        let whole = bake(100, 100, &canvas(100, 100, 130), Orientation::Normal, &edit).unwrap();
+        assert_eq!((whole.width, whole.height), (60, 60));
+
+        // The same picture, cropped first: the region the frame shader would
+        // have handed back, then annotated with the origin subtracted.
+        let mut region = Vec::with_capacity(60 * 60 * 4);
+        let src = canvas(100, 100, 130);
+        for y in 10..70usize {
+            let start = (y * 100 + 20) * 4;
+            region.extend_from_slice(&src[start..start + 60 * 4]);
+        }
+        let region = annotate_region(60, 60, region, 20, 10, &[&op]).unwrap();
+        assert_eq!(region, whole.rgba);
+        // …and it really drew something: the box's top edge is in there.
+        assert!(region[((10 * 60 + 30) * 4) + 2] > 200);
+    }
+
+    /// Nothing to draw is the buffer back, untouched and uncopied.
+    #[test]
+    fn annotating_a_region_with_no_ops_is_the_identity() {
+        let src = canvas(8, 4, 77);
+        assert_eq!(annotate_region(8, 4, src.clone(), 3, 1, &[]).unwrap(), src);
     }
 
     #[test]
@@ -830,7 +918,7 @@ mod tests {
                 color: PALETTE[0].1, // red
                 width: 6.0,
             },
-        });
+        }.into());
         let baked = bake(100, 100, &canvas(100, 100, 130), Orientation::Normal, &edit).unwrap();
 
         // The shaft, at its midpoint.
@@ -856,7 +944,7 @@ mod tests {
             rect: Rect { x0: 20.0, y0: 20.0, x1: 80.0, y1: 60.0 },
             style: Style { color: [0, 0, 255, 255], width: 4.0 },
             angle: 0.0,
-        });
+        }.into());
         let baked = bake(100, 100, &canvas(100, 100, 130), Orientation::Normal, &edit).unwrap();
         // On the edge: blue. Inside: untouched.
         assert!(px(&baked, 50, 20)[2] > 200, "{:?}", px(&baked, 50, 20));
@@ -867,7 +955,7 @@ mod tests {
             rect: Rect { x0: 20.0, y0: 20.0, x1: 80.0, y1: 60.0 },
             color: [255, 255, 0, 255],
             angle: 0.0,
-        });
+        }.into());
         let baked = bake(100, 100, &canvas(100, 100, 130), Orientation::Normal, &edit).unwrap();
         let inside = px(&baked, 50, 40);
         // Tinted, but the picture still shows through.
@@ -889,7 +977,7 @@ mod tests {
             rect: Rect { x0: 8.0, y0: 8.0, x1: 24.0, y1: 24.0 },
             block: 8.0,
             angle: 0.0,
-        });
+        }.into());
         let baked = bake(40, 40, &src, Orientation::Normal, &edit).unwrap();
         // Inside one block, every pixel is the same.
         let a = px(&baked, 9, 9);
@@ -928,7 +1016,7 @@ mod tests {
                 rect: Rect { x0: 0.0, y0: 0.0, x1: 60.0, y1: 100.0 },
                 color: [255, 0, 0, 255],
                 angle: 0.0,
-            }],
+            }.into()],
             crop: Some(Rect { x0: 40.0, y0: 0.0, x1: 100.0, y1: 100.0 }),
             ..Default::default()
         };
@@ -976,7 +1064,7 @@ mod tests {
             rect: Rect { x0: 0.0, y0: 0.0, x1: 20.0, y1: 20.0 },
             color: [0, 0, 255, 255],
             angle: 0.0,
-        });
+        }.into());
         edit.crop = Some(Rect { x0: 0.0, y0: 0.0, x1: 30.0, y1: 25.0 });
 
         let size = save(

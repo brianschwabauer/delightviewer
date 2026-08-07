@@ -205,7 +205,7 @@ fn select(
     // because a typo in a note is the mistake you actually make.
     if pointer.double {
         if let Some(i) = hit_test(ctx, state, m, pos) {
-            if matches!(state.doc.annots[i], AnnotOp::Text { .. }) {
+            if matches!(state.doc.annots[i].op, AnnotOp::Text { .. }) {
                 edit_text(state, i);
                 return true;
             }
@@ -276,11 +276,15 @@ fn select(
         mq.current = clamp(at, bounds);
         let rect = mq.rect();
         let mut picked = mq.base.clone();
-        for (i, op) in state.doc.annots.iter().enumerate() {
+        let now = state.now_us();
+        for (i, a) in state.doc.annots.iter().enumerate() {
             // **Touched, not enclosed.** A rectangle that only takes what it
             // wholly contains is one you have to draw carefully, and the whole
             // point of dragging a box over six arrows is not having to.
-            if !picked.contains(&i) && overlaps(op_bounds(ctx, op), rect) {
+            if !picked.contains(&i)
+                && a.visible_at(now)
+                && overlaps(op_bounds(ctx, a), rect)
+            {
                 picked.push(i);
             }
         }
@@ -323,7 +327,7 @@ fn select(
     };
     if next
         .iter()
-        .any(|(i, op)| state.doc.annots.get(*i) != Some(op))
+        .any(|(i, op)| state.doc.annots.get(*i).map(|a| &a.op) != Some(op))
     {
         if first {
             // One checkpoint for the whole drag, taken the moment it becomes
@@ -332,7 +336,9 @@ fn select(
         }
         for (i, op) in next {
             if let Some(slot) = state.doc.annots.get_mut(i) {
-                *slot = op;
+                // The op, not the annotation: a move does not change *when* the
+                // mark is on screen.
+                slot.op = op;
             }
         }
         state.saved = false;
@@ -574,7 +580,7 @@ impl Grab {
             grab.origins = state
                 .selected
                 .iter()
-                .filter_map(|i| state.doc.annots.get(*i).map(|op| (*i, op.clone())))
+                .filter_map(|i| state.doc.annots.get(*i).map(|a| (*i, a.op.clone())))
                 .collect();
         }
         grab
@@ -833,7 +839,7 @@ pub fn edit_text(state: &mut EditState, index: usize) {
         text,
         color,
         size,
-    }) = state.doc.annots.get(index).cloned()
+    }) = state.doc.annots.get(index).map(|a| a.op.clone())
     else {
         return;
     };
@@ -866,7 +872,7 @@ pub fn commit_text(state: &mut EditState) {
         Some(i) if i < state.doc.annots.len() => {
             // Typing nothing new is not an edit, and must not cost an undo
             // step that puts nothing back.
-            if state.doc.annots[i] == op {
+            if state.doc.annots[i].op == op {
                 return;
             }
             state.checkpoint();
@@ -874,7 +880,9 @@ pub fn commit_text(state: &mut EditState) {
                 state.doc.annots.remove(i);
                 state.selected.clear();
             } else {
-                state.doc.annots[i] = op;
+                // Retyping a note leaves its window alone: it is the same
+                // annotation, corrected.
+                state.doc.annots[i].op = op;
             }
         }
         _ => state.push(op),
@@ -895,13 +903,16 @@ pub fn hit_test(
     // The slop is a constant number of *screen* points, so the target is the
     // same size whether the picture is fitted or at 6×.
     let tol = SELECT_SLOP / m.scale().max(1e-6);
+    let now = state.now_us();
     state
         .doc
         .annots
         .iter()
         .enumerate()
         .rev()
-        .find(|(_, op)| hits(ctx, op, at, tol))
+        // An annotation whose window has passed is not on the picture, so the
+        // pointer cannot be on it either.
+        .find(|(_, a)| a.visible_at(now) && hits(ctx, a, at, tol))
         .map(|(i, _)| i)
 }
 
@@ -1173,17 +1184,20 @@ pub fn draw(painter: &egui::Painter, state: &EditState, mapping: &Mapping) {
     // The annotation the text field is open on is drawn by the field itself:
     // painting both would double every stroke of every letter.
     let editing = state.text.as_ref().and_then(|t| t.editing);
-    for (i, op) in state.doc.annots.iter().enumerate() {
-        if editing == Some(i) {
+    // On a clip, only the annotations whose window covers the playhead — which
+    // is the whole feature: an arrow points at a moment and then goes.
+    let now = state.now_us();
+    for (i, a) in state.doc.annots.iter().enumerate() {
+        if editing == Some(i) || !a.visible_at(now) {
             continue;
         }
-        draw_op(&painter, op, mapping);
+        draw_op(&painter, a, mapping);
     }
     // The selection, last, so it sits over what it is pointing at.
     if editing.is_none() {
         let single = state.only_selected();
         for &i in &state.selected {
-            let Some(op) = state.doc.annots.get(i) else {
+            let Some(op) = state.doc.annots.get(i).filter(|a| a.visible_at(now)) else {
                 continue;
             };
             match single {
@@ -1692,7 +1706,7 @@ mod tests {
         let mut s = state(Tool::Arrow);
         drag(&mut s, (20.0, 30.0), (200.0, 130.0));
         assert_eq!(s.doc.annots.len(), 1);
-        match &s.doc.annots[0] {
+        match &s.doc.annots[0].op {
             AnnotOp::Arrow { from, to, style } => {
                 assert_eq!(*from, Point::new(20.0, 30.0));
                 assert_eq!(*to, Point::new(200.0, 130.0));
@@ -1732,7 +1746,7 @@ mod tests {
     fn a_backwards_drag_is_the_same_rectangle() {
         let mut s = state(Tool::Box);
         drag(&mut s, (200.0, 150.0), (40.0, 20.0));
-        match &s.doc.annots[0] {
+        match &s.doc.annots[0].op {
             AnnotOp::Rect { rect, .. } => {
                 assert_eq!(*rect, Rect { x0: 40.0, y0: 20.0, x1: 200.0, y1: 150.0 })
             }
@@ -1746,7 +1760,7 @@ mod tests {
     fn a_drag_off_the_picture_is_clamped_to_it() {
         let mut s = state(Tool::Box);
         drag(&mut s, (-500.0, -500.0), (9000.0, 9000.0));
-        match &s.doc.annots[0] {
+        match &s.doc.annots[0].op {
             AnnotOp::Rect { rect, .. } => assert_eq!(*rect, Rect::from_size(400.0, 300.0)),
             other => panic!("{other:?}"),
         }
@@ -1763,7 +1777,7 @@ mod tests {
             update(&mut s, &m, &hold(10.0 + (i / 2) as f32 * 4.0, 10.0), b, None);
         }
         update(&mut s, &m, &release(50.0, 10.0), b, None);
-        match &s.doc.annots[0] {
+        match &s.doc.annots[0].op {
             AnnotOp::Freehand { points, .. } => {
                 assert!(points.len() >= 8 && points.len() <= 12, "{}", points.len())
             }
@@ -1780,7 +1794,7 @@ mod tests {
         assert_eq!(entry.at, Point::new(60.0, 40.0));
         entry.text = "note".into();
         commit_text(&mut s);
-        match &s.doc.annots[0] {
+        match &s.doc.annots[0].op {
             AnnotOp::Text { at, text, size, .. } => {
                 assert_eq!(*at, Point::new(60.0, 40.0));
                 assert_eq!(text, "note");
@@ -1874,7 +1888,7 @@ mod tests {
         update(&mut s, &m, &hold(120.0, 150.0), m.content, None);
         update(&mut s, &m, &hold(140.0, 160.0), m.content, None);
         assert!(update(&mut s, &m, &release(140.0, 160.0), m.content, None));
-        match &s.doc.annots[0] {
+        match &s.doc.annots[0].op {
             AnnotOp::Rect { rect, .. } => {
                 assert_eq!(*rect, Rect { x0: 140.0, y0: 120.0, x1: 240.0, y1: 200.0 })
             }
@@ -1910,7 +1924,7 @@ mod tests {
         update(&mut s, &m, &press(100.0, 140.0), m.content, None);
         update(&mut s, &m, &hold(-900.0, -900.0), m.content, None);
         update(&mut s, &m, &release(-900.0, -900.0), m.content, None);
-        match &s.doc.annots[0] {
+        match &s.doc.annots[0].op {
             // Flush against the top-left corner, still its own size — the
             // stroke's half-width is what the bounds include.
             AnnotOp::Rect { rect, style, .. } => {
@@ -1958,7 +1972,7 @@ mod tests {
         entry.text = "hello".into();
         commit_text(&mut s);
         assert_eq!(s.doc.annots.len(), 2);
-        match &s.doc.annots[0] {
+        match &s.doc.annots[0].op {
             AnnotOp::Text { text, at, .. } => {
                 assert_eq!(text, "hello");
                 assert_eq!(*at, Point::new(40.0, 40.0));
@@ -1968,7 +1982,7 @@ mod tests {
         // …and it is one undo step back to the typo.
         assert!(s.undo());
         assert_eq!(s.doc.annots[0].label(), "text");
-        match &s.doc.annots[0] {
+        match &s.doc.annots[0].op {
             AnnotOp::Text { text, .. } => assert_eq!(text, "helo"),
             other => panic!("{other:?}"),
         }
@@ -1991,14 +2005,14 @@ mod tests {
         s.text.as_mut().expect("reopened").text = "better".into();
         assert!(s.cancel());
         assert!(s.text.is_none());
-        match &s.doc.annots[0] {
+        match &s.doc.annots[0].op {
             AnnotOp::Text { text, .. } => assert_eq!(text, "better"),
             other => panic!("{other:?}"),
         }
         // …and it is one step back to what it said before, for the one press
         // that really does mean "take that back".
         assert!(s.undo());
-        match &s.doc.annots[0] {
+        match &s.doc.annots[0].op {
             AnnotOp::Text { text, .. } => assert_eq!(text, "note"),
             other => panic!("{other:?}"),
         }
@@ -2119,7 +2133,7 @@ mod tests {
         ] {
             let mut s = state(Tool::Pan);
             let label = op.label();
-            s.doc.annots.push(op);
+            s.doc.annots.push(op.into());
             assert!(
                 update(&mut s, &m, &press(on.0, on.1), m.content, None),
                 "{label} could not be picked up at {on:?}"
@@ -2198,7 +2212,7 @@ mod tests {
         assert!((after.y0 - before.y0).abs() < 0.01, "{after:?}");
         // …and the bottom-right followed the pointer, less the half-stroke the
         // frame is padded by.
-        let pad = match &s.doc.annots[0] {
+        let pad = match &s.doc.annots[0].op {
             AnnotOp::Rect { style, .. } => style.width / 2.0,
             other => panic!("{other:?}"),
         };
@@ -2350,7 +2364,7 @@ mod tests {
         assert_eq!(h.points.len(), 2);
         // Drag the point.
         handle_drag(&mut s, (200.0, 120.0), (300.0, 60.0));
-        match &s.doc.annots[0] {
+        match &s.doc.annots[0].op {
             AnnotOp::Arrow { from, to, .. } => {
                 assert_eq!(*from, Point::new(40.0, 40.0), "the tail moved");
                 assert_eq!(*to, Point::new(300.0, 60.0));
@@ -2371,7 +2385,7 @@ mod tests {
         s.tool = Tool::Pan;
         update(&mut s, &m, &press(64.0, 66.0), m.content, None);
         assert_eq!(s.only_selected(), Some(0));
-        let size_before = match &s.doc.annots[0] {
+        let size_before = match &s.doc.annots[0].op {
             AnnotOp::Text { size, .. } => *size,
             other => panic!("{other:?}"),
         };
@@ -2383,7 +2397,7 @@ mod tests {
             (corner.x, corner.y),
             (corner.x + 60.0, corner.y + 40.0),
         );
-        match &s.doc.annots[0] {
+        match &s.doc.annots[0].op {
             AnnotOp::Text { size, .. } => {
                 assert!(*size > size_before * 1.2, "{size} vs {size_before}");
             }
@@ -2412,7 +2426,7 @@ mod tests {
         s.tool = Tool::Pan;
         update(&mut s, &m, &press(140.0, 120.0), m.content, None);
         assert_eq!(s.only_selected(), Some(0));
-        let count = match &s.doc.annots[0] {
+        let count = match &s.doc.annots[0].op {
             AnnotOp::Freehand { points, .. } => points.len(),
             other => panic!("{other:?}"),
         };
@@ -2432,7 +2446,7 @@ mod tests {
         let knob = knob_at(&s);
         let radius = (knob.y - c.y).abs();
         handle_drag(&mut s, (knob.x, knob.y), (c.x + radius, c.y));
-        match &s.doc.annots[0] {
+        match &s.doc.annots[0].op {
             AnnotOp::Freehand { points, .. } => {
                 assert_eq!(points.len(), count, "the squiggle lost points");
                 let turned = op_bounds(None, &s.doc.annots[0]);
@@ -2536,7 +2550,7 @@ mod tests {
         update(&mut s, &m, &hold(90.0, 70.0), m.content, None);
         let live = s.drag.as_ref().and_then(Drag::op).expect("live op");
         update(&mut s, &m, &release(90.0, 70.0), m.content, None);
-        assert_eq!(s.doc.annots[0], live);
+        assert_eq!(s.doc.annots[0].op, live);
     }
 
     // ── The marquee ────────────────────────────────────────────────────────
@@ -2609,7 +2623,7 @@ mod tests {
     fn a_set_moves_as_one_in_one_undo_step() {
         let mut s = with_three_boxes();
         let m = mapping();
-        let before: Vec<AnnotOp> = s.doc.annots.clone();
+        let before: Vec<AnnotOp> = s.doc.annots.iter().map(|a| a.op.clone()).collect();
         marquee(&mut s, &m, &press(200.0, 150.0), m.content);
         marquee(&mut s, &m, &hold(5.0, 5.0), m.content);
         marquee(&mut s, &m, &release(5.0, 5.0), m.content);
@@ -2627,9 +2641,10 @@ mod tests {
             assert!((b.width() - a.width()).abs() < 0.01, "{i} changed shape");
         }
         // The one that was not selected stayed put.
-        assert_eq!(s.doc.annots[2], before[2]);
+        assert_eq!(s.doc.annots[2].op, before[2]);
         assert!(s.undo(), "one step puts the whole move back");
-        assert_eq!(s.doc.annots, before);
+        let after: Vec<AnnotOp> = s.doc.annots.iter().map(|a| a.op.clone()).collect();
+        assert_eq!(after, before);
     }
 
     /// Several selected, all deleted, in one step.
@@ -2695,5 +2710,120 @@ mod tests {
         assert!(s.marquee.is_none());
         assert!(s.cancel(), "and then the selection");
         assert!(s.selected.is_empty());
+    }
+
+    // ── Annotations on a clip ──────────────────────────────────────────────
+
+    /// The same tools, the same drag machine — and a window on each mark that
+    /// says which frames it is over.
+    fn clip_state(tool: Tool, now_us: i64) -> EditState {
+        let mut s = EditState::new(
+            std::path::Path::new("/tmp/x.mp4"),
+            crate::edit::Media::Video,
+        );
+        s.tool = tool;
+        s.clock = Some(crate::edit::Clock {
+            now_us,
+            end_us: 30_000_000,
+        });
+        s
+    }
+
+    /// Drawing on a clip commits the same op a still would get, plus the
+    /// window the playhead and the slider decide between them.
+    #[test]
+    fn a_drag_on_a_clip_commits_an_op_with_a_window() {
+        let mut s = clip_state(Tool::Arrow, 4_000_000);
+        drag(&mut s, (20.0, 30.0), (200.0, 130.0));
+        assert_eq!(s.doc.annots.len(), 1);
+        assert!(matches!(s.doc.annots[0].op, AnnotOp::Arrow { .. }));
+        let span = s.doc.annots[0].shown.expect("a window");
+        assert_eq!((span.start_us, span.end_us), (4_000_000, 9_000_000));
+    }
+
+    /// A mark the playhead is not inside is not on the picture: it cannot be
+    /// clicked, and a rectangle dragged straight over it does not catch it.
+    #[test]
+    fn a_mark_outside_its_window_cannot_be_picked_up() {
+        let mut s = clip_state(Tool::Box, 1_000_000);
+        drag(&mut s, (20.0, 20.0), (120.0, 100.0));
+        s.tool = Tool::Pan;
+        let m = mapping();
+
+        // Inside the window: the outline is a target, and the marquee finds it.
+        assert_eq!(hit_test(None, &s, &m, egui::pos2(20.0, 60.0)), Some(0));
+        marquee(&mut s, &m, &press(300.0, 250.0), m.content);
+        marquee(&mut s, &m, &hold(5.0, 5.0), m.content);
+        marquee(&mut s, &m, &release(5.0, 5.0), m.content);
+        assert_eq!(s.selected, vec![0]);
+        s.selected.clear();
+
+        // Past it: neither.
+        s.clock = Some(crate::edit::Clock {
+            now_us: 20_000_000,
+            end_us: 30_000_000,
+        });
+        assert_eq!(hit_test(None, &s, &m, egui::pos2(20.0, 60.0)), None);
+        marquee(&mut s, &m, &press(300.0, 250.0), m.content);
+        marquee(&mut s, &m, &hold(5.0, 5.0), m.content);
+        marquee(&mut s, &m, &release(5.0, 5.0), m.content);
+        assert!(s.selected.is_empty(), "a marquee caught an invisible mark");
+    }
+
+    /// Only the marks whose window covers the playhead are painted — the whole
+    /// point of the feature, checked where it is decided.
+    #[test]
+    fn the_painter_draws_only_the_marks_the_playhead_is_inside() {
+        let mut s = clip_state(Tool::Box, 0);
+        drag(&mut s, (20.0, 20.0), (120.0, 100.0));
+        s.clock = Some(crate::edit::Clock {
+            now_us: 10_000_000,
+            end_us: 30_000_000,
+        });
+        drag(&mut s, (200.0, 20.0), (300.0, 100.0));
+        assert_eq!(s.doc.annots.len(), 2);
+        let m = mapping();
+        let ctx = egui::Context::default();
+        for (now, want) in [(0i64, 1usize), (4_999_999, 1), (6_000_000, 0), (12_000_000, 1)] {
+            s.clock = Some(crate::edit::Clock {
+                now_us: now,
+                end_us: 30_000_000,
+            });
+            let visible = s
+                .doc
+                .annots
+                .iter()
+                .filter(|a| a.visible_at(s.now_us()))
+                .count();
+            assert_eq!(visible, want, "at {now} µs");
+            // …and the painter runs over exactly that set without panicking.
+            let _ = ctx.run_ui(Default::default(), |ui| draw(ui.painter(), &s, &m));
+        }
+    }
+
+    /// Retyping a note leaves its window where it was: it is the same
+    /// annotation, corrected, not a new one placed at the current playhead.
+    #[test]
+    fn retyping_a_note_on_a_clip_keeps_its_window() {
+        let mut s = clip_state(Tool::Text, 2_000_000);
+        let m = mapping();
+        update(&mut s, &m, &press(50.0, 50.0), m.content, None);
+        s.text.as_mut().expect("field").text = "one".into();
+        commit_text(&mut s);
+        let before = s.doc.annots[0].shown.expect("a window");
+
+        s.clock = Some(crate::edit::Clock {
+            now_us: 20_000_000,
+            end_us: 30_000_000,
+        });
+        edit_text(&mut s, 0);
+        s.text.as_mut().expect("field").text = "two".into();
+        commit_text(&mut s);
+        assert_eq!(s.doc.annots.len(), 1);
+        assert_eq!(s.doc.annots[0].shown, Some(before));
+        match &s.doc.annots[0].op {
+            AnnotOp::Text { text, .. } => assert_eq!(text, "two"),
+            other => panic!("{other:?}"),
+        }
     }
 }

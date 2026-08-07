@@ -521,6 +521,116 @@ pub fn arrow_geometry(from: Point, to: Point, width: f32) -> ArrowGeometry {
     }
 }
 
+/// The stretch of a clip an annotation is on screen for, in **source**
+/// microseconds — the same clock `trim`/`cuts` are measured on, so a window
+/// keeps meaning the same moment however the clip is cut down around it.
+///
+/// Half-open, `[start_us, end_us)`, so two windows that abut do not both claim
+/// the frame where they meet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Span {
+    pub start_us: i64,
+    pub end_us: i64,
+}
+
+/// How long a new annotation lasts, as the editbar's slider offers it.
+pub const ANNOT_DURATION_MIN_US: i64 = 1_000_000;
+pub const ANNOT_DURATION_MAX_US: i64 = 30_000_000;
+pub const ANNOT_DURATION_DEFAULT_US: i64 = 5_000_000;
+
+impl Span {
+    /// The window a mark dropped at `start_us` gets, `duration_us` long,
+    /// against a clip that ends at `clip_end_us`.
+    ///
+    /// The end is clamped to the clip — a five-second arrow drawn two seconds
+    /// from the end is a two-second arrow — but **never back past the start**:
+    /// a mark on the last frame is a short window, not an empty one, and an
+    /// annotation you cannot see is one you cannot delete either.
+    pub fn at(start_us: i64, duration_us: i64, clip_end_us: i64) -> Span {
+        let start = start_us.max(0);
+        let duration = duration_us.clamp(ANNOT_DURATION_MIN_US, ANNOT_DURATION_MAX_US);
+        Span {
+            start_us: start,
+            end_us: (start + duration).min(clip_end_us.max(start + ANNOT_DURATION_MIN_US)),
+        }
+    }
+
+    pub fn covers(self, t_us: i64) -> bool {
+        t_us >= self.start_us && t_us < self.end_us
+    }
+
+    pub fn duration_us(self) -> i64 {
+        (self.end_us - self.start_us).max(0)
+    }
+}
+
+/// One annotation, and when it is on screen.
+///
+/// **Why a wrapper and not a field on every variant.** `AnnotOp` is what an
+/// annotation *is* — seven shapes in source pixels — and it is the same seven
+/// on a screenshot, a gif and a clip. When it is shown is a fact about the
+/// document it lives in, not about the shape, so it rides beside the op rather
+/// than inside it: the still paths keep passing `AnnotOp`s around and every
+/// piece of drawing, hit-testing and baking code is untouched by time.
+///
+/// `shown: None` is **always visible**, which is what a still and an animated
+/// still make every one of theirs — the identity, so `EditDoc::default()` and
+/// every existing test mean what they always meant.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Annot {
+    pub op: AnnotOp,
+    pub shown: Option<Span>,
+}
+
+impl Annot {
+    /// Timeless: a mark on a picture that has no clock.
+    pub fn always(op: AnnotOp) -> Annot {
+        Annot { op, shown: None }
+    }
+
+    pub fn timed(op: AnnotOp, shown: Span) -> Annot {
+        Annot {
+            op,
+            shown: Some(shown),
+        }
+    }
+
+    /// Is this one on screen at `now_us`? A document with no clock (`None`)
+    /// shows everything — that is what a still is.
+    pub fn visible_at(&self, now_us: Option<i64>) -> bool {
+        match (self.shown, now_us) {
+            (Some(span), Some(t)) => span.covers(t),
+            (Some(_), None) => true,
+            (None, _) => true,
+        }
+    }
+}
+
+impl From<AnnotOp> for Annot {
+    fn from(op: AnnotOp) -> Annot {
+        Annot::always(op)
+    }
+}
+
+/// The op is the thing; the span is a label on it. Dereferencing to the op is
+/// what keeps `translate`, `rect`, `angle` and every other question about a
+/// *shape* answerable without spelling out `.op` at each of a hundred call
+/// sites — and `match`ing a variant still says `.op`, which is where the
+/// distinction actually matters.
+impl std::ops::Deref for Annot {
+    type Target = AnnotOp;
+
+    fn deref(&self) -> &AnnotOp {
+        &self.op
+    }
+}
+
+impl std::ops::DerefMut for Annot {
+    fn deref_mut(&mut self) -> &mut AnnotOp {
+        &mut self.op
+    }
+}
+
 /// Everything an edit session holds for one document (§4.5).
 ///
 /// The first three fields describe a *picture*; the last two describe a
@@ -529,7 +639,7 @@ pub fn arrow_geometry(from: Point, to: Point, width: f32) -> ArrowGeometry {
 /// save worker — asks the same questions of an edit whatever it is an edit of.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct EditDoc {
-    pub annots: Vec<AnnotOp>,
+    pub annots: Vec<Annot>,
     /// In display-oriented source pixels. `None` = the whole picture.
     pub crop: Option<Rect>,
     pub grade: GradeParams,
@@ -590,6 +700,41 @@ impl EditDoc {
             parts.push(format!("{:+.1} dB", self.gain_db));
         }
         parts.join(", ")
+    }
+
+    /// The ops on screen at `now_us`, in drawing order. `None` — a document
+    /// with no clock — is every one of them, which is what a still asks for.
+    pub fn ops_at(&self, now_us: Option<i64>) -> Vec<&AnnotOp> {
+        self.annots
+            .iter()
+            .filter(|a| a.visible_at(now_us))
+            .map(|a| &a.op)
+            .collect()
+    }
+
+    /// The stretches of the clip that carry at least one annotation, merged,
+    /// each with how many marks fall inside it — what the transport strip's
+    /// annotation lane is drawn from.
+    ///
+    /// Overlapping **and abutting** windows merge: `[0, 5)` and `[5, 10)` is
+    /// ten unbroken seconds with something on screen, and drawing them as two
+    /// touching segments would put a seam where the picture has none.
+    /// Timeless annotations are not in it at all — a still has no timeline to
+    /// mark, and a clip cannot make one.
+    pub fn annot_ranges(&self) -> Vec<(Span, usize)> {
+        let mut spans: Vec<Span> = self.annots.iter().filter_map(|a| a.shown).collect();
+        spans.sort_by_key(|s| (s.start_us, s.end_us));
+        let mut out: Vec<(Span, usize)> = Vec::new();
+        for span in spans {
+            match out.last_mut() {
+                Some((run, n)) if span.start_us <= run.end_us => {
+                    run.end_us = run.end_us.max(span.end_us);
+                    *n += 1;
+                }
+                _ => out.push((span, 1)),
+            }
+        }
+        out
     }
 
     /// The crop, or the whole `w × h` picture when there is none.
@@ -775,6 +920,188 @@ mod tests {
         }
     }
 
+    /// The window a mark gets is the playhead plus the setting, clipped to the
+    /// clip — and never clipped away to nothing, however near the end it lands.
+    #[test]
+    fn a_span_starts_at_the_playhead_and_is_clamped_to_the_clip() {
+        let end = 10_000_000;
+        let s = Span::at(2_000_000, 5_000_000, end);
+        assert_eq!((s.start_us, s.end_us), (2_000_000, 7_000_000));
+        assert_eq!(s.duration_us(), 5_000_000);
+        // Two seconds from the end, a five-second window is a two-second one.
+        let s = Span::at(8_000_000, 5_000_000, end);
+        assert_eq!((s.start_us, s.end_us), (8_000_000, end));
+        // …and on the very last frame it is the minimum rather than empty: an
+        // annotation you cannot see is one you cannot delete either.
+        let s = Span::at(end, 5_000_000, end);
+        assert_eq!(s.start_us, end);
+        assert_eq!(s.duration_us(), ANNOT_DURATION_MIN_US);
+        // A negative playhead cannot exist, and a duration off either end of
+        // the slider is held to it.
+        assert_eq!(Span::at(-5, 5_000_000, end).start_us, 0);
+        assert_eq!(Span::at(0, 1, end).duration_us(), ANNOT_DURATION_MIN_US);
+        assert_eq!(
+            Span::at(0, 999_000_000, 999_000_000).duration_us(),
+            ANNOT_DURATION_MAX_US
+        );
+    }
+
+    /// Half-open: the frame a window starts on is inside it, the frame it ends
+    /// on is not — so two windows that abut do not both claim the join.
+    #[test]
+    fn a_span_covers_its_start_and_not_its_end() {
+        let s = Span {
+            start_us: 1_000_000,
+            end_us: 3_000_000,
+        };
+        assert!(!s.covers(999_999));
+        assert!(s.covers(1_000_000));
+        assert!(s.covers(2_999_999));
+        assert!(!s.covers(3_000_000));
+    }
+
+    /// `shown: None` is the identity — a still's annotations are on every frame
+    /// there is, which is what keeps every image path untouched by time.
+    #[test]
+    fn a_timeless_annotation_is_visible_whenever_it_is_asked() {
+        let op = AnnotOp::Rect {
+            rect: Rect::from_size(10.0, 10.0),
+            style: style(),
+            angle: 0.0,
+        };
+        let timeless = Annot::always(op.clone());
+        assert!(timeless.visible_at(None));
+        assert!(timeless.visible_at(Some(0)));
+        assert!(timeless.visible_at(Some(999_000_000)));
+        // …and a timed one on a document with no clock is shown rather than
+        // hidden: nothing that reaches that path has a moment to compare with.
+        let timed = Annot::timed(op, Span::at(1_000_000, 2_000_000, 60_000_000));
+        assert!(timed.visible_at(None));
+        assert!(!timed.visible_at(Some(500_000)));
+        assert!(timed.visible_at(Some(1_500_000)));
+        assert!(!timed.visible_at(Some(3_500_000)));
+        // The op is reachable through the wrapper without spelling it out.
+        assert_eq!(timed.label(), "box");
+    }
+
+    /// `ops_at` is what both the preview and the bake ask, and it hands back
+    /// the ops in drawing order with the ones that are not on yet — or not on
+    /// any more — left out.
+    #[test]
+    fn ops_at_picks_the_annotations_the_playhead_is_inside() {
+        let rect = |x: f32| AnnotOp::Rect {
+            rect: Rect {
+                x0: x,
+                y0: 0.0,
+                x1: x + 10.0,
+                y1: 10.0,
+            },
+            style: style(),
+            angle: 0.0,
+        };
+        let doc = EditDoc {
+            annots: vec![
+                Annot::timed(
+                    rect(0.0),
+                    Span {
+                        start_us: 0,
+                        end_us: 2_000_000,
+                    },
+                ),
+                Annot::timed(
+                    rect(100.0),
+                    Span {
+                        start_us: 1_000_000,
+                        end_us: 5_000_000,
+                    },
+                ),
+                Annot::timed(
+                    rect(200.0),
+                    Span {
+                        start_us: 9_000_000,
+                        end_us: 12_000_000,
+                    },
+                ),
+            ],
+            ..Default::default()
+        };
+        let first = |t| {
+            doc.ops_at(Some(t))
+                .first()
+                .and_then(|op| op.rect())
+                .map(|r| r.x0)
+        };
+        assert_eq!(doc.ops_at(Some(500_000)).len(), 1);
+        assert_eq!(first(500_000), Some(0.0));
+        assert_eq!(doc.ops_at(Some(1_500_000)).len(), 2);
+        assert_eq!(first(1_500_000), Some(0.0)); // drawing order, not time order
+        assert_eq!(doc.ops_at(Some(3_000_000)).len(), 1);
+        assert_eq!(first(3_000_000), Some(100.0));
+        assert!(doc.ops_at(Some(6_000_000)).is_empty());
+        assert_eq!(first(10_000_000), Some(200.0));
+        // No clock at all is every one of them — what a still asks.
+        assert_eq!(doc.ops_at(None).len(), 3);
+    }
+
+    /// The transport lane's arithmetic: overlapping and abutting windows are
+    /// one stretch, and the count is how many marks are inside it.
+    #[test]
+    fn annotation_ranges_merge_and_carry_their_count() {
+        let op = || AnnotOp::Rect {
+            rect: Rect::from_size(10.0, 10.0),
+            style: style(),
+            angle: 0.0,
+        };
+        let timed = |a, b| {
+            Annot::timed(
+                op(),
+                Span {
+                    start_us: a,
+                    end_us: b,
+                },
+            )
+        };
+        let ranges = |annots: Vec<Annot>| -> Vec<(i64, i64, usize)> {
+            EditDoc {
+                annots,
+                ..Default::default()
+            }
+            .annot_ranges()
+            .into_iter()
+            .map(|(s, n)| (s.start_us, s.end_us, n))
+            .collect()
+        };
+
+        assert!(ranges(Vec::new()).is_empty());
+        assert_eq!(ranges(vec![timed(0, 5)]), vec![(0, 5, 1)]);
+        // Overlapping.
+        assert_eq!(ranges(vec![timed(0, 5), timed(3, 9)]), vec![(0, 9, 2)]);
+        // Abutting — half-open, so this is one unbroken stretch of picture.
+        assert_eq!(ranges(vec![timed(0, 5), timed(5, 9)]), vec![(0, 9, 2)]);
+        // Apart.
+        assert_eq!(
+            ranges(vec![timed(0, 5), timed(6, 9)]),
+            vec![(0, 5, 1), (6, 9, 1)]
+        );
+        // Out of order in the document is in order on the timeline.
+        assert_eq!(
+            ranges(vec![timed(20, 25), timed(0, 5)]),
+            vec![(0, 5, 1), (20, 25, 1)]
+        );
+        // One that swallows another whole does not shorten the run.
+        assert_eq!(
+            ranges(vec![timed(0, 30), timed(5, 9), timed(6, 8)]),
+            vec![(0, 30, 3)]
+        );
+        // A still's timeless marks have no timeline to be on.
+        assert!(ranges(vec![Annot::always(op()), Annot::always(op())]).is_empty());
+        // …and a document holding both only reports the timed ones.
+        assert_eq!(
+            ranges(vec![Annot::always(op()), timed(2, 4)]),
+            vec![(2, 4, 1)]
+        );
+    }
+
     #[test]
     fn a_fresh_document_is_clean() {
         let mut doc = EditDoc::default();
@@ -783,11 +1110,14 @@ mod tests {
         assert!(!doc.is_clean());
         assert_eq!(doc.summary(), "grade");
         doc.crop = Some(Rect::from_size(10.0, 10.0));
-        doc.annots.push(AnnotOp::Rect {
-            rect: Rect::from_size(10.0, 10.0),
-            style: style(),
-            angle: 0.0,
-        });
+        doc.annots.push(
+            AnnotOp::Rect {
+                rect: Rect::from_size(10.0, 10.0),
+                style: style(),
+                angle: 0.0,
+            }
+            .into(),
+        );
         assert_eq!(doc.summary(), "1 annotation, crop, grade");
     }
 
@@ -798,11 +1128,14 @@ mod tests {
         assert!(!history.can_undo());
 
         history.checkpoint(&doc);
-        doc.annots.push(AnnotOp::Rect {
-            rect: Rect::from_size(10.0, 10.0),
-            style: style(),
-            angle: 0.0,
-        });
+        doc.annots.push(
+            AnnotOp::Rect {
+                rect: Rect::from_size(10.0, 10.0),
+                style: style(),
+                angle: 0.0,
+            }
+            .into(),
+        );
         history.checkpoint(&doc);
         doc.grade.exposure = 1.0;
 
