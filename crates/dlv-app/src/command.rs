@@ -144,7 +144,12 @@ commands! {
     Color9,           "color-9",          "Colour 9 (accent)",         Edit;
     SetIn,            "set-in",           "Set in point",              Edit;
     SetOut,           "set-out",          "Set out point",             Edit;
-    CutRange,         "cut-range",        "Cut a middle range",        Edit;
+    // A cut is a range, and the range has two ends: `;` marks where it starts
+    // and `'` commits where it ends — the same grammar `i`/`o` already teach
+    // for the kept range, applied to the removed one. The keys sit right of
+    // `l`, where delightvideo keeps its own playhead surgery.
+    CutStart,         "cut-start",        "Start a cut at the playhead", Edit;
+    CutEnd,           "cut-end",          "End the cut at the playhead", Edit;
     Save,             "save",             "Save a new version",        Edit;
     SaveFrame,        "save-frame",       "Save this frame as a still", Edit;
     SaveOverwrite,    "save-overwrite",   "Overwrite in place",        Edit;
@@ -161,7 +166,6 @@ commands! {
     Delete,           "delete",           "Delete permanently",        File;
     Rename,           "rename",           "Rename",                    File;
     RenameFresh,      "rename-fresh",     "Rename from scratch",       File;
-    OpenWith,         "open-with",        "Open with default app",     File;
     Undo,             "undo",             "Undo",                      File;
 
     // App.

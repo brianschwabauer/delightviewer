@@ -392,8 +392,10 @@ impl Keymap {
         // crop from view mode — reaching for a control *is* the request to
         // edit, and having to press Tab first is a step that carries no
         // information. That costs the `gg` chord, since a bound `g` can never
-        // be a prefix of one: first/last in the folder move to Home/End, which
-        // is where a reader would look for them anyway, and `G` is unchanged.
+        // be a prefix of one: first/last in the folder live on Home/End, which
+        // is where a reader would look for them anyway. `G` went with `gg` —
+        // a lone survivor of a vim pair whose other half is gone is not a
+        // convention any more, it is trivia.
         reg(View, vec![Chord::plain(Key::G)], Command::GradePanel);
         reg(View, vec![Chord::plain(Key::Home)], Command::FirstSibling);
         reg(View, vec![Chord::plain(Key::End)], Command::LastSibling);
@@ -402,7 +404,6 @@ impl Keymap {
         // own pages, which is the same trade Home/End already make.
         reg(View, vec![Chord::plain(Key::PageUp)], Command::JumpBack);
         reg(View, vec![Chord::plain(Key::PageDown)], Command::JumpForward);
-        reg(View, vec![Chord::shift(Key::G)], Command::LastSibling);
         reg(View, vec![Chord::plain(Key::Equals)], Command::ZoomIn);
         // `+` is Shift+= on every layout this runs on, and pressing Shift to
         // reach it must not be a different command.
@@ -426,12 +427,22 @@ impl Keymap {
         reg(View, vec![Chord::shift(Key::Y)], Command::CopyPath);
         reg(View, vec![Chord::plain(Key::D)], Command::Trash);
         // The shifted twin of the shifted-is-more-of-the-same pattern the rest
-        // of this table follows: `d` is reversible, `D` is not.
+        // of this table follows: `d` is reversible, `D` is not — which is why
+        // the router makes `D` ask before it acts (`ask_delete`): the two are
+        // one Shift apart on the most habitual destructive key in the app.
         reg(View, vec![Chord::shift(Key::D)], Command::Delete);
         reg(View, vec![Chord::plain(Key::R)], Command::Rename);
         reg(View, vec![Chord::shift(Key::R)], Command::RenameFresh);
-        reg(View, vec![Chord::plain(Key::O)], Command::OpenWith);
         reg(View, vec![Chord::plain(Key::U)], Command::Undo);
+        // The undo everyone's hands already know, alongside `u`: `Ctrl+z` in,
+        // and *both* common redos back out — `Ctrl+Shift+z` and `Ctrl+y` are
+        // rival conventions, and honouring only one means being wrong for half
+        // of everybody. Global, so they work identically in every context;
+        // `Ctrl+r` is registered first so the help sheet teaches it.
+        reg(Global, vec![Chord { mods: Mods { ctrl: true, shift: false, alt: false }, key: Key::R }], Command::Redo);
+        reg(Global, vec![Chord { mods: Mods { ctrl: true, shift: false, alt: false }, key: Key::Z }], Command::Undo);
+        reg(Global, vec![Chord { mods: Mods { ctrl: true, shift: true, alt: false }, key: Key::Z }], Command::Redo);
+        reg(Global, vec![Chord { mods: Mods { ctrl: true, shift: false, alt: false }, key: Key::Y }], Command::Redo);
 
         // The annotation tools also live in View, and picking one from there is
         // what turns edit mode *on* — `Tab` is the toggle, not the only door.
@@ -468,20 +479,9 @@ impl Keymap {
         }
         reg(Edit, vec![Chord::plain(Key::G)], Command::GradePanel);
         // `u` is Undo in both contexts — one command whose meaning is "undo
-        // the thing that is on screen", which in edit mode is an edit.
+        // the thing that is on screen", which in edit mode is an edit. The
+        // redo and the Ctrl'd aliases are Global, registered above.
         reg(Edit, vec![Chord::plain(Key::U)], Command::Undo);
-        reg(
-            Edit,
-            vec![Chord {
-                mods: Mods {
-                    ctrl: true,
-                    shift: false,
-                    alt: false,
-                },
-                key: Key::R,
-            }],
-            Command::Redo,
-        );
         // The number row is the palette (§5), which is why `1`/`2` stop being
         // zoom levels in edit mode.
         for (i, key) in [
@@ -560,13 +560,22 @@ impl Keymap {
                 reg(Edit, vec![Chord { mods, key }], cmd);
             }
         }
-        // Video trim (§5, §6 M5). `i` shadows the info panel and `X`/`C` are
-        // the shifted forms of the pixelate and crop tools — all three only
-        // exist while edit mode is on, which is exactly what §5's "shadows
-        // info panel — context wins" note means.
+        // Video trim (§5, §6 M5). `i` shadows the info panel — it only exists
+        // while edit mode is on, which is exactly what §5's "shadows info
+        // panel — context wins" note means. `o` is safe to be the out point
+        // now that OpenWith is gone: the old danger was the *pair* — mistake
+        // the mode and `o` launched an external application.
+        //
+        // The cut pair sits just right of `l`, the same neighbourhood
+        // delightvideo keeps its playhead surgery in: `;` drops (or moves) the
+        // start mark, `'` commits the range at the playhead, Esc abandons it.
+        // Two keys rather than the old two-press `X` because an explicit start
+        // can be *re-pressed* to move the mark, where a toggle could only
+        // commit whatever range the first press happened to leave behind.
         reg(Edit, vec![Chord::plain(Key::I)], Command::SetIn);
         reg(Edit, vec![Chord::plain(Key::O)], Command::SetOut);
-        reg(Edit, vec![Chord::shift(Key::X)], Command::CutRange);
+        reg(Edit, vec![Chord::plain(Key::Semicolon)], Command::CutStart);
+        reg(Edit, vec![Chord::plain(Key::Quote)], Command::CutEnd);
         reg(Edit, vec![Chord::plain(Key::S)], Command::Save);
         reg(Edit, vec![Chord::shift(Key::S)], Command::SaveAs);
         reg(
@@ -1197,5 +1206,43 @@ mod tests {
                 cmd.category().label()
             );
         }
+    }
+
+    /// The cut pair, the undo aliases, and the keys that retired: `;`/`'`
+    /// start and end a cut in edit mode, Ctrl+z/Ctrl+Shift+z/Ctrl+y mean what
+    /// they mean everywhere else on the machine, and `o`/`G`/`X` mean nothing.
+    #[test]
+    fn cut_keys_undo_aliases_and_retired_letters() {
+        let km = Keymap::default_bindings();
+        let view = [Context::View, Context::Global];
+        let edit = [Context::Edit, Context::View, Context::Global];
+        assert_eq!(
+            km.lookup(&edit, &[], Chord::plain(Key::Semicolon)),
+            Lookup::Match(Command::CutStart)
+        );
+        assert_eq!(
+            km.lookup(&edit, &[], Chord::plain(Key::Quote)),
+            Lookup::Match(Command::CutEnd)
+        );
+        let ctrl = |shift, key| Chord { mods: Mods { ctrl: true, shift, alt: false }, key };
+        for ctxs in [view.as_slice(), edit.as_slice()] {
+            assert_eq!(km.lookup(ctxs, &[], ctrl(false, Key::Z)), Lookup::Match(Command::Undo));
+            assert_eq!(km.lookup(ctxs, &[], ctrl(true, Key::Z)), Lookup::Match(Command::Redo));
+            assert_eq!(km.lookup(ctxs, &[], ctrl(false, Key::Y)), Lookup::Match(Command::Redo));
+            assert_eq!(km.lookup(ctxs, &[], ctrl(false, Key::R)), Lookup::Match(Command::Redo));
+        }
+        // …and the help sheet teaches Ctrl+r, not one of the aliases.
+        assert_eq!(km.binding_label(Command::Redo).as_deref(), Some("Ctrl+r"));
+        // `o` is only ever the out point now: OpenWith is gone, so the key
+        // means nothing in view mode and cannot launch anything by mistake.
+        assert_eq!(km.lookup(&view, &[], Chord::plain(Key::O)), Lookup::None);
+        assert_eq!(
+            km.lookup(&edit, &[], Chord::plain(Key::O)),
+            Lookup::Match(Command::SetOut)
+        );
+        // The retired letters: `G` is not a second way to the last file, `X`
+        // is not a cut.
+        assert_eq!(km.lookup(&view, &[], Chord::shift(Key::G)), Lookup::None);
+        assert_eq!(km.lookup(&edit, &[], Chord::shift(Key::X)), Lookup::None);
     }
 }

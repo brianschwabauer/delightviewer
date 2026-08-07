@@ -904,7 +904,12 @@ fn tip_for(hit: Hit, state: &EditState) -> Option<(String, &'static str)> {
         Hit::Action(Action::Grade) => ("grade".to_string(), "g"),
         Hit::Action(Action::SetIn) => ("set in point".to_string(), "i"),
         Hit::Action(Action::SetOut) => ("set out point".to_string(), "o"),
-        Hit::Action(Action::Cut) => ("cut a range".to_string(), "X"),
+        // One button, both keys: it starts a cut with no mark down and ends
+        // it with one, so the tooltip teaches whichever key is next.
+        Hit::Action(Action::Cut) => match state.pending_cut {
+            Some(_) => ("end the cut".to_string(), "'"),
+            None => ("start a cut".to_string(), ";"),
+        },
         Hit::Chip => ("leave edit mode".to_string(), "Tab"),
         Hit::Palette => (
             PALETTE[state.color.min(PALETTE.len() - 1)].0.to_string(),

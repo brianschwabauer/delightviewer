@@ -731,10 +731,16 @@ pub struct App {
     saver: Option<Saver>,
     /// The Save-as dialog (§5 `S`), when it is up.
     saveas: Option<ui::saveas::SaveAs>,
-    /// A navigation held up by unsaved edits, waiting for `s` / `d` / `Esc`,
-    /// and the moment the question went up — it expires with its own toast,
-    /// because a question nobody can see must not still be swallowing keys.
+    /// A navigation held up by unsaved edits, waiting for `s` / the same
+    /// navigation again / `Esc`, and the moment the question went up — it
+    /// expires *with its own toast* ([`ui::toast::CONFIRM_LIFETIME`]), because
+    /// a question nobody can see must not still be rebinding keys. Expiring
+    /// unanswered is the Esc answer: stay, keep the edits.
     nav_confirm: Option<(i32, Instant)>,
+    /// `D` asked once and is waiting for the second `D` (or the toast's
+    /// button) that makes the delete real. Same clock, same rule: the toast
+    /// and the armed state expire together, and expiry means "no".
+    delete_confirm: Option<Instant>,
     /// Preview mode's baked picture: the file as it *would be* saved, pixels
     /// and all (§the preview-shows-the-edit rule). `None` until something is
     /// edited, and rebuilt only when the document it was baked from changes.
@@ -866,6 +872,7 @@ impl App {
             saver: None,
             saveas: None,
             nav_confirm: None,
+            delete_confirm: None,
             preview_bake: None,
             press_started: None,
             bypass: false,
@@ -1525,7 +1532,8 @@ impl App {
             }
             Command::SetIn => self.set_mark(true),
             Command::SetOut => self.set_mark(false),
-            Command::CutRange => self.cut_range(),
+            Command::CutStart => self.cut_start(),
+            Command::CutEnd => self.cut_end(),
             Command::Save => self.save_edits(Dest::Versioned, None),
             Command::SaveOverwrite => self.save_edits(Dest::Overwrite, None),
             Command::SaveFrame => self.save_frame(),
@@ -1545,16 +1553,27 @@ impl App {
 
             Command::CopyImage => self.copy_image(),
             Command::CopyPath => self.copy_path(),
-            // `d` is the discard answer while the unsaved-edits question is
-            // up, and the trash the rest of the time.
-            Command::Trash => {
-                if self.nav_confirm.is_some() {
-                    self.discard_and_navigate();
+            // `d` means the trash and nothing else. It used to double as the
+            // unsaved-edits discard while that question was up — and the
+            // question expired faster than its own toast, so a `d` pressed on
+            // the toast's word trashed the file instead. One key, one meaning.
+            Command::Trash => self.trash(input.now),
+            // Permanent, so it asks first: the first `D` arms a confirm toast,
+            // the second one inside CONFIRM_LIFETIME (or the toast's button)
+            // deletes. The staleness check matters — an armed confirm whose
+            // toast has faded must count as a fresh first press, or a `D`
+            // minutes later would delete on a question nobody can see.
+            Command::Delete => {
+                if self
+                    .delete_confirm
+                    .take()
+                    .is_some_and(|asked| asked.elapsed() <= ui::toast::CONFIRM_LIFETIME)
+                {
+                    self.delete(input.now);
                 } else {
-                    self.trash(input.now);
+                    self.ask_delete();
                 }
             }
-            Command::Delete => self.delete(input.now),
             // With Save-as up, `r` is about the name *this save* is going to
             // give a file, not about the one on disk — the dialog's own
             // keyboard says the same thing (`route_save_as`), and this is the
@@ -1569,15 +1588,11 @@ impl App {
             Command::RenameFresh => {
                 self.rename = Some(ui::rename::Rename::start_fresh(&self.path()))
             }
-            Command::OpenWith => {
-                let result = fileops::open_with_default(&self.path());
-                if result.is_error() {
-                    self.toasts.notify(result.message().to_string(), true);
-                }
-            }
             // One command, two meanings, decided by what is on screen: in edit
             // mode `u` steps the edit history back; in view mode it takes back
-            // the file operation the toast is still offering to undo.
+            // the file operation the toast is still offering to undo — and
+            // with no such offer up, it steps the edit history, which preview
+            // mode keeps just as visible as edit mode does.
             Command::Undo => {
                 if self.edit_mode {
                     if let Some(state) = &mut self.edit {
@@ -1585,8 +1600,12 @@ impl App {
                             self.toasts.notify("Nothing to undo", false);
                         }
                     }
-                } else {
+                } else if self.toasts.has_undo() {
                     self.undo();
+                } else if let Some(state) = &mut self.edit {
+                    if !state.undo() {
+                        self.toasts.notify("Nothing to undo", false);
+                    }
                 }
             }
 
@@ -2523,7 +2542,7 @@ impl App {
             Hit::Action(action) => match action {
                 Action::SetIn => self.set_mark(true),
                 Action::SetOut => self.set_mark(false),
-                Action::Cut => self.cut_range(),
+                Action::Cut => self.cut_button(),
                 Action::Grade => self.toggle_grade(),
             },
             // The X at the head of the strip.
@@ -2657,25 +2676,53 @@ impl App {
         );
     }
 
-    /// `X`: two presses make a cut — the first marks, the second commits.
-    fn cut_range(&mut self) {
-        let Some((info, at)) = self.edit_clip() else {
+    /// `;` — drop the cut's start mark at the playhead, move it, or (pressed
+    /// on the marked frame) take it back.
+    fn cut_start(&mut self) {
+        let Some((_, at)) = self.edit_clip() else {
             self.toasts
                 .notify("Only a clip has a range to cut".to_string(), false);
             return;
         };
+        let Some(pending) = self.edit.as_ref().map(|s| s.pending_cut) else { return };
+        self.apply_cut_press(trim::start_cut(pending, at));
+    }
+
+    /// `'` — commit the cut between the mark and the playhead.
+    fn cut_end(&mut self) {
+        let Some((_, at)) = self.edit_clip() else {
+            self.toasts
+                .notify("Only a clip has a range to cut".to_string(), false);
+            return;
+        };
+        let Some(pending) = self.edit.as_ref().map(|s| s.pending_cut) else { return };
+        self.apply_cut_press(trim::end_cut(pending, at));
+    }
+
+    /// The edit bar's one Cut button: `;` with no mark down, `'` with one.
+    fn cut_button(&mut self) {
+        let pending = self.edit.as_ref().and_then(|s| s.pending_cut);
+        if pending.is_some() {
+            self.cut_end();
+        } else {
+            self.cut_start();
+        }
+    }
+
+    fn apply_cut_press(&mut self, press: trim::CutPress) {
+        let Some((info, _)) = self.edit_clip() else { return };
         let Some(state) = &mut self.edit else { return };
-        match trim::press_cut(state.pending_cut, at) {
+        match press {
             trim::CutPress::Mark(t) => {
                 state.pending_cut = Some(t);
                 // Sticky: the cut is *half typed*, and it stays half typed
-                // until X or Esc says otherwise. A notice that expired after
+                // until `'` or Esc says otherwise. A notice that expired after
                 // two seconds left the app in a state with nothing on screen
-                // to say so — the next X would do something the user had been
-                // given no reason to expect.
+                // to say so — the next press would do something the user had
+                // been given no reason to expect.
                 self.toasts.notify_sticky(
                     format!(
-                        "Cut from {} — X again to end, Esc to cancel",
+                        "Cut from {} — ' to end it, ; to move it, Esc to cancel",
                         ui::transport::timecode(t)
                     ),
                     false,
@@ -2684,6 +2731,10 @@ impl App {
             trim::CutPress::Cancel => {
                 state.pending_cut = None;
                 self.toasts.notify("Cut cancelled".to_string(), false);
+            }
+            trim::CutPress::NoMark => {
+                self.toasts
+                    .notify("No cut started — ; marks where one begins".to_string(), false);
             }
             trim::CutPress::Commit(range) => {
                 state.pending_cut = None;
@@ -3370,42 +3421,81 @@ impl App {
     }
 
     /// Is a navigation blocked by unsaved edits? Puts the confirm toast up and
-    /// swallows the navigation; the next key decides.
+    /// swallows the navigation; the next press decides.
+    ///
+    /// The discard answer is **the navigation itself, again**: the first press
+    /// asks, the second goes. No letter can collide with a file operation that
+    /// way — `d` used to be the discard, one key from the trash and, once the
+    /// question expired under its own toast, the *same* key as the trash. The
+    /// second press does not have to repeat the first exactly: whatever
+    /// navigation it is, that is where the discard goes.
     fn guard_navigation(&mut self, offset: i32) -> bool {
         if !self.edit.as_ref().is_some_and(EditState::is_dirty) {
             return false;
         }
-        // Asked **again**, every time. The old version put the question up once
-        // and then silently swallowed every later arrow key: the block was
-        // still there, the explanation was not, and the window read as frozen.
-        // A refusal has to say why each time it refuses.
+        if let Some((_, asked_at)) = self.nav_confirm.take() {
+            if asked_at.elapsed() <= ui::toast::CONFIRM_LIFETIME {
+                // The second press: throw the edits away and let the caller
+                // navigate wherever this press was going.
+                self.discard_edits();
+                return false;
+            }
+            // A stale question is no question — fall through and ask afresh.
+        }
         let summary = self
             .edit
             .as_ref()
             .map(|s| s.doc.summary())
             .unwrap_or_default();
         self.nav_confirm = Some((offset, Instant::now()));
-        // Sticky, for the same reason the pending cut is: while this is up,
-        // `s`, `d` and `Esc` mean something they do not otherwise mean, and a
-        // question that fades out while it is still swallowing keys is a
-        // window that has quietly stopped responding.
-        self.toasts.notify_sticky(
-            format!("Unsaved {summary} — s to save, d to discard, Esc to stay"),
+        // The question and its toast expire together (`route` drops
+        // `nav_confirm` at the same CONFIRM_LIFETIME the toast fades at), and
+        // expiring unanswered is the Esc answer: stay, keep the edits.
+        self.toasts.notify_confirm(
+            format!("Unsaved {summary} — press again to discard, s to save, Esc to stay"),
+            &[
+                ("Save", ui::toast::ToastAction::Save, false),
+                ("Discard", ui::toast::ToastAction::Discard, true),
+            ],
             false,
         );
         true
     }
 
-    /// Throw the edits away and go where the navigation was going.
-    fn discard_and_navigate(&mut self) {
-        let Some((offset, _)) = self.nav_confirm.take() else {
-            return;
-        };
+    /// Throw the edit session away, and the chrome that hangs off it.
+    fn discard_edits(&mut self) {
         self.edit = None;
         self.preview_bake = None;
         self.close_grade();
         self.toasts.clear();
+    }
+
+    /// Throw the edits away and go where the navigation was going — the
+    /// toast's Discard button, which still knows the offset the question was
+    /// asked about.
+    fn discard_and_navigate(&mut self) {
+        let Some((offset, _)) = self.nav_confirm.take() else {
+            return;
+        };
+        self.discard_edits();
         self.proceed_navigation(offset, Instant::now());
+    }
+
+    /// `D`, the first time: arm the confirm and say what a second `D` would
+    /// take away. Deliberately *not* phrased as an error — red is the button's
+    /// colour, because the button is the dangerous part.
+    fn ask_delete(&mut self) {
+        let name = self
+            .path()
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.delete_confirm = Some(Instant::now());
+        self.toasts.notify_confirm(
+            format!("Delete {name} permanently? D again to confirm, Esc to keep it"),
+            &[("Delete", ui::toast::ToastAction::Delete, true)],
+            false,
+        );
     }
 
     fn proceed_navigation(&mut self, offset: i32, now: Instant) {
@@ -3664,7 +3754,6 @@ impl App {
                 rows.push(Row::Cmd(Command::CopyImage, "Copy image".into()));
             }
             rows.push(Row::Cmd(Command::CopyPath, "Copy file path".into()));
-            rows.push(Row::Cmd(Command::OpenWith, "Open with…".into()));
             rows.push(Row::Cmd(Command::Rename, "Rename…".into()));
             rows.push(Row::Cmd(Command::Trash, "Move to trash".into()));
             rows.push(Row::Separator);
@@ -3754,6 +3843,11 @@ impl App {
         // A question that is waiting for an answer outranks everything: Esc
         // means "never mind, stay here", not "discard my work".
         if self.nav_confirm.take().is_some() {
+            self.toasts.clear();
+            return;
+        }
+        // …and "never mind, keep the file" for an armed permanent delete.
+        if self.delete_confirm.take().is_some() {
             self.toasts.clear();
             return;
         }
@@ -4186,49 +4280,26 @@ impl App {
             self.route_help(ctx);
             return out;
         }
-        // The unsaved-edits question takes three keys: `s` saves and goes on
-        // (via `finish_save`), `d` discards, `Esc` stays.
+        // The confirm questions do not take the keyboard at all any more: every
+        // answer is an ordinary command that routes through the keymap — `s`
+        // saves and goes on (via `finish_save`), a navigation key discards and
+        // goes (`guard_navigation`), `D` confirms the delete, `Esc` stays.
+        // What used to be a hand-rolled key sniffer here bypassed the keymap,
+        // so a rebound `s` answered with the wrong key and the toast lied.
         //
-        // It used to swallow **every other key** while it was up, and it stayed
-        // up forever once asked — which together were a soft lock: the toast
-        // faded after two seconds and from then on the window answered nothing
-        // at all, not `q`, not `Tab`, not `0`, not the arrow key that had asked
-        // the question in the first place. So the question now expires with its
-        // own toast, and everything that is not one of its three answers falls
-        // straight through to the keymap.
+        // Both questions expire in lockstep with their own toasts — a question
+        // nobody can see must not still be arming keys. Expiry is the
+        // do-nothing answer: stay here, keep the edits, keep the file.
         if let Some((_, asked_at)) = self.nav_confirm {
-            if Instant::now().duration_since(asked_at) > ui::toast::NOTICE_LIFETIME {
+            if asked_at.elapsed() > ui::toast::CONFIRM_LIFETIME {
                 self.nav_confirm = None;
             }
         }
-        if self.nav_confirm.is_some() {
-            let keys: Vec<egui::Key> = ctx.input(|i| {
-                i.events
-                    .iter()
-                    .filter_map(|e| match e {
-                        egui::Event::Key {
-                            key, pressed: true, ..
-                        } => Some(*key),
-                        _ => None,
-                    })
-                    .collect()
-            });
-            let mut answered = false;
-            for key in keys {
-                match key {
-                    egui::Key::S => self.save_edits(Dest::Versioned, None),
-                    egui::Key::D => self.discard_and_navigate(),
-                    egui::Key::Escape => {
-                        self.nav_confirm = None;
-                        self.toasts.clear();
-                    }
-                    _ => continue,
-                }
-                answered = true;
-            }
-            if answered {
-                return out;
-            }
+        if self
+            .delete_confirm
+            .is_some_and(|asked| asked.elapsed() > ui::toast::CONFIRM_LIFETIME)
+        {
+            self.delete_confirm = None;
         }
         // The repeat flag rides along: it is what paces a *held* `j`/`l` up the
         // shuttle ladder instead of letting key repeat rocket it to 128×.
@@ -4568,7 +4639,7 @@ impl App {
         if self.cursor.is_none() {
             if let Some(pos) = pointer_pos {
                 // The rest of the chrome: a button is a button wherever it is.
-                let on_button = self.toasts.undo_hit(pos)
+                let on_button = self.toasts.button_hit(pos).is_some()
                     || self
                         .transport_hits
                         .as_ref()
@@ -4648,12 +4719,27 @@ impl App {
             }
             None => {}
         }
-        // A click on the toast's Undo button is the same command the `u` key is
-        // — and, like every other target, it is unreachable behind the sheet.
+        // A click on a toast button is the same thing its key is — and, like
+        // every other target, it is unreachable behind the sheet. Undo and
+        // Save go through the command router the way the keys do; Discard and
+        // Delete act directly, because their meaning is bound to the armed
+        // question rather than to a bindable command.
         if input.pointer_released && !modal {
             if let Some(pos) = ui.ctx().input(|i| i.pointer.interact_pos()) {
-                if self.toasts.undo_hit(pos) {
-                    commands.push((Command::Undo, false, Mods::NONE));
+                match self.toasts.button_hit(pos) {
+                    Some(ui::toast::ToastAction::Undo) => {
+                        commands.push((Command::Undo, false, Mods::NONE));
+                    }
+                    Some(ui::toast::ToastAction::Save) => {
+                        commands.push((Command::Save, false, Mods::NONE));
+                    }
+                    Some(ui::toast::ToastAction::Discard) => self.discard_and_navigate(),
+                    Some(ui::toast::ToastAction::Delete)
+                        if self.delete_confirm.take().is_some() =>
+                    {
+                        self.delete(input.now)
+                    }
+                    Some(ui::toast::ToastAction::Delete) | None => {}
                 }
             }
         }

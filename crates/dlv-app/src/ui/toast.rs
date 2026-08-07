@@ -26,17 +26,39 @@ pub const NOTICE_LIFETIME: Duration = Duration::from_millis(2200);
 /// Effectively forever — the toast is replaced or cleared by whatever ends the
 /// state, never by the clock.
 pub const STICKY_LIFETIME: Duration = Duration::from_secs(60 * 60 * 24);
+/// A toast that is a **question** — the unsaved-edits confirm, the permanent
+/// delete confirm. Long enough to read and decide, short enough that walking
+/// away is an answer (the safe one: doing nothing changes nothing).
+pub const CONFIRM_LIFETIME: Duration = Duration::from_secs(5);
 /// The fade at the end of a toast's life.
 const FADE: Duration = Duration::from_millis(250);
 
 const HEIGHT: f32 = 34.0;
-const UNDO_LABEL: &str = "Undo";
-const UNDO_GAP: f32 = 14.0;
+const BUTTON_GAP: f32 = 14.0;
 
 /// What an undo would put back.
 #[derive(Debug, Clone)]
 pub enum Undoable {
     Trash(Trashed),
+}
+
+/// What a click on a toast button asks for. The toast only reports the click;
+/// the app decides what each of these means, the way it does for a key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastAction {
+    Undo,
+    Save,
+    Discard,
+    Delete,
+}
+
+struct Button {
+    label: &'static str,
+    action: ToastAction,
+    /// Drawn in the danger colour — the button whose click cannot be undone.
+    danger: bool,
+    /// Where it was last drawn, for hit-testing a click.
+    rect: Option<Rect>,
 }
 
 /// The single live toast.
@@ -49,8 +71,7 @@ pub struct Toast {
     /// True for a toast that describes a *state* rather than an event: it does
     /// not fade, and it is taken down by whatever ends the state.
     sticky: bool,
-    /// Where the Undo button was last drawn, for hit-testing a click.
-    undo_rect: Option<Rect>,
+    buttons: Vec<Button>,
 }
 
 #[derive(Default)]
@@ -71,7 +92,7 @@ impl Toasts {
             born: Instant::now(),
             lifetime: NOTICE_LIFETIME,
             sticky: false,
-            undo_rect: None,
+            buttons: Vec::new(),
         });
     }
 
@@ -86,7 +107,31 @@ impl Toasts {
             born: Instant::now(),
             lifetime: STICKY_LIFETIME,
             sticky: true,
-            undo_rect: None,
+            buttons: Vec::new(),
+        });
+    }
+
+    /// A question with buttons in it ([`CONFIRM_LIFETIME`]): each `(label,
+    /// action, danger)` becomes a clickable button beside the message. The
+    /// toast expiring unanswered must always be the do-nothing answer — the
+    /// caller's state has to expire with it.
+    pub fn notify_confirm(
+        &mut self,
+        message: impl Into<String>,
+        buttons: &[(&'static str, ToastAction, bool)],
+        error: bool,
+    ) {
+        self.current = Some(Toast {
+            message: message.into(),
+            error,
+            undo: None,
+            born: Instant::now(),
+            lifetime: CONFIRM_LIFETIME,
+            sticky: false,
+            buttons: buttons
+                .iter()
+                .map(|&(label, action, danger)| Button { label, action, danger, rect: None })
+                .collect(),
         });
     }
 
@@ -110,7 +155,12 @@ impl Toasts {
             born: Instant::now(),
             lifetime: UNDO_LIFETIME,
             sticky: false,
-            undo_rect: None,
+            buttons: vec![Button {
+                label: "Undo",
+                action: ToastAction::Undo,
+                danger: false,
+                rect: None,
+            }],
         });
     }
 
@@ -122,6 +172,11 @@ impl Toasts {
         self.current.is_some()
     }
 
+    /// Is an undo currently on offer?
+    pub fn has_undo(&self) -> bool {
+        self.current.as_ref().is_some_and(|t| t.undo.is_some())
+    }
+
     /// Take the pending undo, clearing the toast with it.
     pub fn take_undo(&mut self) -> Option<Undoable> {
         let undo = self.current.as_mut()?.undo.take()?;
@@ -129,12 +184,11 @@ impl Toasts {
         Some(undo)
     }
 
-    /// Did `pos` land on the Undo button as it was last drawn?
-    pub fn undo_hit(&self, pos: egui::Pos2) -> bool {
-        self.current
-            .as_ref()
-            .and_then(|t| t.undo_rect)
-            .is_some_and(|r| r.contains(pos))
+    /// The button `pos` lands on, as the buttons were last drawn.
+    pub fn button_hit(&self, pos: egui::Pos2) -> Option<ToastAction> {
+        self.current.as_ref()?.buttons.iter().find_map(|b| {
+            b.rect.filter(|r| r.contains(pos)).map(|_| b.action)
+        })
     }
 
     /// When the next repaint is needed, so a toast fades and expires on time
@@ -178,12 +232,12 @@ impl Toasts {
         };
 
         let text_w = text_width(painter, &toast.message, FONT_SIZE);
-        let undo_w = if toast.undo.is_some() {
-            UNDO_GAP + text_width(painter, UNDO_LABEL, FONT_SIZE) + 16.0
-        } else {
-            0.0
-        };
-        let width = text_w + undo_w + CARD_PADDING * 2.0;
+        let buttons_w: f32 = toast
+            .buttons
+            .iter()
+            .map(|b| BUTTON_GAP + text_width(painter, b.label, FONT_SIZE) + 16.0)
+            .sum();
+        let width = text_w + buttons_w + CARD_PADDING * 2.0;
         let rect = Rect::from_center_size(
             egui::pos2(area.center().x, area.bottom() - MARGIN - HEIGHT / 2.0 - lift),
             Vec2::new(width, HEIGHT),
@@ -216,30 +270,31 @@ impl Toasts {
             color,
         );
 
-        toast.undo_rect = None;
-        if toast.undo.is_some() {
-            let label_w = text_width(painter, UNDO_LABEL, FONT_SIZE);
+        // The buttons, right-aligned in the order given — last one flush with
+        // the card's edge, so a lone Undo lands where it always has.
+        let mut right = rect.right() - CARD_PADDING;
+        for b in toast.buttons.iter_mut().rev() {
+            let label_w = text_width(painter, b.label, FONT_SIZE);
             let button = Rect::from_min_size(
-                egui::pos2(
-                    rect.right() - CARD_PADDING - label_w - 16.0,
-                    rect.center().y - 11.0,
-                ),
+                egui::pos2(right - label_w - 16.0, rect.center().y - 11.0),
                 Vec2::new(label_w + 16.0, 22.0),
             );
+            let tint = if b.danger { DANGER } else { ACCENT };
             painter.rect_stroke(
                 button,
                 CornerRadius::same(6),
-                Stroke::new(1.0, a(ACCENT)),
+                Stroke::new(1.0, a(tint)),
                 StrokeKind::Inside,
             );
             painter.text(
                 button.center(),
                 Align2::CENTER_CENTER,
-                UNDO_LABEL,
+                b.label,
                 FontId::proportional(FONT_SIZE),
-                a(ACCENT),
+                a(tint),
             );
-            toast.undo_rect = Some(button);
+            b.rect = Some(button);
+            right = button.left() - (BUTTON_GAP - 6.0);
         }
     }
 }
@@ -253,7 +308,7 @@ mod tests {
     #[test]
     fn a_sticky_toast_does_not_expire_or_spin_the_event_loop() {
         let mut toasts = Toasts::new();
-        toasts.notify_sticky("Cut from 0:02.4 — X again to end", false);
+        toasts.notify_sticky("Cut from 0:02.4 — ' to end it", false);
         let long_after = Instant::now() + NOTICE_LIFETIME * 4;
         assert!(toasts.next_repaint(long_after).is_none());
 
@@ -277,5 +332,46 @@ mod tests {
         toasts.notify("Saved shot-v1.png", false);
         assert!(!toasts.clear_sticky());
         assert!(toasts.is_showing());
+    }
+
+    /// A confirm's buttons are clickable where they were drawn, expire with
+    /// the toast, and the question dies unanswered at CONFIRM_LIFETIME.
+    #[test]
+    fn confirm_buttons_hit_where_they_were_drawn_and_expire() {
+        let mut toasts = Toasts::new();
+        toasts.notify_confirm(
+            "Unsaved edits",
+            &[
+                ("Save", ToastAction::Save, false),
+                ("Discard", ToastAction::Discard, true),
+            ],
+            false,
+        );
+        // Before a draw there is nothing to hit.
+        assert_eq!(toasts.button_hit(egui::pos2(400.0, 570.0)), None);
+        let area = Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(875.0, 600.0));
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            toasts.draw(ui.painter(), area, Instant::now(), 0.0);
+        });
+        let rects: Vec<(Rect, ToastAction)> = toasts
+            .current
+            .as_ref()
+            .expect("toast up")
+            .buttons
+            .iter()
+            .map(|b| (b.rect.expect("drawn"), b.action))
+            .collect();
+        assert_eq!(rects.len(), 2);
+        for (rect, action) in &rects {
+            assert_eq!(toasts.button_hit(rect.center()), Some(*action));
+        }
+        // Discard was given last, so it sits rightmost.
+        assert!(rects[1].0.left() > rects[0].0.right());
+        // …and the whole question fades unanswered after CONFIRM_LIFETIME.
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            toasts.draw(ui.painter(), area, Instant::now() + CONFIRM_LIFETIME, 0.0);
+        });
+        assert!(!toasts.is_showing());
     }
 }

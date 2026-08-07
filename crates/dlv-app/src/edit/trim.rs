@@ -3,24 +3,24 @@
 //! The document half is `dlv_doc::edit` (`trim`, `cuts`) and the arithmetic is
 //! `dlv_doc::trim`; this is the three keys.
 //!
-//! **The interaction, as designed.** §5 says "`X` cut selected middle range"
-//! and leaves the selection to M5.
+//! **The interaction, as designed.**
 //!
-//! - `i` sets the in point at the playhead, `o` the out point. Either alone is
-//!   enough — the other end stays where it was, at the file's own edge — and
-//!   an `i` past the current out (or an `o` before the current in) simply
-//!   swaps them rather than refusing, because `dlv_doc::trim` normalizes the
-//!   pair anyway and a viewer arguing about which mark came first is a viewer
-//!   nobody uses.
-//! - `X` is a **two-press range**: the first press drops a mark at the
-//!   playhead and says so; the second, at a different playhead, removes
-//!   everything between them. `Esc` (or a third `X` on the same frame)
-//!   abandons the mark.
+//! - `i` sets the in point at the playhead (`set-out` does the other end, from
+//!   the edit bar's button). Either alone is enough — the other end stays
+//!   where it was, at the file's own edge — and an `i` past the current out
+//!   (or an out before the current in) simply swaps them rather than refusing,
+//!   because `dlv_doc::trim` normalizes the pair anyway and a viewer arguing
+//!   about which mark came first is a viewer nobody uses.
+//! - A cut is the same grammar applied to the *removed* range: `;` drops the
+//!   start mark at the playhead — and re-pressed elsewhere, **moves** it,
+//!   which is the whole advantage over the old two-press `X` — and `'`
+//!   commits everything between the mark and the playhead. `Esc` (or `;` on
+//!   the marked frame) abandons the mark.
 //!
-//! Two presses rather than a drag because the playhead is already the
-//! precision instrument here: `j`/`l` shuttle to it, `,`/`.` step to the exact
-//! frame, and a cut placed by dragging a mouse over a 300 px strip could never
-//! be frame-accurate. It also means the whole feature works from
+//! Marks rather than a drag because the playhead is already the precision
+//! instrument here: `j`/`l` shuttle to it, `,`/`.` step to the exact frame,
+//! and a cut placed by dragging a mouse over a 300 px strip could never be
+//! frame-accurate. It also means the whole feature works from
 //! `DLV_DEBUG_CMDS`, which is how it is verified (§8).
 //!
 //! **Where it is drawn.** M5 gave this its own strip above the transport's,
@@ -41,7 +41,7 @@ use dlv_doc::edit::EditDoc;
 pub fn caption(doc: &EditDoc, duration_us: i64, pending_cut: Option<i64>) -> String {
     use crate::ui::transport::timecode;
     if let Some(mark) = pending_cut {
-        return format!("Cut from {} · X again to end, Esc to cancel", timecode(mark));
+        return format!("Cut from {} · ' to end it, Esc to cancel", timecode(mark));
     }
     let kept = dlv_doc::trim::kept_duration(duration_us, doc.trim, &doc.cuts);
     let mut s = match doc.trim {
@@ -77,25 +77,35 @@ pub fn set_mark(trim: Option<(i64, i64)>, duration_us: i64, at: i64, is_in: bool
     }
 }
 
-/// What an `X` press does, given the mark that may already be down.
+/// What a cut key does, given the mark that may already be down.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CutPress {
-    /// The first press: hold this instant and wait for the second.
+    /// Hold (or move) the start mark to this instant and wait for the end.
     Mark(i64),
-    /// The second press: remove this range.
+    /// The end: remove this range.
     Commit((i64, i64)),
-    /// Second press on the same instant — nothing to remove, so the mark is
-    /// simply dropped.
+    /// The mark is dropped without cutting anything.
     Cancel,
+    /// `'` with no mark down — nothing to end.
+    NoMark,
 }
 
-/// The `X` state machine. `MIN_CUT_US` is a frame at 240 fps: below it the
-/// two presses are the same instant and the user meant to cancel.
+/// Two instants closer than this are the same instant: a frame at 240 fps.
 const MIN_CUT_US: i64 = 4_000;
 
-pub fn press_cut(pending: Option<i64>, at: i64) -> CutPress {
+/// `;` — drop the start mark, move it, or (on the marked frame) take it back.
+pub fn start_cut(pending: Option<i64>, at: i64) -> CutPress {
     match pending {
-        None => CutPress::Mark(at),
+        Some(mark) if (at - mark).abs() < MIN_CUT_US => CutPress::Cancel,
+        _ => CutPress::Mark(at),
+    }
+}
+
+/// `'` — commit the range between the mark and the playhead. On the marked
+/// frame there is nothing between them, which reads as changing your mind.
+pub fn end_cut(pending: Option<i64>, at: i64) -> CutPress {
+    match pending {
+        None => CutPress::NoMark,
         Some(mark) if (at - mark).abs() < MIN_CUT_US => CutPress::Cancel,
         Some(mark) => CutPress::Commit((mark.min(at), mark.max(at))),
     }
@@ -138,28 +148,39 @@ mod tests {
     }
 
     #[test]
-    fn two_presses_make_a_cut() {
-        assert_eq!(press_cut(None, 1_000_000), CutPress::Mark(1_000_000));
+    fn a_mark_and_an_end_make_a_cut() {
+        assert_eq!(start_cut(None, 1_000_000), CutPress::Mark(1_000_000));
         assert_eq!(
-            press_cut(Some(1_000_000), 2_000_000),
+            end_cut(Some(1_000_000), 2_000_000),
             CutPress::Commit((1_000_000, 2_000_000))
         );
         // Backwards is the same cut.
         assert_eq!(
-            press_cut(Some(2_000_000), 1_000_000),
+            end_cut(Some(2_000_000), 1_000_000),
             CutPress::Commit((1_000_000, 2_000_000))
         );
     }
 
+    /// `;` again somewhere else *moves* the mark — the thing the old two-press
+    /// key could not do — and on the marked frame it takes the mark back.
     #[test]
-    fn a_second_press_on_the_same_frame_cancels() {
-        assert_eq!(press_cut(Some(1_000_000), 1_000_000), CutPress::Cancel);
-        assert_eq!(press_cut(Some(1_000_000), 1_001_000), CutPress::Cancel);
+    fn the_start_mark_moves_and_toggles() {
+        assert_eq!(start_cut(Some(1_000_000), 2_000_000), CutPress::Mark(2_000_000));
+        assert_eq!(start_cut(Some(1_000_000), 1_000_000), CutPress::Cancel);
+        assert_eq!(start_cut(Some(1_000_000), 1_001_000), CutPress::Cancel);
+    }
+
+    #[test]
+    fn ending_on_the_marked_frame_cancels_and_ending_nothing_says_so() {
+        assert_eq!(end_cut(Some(1_000_000), 1_000_000), CutPress::Cancel);
+        assert_eq!(end_cut(Some(1_000_000), 1_001_000), CutPress::Cancel);
+        assert_eq!(end_cut(None, 1_000_000), CutPress::NoMark);
         assert!(matches!(
-            press_cut(Some(1_000_000), 1_010_000),
+            end_cut(Some(1_000_000), 1_010_000),
             CutPress::Commit(_)
         ));
     }
+
 
     /// Every character the strip can print has to exist in egui's default
     /// font — a missing glyph is a tofu box, not a compile error.

@@ -233,19 +233,6 @@ pub fn rename(path: &Path, new_name: &str) -> Result<PathBuf, String> {
     Ok(target)
 }
 
-/// `o` — hand the file to the desktop's default application.
-pub fn open_with_default(path: &Path) -> OpResult {
-    match Command::new("xdg-open")
-        .arg(path)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        Ok(_) => OpResult::Ok("Opened".to_string()),
-        Err(e) => OpResult::Failed(format!("xdg-open: {e}")),
-    }
-}
-
 fn stderr_or(stderr: &[u8], fallback: &str) -> String {
     let msg = String::from_utf8_lossy(stderr).trim().to_string();
     if msg.is_empty() {
