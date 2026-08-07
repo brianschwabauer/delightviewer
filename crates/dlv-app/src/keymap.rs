@@ -443,27 +443,22 @@ impl Keymap {
 
         // Saving is not a *mode*, it is what you do with the edits — and the
         // edits are just as visible in preview mode, which is the whole point
-        // of preview mode showing them. So `s`, `S`, `C` and `Ctrl+e` live in
-        // View too, and do nothing at all when there is no session behind them.
+        // of preview mode showing them. So every save lives in View too, and
+        // does nothing at all when there is no session behind it.
+        //
+        // The whole family is one letter and its modifiers, which is the point:
+        // **lowercase is the easy path** (good defaults, a versioned name, no
+        // questions) and **shift opens the settings** for the same save.
+        // `Alt` swaps "the document" for "the frame I am looking at".
         reg(View, vec![Chord::plain(Key::S)], Command::Save);
-        reg(View, vec![Chord::shift(Key::S)], Command::SaveOverwrite);
-        // The frame you are looking at, as a picture. `Alt`+`s` rather than a
-        // letter of its own: it is a *kind* of save, and the three saves being
-        // `s`, `S` and `Alt`+`s` is one thing to remember instead of three.
+        reg(View, vec![Chord::shift(Key::S)], Command::SaveAs);
         reg(View, vec![Chord { mods: Mods { ctrl: false, shift: false, alt: true }, key: Key::S }], Command::SaveFrame);
-        reg(View, vec![Chord::shift(Key::C)], Command::SaveStreamCopy);
-        reg(
-            View,
-            vec![Chord {
-                mods: Mods {
-                    ctrl: true,
-                    shift: false,
-                    alt: false,
-                },
-                key: Key::E,
-            }],
-            Command::Export,
-        );
+        reg(View, vec![Chord { mods: Mods { ctrl: false, shift: true, alt: true }, key: Key::S }], Command::SaveFrameAs);
+        // Overwriting in place lost `S` to the dialog, and `Ctrl`+`s` is what
+        // every other application on the machine means by "write it over the
+        // file I opened". Typing the source's own name into Save-as does the
+        // same thing; this is the one-key form.
+        reg(View, vec![Chord { mods: Mods { ctrl: true, shift: false, alt: false }, key: Key::S }], Command::SaveOverwrite);
 
         // ── Edit, stacked on View (§5, §6 M4) ───────────────────────────────
         // Pushed only while edit mode is on, so every one of these shadows a
@@ -572,9 +567,8 @@ impl Keymap {
         reg(Edit, vec![Chord::plain(Key::I)], Command::SetIn);
         reg(Edit, vec![Chord::plain(Key::O)], Command::SetOut);
         reg(Edit, vec![Chord::shift(Key::X)], Command::CutRange);
-        reg(Edit, vec![Chord::shift(Key::C)], Command::SaveStreamCopy);
         reg(Edit, vec![Chord::plain(Key::S)], Command::Save);
-        reg(Edit, vec![Chord::shift(Key::S)], Command::SaveOverwrite);
+        reg(Edit, vec![Chord::shift(Key::S)], Command::SaveAs);
         reg(
             Edit,
             vec![Chord { mods: Mods { ctrl: false, shift: false, alt: true }, key: Key::S }],
@@ -582,15 +576,13 @@ impl Keymap {
         );
         reg(
             Edit,
-            vec![Chord {
-                mods: Mods {
-                    ctrl: true,
-                    shift: false,
-                    alt: false,
-                },
-                key: Key::E,
-            }],
-            Command::Export,
+            vec![Chord { mods: Mods { ctrl: false, shift: true, alt: true }, key: Key::S }],
+            Command::SaveFrameAs,
+        );
+        reg(
+            Edit,
+            vec![Chord { mods: Mods { ctrl: true, shift: false, alt: false }, key: Key::S }],
+            Command::SaveOverwrite,
         );
 
         // ── Pdf, stacked on View (§5) ───────────────────────────────────────
@@ -1072,12 +1064,19 @@ mod tests {
         assert_eq!(Chord::plain(Key::Num1).label(), "1");
         // …and the whole help sheet, in the case it teaches.
         let km = Keymap::default_bindings();
+        // The save family: lowercase is the easy path, shift opens the
+        // settings for the same save, and Alt swaps the document for the frame.
         assert_eq!(km.binding_label(Command::Save).as_deref(), Some("s"));
+        assert_eq!(km.binding_label(Command::SaveAs).as_deref(), Some("S"));
+        assert_eq!(km.binding_label(Command::SaveFrame).as_deref(), Some("Alt+s"));
+        assert_eq!(
+            km.binding_label(Command::SaveFrameAs).as_deref(),
+            Some("Alt+S")
+        );
         assert_eq!(
             km.binding_label(Command::SaveOverwrite).as_deref(),
-            Some("S")
+            Some("Ctrl+s")
         );
-        assert_eq!(km.binding_label(Command::SaveFrame).as_deref(), Some("Alt+s"));
     }
 
     /// `z` is fit-to-window with no argument about it, whatever `0` is busy

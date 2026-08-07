@@ -78,15 +78,58 @@ impl AudioOnly {
         }
     }
 
-    /// `-c:a` plus its quality flags.
-    fn codec_args(self) -> &'static [&'static str] {
+    /// The quality dial this codec offers: its value at the **worst** end of
+    /// the slider, its value at the **best** end, and the default — which is
+    /// the setting `s` writes and the one the slider marks.
+    ///
+    /// The numbers mean different things per codec (kilobits for AAC and
+    /// Opus, LAME's `-q:a` for MP3, where *lower* is better) and the ranges
+    /// are the useful ones rather than the codec's own extremes. `None` for
+    /// the lossless pair: there is nothing to trade.
+    pub fn quality_range(self) -> Option<(u8, u8, u8)> {
         match self {
-            AudioOnly::M4a => &["-c:a", "aac", "-b:a", "192k"],
-            // LAME V2: transparent to most ears, and half the size of V0.
-            AudioOnly::Mp3 => &["-c:a", "libmp3lame", "-q:a", "2"],
-            AudioOnly::Opus => &["-c:a", "libopus", "-b:a", "128k"],
-            AudioOnly::Flac => &["-c:a", "flac"],
-            AudioOnly::Wav => &["-c:a", "pcm_s16le"],
+            // 255 rather than 256 only because a `u8` stops there; nobody can
+            // hear the kilobit.
+            AudioOnly::M4a => Some((64, 255, 192)),
+            // LAME V6 → V0. V2 is transparent to most ears and half the size
+            // of V0, which is why it is the default.
+            AudioOnly::Mp3 => Some((6, 0, 2)),
+            // Opus is efficient enough that its worst offered end is still a
+            // decent listen, and its best goes past what AAC does.
+            AudioOnly::Opus => Some((48, 192, 128)),
+            AudioOnly::Flac | AudioOnly::Wav => None,
+        }
+    }
+
+    pub fn default_quality(self) -> u8 {
+        self.quality_range().map(|(_, _, d)| d).unwrap_or(0)
+    }
+
+    /// `-c:a` plus its quality flags.
+    fn codec_args(self, q: u8) -> Vec<String> {
+        // Clamped into this codec's own dial, whichever way it runs — the same
+        // guard the video crf has, and for the same reason: a number that came
+        // from another codec's slider does not mean the same thing here.
+        let q = match self.quality_range() {
+            Some((worst, best, _)) => q.clamp(worst.min(best), worst.max(best)),
+            None => q,
+        };
+        match self {
+            AudioOnly::M4a => vec!["-c:a".into(), "aac".into(), "-b:a".into(), format!("{q}k")],
+            AudioOnly::Mp3 => vec![
+                "-c:a".into(),
+                "libmp3lame".into(),
+                "-q:a".into(),
+                q.to_string(),
+            ],
+            AudioOnly::Opus => vec![
+                "-c:a".into(),
+                "libopus".into(),
+                "-b:a".into(),
+                format!("{q}k"),
+            ],
+            AudioOnly::Flac => vec!["-c:a".into(), "flac".into()],
+            AudioOnly::Wav => vec!["-c:a".into(), "pcm_s16le".into()],
         }
     }
 
@@ -160,45 +203,102 @@ impl Container {
         }
     }
 
-    /// `-c:v` and quality. **crf 18, preset medium** for H.264: `crf` is what
-    /// decides how it looks and 18 is delightvideo's own number, while
-    /// `preset` only trades encode time for file size. `slow` is the right
-    /// call for a finished cut and the wrong one for a quick look, where the
-    /// save is something you are waiting on — `medium` is ~2.5× faster for a
-    /// few per cent of size at identical quality.
-    fn video_codec_args(self) -> &'static [&'static str] {
+    /// The crf scale this container's video codec runs on: the best value
+    /// worth offering, the worst, and the default. **Lower is better in both**,
+    /// on scales that are not the same one — 18 in H.264 and 31 in VP9 are
+    /// roughly the same picture, which is exactly why the dialog shows a
+    /// slider rather than the number.
+    ///
+    /// The ends are the useful ends, not the codec's own: x264 goes to 0
+    /// (lossless, enormous) and 51 (unwatchable), and neither is a thing a
+    /// quick look should let you reach for by dragging.
+    pub fn crf_range(self) -> Option<(u8, u8, u8)> {
         match self {
-            Container::Mp4 => &[
-                "-c:v", "libx264", "-crf", "18", "-preset", "medium", "-pix_fmt", "yuv420p",
-            ],
-            // VP9's crf runs on a different scale; 31 is libvpx's own
-            // "visually lossless-ish" recommendation for constant quality,
-            // and `-b:v 0` is what makes `-crf` mean constant quality at all.
-            Container::Webm => &[
-                "-c:v",
-                "libvpx-vp9",
-                "-crf",
-                "31",
-                "-b:v",
-                "0",
-                "-row-mt",
-                "1",
-                "-deadline",
-                "good",
-                "-cpu-used",
-                "2",
-                "-pix_fmt",
-                "yuv420p",
-            ],
-            Container::Audio(_) => &[],
+            Container::Mp4 => Some((14, 32, 18)),
+            Container::Webm => Some((20, 45, 31)),
+            Container::Audio(_) => None,
         }
     }
 
-    fn audio_codec_args(self) -> &'static [&'static str] {
+    /// The default crf, or 0 for a container with no video in it.
+    pub fn default_crf(self) -> u8 {
+        self.crf_range().map(|(_, _, d)| d).unwrap_or(0)
+    }
+
+    /// `-c:v` and quality. **crf 18, preset medium** for H.264 by default:
+    /// `crf` is what decides how it looks and 18 is delightvideo's own number,
+    /// while `preset` only trades encode time for file size. `slow` is the
+    /// right call for a finished cut and the wrong one for a quick look, where
+    /// the save is something you are waiting on — `medium` is ~2.5× faster for
+    /// a few per cent of size at identical quality.
+    fn video_codec_args(self, crf: u8) -> Vec<String> {
+        // Clamped into *this* container's own scale: 18 means "very good" in
+        // H.264 and "better than anything worth asking VP9 for" in VP9, so a
+        // number that arrived from the other codec's slider must not be passed
+        // through as if it meant the same thing.
+        let crf = match self.crf_range() {
+            Some((best, worst, _)) => crf.clamp(best, worst),
+            None => crf,
+        };
+        let crf = crf.to_string();
         match self {
-            Container::Mp4 => &["-c:a", "aac", "-b:a", "192k"],
-            Container::Webm => &["-c:a", "libopus", "-b:a", "128k"],
-            Container::Audio(a) => a.codec_args(),
+            Container::Mp4 => vec![
+                "-c:v".into(),
+                "libx264".into(),
+                "-crf".into(),
+                crf,
+                "-preset".into(),
+                "medium".into(),
+                "-pix_fmt".into(),
+                "yuv420p".into(),
+            ],
+            // VP9's crf runs on a different scale; 31 is libvpx's own
+            // "visually lossless-ish" recommendation for constant quality, and
+            // `-b:v 0` is what makes `-crf` mean constant quality at all.
+            Container::Webm => vec![
+                "-c:v".into(),
+                "libvpx-vp9".into(),
+                "-crf".into(),
+                crf,
+                "-b:v".into(),
+                "0".into(),
+                "-row-mt".into(),
+                "1".into(),
+                "-deadline".into(),
+                "good".into(),
+                "-cpu-used".into(),
+                "2".into(),
+                "-pix_fmt".into(),
+                "yuv420p".into(),
+            ],
+            Container::Audio(_) => Vec::new(),
+        }
+    }
+
+    /// A video container's soundtrack is not a setting the dialog offers —
+    /// the audio row there is keep-or-drop, and a clip's sound riding along at
+    /// a fixed good bitrate is what "same file, trimmed" means. Only an
+    /// audio-*only* save has a quality to pick.
+    fn audio_codec_args(self, q: u8) -> Vec<String> {
+        match self {
+            Container::Mp4 => ["-c:a", "aac", "-b:a", "192k"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            Container::Webm => ["-c:a", "libopus", "-b:a", "128k"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            Container::Audio(a) => a.codec_args(q),
+        }
+    }
+
+    /// The audio quality this container defaults to, for the saves that do not
+    /// ask (`s`, `Ctrl`+`s`).
+    pub fn default_audio_quality(self) -> u8 {
+        match self {
+            Container::Audio(a) => a.default_quality(),
+            _ => 0,
         }
     }
 }
@@ -226,10 +326,21 @@ pub struct Plan {
     /// Source frame rate as a rational, for the rawvideo input.
     pub fps: (u32, u32),
     pub has_video: bool,
+    /// Whether the output carries sound at all: the source has some **and**
+    /// the save was not muted. A muted save clears it, which drops the audio
+    /// from the re-encode and adds `-an` to the stream copy.
     pub has_audio: bool,
     /// The edit's audio gain in decibels; `0.0` leaves the sound alone.
     pub gain_db: f32,
     pub container: Container,
+    /// The video codec's constant-quality number, on whichever scale the
+    /// container's codec uses ([`Container::crf_range`]). Meaningless for an
+    /// audio-only save and for a stream copy, neither of which encodes a frame.
+    pub video_crf: u8,
+    /// The audio codec's quality setting, on whichever dial the container's
+    /// codec uses ([`AudioOnly::quality_range`]). Only an audio-only save
+    /// reads it.
+    pub audio_q: u8,
     pub mode: Mode,
 }
 
@@ -392,9 +503,9 @@ pub fn exact_args(plan: &Plan, dest: &Path) -> Vec<String> {
         });
     }
 
-    a.extend(plan.container.video_codec_args().iter().map(|s| s.to_string()));
+    a.extend(plan.container.video_codec_args(plan.video_crf));
     if plan.has_audio {
-        a.extend(plan.container.audio_codec_args().iter().map(|s| s.to_string()));
+        a.extend(plan.container.audio_codec_args(plan.audio_q));
     }
     if plan.container == Container::Mp4 || matches!(plan.container, Container::Audio(AudioOnly::M4a))
     {
@@ -408,7 +519,11 @@ pub fn exact_args(plan: &Plan, dest: &Path) -> Vec<String> {
 /// The ffmpeg argument list for **one** stream-copied segment: `-ss` before
 /// `-i` so the demuxer seeks rather than the decoder, and `-c copy` so nothing
 /// is re-encoded at all. The range must already be keyframe-snapped.
-pub fn copy_args(src: &Path, range: Range, dest: &Path, muxer: &str) -> Vec<String> {
+///
+/// `audio` is false for a muted save, and `-an` keeps it a copy: dropping a
+/// stream is not encoding one, so the mute toggle is available on the fast
+/// path exactly as it is on the slow one.
+pub fn copy_args(src: &Path, range: Range, dest: &Path, muxer: &str, audio: bool) -> Vec<String> {
     let mut a: Vec<String> = Vec::new();
     push(&mut a, &["-y", "-v", "error", "-nostats", "-progress", "pipe:1"]);
     a.push("-ss".into());
@@ -418,6 +533,9 @@ pub fn copy_args(src: &Path, range: Range, dest: &Path, muxer: &str) -> Vec<Stri
     a.push("-i".into());
     a.push(src.to_string_lossy().into_owned());
     push(&mut a, &["-c", "copy", "-avoid_negative_ts", "make_zero"]);
+    if !audio {
+        a.push("-an".into());
+    }
     push(&mut a, &["-f", muxer]);
     a.push(dest.to_string_lossy().into_owned());
     a
@@ -676,7 +794,7 @@ fn run_stream_copy(
     let ext = plan.container.ext();
 
     if snapped.len() == 1 {
-        let args = copy_args(&plan.src, snapped[0].range, &scratch.part, muxer);
+        let args = copy_args(&plan.src, snapped[0].range, &scratch.part, muxer, plan.has_audio);
         log::info!("export: ffmpeg {}", args.join(" "));
         let child = spawn(&args, false)?;
         wait_with_progress(child, plan.kept_us(), progress)?;
@@ -690,7 +808,7 @@ fn run_stream_copy(
     let mut lines = String::new();
     for (n, s) in snapped.iter().enumerate() {
         let piece = scratch.piece(n, ext);
-        let args = copy_args(&plan.src, s.range, &piece, muxer);
+        let args = copy_args(&plan.src, s.range, &piece, muxer, plan.has_audio);
         let child = spawn(&args, false)?;
         wait_with_progress(child, (s.range.1 - s.range.0).max(1), &mut |p| {
             progress((n as f32 + p) / snapped.len() as f32)
@@ -794,6 +912,8 @@ mod tests {
             has_audio: true,
             gain_db: 0.0,
             container: Container::Mp4,
+            video_crf: Container::Mp4.default_crf(),
+            audio_q: 0,
             mode: Mode::Exact,
         }
     }
@@ -899,6 +1019,7 @@ mod tests {
     fn webm_stays_webm_all_the_way_down() {
         let mut p = plan();
         p.container = Container::Webm;
+        p.video_crf = Container::Webm.default_crf();
         let s = joined(&exact_args(&p, Path::new("/f/out.part")));
         assert!(s.contains("-c:v libvpx-vp9 -crf 31 -b:v 0"));
         assert!(s.contains("-c:a libopus -b:a 128k"));
@@ -913,6 +1034,7 @@ mod tests {
         let mut p = plan();
         p.has_video = false;
         p.container = Container::Audio(AudioOnly::Mp3);
+        p.audio_q = p.container.default_audio_quality();
         p.dest = PathBuf::from("/f/tone-v1.mp3");
         let s = joined(&exact_args(&p, Path::new("/f/tone-v1.mp3.part")));
         assert!(!s.contains("rawvideo"));
@@ -922,6 +1044,41 @@ mod tests {
         assert!(!s.contains("-map 0:v"));
         assert!(s.contains("-c:a libmp3lame -q:a 2"));
         assert!(s.contains("-f mp3"));
+    }
+
+    /// Every lossy audio codec's dial reaches both of its own ends, and a
+    /// number from another codec's dial is clamped rather than passed through.
+    #[test]
+    fn the_audio_quality_is_the_codecs_own() {
+        let mut p = plan();
+        p.has_video = false;
+        for (codec, worst, best) in [
+            (AudioOnly::M4a, "-b:a 64k", "-b:a 255k"),
+            (AudioOnly::Mp3, "-q:a 6", "-q:a 0"),
+            (AudioOnly::Opus, "-b:a 48k", "-b:a 192k"),
+        ] {
+            p.container = Container::Audio(codec);
+            let (w, b, _) = codec.quality_range().expect("a dial");
+            p.audio_q = w;
+            let s = joined(&exact_args(&p, Path::new("/f/out.part")));
+            assert!(s.contains(worst), "{codec:?} worst: {s}");
+            p.audio_q = b;
+            let s = joined(&exact_args(&p, Path::new("/f/out.part")));
+            assert!(s.contains(best), "{codec:?} best: {s}");
+        }
+        // Out of range is clamped, not passed on.
+        p.container = Container::Audio(AudioOnly::Opus);
+        p.audio_q = 240;
+        let s = joined(&exact_args(&p, Path::new("/f/out.part")));
+        assert!(s.contains("-b:a 192k"), "clamped to Opus's best: {s}");
+        // The lossless pair ignore it entirely.
+        for codec in [AudioOnly::Flac, AudioOnly::Wav] {
+            assert_eq!(codec.quality_range(), None);
+            p.container = Container::Audio(codec);
+            p.audio_q = 200;
+            let s = joined(&exact_args(&p, Path::new("/f/out.part")));
+            assert!(!s.contains("-b:a") && !s.contains("-q:a"), "{codec:?}: {s}");
+        }
     }
 
     #[test]
@@ -940,6 +1097,29 @@ mod tests {
         }
     }
 
+    /// The quality slider reaches both ends of the scale it is drawn for, and
+    /// a number from the *other* codec's scale is clamped rather than passed
+    /// through — 18 is "very good" in H.264 and off the end of VP9's range.
+    #[test]
+    fn the_crf_is_the_containers_own_and_is_clamped_to_its_scale() {
+        let mut p = plan();
+        for crf in [14u8, 32] {
+            p.video_crf = crf;
+            let s = joined(&exact_args(&p, Path::new("/f/out.part")));
+            assert!(s.contains(&format!("-crf {crf}")), "x264 crf {crf}");
+        }
+        p.container = Container::Webm;
+        p.video_crf = 18; // H.264's default, on VP9's scale
+        let s = joined(&exact_args(&p, Path::new("/f/out.part")));
+        assert!(s.contains("-crf 20"), "clamped to VP9's best: {s}");
+        p.video_crf = 99;
+        let s = joined(&exact_args(&p, Path::new("/f/out.part")));
+        assert!(s.contains("-crf 45"), "clamped to VP9's worst: {s}");
+        // An audio-only save has no video codec to give a crf to.
+        assert_eq!(Container::Audio(AudioOnly::Mp3).crf_range(), None);
+        assert_eq!(Container::Audio(AudioOnly::Mp3).default_crf(), 0);
+    }
+
     #[test]
     fn a_stream_copy_seeks_before_the_input_and_copies() {
         let s = joined(&copy_args(
@@ -947,6 +1127,7 @@ mod tests {
             (1_000_000, 2_000_000),
             Path::new("/f/out.part"),
             "mp4",
+            true,
         ));
         // `-ss` must precede `-i`, or ffmpeg decodes up to the point instead.
         let ss = s.find("-ss").expect("-ss");
@@ -955,6 +1136,23 @@ mod tests {
         assert!(s.contains("-ss 1.000000 -to 2.000000"));
         assert!(s.contains("-c copy -avoid_negative_ts make_zero"));
         assert!(s.contains("-f mp4"));
+        assert!(!s.contains("-an"), "an unmuted copy keeps the sound");
+    }
+
+    /// A muted copy is still a copy: `-an` drops the stream rather than
+    /// re-encoding what is left.
+    #[test]
+    fn a_muted_stream_copy_drops_the_audio_without_re_encoding() {
+        let s = joined(&copy_args(
+            Path::new("/f/clip.mp4"),
+            (0, 1_000_000),
+            Path::new("/f/out.part"),
+            "mp4",
+            false,
+        ));
+        assert!(s.contains("-c copy"));
+        assert!(s.contains("-an"));
+        assert!(!s.contains("-c:a"));
     }
 
     #[test]
@@ -1110,6 +1308,8 @@ mod tests {
             has_audio: true,
             gain_db: 0.0,
             container: Container::Mp4,
+            video_crf: Container::Mp4.default_crf(),
+            audio_q: 0,
             mode: Mode::Exact,
         }
     }

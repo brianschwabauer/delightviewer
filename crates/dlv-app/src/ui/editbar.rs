@@ -117,7 +117,9 @@ pub enum SaveItem {
     /// The frame on screen, as a picture — the one save whose output is a
     /// different *kind* of file from its input.
     Frame,
-    Export,
+    /// The frame on screen, with the settings showing.
+    FrameAs,
+    SaveAs,
     Discard,
     CopyImage,
     Trash,
@@ -129,7 +131,8 @@ impl SaveItem {
             SaveItem::Save => "Save a new version",
             SaveItem::Overwrite => "Overwrite in place",
             SaveItem::Frame => "Save this frame as a still",
-            SaveItem::Export => "Export…",
+            SaveItem::FrameAs => "Save this frame as…",
+            SaveItem::SaveAs => "Save as…",
             SaveItem::Discard => "Discard changes",
             SaveItem::CopyImage => "Copy image",
             SaveItem::Trash => "Move to trash",
@@ -139,9 +142,10 @@ impl SaveItem {
     pub fn key(self) -> &'static str {
         match self {
             SaveItem::Save => "s",
-            SaveItem::Overwrite => "S",
+            SaveItem::Overwrite => "Ctrl+s",
             SaveItem::Frame => "Alt+s",
-            SaveItem::Export => "Ctrl+E",
+            SaveItem::FrameAs => "Alt+S",
+            SaveItem::SaveAs => "S",
             SaveItem::Discard => "0",
             SaveItem::CopyImage => "y",
             SaveItem::Trash => "d",
@@ -157,34 +161,36 @@ impl SaveItem {
             // one twice.
             Media::Still => &[
                 SaveItem::Save,
+                SaveItem::SaveAs,
                 SaveItem::Overwrite,
-                SaveItem::Export,
                 SaveItem::Discard,
                 SaveItem::CopyImage,
                 SaveItem::Trash,
             ],
             Media::Animated => &[
                 SaveItem::Save,
+                SaveItem::SaveAs,
                 SaveItem::Overwrite,
                 SaveItem::Frame,
-                SaveItem::Export,
+                SaveItem::FrameAs,
                 SaveItem::Discard,
                 SaveItem::CopyImage,
                 SaveItem::Trash,
             ],
             Media::Video => &[
                 SaveItem::Save,
+                SaveItem::SaveAs,
                 SaveItem::Overwrite,
                 SaveItem::Frame,
-                SaveItem::Export,
+                SaveItem::FrameAs,
                 SaveItem::Discard,
                 SaveItem::Trash,
             ],
             // No picture in a sound file to take a frame out of.
             Media::Audio => &[
                 SaveItem::Save,
+                SaveItem::SaveAs,
                 SaveItem::Overwrite,
-                SaveItem::Export,
                 SaveItem::Discard,
                 SaveItem::Trash,
             ],
@@ -1386,7 +1392,7 @@ pub fn save_item_icon(painter: &Painter, item: SaveItem, r: Rect, ink: Color32) 
         SaveItem::Save => save_icon(painter, r, ink),
         // A picture coming out of a strip of film: the frame, taken out of the
         // thing it was a frame of.
-        SaveItem::Frame => {
+        SaveItem::Frame | SaveItem::FrameAs => {
             let n = Nib::new(painter, r, 0.94, ink);
             n.rect((0.0, 0.16), (1.0, 0.84), false);
             for x in [0.0f32, 0.84] {
@@ -1404,8 +1410,8 @@ pub fn save_item_icon(painter: &Painter, item: SaveItem, r: Rect, ink: Color32) 
             n.line((0.5, 0.56), (0.74, 0.32));
             n.rect((0.04, 0.80), (0.96, 0.96), true);
         }
-        // An arrow leaving a tray.
-        SaveItem::Export => {
+        // An arrow leaving a tray: the save that asks first.
+        SaveItem::SaveAs => {
             let n = Nib::new(painter, r, 0.96, ink);
             n.path(&[(0.04, 0.44), (0.04, 1.0), (0.96, 1.0), (0.96, 0.44)]);
             n.line((0.5, 0.74), (0.5, 0.06));

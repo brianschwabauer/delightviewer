@@ -622,6 +622,60 @@ impl SaveRoute {
     }
 }
 
+/// Where a save is going, decided by the key that asked for it rather than by
+/// the function that writes the file.
+///
+/// `s` never overwrites and never asks; `Ctrl`+`s` always overwrites and never
+/// asks; Save-as hands over a name someone typed. Every save path takes one of
+/// these instead of a `bool`, because "overwrite: false" stopped being enough
+/// to say where a file goes the moment a third answer existed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Dest {
+    /// The next free `-vN` beside the source, reserved so two saves in flight
+    /// cannot collide.
+    Versioned,
+    /// The source itself.
+    Overwrite,
+    /// A path Save-as was given.
+    Exact(PathBuf),
+}
+
+/// Turn a [`Dest`] into the path a job writes and whether it is replacing
+/// something — the one place that decision is made, so `s`, `Ctrl`+`s` and
+/// Save-as cannot disagree about what "overwrite" means.
+///
+/// A versioned save *reserves* its name, so a second `s` pressed before the
+/// first finishes encoding lands on `-v2` rather than fighting for `-v1`.
+fn resolve(saver: &mut Saver, source: &Path, dest: Dest, ext: &str) -> (PathBuf, bool) {
+    match dest {
+        Dest::Versioned => (saver.reserve_ext(source, ext), false),
+        Dest::Overwrite => (source.to_path_buf(), true),
+        // A typed name that happens to *be* the source's is an overwrite, and
+        // the toast has to say "Overwrote" rather than "Saved" — the file the
+        // viewer is looking at is the file that changed.
+        Dest::Exact(path) => {
+            let overwrite = path == source;
+            (path, overwrite)
+        }
+    }
+}
+
+/// One frame's worth of the Save-as dialog's keyboard, read in a single
+/// `ctx.input` borrow so the router can hold `&mut self` while it acts on
+/// them.
+struct SaveAsKeys {
+    down: bool,
+    up: bool,
+    left: bool,
+    right: bool,
+    space: bool,
+    enter: bool,
+    esc: bool,
+    rename: bool,
+    rename_fresh: bool,
+    reset: bool,
+}
+
 pub struct App {
     siblings: Siblings,
     library: Library,
@@ -668,10 +722,8 @@ pub struct App {
     grade_preview: Option<GradePreview>,
     /// The save worker, built on the first save (§6 M4's job pattern).
     saver: Option<Saver>,
-    export_dialog: Option<ui::export::ExportDialog>,
-    /// The container the export dialog picked, for the one save it applies
-    /// to. `None` means "the same container the source is".
-    export_container: Option<crate::videoexport::Container>,
+    /// The Save-as dialog (§5 `S`), when it is up.
+    saveas: Option<ui::saveas::SaveAs>,
     /// A navigation held up by unsaved edits, waiting for `s` / `d` / `Esc`,
     /// and the moment the question went up — it expires with its own toast,
     /// because a question nobody can see must not still be swallowing keys.
@@ -798,8 +850,7 @@ impl App {
             graded: None,
             grade_preview: None,
             saver: None,
-            export_dialog: None,
-            export_container: None,
+            saveas: None,
             nav_confirm: None,
             preview_bake: None,
             press_started: None,
@@ -1142,7 +1193,7 @@ impl App {
         // `ensure_edit_session` opens the next file's session when it lands.
         self.edit = None;
         self.preview_bake = None;
-        self.export_dialog = None;
+        self.saveas = None;
         self.close_grade();
         // Same reasoning as the player below: a page texture is freed here, so
         // a PDF cannot be the thing that slides away.
@@ -1322,18 +1373,15 @@ impl App {
             // key you can press once you are already there: reaching for the
             // grade *is* the request to edit.
             Command::GradePanel => self.toggle_grade(),
-            // The arrows have four meanings in edit mode, in this order: the
-            // export dialog, then the crop rectangle, then the grade panel,
-            // then — with none of the three up — the ones they have everywhere
-            // else, so edit mode never takes away the way out of a picture.
+            // The arrows have three meanings in edit mode, in this order: the
+            // crop rectangle, then the grade panel, then — with neither up —
+            // the ones they have everywhere else, so edit mode never takes
+            // away the way out of a picture. Save-as is not in the list
+            // because it takes the keyboard whole while it is up
+            // (`route_save_as`), the way the help sheet does.
             Command::GradePrev | Command::GradeNext => {
                 let delta = if cmd == Command::GradePrev { -1 } else { 1 };
-                if let Some(dialog) = &mut self.export_dialog {
-                    // Up and down walk the *list*: the rows are stacked, so the
-                    // arrows that move between them have to be the vertical
-                    // pair. The knob moved to left/right, where "more" is.
-                    dialog.step_row(delta);
-                } else if self.nudge_crop(
+                if self.nudge_crop(
                     if delta < 0 { crop::Edge::Top } else { crop::Edge::Bottom },
                     mods,
                 ) {
@@ -1347,11 +1395,7 @@ impl App {
             }
             Command::GradeLess | Command::GradeMore => {
                 let steps = if cmd == Command::GradeLess { -1.0 } else { 1.0 };
-                if let Some(dialog) = &mut self.export_dialog {
-                    // Right is better, whichever way the format's own number
-                    // happens to run (`step_value` owns that inversion).
-                    dialog.step_value(steps as i32);
-                } else if self.nudge_crop(
+                if self.nudge_crop(
                     if steps < 0.0 { crop::Edge::Left } else { crop::Edge::Right },
                     mods,
                 ) {
@@ -1390,6 +1434,9 @@ impl App {
             // means what the rest of the number row means: the view. That is
             // the whole of the old `0` reading, kept — `z` is the fit that is
             // *only* ever the fit (§the keymap's note on the pair).
+            // With Save-as up, `0` resets the *settings* rather than the
+            // edits — the same key meaning the same thing one level in.
+            Command::ResetEdits if self.saveas.is_some() => self.save_as_reset(),
             Command::ResetEdits => {
                 if self.edit.as_ref().is_some_and(EditState::is_dirty) {
                     self.reset_edits();
@@ -1447,11 +1494,11 @@ impl App {
             Command::SetIn => self.set_mark(true),
             Command::SetOut => self.set_mark(false),
             Command::CutRange => self.cut_range(),
-            Command::Save => self.save_edits(false, None),
-            Command::SaveOverwrite => self.save_edits(true, None),
+            Command::Save => self.save_edits(Dest::Versioned, None),
+            Command::SaveOverwrite => self.save_edits(Dest::Overwrite, None),
             Command::SaveFrame => self.save_frame(),
-            Command::SaveStreamCopy => self.save_stream_copy(),
-            Command::Export => self.open_export_dialog(),
+            Command::SaveAs => self.open_save_as(false),
+            Command::SaveFrameAs => self.open_save_as(true),
 
             Command::ZoomIn
             | Command::ZoomOut
@@ -1476,6 +1523,16 @@ impl App {
                 }
             }
             Command::Delete => self.delete(input.now),
+            // With Save-as up, `r` is about the name *this save* is going to
+            // give a file, not about the one on disk — the dialog's own
+            // keyboard says the same thing (`route_save_as`), and this is the
+            // path a rebound key, the menu or a debug script takes.
+            Command::Rename if self.saveas.is_some() => self.save_as_reset_name(),
+            Command::RenameFresh if self.saveas.is_some() => {
+                if let Some(d) = &mut self.saveas {
+                    d.clear_name();
+                }
+            }
             Command::Rename => self.rename = Some(ui::rename::Rename::start(&self.path())),
             Command::RenameFresh => {
                 self.rename = Some(ui::rename::Rename::start_fresh(&self.path()))
@@ -1679,7 +1736,7 @@ impl App {
             state.grade_open = false;
             state.close_menus();
         }
-        self.export_dialog = None;
+        self.saveas = None;
         self.edit_mode = false;
         // A freeze is an aid for lining an annotation up, not a property of
         // the picture: view mode always loops (§1).
@@ -1870,31 +1927,16 @@ impl App {
         self.toasts.notify("Edits reset", false);
     }
 
-    /// `Enter`: apply the crop, or commit the text field.
+    /// `Enter`: run the Save-as dialog, apply the crop, or commit the text
+    /// field.
+    ///
+    /// A live dialog answers its own Enter through `route_save_as`, which is
+    /// where the name field's keys come from — but a `DLV_DEBUG_CMDS` script
+    /// dispatches commands straight past the keyboard (§8), so this is the
+    /// path a scripted `confirm` takes and both have to end in the same save.
     fn confirm(&mut self) {
-        if let Some(dialog) = &self.export_dialog {
-            // An animated still's dialog answers with an animated format, or
-            // — on the last row — with "the frame on screen", which is a
-            // still save of one frame and goes somewhere else entirely.
-            if dialog.media == ui::export::Media::Animated {
-                let anim_format = dialog.anim_format();
-                self.export_dialog = None;
-                match anim_format {
-                    Some(f) => self.save_animation(false, Some(f)),
-                    None => self.save_current_frame(dlv_doc::save::Format::Png),
-                }
-                return;
-            }
-            let (format, container) = match dialog.media {
-                ui::export::Media::Still => (Some(dialog.format()), None),
-                _ => (None, Some(dialog.container())),
-            };
-            self.export_dialog = None;
-            // `Ctrl+e`'s choice overrides "same container as the source" for
-            // this one save, and only for this one save.
-            self.export_container = container;
-            self.save_edits(false, format);
-            self.export_container = None;
+        if self.saveas.is_some() {
+            self.commit_save_as();
             return;
         }
         let Some(bounds) = self.edit_bounds() else { return };
@@ -2107,7 +2149,7 @@ impl App {
             && !claimed
             && self.rename.is_none()
             && !self.help.open
-            && self.export_dialog.is_none()
+            && self.saveas.is_none()
             // In edit mode only the hand is free: every other tool's press is
             // the start of an annotation.
             && (!self.edit_mode || self.edit.as_ref().is_some_and(|s| !s.tool.claims_drag()));
@@ -2154,7 +2196,11 @@ impl App {
     /// The edit layer's share of the pointer. Returns true when it took the
     /// drag, so the gesture machine does not also get it.
     fn edit_pointer(&mut self, area: egui::Rect, input: &gesture::Input) -> bool {
-        if !self.edit_mode {
+        // Save-as opens in preview mode too — the edits are just as visible
+        // there, which is the whole point of preview mode showing them — so
+        // the modal has to be able to take the pointer with edit mode off.
+        // Everything past its branch is genuinely edit-only.
+        if !self.edit_mode && self.saveas.is_none() {
             return false;
         }
         // A scripted drag replaces the real pointer wholesale (§8).
@@ -2187,50 +2233,12 @@ impl App {
         };
         let Some(pos) = pointer.pos else { return false };
 
-        // The export dialog is modal: clicks pick a row and nothing else. It
-        // wears the toolbar's hover, press and cursor, through the same
-        // tracker — a modal that only answers the keyboard is a modal that
-        // catches the hand that reached for the mouse.
-        if let Some(dialog) = &self.export_dialog {
-            let row = ui::export::hit(area, dialog, pos);
-            let covers = ui::export::covers(area, dialog, pos);
-            self.bar_hot = row.map(ui::editbar::Hit::ExportRow);
-            if covers {
-                self.cursor = Some(match row {
-                    Some(_) => egui::CursorIcon::PointingHand,
-                    None => egui::CursorIcon::Default,
-                });
-            }
-            if pointer.pressed {
-                match row {
-                    // The press selects, so the row lights up under the finger
-                    // and the preview filename follows it…
-                    Some(row) => {
-                        self.bar_press =
-                            Some((ui::editbar::Hit::ExportRow(row), input.now, false));
-                        if let Some(d) = &mut self.export_dialog {
-                            d.row = row;
-                        }
-                    }
-                    // Clicking off a modal dismisses it — the same thing Esc
-                    // does, reached with the hand that is already on the mouse.
-                    None if !covers => self.export_dialog = None,
-                    None => {}
-                }
-            }
-            // …and the release **exports**. Picking a format out of a list of
-            // formats is the whole question this dialog asks, so answering it
-            // and then having to reach for Enter is one step too many. The
-            // keyboard path is unchanged: arrows to choose, Enter to confirm,
-            // which is what a hand already on the keys wants.
-            if pointer.released {
-                if let Some((ui::editbar::Hit::ExportRow(pressed), _, _)) = self.bar_press.take() {
-                    if row == Some(pressed) {
-                        self.confirm();
-                    }
-                }
-            }
-            return true;
+        // Save-as is modal: clicks land on it and on nothing else. Every
+        // control wears the toolbar's hover, press and cursor, through the
+        // same tracker — a modal that only answers the keyboard is a modal
+        // that catches the hand that reached for the mouse.
+        if self.saveas.is_some() {
+            return self.save_as_pointer(area, &pointer, input.now);
         }
 
         // The chrome first: a click on the toolbar is not a click on the
@@ -2488,7 +2496,7 @@ impl App {
             },
             // The X at the head of the strip.
             Hit::Chip => self.leave_edit(),
-            Hit::Save => self.save_edits(false, None),
+            Hit::Save => self.save_edits(Dest::Versioned, None),
             Hit::SaveMenu => {
                 if let Some(state) = &mut self.edit {
                     let open = state.save_menu_open;
@@ -2504,10 +2512,11 @@ impl App {
                     state.close_menus();
                 }
                 match item {
-                    SaveItem::Save => self.save_edits(false, None),
-                    SaveItem::Overwrite => self.save_edits(true, None),
+                    SaveItem::Save => self.save_edits(Dest::Versioned, None),
+                    SaveItem::Overwrite => self.save_edits(Dest::Overwrite, None),
                     SaveItem::Frame => self.save_frame(),
-                    SaveItem::Export => self.open_export_dialog(),
+                    SaveItem::SaveAs => self.open_save_as(false),
+                    SaveItem::FrameAs => self.open_save_as(true),
                     SaveItem::Discard => self.reset_edits(),
                     SaveItem::CopyImage => self.copy_image(),
                     SaveItem::Trash => self.trash(now),
@@ -2664,45 +2673,309 @@ impl App {
 
     // ── Saving (§4.5, §6 M4) ───────────────────────────────────────────────
 
-    fn open_export_dialog(&mut self) {
-        let path = self.path();
-        self.export_dialog = Some(match self.edit_kind() {
-            Some(DocKind::Video) => ui::export::ExportDialog::for_container(
-                ui::export::Media::Video,
-                crate::videoexport::Container::same_as(&path),
-            ),
-            Some(DocKind::Audio) => ui::export::ExportDialog::for_container(
-                ui::export::Media::Audio,
-                crate::videoexport::Container::Audio(
-                    crate::videoexport::AudioOnly::same_as(&path),
-                ),
-            ),
-            Some(DocKind::AnimatedStill) => ui::export::ExportDialog::for_animation(
-                dlv_doc::AnimFormat::same_as(&path),
-            ),
-            _ => ui::export::ExportDialog::new(dlv_doc::save::Format::same_as(&path)),
-        });
+    /// The Save-as dialog's share of the pointer. Always returns true: it is
+    /// modal, so nothing behind it may also act on the press.
+    ///
+    /// A press **is** the action for a segment or a tab — picking one out of a
+    /// row of alternatives is a single decision, and making you press and then
+    /// confirm is one step too many. The button and the `×` wait for the
+    /// release over themselves, the way buttons do, so a press you slide off
+    /// is a press you took back. The slider keeps the pointer for the whole
+    /// drag.
+    fn save_as_pointer(
+        &mut self,
+        area: egui::Rect,
+        pointer: &crate::edit::Pointer,
+        now: Instant,
+    ) -> bool {
+        use ui::saveas::Target;
+
+        let Some(pos) = pointer.pos else { return true };
+        let Some(dialog) = &self.saveas else { return true };
+        let target = ui::saveas::hit(area, dialog, pos, now);
+        let covers = ui::saveas::covers(area, dialog, pos, now);
+        let sliding = dialog.sliding;
+
+        // A live slider drag owns the pointer wherever it has wandered to, so
+        // running off the end of the track does not drop the knob.
+        if sliding {
+            if let Some(track) = ui::saveas::layout(area, dialog, now).quality {
+                let t = ui::saveas::track_t(track, pos.x);
+                if let Some(d) = &mut self.saveas {
+                    d.set_knob(t);
+                    d.sliding = pointer.down;
+                }
+            }
+            self.cursor = Some(egui::CursorIcon::Grabbing);
+            self.bar_hot = Some(ui::editbar::Hit::ExportRow(ui::saveas::hover_id(
+                Target::Quality(0.0),
+            )));
+            return true;
+        }
+
+        self.bar_hot = target.map(|t| ui::editbar::Hit::ExportRow(ui::saveas::hover_id(t)));
+        if covers {
+            self.cursor = Some(match target {
+                Some(Target::Name) => egui::CursorIcon::Text,
+                Some(Target::Quality(_)) => egui::CursorIcon::Grab,
+                Some(_) => egui::CursorIcon::PointingHand,
+                None => egui::CursorIcon::Default,
+            });
+        }
+
+        if pointer.pressed {
+            // Whatever was pressed, the arrows move there too — otherwise the
+            // hand and the keyboard end up disagreeing about where you are.
+            if let Some(stop) = target.and_then(Target::stop) {
+                if let Some(d) = &mut self.saveas {
+                    d.focus = stop;
+                }
+            }
+            // Everything on the card wears the toolbar's press — the squeeze
+            // under the finger — even the controls that act on the press
+            // rather than waiting for the release. Feeling a button go down is
+            // not the same thing as it waiting to see whether you meant it.
+            if let Some(t) = target.filter(|t| !matches!(t, Target::Name)) {
+                self.bar_press = Some((
+                    ui::editbar::Hit::ExportRow(ui::saveas::hover_id(t)),
+                    now,
+                    false,
+                ));
+            }
+            match target {
+                Some(Target::Tab(tab)) => {
+                    if let Some(d) = &mut self.saveas {
+                        d.set_tab(tab);
+                    }
+                }
+                Some(Target::Format(i)) => {
+                    if let Some(d) = &mut self.saveas {
+                        d.set_row(i);
+                    }
+                }
+                Some(Target::Audio(mute)) => {
+                    if let Some(d) = &mut self.saveas {
+                        d.mute = mute;
+                    }
+                }
+                Some(Target::Quality(t)) => {
+                    if let Some(d) = &mut self.saveas {
+                        d.set_knob(t);
+                        d.sliding = true;
+                    }
+                }
+                // Buttons commit on release, not on press — the press above
+                // is only how they look while they are held.
+                Some(Target::Save | Target::Close) => {}
+                // The field takes egui's own caret placement from the click,
+                // which lands where the pointer actually is — better than any
+                // position this could pick.
+                Some(Target::Name) => {}
+                // Clicking off a modal dismisses it — the same thing Esc does,
+                // reached with the hand that is already on the mouse.
+                None if !covers => self.saveas = None,
+                None => {}
+            }
+        }
+
+        if pointer.released {
+            if let Some((pressed, _, _)) = self.bar_press.take() {
+                let same = target
+                    .map(|t| ui::editbar::Hit::ExportRow(ui::saveas::hover_id(t)) == pressed);
+                if same == Some(true) {
+                    match target {
+                        Some(Target::Save) => self.commit_save_as(),
+                        Some(Target::Close) => self.saveas = None,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        true
     }
 
-    /// `s` (versioned), `S` (overwrite in place) and the export dialog's
-    /// Enter, which is the same job with a format attached. Which of the three
+    /// `S` — and `Alt`+`S`, which is the same dialog opened on the image tab.
+    ///
+    /// It opens on whatever `s` would have done, so the easy path and the
+    /// advanced one never disagree about the default: the source's own format,
+    /// the versioned name, nothing muted.
+    fn open_save_as(&mut self, image_tab: bool) {
+        use ui::saveas::{Media, SaveAs};
+
+        let path = self.path();
+        let Some(kind) = self.edit_kind() else { return };
+        if SaveRoute::of(Some(kind)).is_none() {
+            return;
+        }
+        let has_audio = self.edit_clip().is_some_and(|(info, _)| info.has_audio);
+        let mut d = match kind {
+            DocKind::Video => SaveAs::clip(
+                Media::Video,
+                crate::videoexport::Container::same_as(&path),
+                has_audio,
+            ),
+            DocKind::Audio => SaveAs::clip(
+                Media::Audio,
+                crate::videoexport::Container::Audio(crate::videoexport::AudioOnly::same_as(
+                    &path,
+                )),
+                has_audio,
+            ),
+            DocKind::AnimatedStill => SaveAs::animation(dlv_doc::AnimFormat::same_as(&path)),
+            _ => SaveAs::still(dlv_doc::save::Format::same_as(&path)),
+        };
+        d.copy_block = self.copy_block();
+        // Blocked on the row the source would have opened on: step off it, or
+        // the dialog opens on something Enter cannot do.
+        if !d.row_enabled(d.row()) {
+            d.step_focus(1);
+        }
+        if image_tab {
+            d = d.on_image_tab();
+        }
+        let name = self.versioned_name(d.ext());
+        d.suggest_name(&name);
+        // Open on the name, caret before the extension. It is the field most
+        // people came here to change, and the one that cannot be reached
+        // without either arrowing down to it or knowing about `r`.
+        d.focus_name();
+        // Opened at its final size: a card that assembles itself every time
+        // you press `S` is a card you wait for. Only *changes* animate.
+        d.settle_anim();
+        self.saveas = Some(d);
+    }
+
+    /// The file name `s` would write for the current file with extension
+    /// `ext` — reservations included, so a dialog opened while an avif is
+    /// still encoding shows `-v2` rather than the `-v1` it is about to take.
+    fn versioned_name(&self, ext: &str) -> String {
+        let path = self.path();
+        match &self.saver {
+            Some(saver) => saver.peek_ext(&path, ext),
+            None => dlv_doc::naming::next_versioned_for(&path, ext, &[]),
+        }
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
+    }
+
+    /// `0` in the dialog: every setting back to what it opened with, name
+    /// included.
+    fn save_as_reset(&mut self) {
+        if let Some(d) = &mut self.saveas {
+            d.reset();
+        }
+        let Some(d) = &self.saveas else { return };
+        let suggestion = self.versioned_name(d.ext());
+        if let Some(d) = &mut self.saveas {
+            d.suggest_name(&suggestion);
+        }
+    }
+
+    /// `r` in the dialog: the suggested name back, and the caret in it. The
+    /// versioned name is the app's to compute, which is why this is not
+    /// `SaveAs`'s own — and putting it *back* is what makes `R` (clear) and
+    /// `r` (restore) a round trip rather than a one-way door.
+    fn save_as_reset_name(&mut self) {
+        let Some(d) = &self.saveas else { return };
+        let suggestion = self.versioned_name(d.ext());
+        if let Some(d) = &mut self.saveas {
+            d.reset_name(&suggestion);
+        }
+    }
+
+    /// Keep the dialog's name and the copy row's availability honest while it
+    /// is up: the format may have changed since the last frame, and so may the
+    /// document (a background decode can tell us the clip has sound).
+    fn tick_save_as(&mut self) {
+        let Some(d) = &self.saveas else { return };
+        let want = d.ext();
+        let suggestion = self.versioned_name(want);
+        let block = self.copy_block();
+        let dir = self.path().parent().map(|p| p.to_path_buf());
+        let Some(d) = &mut self.saveas else { return };
+        d.copy_block = block;
+        // A block that lands while the dialog is up must not leave the
+        // selection sitting on a format Save can no longer write.
+        if !d.row_enabled(d.row()) {
+            // `step_format`, not `step_value`: the focus may be anywhere, and
+            // `step_value` would move whatever row it is on instead.
+            d.step_format(1);
+        }
+        if d.format_moved() {
+            d.suggest_name(&suggestion);
+        }
+        // Only the app knows the directory, so only the app can say whether
+        // the file the dialog is about to write is already there.
+        d.exists = match (&dir, d.checked_name()) {
+            (Some(dir), Ok(name)) => dir.join(name).exists(),
+            _ => false,
+        };
+    }
+
+    /// Enter, in the Save-as dialog: run the save it describes.
+    fn commit_save_as(&mut self) {
+        use ui::saveas::What;
+
+        let Some(d) = &self.saveas else { return };
+        let name = match d.checked_name() {
+            Ok(name) => name.to_string(),
+            Err(e) => {
+                if let Some(d) = &mut self.saveas {
+                    d.error = Some(e);
+                }
+                return;
+            }
+        };
+        let what = d.what();
+        let dest = match self.path().parent() {
+            Some(dir) => Dest::Exact(dir.join(&name)),
+            None => Dest::Versioned,
+        };
+        self.saveas = None;
+        match what {
+            What::Still(format) => self.save_edits(dest, Some(format)),
+            What::Animation(format) => self.save_animation(dest, Some(format)),
+            What::Frame(format) => match self.edit_kind() {
+                Some(DocKind::Video) => self.save_video_frame(format, dest),
+                _ => self.save_current_frame(format, dest),
+            },
+            What::Clip {
+                container,
+                mode,
+                mute,
+                crf,
+                audio_q,
+            } => self.save_clip(dest, container, mode, mute, crf, audio_q),
+        }
+    }
+
+    /// `s` (versioned) and `Ctrl`+`s` (overwrite in place). Which of the three
     /// save paths it is, is [`SaveRoute`]'s decision, not this function's.
-    fn save_edits(&mut self, overwrite: bool, format: Option<dlv_doc::save::Format>) {
+    fn save_edits(&mut self, dest: Dest, format: Option<dlv_doc::save::Format>) {
         match SaveRoute::of(self.edit_kind()) {
             None => return,
             Some(SaveRoute::Animated) => {
-                self.save_animation(overwrite, None);
+                self.save_animation(dest, None);
                 return;
             }
             Some(SaveRoute::Clip) => {
-                let container = match (&self.export_container, self.edit_kind()) {
-                    (Some(c), _) => *c,
-                    (None, Some(DocKind::Audio)) => crate::videoexport::Container::Audio(
+                let container = match self.edit_kind() {
+                    Some(DocKind::Audio) => crate::videoexport::Container::Audio(
                         crate::videoexport::AudioOnly::same_as(&self.path()),
                     ),
                     _ => crate::videoexport::Container::same_as(&self.path()),
                 };
-                self.save_clip(overwrite, container, crate::videoexport::Mode::Exact);
+                let crf = container.default_crf();
+                let audio_q = container.default_audio_quality();
+                self.save_clip(
+                    dest,
+                    container,
+                    crate::videoexport::Mode::Exact,
+                    false,
+                    crf,
+                    audio_q,
+                );
                 return;
             }
             Some(SaveRoute::Still) => {}
@@ -2717,11 +2990,7 @@ impl App {
         let format = format.unwrap_or_else(|| dlv_doc::save::Format::same_as(&path));
         self.ensure_saver();
         let Some(saver) = &mut self.saver else { return };
-        let dest = if overwrite {
-            path.clone()
-        } else {
-            saver.reserve_versioned(&path, format)
-        };
+        let (dest, overwrite) = resolve(saver, &path, dest, format.ext());
         let name = dest
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -2745,7 +3014,7 @@ impl App {
     /// `s` / `S` / the export dialog, for an animated still (§6 M6). The
     /// default is the source's own format, which is §1's promise that a save
     /// keeps the file type, the animation and the transparency.
-    fn save_animation(&mut self, overwrite: bool, format: Option<dlv_doc::AnimFormat>) {
+    fn save_animation(&mut self, dest: Dest, format: Option<dlv_doc::AnimFormat>) {
         use dlv_doc::animsave::AnimFormat;
 
         let Some(state) = &self.edit else { return };
@@ -2766,11 +3035,7 @@ impl App {
         }
         self.ensure_saver();
         let Some(saver) = &mut self.saver else { return };
-        let dest = if overwrite {
-            path.clone()
-        } else {
-            saver.reserve_ext(&path, format.ext())
-        };
+        let (dest, overwrite) = resolve(saver, &path, dest, format.ext());
         let name = dest
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -2798,7 +3063,7 @@ impl App {
     /// extra). Genuinely useful: it is how you get one picture out of a
     /// twelve-frame reaction gif, and it goes through the *still* bake, which
     /// is the same bake each animated frame goes through anyway.
-    fn save_current_frame(&mut self, format: dlv_doc::save::Format) {
+    fn save_current_frame(&mut self, format: dlv_doc::save::Format, dest: Dest) {
         let Some(state) = &self.edit else { return };
         let path = state.path.clone();
         let edit = state.doc.clone();
@@ -2824,7 +3089,7 @@ impl App {
         });
         self.ensure_saver();
         let Some(saver) = &mut self.saver else { return };
-        let dest = saver.reserve_versioned(&path, format);
+        let (dest, overwrite) = resolve(saver, &path, dest, format.ext());
         let name = dest
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -2834,7 +3099,7 @@ impl App {
             format,
             frame: still,
             edit,
-            overwrite: false,
+            overwrite,
         }));
         self.toasts
             .notify(format!("Saving frame {} as {name}…", index + 1), false);
@@ -2850,11 +3115,13 @@ impl App {
     /// rather than an error about pressing the wrong key.
     fn save_frame(&mut self) {
         match self.edit_kind() {
-            Some(DocKind::Video) => self.save_video_frame(dlv_doc::save::Format::Png),
-            Some(DocKind::AnimatedStill) => {
-                self.save_current_frame(dlv_doc::save::Format::Png)
+            Some(DocKind::Video) => {
+                self.save_video_frame(dlv_doc::save::Format::Png, Dest::Versioned)
             }
-            Some(DocKind::Still) => self.save_edits(false, None),
+            Some(DocKind::AnimatedStill) => {
+                self.save_current_frame(dlv_doc::save::Format::Png, Dest::Versioned)
+            }
+            Some(DocKind::Still) => self.save_edits(Dest::Versioned, None),
             Some(DocKind::Audio) => self
                 .toasts
                 .notify("A sound file has no frame to save".to_string(), false),
@@ -2866,7 +3133,7 @@ impl App {
     /// worker. The playhead is read *here*, on the event loop, so the frame
     /// that is saved is the frame that was showing when the key was pressed
     /// and not wherever playback has run on to by the time the worker starts.
-    fn save_video_frame(&mut self, format: dlv_doc::save::Format) {
+    fn save_video_frame(&mut self, format: dlv_doc::save::Format, dest: Dest) {
         let Some((_, at)) = self.edit_clip() else {
             self.toasts.notify("Nothing to save".to_string(), true);
             return;
@@ -2882,7 +3149,10 @@ impl App {
         };
         self.ensure_saver();
         let Some(saver) = &mut self.saver else { return };
-        let dest = saver.reserve_versioned(&src, format);
+        // A frame is never an overwrite of the clip it came out of: the two
+        // are different kinds of file, and `-vN` beside it is the only answer
+        // that is not a lie about what was replaced.
+        let (dest, _) = resolve(saver, &src, dest, format.ext());
         let name = dest
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -2904,32 +3174,29 @@ impl App {
         );
     }
 
-    /// `C`: the keyframe-snapped stream copy (§4.5). Video only — an audio
-    /// file has no keyframes to snap to and its exact save is already fast.
-    fn save_stream_copy(&mut self) {
-        if self.edit_kind() != Some(DocKind::Video) {
-            self.toasts.notify(
-                "Stream copy is for video — s saves this".to_string(),
-                false,
-            );
-            return;
+    /// Why the "trim only (no re-encode)" row is unavailable, or `None` when it
+    /// can be used. A copy copies: anything that changes a pixel — or a sample
+    /// — has to be encoded, and `-c copy` hands the source's own packets
+    /// through untouched.
+    ///
+    /// This used to be `C`'s refusal toast. It is a *label on a row* now, which
+    /// is the same fact said before you press the key instead of after.
+    fn copy_block(&self) -> Option<&'static str> {
+        let state = self.edit.as_ref()?;
+        if !state.doc.annots.is_empty() {
+            return Some("needs a re-encode: annotations");
         }
-        if self.edit.as_ref().is_some_and(|s| !s.doc.annots.is_empty())
-            || self.edit.as_ref().is_some_and(|s| s.doc.crop.is_some())
-            || self.edit.as_ref().is_some_and(|s| !s.doc.grade.is_identity())
-            // A gain is not a pixel, but it is still a re-encode: `-c copy`
-            // hands the source's own audio packets through untouched.
-            || self.edit.as_ref().is_some_and(|s| s.doc.gain_db != 0.0)
-        {
-            // A copy copies; anything that changes a pixel has to be encoded.
-            self.toasts.notify(
-                "Stream copy cannot apply a grade, a crop or a gain — use s".to_string(),
-                true,
-            );
-            return;
+        if state.doc.crop.is_some() {
+            return Some("needs a re-encode: crop");
         }
-        let container = crate::videoexport::Container::same_as(&self.path());
-        self.save_clip(false, container, crate::videoexport::Mode::StreamCopy);
+        if !state.doc.grade.is_identity() {
+            return Some("needs a re-encode: grade");
+        }
+        // A gain is not a pixel, but it is still a re-encode.
+        if state.doc.gain_db != 0.0 {
+            return Some("needs a re-encode: gain");
+        }
+        None
     }
 
     /// Queue a video or audio save. One place builds the [`Plan`], so `s`,
@@ -2938,9 +3205,12 @@ impl App {
     /// [`Plan`]: crate::videoexport::Plan
     fn save_clip(
         &mut self,
-        overwrite: bool,
+        dest: Dest,
         container: crate::videoexport::Container,
         mode: crate::videoexport::Mode,
+        mute: bool,
+        crf: u8,
+        audio_q: u8,
     ) {
         use crate::videoexport::{Container, Plan};
 
@@ -2966,11 +3236,7 @@ impl App {
         let has_video = info.has_video && !matches!(container, Container::Audio(_));
         self.ensure_saver();
         let Some(saver) = &mut self.saver else { return };
-        let dest = if overwrite {
-            path.clone()
-        } else {
-            saver.reserve_ext(&path, container.ext())
-        };
+        let (dest, overwrite) = resolve(saver, &path, dest, container.ext());
         let name = dest
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -2985,9 +3251,14 @@ impl App {
             source_size: (info.width.max(2), info.height.max(2)),
             fps: info.fps,
             has_video,
-            has_audio: info.has_audio,
+            // The mute toggle is the one edit that reaches the file by
+            // *removing* a stream rather than changing one, which is why it
+            // survives the stream copy (`-an`) as well as the re-encode.
+            has_audio: info.has_audio && !mute,
             gain_db: doc.gain_db,
             container,
+            video_crf: crf,
+            audio_q,
             mode,
         };
         // The device is only cloned for the walk that needs it — the stream
@@ -3317,7 +3588,7 @@ impl App {
                 }
                 rows.push(Row::Separator);
                 rows.push(Row::Cmd(Command::Save, "Save a new version".into()));
-                rows.push(Row::Cmd(Command::Export, "Export…".into()));
+                rows.push(Row::Cmd(Command::SaveAs, "Save as…".into()));
             }
         } else {
             rows.push(Row::Cmd(Command::ToggleEdit, "Edit…".into()));
@@ -3445,7 +3716,7 @@ impl App {
             self.toasts.clear();
             return;
         }
-        if self.export_dialog.take().is_some() {
+        if self.saveas.take().is_some() {
             return;
         }
         if self.help.open {
@@ -3751,11 +4022,110 @@ impl App {
         self.help.scroll = (self.help.scroll - wheel).max(0.0);
     }
 
+    /// The Save-as dialog's own keyboard (§5 `S`).
+    ///
+    /// Two axes, and they do not overlap: `↑`/`↓` move between *settings* —
+    /// wrapping at both ends — and `←`/`→` move between the options *within*
+    /// the focused one. `Tab` walks the same way `↓` does, because a card with
+    /// a text field in it is a form and `Tab` is what a form answers to.
+    ///
+    /// `r` and `R` mean here what they mean everywhere else in the app: the
+    /// name, and the name with its stem cleared. They are the one shortcut
+    /// that jumps rather than steps, because the file name is the field you
+    /// most often open this dialog *for*.
+    ///
+    /// `Esc` from the name field goes back to the form rather than closing:
+    /// the field is where a typo happens, and losing the whole dialog to one
+    /// is the wrong size of undo.
+    fn route_save_as(&mut self, ctx: &egui::Context) {
+        use egui::Key;
+        use ui::saveas::Stop;
+
+        let k = ctx.input(|i| SaveAsKeys {
+            down: i.key_pressed(Key::ArrowDown) || (i.key_pressed(Key::Tab) && !i.modifiers.shift),
+            up: i.key_pressed(Key::ArrowUp) || (i.key_pressed(Key::Tab) && i.modifiers.shift),
+            left: i.key_pressed(Key::ArrowLeft),
+            right: i.key_pressed(Key::ArrowRight),
+            space: i.key_pressed(Key::Space),
+            enter: i.key_pressed(Key::Enter),
+            esc: i.key_pressed(Key::Escape),
+            rename: i.key_pressed(Key::R) && !i.modifiers.shift,
+            rename_fresh: i.key_pressed(Key::R) && i.modifiers.shift,
+            reset: i.key_pressed(Key::Num0),
+        });
+        // With the field focused, every printable key and both horizontal
+        // arrows belong to what is being typed — including `r`.
+        let Some(on_name) = self.saveas.as_ref().map(|d| d.focus == Stop::Name) else {
+            return;
+        };
+        // Both of these need the versioned name, which the app has to compute
+        // — so they happen before the borrow the rest of the routing holds.
+        // `0` is the same key that resets the edits themselves, meaning the
+        // same thing one level in: everything back to what `s` would do.
+        if !on_name && k.reset {
+            self.save_as_reset();
+        }
+        if !on_name && k.rename {
+            self.save_as_reset_name();
+        }
+        let Some(d) = &mut self.saveas else { return };
+        if k.down {
+            d.step_focus(1);
+        } else if k.up {
+            d.step_focus(-1);
+        }
+        if !on_name {
+            if k.left {
+                d.step_value(-1);
+            } else if k.right {
+                d.step_value(1);
+            } else if k.space && !matches!(d.focus, Stop::Name) {
+                // The space bar is the other way to press whatever is focused.
+                match d.focus {
+                    Stop::Save => {
+                        self.commit_save_as();
+                        return;
+                    }
+                    _ => d.step_value(1),
+                }
+            } else if k.rename_fresh {
+                d.clear_name();
+            }
+        }
+        if k.esc {
+            // Esc out of a name you have *typed* goes back to the form rather
+            // than closing: the field is where a typo happens, and losing the
+            // whole dialog to one is the wrong size of undo. An untouched name
+            // has nothing to protect, so — since the dialog now opens focused
+            // on it — `S` then `Esc` stays one press.
+            if on_name && d.name_edited {
+                d.focus = Stop::Format;
+            } else {
+                self.saveas = None;
+            }
+            return;
+        }
+        // Enter saves from anywhere on the card, focused on the button or not:
+        // the button is there for the hand on the mouse, not instead of the
+        // key that was already doing the job.
+        if k.enter {
+            self.commit_save_as();
+        }
+    }
+
     fn route_keys(&mut self, ctx: &egui::Context) -> Vec<(Command, bool, Mods)> {
         let mut out = Vec::new();
         // While the rename field is up the keymap is bypassed entirely, so
         // typing a file name cannot trash the file it names.
         if self.rename.is_some() {
+            return out;
+        }
+        // Save-as has a name field in it, so it takes the keyboard whole for
+        // the same reason — and reading its own keys is also what lets one set
+        // of arrows mean four different things depending on where the focus
+        // is, without four commands fighting over them in the keymap.
+        if self.saveas.is_some() {
+            self.route_save_as(ctx);
             return out;
         }
         // Same for the text-annotation field: `q` types a q.
@@ -3805,7 +4175,7 @@ impl App {
             let mut answered = false;
             for key in keys {
                 match key {
-                    egui::Key::S => self.save_edits(false, None),
+                    egui::Key::S => self.save_edits(Dest::Versioned, None),
                     egui::Key::D => self.discard_and_navigate(),
                     egui::Key::Escape => {
                         self.nav_confirm = None;
@@ -4071,7 +4441,7 @@ impl App {
         // rename field or the export dialog would be two things asking at once.
         let modal_up = self.help.open
             || self.rename.is_some()
-            || self.export_dialog.is_some()
+            || self.saveas.is_some()
             || self.nav_confirm.is_some();
         if !modal_up && input.secondary_pressed {
             if let Some(pos) = input.pointer.map(|p| area.center() + egui::vec2(p.x, p.y)) {
@@ -4103,7 +4473,13 @@ impl App {
         // The toolbar press is over once the button is up — including the case
         // where the click that ended it also left edit mode, and `edit_pointer`
         // will not run again to notice.
-        if !input.pointer_down {
+        //
+        // A scripted drag is exempt: it replaces the pointer wholesale inside
+        // `edit_pointer` (§8) while the *real* button is never down, so this
+        // would tear down every synthetic press one frame after it was made
+        // and no scripted click could ever complete. That is why press → move
+        // → release on a button was unreachable from a script until now.
+        if !input.pointer_down && self.synth.is_none() {
             self.bar_press = None;
         }
         // A hold on the picture peels the edits off, in either mode. Decided
@@ -4259,13 +4635,20 @@ impl App {
             let name = name.clone();
             self.commit_rename(name);
         }
-        // `export=avif` picks the format the dialog just opened on; a later
-        // `confirm` step is what actually exports.
-        if let Some(Step::Cmd(Command::Export, Some(kind))) = &scripted {
-            let kind = kind.clone();
-            if let Some(dialog) = &mut self.export_dialog {
-                if !dialog.select(&kind) {
-                    log::warn!("DLV_DEBUG_CMDS: unknown export format '{kind}'");
+        // `save-as=avif` picks the format the dialog just opened on — crossing
+        // to the image tab if that is where the format lives — and
+        // `save-as=name.png` types a file name instead. A later `confirm` step
+        // is what actually saves.
+        if let Some(Step::Cmd(Command::SaveAs | Command::SaveFrameAs, Some(arg))) = &scripted {
+            let arg = arg.clone();
+            // A dot in it is a file name; anything else is a format's own name.
+            let is_name = arg.contains('.');
+            if let Some(dialog) = &mut self.saveas {
+                if is_name {
+                    dialog.name = arg;
+                    dialog.name_edited = true;
+                } else if !dialog.select(&arg) {
+                    log::warn!("DLV_DEBUG_CMDS: unknown save-as format '{arg}'");
                 }
             }
         }
@@ -4697,6 +5080,72 @@ impl App {
 
     /// The text tool's field (§4.5: "egui TextEdit overlay at click point").
     ///
+    /// Save-as: the card by the painter, and the name field as a real egui
+    /// widget on top of it — text entry wants a caret, a selection and an IME,
+    /// and none of that is worth hand-rolling (the rename field made the same
+    /// call, for the same reason).
+    ///
+    /// The field only holds egui's focus while the walk is standing on it, so
+    /// pressing `w` two stops higher up does not type a `w` into a file name.
+    fn draw_save_as(&mut self, ui: &mut egui::Ui, painter: &egui::Painter, area: egui::Rect) {
+        use ui::saveas::Stop;
+
+        self.tick_save_as();
+        let now = Instant::now();
+        let Some(d) = &mut self.saveas else { return };
+        // The bands are pointed at the current state *before* the layout reads
+        // them, and a card that is still moving asks for the next frame — the
+        // event loop is otherwise idle while a modal is up.
+        d.tick_anim(now);
+        if d.animating(now) {
+            ui.ctx().request_repaint();
+        }
+        let layout = ui::saveas::draw(painter, area, d, &self.hovers, now);
+        let focused = d.focus == Stop::Name;
+        let response = ui.put(
+            // Inset rather than a widget margin: `ui::put` justifies the
+            // widget into the rect it is given, and a margin inside a
+            // justified field is a margin the text can be pushed back through.
+            layout.name.shrink2(egui::vec2(11.0, 0.0)),
+            egui::TextEdit::singleline(&mut d.name)
+                .font(egui::FontId::proportional(13.0))
+                .vertical_align(egui::Align::Center)
+                .margin(egui::Margin::ZERO)
+                // egui's own frame is a square-cornered plate of its own, and
+                // it was landing on top of the rounded one drawn underneath —
+                // which is why the field looked squarer than the pickers above
+                // it however round the plate was made.
+                .frame(egui::Frame::NONE)
+                .desired_width(f32::INFINITY),
+        );
+        if response.changed() {
+            d.name_edited = true;
+            d.error = None;
+        }
+        if focused {
+            if !response.has_focus() {
+                response.request_focus();
+            }
+            // The caret goes at the end of the stem, just before the dot —
+            // that is the edit people actually make, and it is set on the
+            // first frame the field genuinely has focus, because egui places
+            // its own the moment it gains focus and would overwrite ours.
+            if d.field_fresh && response.has_focus() {
+                d.field_fresh = false;
+                if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), response.id) {
+                    let at = egui::text::CCursor::new(d.caret.min(d.name.chars().count()));
+                    state
+                        .cursor
+                        .set_char_range(Some(egui::text::CCursorRange::one(at)));
+                    state.store(ui.ctx(), response.id);
+                    ui.ctx().request_repaint();
+                }
+            }
+        } else if response.has_focus() {
+            response.surrender_focus();
+        }
+    }
+
     /// A real widget, like the rename field and for the same reasons — but
     /// frameless and wearing the annotation's own font size and colour, so
     /// what is being typed already looks like what will be saved rather than
@@ -4926,19 +5375,8 @@ impl App {
         };
         self.toasts.draw(&painter, area, now, lift);
 
-        if let Some(dialog) = &self.export_dialog {
-            // The name the dialog shows is exactly the file Enter would
-            // create, reservations included — so with no saver yet (nothing
-            // saved this session) it is `next_versioned` with nothing pending.
-            let dest = match &self.saver {
-                Some(saver) => saver.peek_ext(&self.path(), dialog.ext()),
-                None => dlv_doc::naming::next_versioned_for(&self.path(), dialog.ext(), &[]),
-            };
-            let name = dest
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            ui::export::draw(&painter, area, dialog, &name, &self.hovers);
+        if self.saveas.is_some() {
+            self.draw_save_as(ui, &painter, area);
         }
 
         if self.help.open {
@@ -5279,6 +5717,45 @@ mod tests {
                 .collect(),
             complete: true,
         })
+    }
+
+    /// Where a save goes is the *key's* decision, made in one place: `s` never
+    /// overwrites, `Ctrl`+`s` always does, and a typed name overwrites exactly
+    /// when it names the file the viewer is looking at — which is the one case
+    /// where the toast has to read "Overwrote" rather than "Saved".
+    #[test]
+    fn a_destination_decides_whether_a_save_replaces_anything() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = dir.path().join("shot.png");
+        let mut saver = Saver::new(std::sync::Arc::new(|| {}));
+
+        let (dest, overwrite) = resolve(&mut saver, &source, Dest::Versioned, "png");
+        assert_eq!(dest, dir.path().join("shot-v1.png"));
+        assert!(!overwrite);
+        // …and it reserved that name, so the next one is not also `-v1`.
+        let (dest, _) = resolve(&mut saver, &source, Dest::Versioned, "png");
+        assert_eq!(dest, dir.path().join("shot-v2.png"));
+
+        assert_eq!(
+            resolve(&mut saver, &source, Dest::Overwrite, "png"),
+            (source.clone(), true)
+        );
+        // A typed name beside the file is a new file…
+        assert_eq!(
+            resolve(
+                &mut saver,
+                &source,
+                Dest::Exact(dir.path().join("for-the-blog.avif")),
+                "avif"
+            ),
+            (dir.path().join("for-the-blog.avif"), false)
+        );
+        // …and the source's own name is how Save-as spells "overwrite", now
+        // that `S` opens the dialog instead of replacing the file outright.
+        assert_eq!(
+            resolve(&mut saver, &source, Dest::Exact(source.clone()), "png"),
+            (source, true)
+        );
     }
 
     /// The regression test for the M6 routing bug: every kind of document goes

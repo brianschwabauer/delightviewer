@@ -75,8 +75,9 @@ keys:
                 1-9 colour · +/- stroke size · 0 reset all edits
                 u / Ctrl+r undo / redo
                 video: i/o trim in/out · X cut range
-                s save -vN · S overwrite · Alt+s save this frame as a
-                still · C stream-copy · Ctrl+e export
+                s save -vN · S save as… (format, quality, name, audio,
+                keyframe copy) · Alt+s save this frame · Alt+S save
+                frame as… · Ctrl+s overwrite in place
 ";
 
 fn main() {

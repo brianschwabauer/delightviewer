@@ -148,8 +148,11 @@ commands! {
     Save,             "save",             "Save a new version",        Edit;
     SaveFrame,        "save-frame",       "Save this frame as a still", Edit;
     SaveOverwrite,    "save-overwrite",   "Overwrite in place",        Edit;
-    SaveStreamCopy,   "save-stream-copy", "Save, snapped to keyframes", Edit;
-    Export,           "export",           "Export…",                   Edit;
+    // `S` and `Alt`+`S`: the same two saves as `s` and `Alt`+`s`, with the
+    // settings showing. The keyframe stream copy used to be `C`; it is a
+    // *format* in this dialog now, because that is what it always was.
+    SaveAs,           "save-as",          "Save as…",                  Edit;
+    SaveFrameAs,      "save-frame-as",    "Save this frame as…",       Edit;
 
     // File operations (§5, §6 M1).
     CopyImage,        "copy-image",       "Copy image to clipboard",   File;

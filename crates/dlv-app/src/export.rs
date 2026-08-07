@@ -359,14 +359,6 @@ impl Saver {
         dest
     }
 
-    /// The path `s` would write for `source` in `format`, reserving it so a
-    /// second `s` before the first finishes lands on `-v2`.
-    pub fn reserve_versioned(&mut self, source: &Path, format: Format) -> PathBuf {
-        let dest = dlv_doc::naming::next_versioned_for(source, format.ext(), &self.pending);
-        self.pending.push(dest.clone());
-        dest
-    }
-
     /// The path `s` *would* write, without reserving it — for the export
     /// dialog's preview line, which must not consume a version number every
     /// time an arrow key is pressed. By extension rather than by `Format`,
@@ -476,8 +468,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let source = dir.path().join("shot.png");
         let mut saver = Saver::new(Arc::new(|| {}));
-        let first = saver.reserve_versioned(&source, Format::Png);
-        let second = saver.reserve_versioned(&source, Format::Png);
+        let first = saver.reserve_ext(&source, "png");
+        let second = saver.reserve_ext(&source, "png");
         assert_eq!(first, dir.path().join("shot-v1.png"));
         assert_eq!(second, dir.path().join("shot-v2.png"));
         // Peeking does not consume one.
@@ -493,7 +485,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let source = dir.path().join("shot.png");
         let mut saver = Saver::new(Arc::new(|| {}));
-        let dest = saver.reserve_versioned(&source, Format::Png);
+        let dest = saver.reserve_ext(&source, "png");
 
         let mut edit = EditDoc::default();
         edit.annots.push(AnnotOp::Rect {
