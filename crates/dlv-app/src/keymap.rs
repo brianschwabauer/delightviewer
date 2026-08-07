@@ -525,6 +525,13 @@ impl Keymap {
         reg(Edit, vec![Chord::shift(Key::Equals)], Command::WidthUp);
         reg(Edit, vec![Chord::plain(Key::Minus)], Command::WidthDown);
         reg(Edit, vec![Chord::plain(Key::Enter)], Command::Confirm);
+        // The selected annotation, gone. Both keys, because which one deletes
+        // "the thing that is selected" is a habit that differs by platform and
+        // neither is bound to anything else in edit mode. (The text field
+        // bypasses the keymap entirely while it is open, so Backspace still
+        // erases a character.)
+        reg(Edit, vec![Chord::plain(Key::Delete)], Command::DeleteAnnot);
+        reg(Edit, vec![Chord::plain(Key::Backspace)], Command::DeleteAnnot);
         // The arrows drive the grade panel while it is open and fall through
         // to their View meanings when it is not (the router decides).
         reg(Edit, vec![Chord::plain(Key::ArrowUp)], Command::GradePrev);

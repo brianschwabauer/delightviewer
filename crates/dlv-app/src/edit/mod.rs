@@ -230,6 +230,12 @@ pub struct TextEntry {
     pub color: dlv_doc::edit::Color,
     /// Take focus on the first frame, like the rename field does.
     pub fresh: bool,
+    /// The annotation this field is *re*-typing, if it was opened by
+    /// double-clicking one with the hand. The op stays in the list while it is
+    /// open — `annotate::draw` skips it — so `Esc` leaves it exactly as it was
+    /// and committing writes over it in place, keeping its position in the
+    /// stacking order.
+    pub editing: Option<usize>,
 }
 
 /// The whole edit session for one file.
@@ -265,6 +271,17 @@ pub struct EditState {
     pub grade_row: usize,
     /// An annotation being dragged out.
     pub drag: Option<annotate::Drag>,
+    /// The annotation the hand has hold of, as an index into `doc.annots`.
+    ///
+    /// Annotations are **non-destructive**: every one of them can be picked up
+    /// again with `v`, moved, deleted, and — for text — retyped. Kept as an
+    /// index rather than an id because the list is short, is only ever
+    /// appended to and removed from in one place, and every operation that
+    /// reorders it (undo, redo, reset) puts the selection down.
+    pub selected: Option<usize>,
+    /// The gesture in progress on the selection — a move, a corner, the
+    /// rotate knob, or one end of an arrow.
+    pub grab: Option<annotate::Grab>,
     /// The crop tool's live rectangle and handle drag (`c`).
     pub crop: Option<crop::CropState>,
     pub text: Option<TextEntry>,
@@ -300,6 +317,8 @@ impl EditState {
             grade_open: false,
             grade_row: 0,
             drag: None,
+            selected: None,
+            grab: None,
             crop: None,
             text: None,
             pending_cut: None,
@@ -343,6 +362,7 @@ impl EditState {
         match self.history.undo(&self.doc) {
             Some(doc) => {
                 self.doc = doc;
+                self.clear_selection();
                 self.saved = false;
                 true
             }
@@ -354,11 +374,37 @@ impl EditState {
         match self.history.redo(&self.doc) {
             Some(doc) => {
                 self.doc = doc;
+                self.clear_selection();
                 self.saved = false;
                 true
             }
             None => false,
         }
+    }
+
+    /// Put the selection down. Called by everything that replaces the
+    /// annotation list wholesale — an index into a list that is no longer the
+    /// same list points at the wrong annotation, which is worse than pointing
+    /// at none.
+    pub fn clear_selection(&mut self) {
+        self.selected = None;
+        self.grab = None;
+    }
+
+    /// `Delete` — remove the selected annotation, in one undo step. False when
+    /// there was nothing selected, so the key can mean something else.
+    pub fn delete_selected(&mut self) -> bool {
+        let Some(i) = self.selected else {
+            return false;
+        };
+        if i >= self.doc.annots.len() {
+            self.clear_selection();
+            return false;
+        }
+        self.checkpoint();
+        self.doc.annots.remove(i);
+        self.clear_selection();
+        true
     }
 
     /// Are there edits on screen that are not on disk?
@@ -387,7 +433,13 @@ impl EditState {
             self.close_menus();
             return true;
         }
-        if self.text.take().is_some() {
+        // **Text is always committed.** Esc leaves the field, it does not
+        // throw away what was typed in it: the keystroke people reach for to
+        // *stop typing* must not be the one that loses the sentence. Nothing
+        // is lost either way — `u` undoes the note, which is the key that
+        // means "take that back".
+        if self.text.is_some() {
+            annotate::commit_text(self);
             return true;
         }
         // A half-typed `X` is the innermost thing of all: it is one keystroke
@@ -396,6 +448,12 @@ impl EditState {
             return true;
         }
         if self.drag.take().is_some() {
+            return true;
+        }
+        // A selection is a visible state, so Esc has to be able to put it down
+        // before it starts closing the mode around it.
+        if self.selected.take().is_some() {
+            self.grab = None;
             return true;
         }
         if self.crop.take().is_some() {
@@ -480,6 +538,9 @@ pub struct Pointer {
     /// reads it — a double-click on a *slider* is "put it back", which is the
     /// idiom every mixer and every colour panel already has.
     pub double: bool,
+    /// Is Shift down? The one modifier the picture layer reads: it keeps a
+    /// resize's proportions and snaps a rotation to 15°.
+    pub shift: bool,
 }
 
 // ── The UV permutation, generalized ────────────────────────────────────────
@@ -703,6 +764,7 @@ mod tests {
             size: 20.0,
             color: PALETTE[0].1,
             fresh: true,
+            editing: None,
         });
         assert!(s.cancel()); // the text field
         assert!(s.text.is_none());
@@ -718,6 +780,7 @@ mod tests {
         s.push(AnnotOp::Rect {
             rect: Rect::from_size(0.5, 0.5),
             style: s.style(Rect::from_size(400.0, 300.0)),
+            angle: 0.0,
         });
         assert!(s.doc.annots.is_empty());
         assert!(!s.history.can_undo());
@@ -730,6 +793,7 @@ mod tests {
         s.push(AnnotOp::Rect {
             rect: Rect::from_size(50.0, 40.0),
             style: s.style(Rect::from_size(400.0, 300.0)),
+            angle: 0.0,
         });
         assert!(s.is_dirty());
         assert!(s.undo());

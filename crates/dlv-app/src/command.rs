@@ -109,7 +109,7 @@ commands! {
     // `c`… mean nothing at all in view mode and the View bindings they shadow
     // (`1`/`2` zoom, `=`/`-` zoom, `←`/`→` navigate) come back the moment Tab
     // is pressed again.
-    ToolPan,          "tool-pan",         "Pan tool",                  Edit;
+    ToolPan,          "tool-pan",         "Select / pan tool",         Edit;
     ToolArrow,        "tool-arrow",       "Arrow tool",                Edit;
     ToolBox,          "tool-box",         "Box tool",                  Edit;
     ToolEllipse,      "tool-ellipse",     "Ellipse tool",              Edit;
@@ -132,6 +132,7 @@ commands! {
     WidthUp,          "width-up",         "Thicker stroke",            Edit;
     WidthDown,        "width-down",       "Thinner stroke",            Edit;
     Confirm,          "confirm",          "Apply / commit",            Edit;
+    DeleteAnnot,      "delete-annot",     "Delete the selected annotation", Edit;
     Color1,           "color-1",          "Colour 1 (red)",            Edit;
     Color2,           "color-2",          "Colour 2 (orange)",         Edit;
     Color3,           "color-3",          "Colour 3 (yellow)",         Edit;

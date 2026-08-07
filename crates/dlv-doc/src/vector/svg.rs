@@ -36,6 +36,76 @@ pub fn fonts() -> Arc<usvg::fontdb::Database> {
     .clone()
 }
 
+/// The families a bold sans is looked for under, best first. fontdb does not
+/// read fontconfig, so its own `sans-serif` alias points at names ("Arial")
+/// that a Linux box does not have — asking for the fonts that are actually
+/// installed is more reliable than asking for the generic.
+const SANS: &[&str] = &[
+    "Inter",
+    "Cantarell",
+    "Noto Sans",
+    "DejaVu Sans",
+    "Liberation Sans",
+    "Roboto",
+    "Ubuntu",
+    "Open Sans",
+    "Arial",
+    "Helvetica",
+];
+
+/// A bold sans-serif face from the system, as font bytes and the index of the
+/// face inside them (a `.ttc` holds several).
+///
+/// The text annotation is **bold** — a note on a screenshot is read against
+/// whatever happens to be behind it, and a light weight loses that fight. The
+/// bake gets its bold from resvg's `font-weight` (`save.rs`); the live preview
+/// needs a real face to hand to egui, whose default fonts ship one weight.
+///
+/// Uses the same database as everything else here, so the cost is the walk
+/// that has already happened — or, if it has not, the one it was going to.
+pub fn bold_sans() -> Option<(Vec<u8>, u32)> {
+    let db = fonts();
+    db.with_face_data(bold_sans_id()?, |data, index| (data.to_vec(), index))
+}
+
+/// The family name of the face [`bold_sans`] found, for the `font-family` the
+/// bake asks resvg for — so the file and the preview are the same typeface and
+/// not merely both bold.
+pub fn bold_sans_family() -> Option<String> {
+    let db = fonts();
+    let face = db.face(bold_sans_id()?)?;
+    face.families.first().map(|(name, _)| name.clone())
+}
+
+fn bold_sans_id() -> Option<usvg::fontdb::ID> {
+    let db = fonts();
+    let bold = |id: usvg::fontdb::ID| {
+        db.face(id)
+            .is_some_and(|f| f.weight.0 >= 600 && f.style == usvg::fontdb::Style::Normal)
+    };
+    let id = SANS
+        .iter()
+        .filter_map(|name| {
+            db.query(&usvg::fontdb::Query {
+                families: &[usvg::fontdb::Family::Name(name)],
+                weight: usvg::fontdb::Weight::BOLD,
+                ..Default::default()
+            })
+        })
+        // `query` answers with the *closest* face it has, which for a family
+        // with no bold in it is the regular one. Only a genuinely bold answer
+        // is an answer.
+        .find(|id| bold(*id))
+        // Nothing by name: any upright bold face in the database beats no
+        // bold at all.
+        .or_else(|| {
+            db.faces()
+                .find(|f| f.weight.0 >= 600 && f.style == usvg::fontdb::Style::Normal)
+                .map(|f| f.id)
+        });
+    id
+}
+
 /// A parsed SVG.
 pub struct SvgDoc {
     tree: usvg::Tree,
@@ -91,5 +161,24 @@ impl VectorDoc for SvgDoc {
             height,
             rgba: pixmap.take(),
         })
+    }
+}
+
+#[cfg(test)]
+mod bold_tests {
+    /// Whatever this box has installed, the bold sans lookup either finds a
+    /// real face or says so — never a half-answer the app would then hand to
+    /// egui as a font.
+    #[test]
+    fn the_bold_sans_lookup_is_all_or_nothing() {
+        match (super::bold_sans(), super::bold_sans_family()) {
+            (Some((bytes, _)), Some(family)) => {
+                println!("bold sans: {family} ({} bytes)", bytes.len());
+                assert!(bytes.len() > 1000, "{family} is not a font");
+                assert!(!family.is_empty());
+            }
+            (None, None) => println!("no fonts installed: text annotations stay light"),
+            (a, b) => panic!("half an answer: {:?} / {b:?}", a.is_some()),
+        }
     }
 }

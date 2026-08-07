@@ -887,6 +887,10 @@ pub fn draw(painter: &Painter, layout: &Layout, state: &EditState, hovers: &Hove
 /// app reading its own list back.
 fn tip_for(hit: Hit, state: &EditState) -> Option<(String, &'static str)> {
     Some(match hit {
+        // The hand is two tools in one — it moves the *picture*, and it picks
+        // an annotation back up (`edit::annotate::select`). The tooltip is
+        // where anyone finds out the second half exists.
+        Hit::Tool(Tool::Pan) => ("select / pan".to_string(), "v"),
         Hit::Tool(tool) => (tool.label().to_string(), tool.key()),
         Hit::ShapeMenu => ("shapes".to_string(), "hold"),
         // The one place these names and keys are written down, now that the

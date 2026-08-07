@@ -378,6 +378,13 @@ fn stroke(width: f32) -> tiny_skia::Stroke {
 fn draw_op(pixmap: &mut tiny_skia::Pixmap, op: &AnnotOp) {
     use tiny_skia::{FillRule, PathBuilder, Transform};
     let id = Transform::identity();
+    // A turned op is the same path drawn through a rotation about its own
+    // pivot — the one place the angle enters the bake at all, which is why
+    // every arm below is the arm it was before the ops could turn.
+    let turn = match (op.angle(), op.pivot()) {
+        (a, Some(p)) if a != 0.0 => Transform::from_rotate_at(a.to_degrees(), p.x, p.y),
+        _ => id,
+    };
     match op {
         AnnotOp::Arrow { from, to, style } => {
             let g = crate::edit::arrow_geometry(*from, *to, style.width);
@@ -396,17 +403,17 @@ fn draw_op(pixmap: &mut tiny_skia::Pixmap, op: &AnnotOp) {
                 pixmap.fill_path(&path, &paint(style.color), FillRule::Winding, id, None);
             }
         }
-        AnnotOp::Rect { rect, style } => {
+        AnnotOp::Rect { rect, style, .. } => {
             if let Some(r) = sk_rect(rect) {
                 if let Some(path) = PathBuilder::from_rect(r).stroke(&stroke(style.width), 1.0) {
-                    pixmap.fill_path(&path, &paint(style.color), FillRule::Winding, id, None);
+                    pixmap.fill_path(&path, &paint(style.color), FillRule::Winding, turn, None);
                 }
             }
         }
-        AnnotOp::Ellipse { rect, style } => {
+        AnnotOp::Ellipse { rect, style, .. } => {
             if let Some(r) = sk_rect(rect) {
                 if let Some(oval) = PathBuilder::from_oval(r) {
-                    pixmap.stroke_path(&oval, &paint(style.color), &stroke(style.width), id, None);
+                    pixmap.stroke_path(&oval, &paint(style.color), &stroke(style.width), turn, None);
                 }
             }
         }
@@ -420,14 +427,14 @@ fn draw_op(pixmap: &mut tiny_skia::Pixmap, op: &AnnotOp) {
                 pixmap.stroke_path(&path, &paint(style.color), &stroke(style.width), id, None);
             }
         }
-        AnnotOp::Highlight { rect, color } => {
+        AnnotOp::Highlight { rect, color, .. } => {
             if let Some(r) = sk_rect(rect) {
                 let mut c = *color;
                 c[3] = crate::edit::HIGHLIGHT_ALPHA;
-                pixmap.fill_rect(r, &paint(c), id, None);
+                pixmap.fill_rect(r, &paint(c), turn, None);
             }
         }
-        AnnotOp::Pixelate { rect, block } => pixelate(pixmap, *rect, *block),
+        AnnotOp::Pixelate { rect, block, angle } => pixelate(pixmap, *rect, *block, *angle),
         AnnotOp::Text {
             at,
             text,
@@ -443,7 +450,17 @@ fn sk_rect(r: &Rect) -> Option<tiny_skia::Rect> {
 
 /// Mosaic: replace each `block × block` cell with its own average. Done on the
 /// premultiplied buffer, which is exactly where averaging is correct.
-fn pixelate(pixmap: &mut tiny_skia::Pixmap, rect: Rect, block: f32) {
+///
+/// A **turned** region cannot walk the buffer in rows the way an upright one
+/// can, so it takes the other route: every pixel of the region's bounding box
+/// is mapped back into the region's own upright frame, which says both whether
+/// it is inside at all and which cell it belongs to. Two passes — sum, then
+/// paint — over the bounding box, which is at most twice the area of the
+/// region itself.
+fn pixelate(pixmap: &mut tiny_skia::Pixmap, rect: Rect, block: f32, angle: f32) {
+    if angle != 0.0 {
+        return pixelate_turned(pixmap, rect, block, angle);
+    }
     let (w, h) = (pixmap.width(), pixmap.height());
     let (x0, y0, rw, rh) = rect.to_pixels(w, h);
     let block = (block.round().max(2.0)) as u32;
@@ -478,6 +495,64 @@ fn pixelate(pixmap: &mut tiny_skia::Pixmap, rect: Rect, block: f32) {
     }
 }
 
+fn pixelate_turned(pixmap: &mut tiny_skia::Pixmap, rect: Rect, block: f32, angle: f32) {
+    use crate::edit::{bounds_of, corners_of, rotate_about};
+    let (w, h) = (pixmap.width(), pixmap.height());
+    let pivot = rect.center();
+    let corners = corners_of(rect, angle, pivot);
+    let (bx, by, bw, bh) = bounds_of(&corners).to_pixels(w, h);
+    let block = block.round().max(2.0);
+    let cols = ((rect.width() / block).ceil() as usize).max(1);
+    let rows = ((rect.height() / block).ceil() as usize).max(1);
+    // (r, g, b, a, n) per cell, summed in premultiplied space.
+    let mut sums = vec![[0u64; 5]; cols * rows];
+
+    let cell_of = |x: u32, y: u32| -> Option<usize> {
+        // The pixel's centre, put back in the region's own upright frame.
+        let p = rotate_about(
+            Point::new(x as f32 + 0.5, y as f32 + 0.5),
+            pivot,
+            -angle,
+        );
+        if !rect.contains(p) {
+            return None;
+        }
+        let cx = (((p.x - rect.x0) / block) as usize).min(cols - 1);
+        let cy = (((p.y - rect.y0) / block) as usize).min(rows - 1);
+        Some(cy * cols + cx)
+    };
+
+    let pixels = pixmap.pixels_mut();
+    for y in by..by + bh {
+        for x in bx..bx + bw {
+            let Some(cell) = cell_of(x, y) else { continue };
+            let p = pixels[(y * w + x) as usize];
+            let s = &mut sums[cell];
+            s[0] += p.red() as u64;
+            s[1] += p.green() as u64;
+            s[2] += p.blue() as u64;
+            s[3] += p.alpha() as u64;
+            s[4] += 1;
+        }
+    }
+    for y in by..by + bh {
+        for x in bx..bx + bw {
+            let Some(cell) = cell_of(x, y) else { continue };
+            let s = sums[cell];
+            let n = s[4].max(1);
+            let Some(avg) = tiny_skia::PremultipliedColorU8::from_rgba(
+                (s[0] / n) as u8,
+                (s[1] / n) as u8,
+                (s[2] / n) as u8,
+                (s[3] / n) as u8,
+            ) else {
+                continue;
+            };
+            pixels[(y * w + x) as usize] = avg;
+        }
+    }
+}
+
 /// Text, through resvg.
 ///
 /// The alternative was a second text stack (cosmic-text, as `dv-graphic` uses
@@ -500,8 +575,11 @@ fn draw_text(
     // `at` is the top-left of the text box (egui's `LEFT_TOP` anchor); SVG
     // places a baseline, so drop by the ascent.
     let baseline = at.y + size * ASCENT;
+    // The face the preview is drawing with, by name — `sans-serif` is fontdb's
+    // own alias, which on a Linux box resolves to a font nobody installed.
+    let family = crate::vector::svg::bold_sans_family().unwrap_or_else(|| "sans-serif".to_string());
     let svg = format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}"><text x="{x}" y="{y}" font-family="sans-serif" font-size="{size}" fill="#{r:02x}{g:02x}{b:02x}" fill-opacity="{a}">{text}</text></svg>"##,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}"><text x="{x}" y="{y}" font-family="{family}" font-weight="bold" font-size="{size}" fill="#{r:02x}{g:02x}{b:02x}" fill-opacity="{a}">{text}</text></svg>"##,
         w = pixmap.width(),
         h = pixmap.height(),
         x = at.x,
@@ -510,6 +588,7 @@ fn draw_text(
         g = color[1],
         b = color[2],
         a = color[3] as f32 / 255.0,
+        family = escape_xml(&family),
         text = escape_xml(text),
     );
     let options = usvg::Options {
@@ -568,6 +647,69 @@ mod tests {
         ]
     }
 
+    /// A turned rectangle lands where it is turned to, and not where it was
+    /// drawn — the bake's half of "the file is what the screen showed".
+    #[test]
+    fn a_turned_box_bakes_turned() {
+        use std::f32::consts::FRAC_PI_2;
+        // A wide, short box in the middle of a square canvas. Turned a quarter
+        // turn it becomes a tall, narrow one about the same centre, so the two
+        // orientations swap which pixels they cover.
+        let rect = Rect { x0: 20.0, y0: 45.0, x1: 80.0, y1: 55.0 };
+        let style = Style { color: PALETTE[0].1, width: 3.0 };
+        let bake_at = |angle: f32| {
+            let doc = EditDoc {
+                annots: vec![AnnotOp::Rect { rect, style, angle }],
+                ..Default::default()
+            };
+            bake(100, 100, &canvas(100, 100, 130), Orientation::Normal, &doc).unwrap()
+        };
+        let flat = bake_at(0.0);
+        let turned = bake_at(FRAC_PI_2);
+        let red = PALETTE[0].1;
+        // The left edge of the upright box is red; after a quarter turn that
+        // point is inside nothing at all.
+        assert_eq!(px(&flat, 20, 50), red);
+        assert_eq!(px(&turned, 20, 50)[0], 130);
+        // …and the top edge of the *turned* box is where the left edge went.
+        assert_eq!(px(&turned, 50, 20), red);
+        assert_eq!(px(&flat, 50, 20)[0], 130);
+    }
+
+    /// The mosaic follows the turn too — and only mosaics what is inside it,
+    /// which is the part a rotated region makes easy to get wrong.
+    #[test]
+    fn a_turned_mosaic_covers_only_the_turned_region() {
+        use std::f32::consts::FRAC_PI_4;
+        // A canvas of vertical stripes, so any averaging is visible.
+        let mut src = Vec::new();
+        for _ in 0..100 {
+            for x in 0..100u32 {
+                let v = if x % 2 == 0 { 40 } else { 220 };
+                src.extend_from_slice(&[v, v, v, 255]);
+            }
+        }
+        let rect = Rect { x0: 30.0, y0: 30.0, x1: 70.0, y1: 70.0 };
+        let doc = EditDoc {
+            annots: vec![AnnotOp::Pixelate {
+                rect,
+                block: 8.0,
+                angle: FRAC_PI_4,
+            }],
+            ..Default::default()
+        };
+        let baked = bake(100, 100, &src, Orientation::Normal, &doc).unwrap();
+        // The middle is inside the region however it is turned: averaged, so
+        // neither of the two stripe values.
+        let mid = px(&baked, 50, 50)[0];
+        assert!(mid > 60 && mid < 200, "{mid} is not an average");
+        // A corner of the *upright* rectangle is outside the turned one, and
+        // has to be untouched.
+        assert_eq!(px(&baked, 32, 32)[0], 40);
+        // …as is everything outside both. (Even columns are the dark stripe.)
+        assert_eq!(px(&baked, 6, 6)[0], 40);
+    }
+
     #[test]
     fn an_empty_edit_is_the_source_buffer() {
         let src = canvas(8, 4, 130);
@@ -613,6 +755,7 @@ mod tests {
         edit.annots.push(AnnotOp::Rect {
             rect: Rect { x0: 20.0, y0: 20.0, x1: 80.0, y1: 60.0 },
             style: Style { color: [0, 0, 255, 255], width: 4.0 },
+            angle: 0.0,
         });
         let baked = bake(100, 100, &canvas(100, 100, 130), Orientation::Normal, &edit).unwrap();
         // On the edge: blue. Inside: untouched.
@@ -623,6 +766,7 @@ mod tests {
         edit.annots.push(AnnotOp::Highlight {
             rect: Rect { x0: 20.0, y0: 20.0, x1: 80.0, y1: 60.0 },
             color: [255, 255, 0, 255],
+            angle: 0.0,
         });
         let baked = bake(100, 100, &canvas(100, 100, 130), Orientation::Normal, &edit).unwrap();
         let inside = px(&baked, 50, 40);
@@ -644,6 +788,7 @@ mod tests {
         edit.annots.push(AnnotOp::Pixelate {
             rect: Rect { x0: 8.0, y0: 8.0, x1: 24.0, y1: 24.0 },
             block: 8.0,
+            angle: 0.0,
         });
         let baked = bake(40, 40, &src, Orientation::Normal, &edit).unwrap();
         // Inside one block, every pixel is the same.
@@ -682,6 +827,7 @@ mod tests {
             annots: vec![AnnotOp::Highlight {
                 rect: Rect { x0: 0.0, y0: 0.0, x1: 60.0, y1: 100.0 },
                 color: [255, 0, 0, 255],
+                angle: 0.0,
             }],
             crop: Some(Rect { x0: 40.0, y0: 0.0, x1: 100.0, y1: 100.0 }),
             ..Default::default()
@@ -729,6 +875,7 @@ mod tests {
         edit.annots.push(AnnotOp::Highlight {
             rect: Rect { x0: 0.0, y0: 0.0, x1: 20.0, y1: 20.0 },
             color: [0, 0, 255, 255],
+            angle: 0.0,
         });
         edit.crop = Some(Rect { x0: 0.0, y0: 0.0, x1: 30.0, y1: 25.0 });
 
@@ -841,3 +988,4 @@ mod tests {
         assert_eq!(escape_xml("a<b&c\"d"), "a&lt;b&amp;c&quot;d");
     }
 }
+

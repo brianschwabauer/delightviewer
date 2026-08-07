@@ -687,6 +687,7 @@ mod tests {
                     color: PALETTE[4].1,
                     width: 3.0,
                 },
+                angle: 0.0,
             }],
             ..Default::default()
         };
@@ -724,6 +725,7 @@ mod tests {
                     color: PALETTE[0].1, // red
                     width: 6.0,
                 },
+                angle: 0.0,
             }],
             crop: Some(Rect { x0: 10.0, y0: 8.0, x1: 130.0, y1: 100.0 }),
             ..Default::default()
@@ -817,6 +819,7 @@ mod tests {
                     color: PALETTE[0].1, // red
                     width: 7.0,
                 },
+                angle: 0.0,
             }],
             ..Default::default()
         };

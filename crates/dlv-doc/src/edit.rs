@@ -141,7 +141,7 @@ pub const WIDTH_MIN: f32 = 1.0;
 pub const WIDTH_MAX: f32 = 120.0;
 /// The width [`StrokeSize::Medium`] resolves to on a 1080p picture — the size
 /// [`Style::default`] carries when nothing has told it how big the frame is.
-pub const WIDTH_DEFAULT: f32 = 7.0;
+pub const WIDTH_DEFAULT: f32 = 10.0;
 
 /// How thick a stroke is, as one of three choices rather than a number.
 ///
@@ -181,14 +181,16 @@ impl StrokeSize {
         }
     }
 
-    /// Fraction of the frame diagonal. Medium is calibrated against the
-    /// 4 px-on-1080p that M4 shipped, scaled up to where a screenshot arrow
-    /// actually wants to be: 0.0032 × 2202 px ≈ 7 px on 1080p, ≈ 14 px on 4K.
+    /// Fraction of the frame diagonal — which is what makes a preset
+    /// resolution-independent: the same choice draws the same *picture* on a
+    /// 640×480 screenshot and on a 6000×4000 photograph.
+    ///
+    /// Medium is 0.0045 × 2202 px ≈ 10 px on 1080p, ≈ 20 px on 4K.
     fn fraction(self) -> f32 {
         match self {
-            StrokeSize::Small => 0.0018,
-            StrokeSize::Medium => 0.0032,
-            StrokeSize::Large => 0.0056,
+            StrokeSize::Small => 0.0026,
+            StrokeSize::Medium => 0.0045,
+            StrokeSize::Large => 0.0078,
         }
     }
 
@@ -211,10 +213,26 @@ impl StrokeSize {
 }
 
 /// Text size is tied to the stroke width so one control governs "how big is
-/// what I am drawing" for every tool.
+/// what I am drawing" for every tool — and, through it, to the frame's
+/// diagonal, so a note is the same size on the screen whatever the picture's
+/// resolution.
+///
+/// Medium lands at ≈ 70 px on 1080p and ≈ 140 px on 4K: a caption you can read
+/// at a glance, which is what a note on a screenshot is for. The old ×5 was
+/// calibrated for a label rather than a caption and read as fine print.
 pub fn text_size_for(width: f32) -> f32 {
-    (width * 5.0).clamp(9.0, 200.0)
+    (width * 7.0).clamp(14.0, 400.0)
 }
+
+/// How much fatter an arrow is than the same preset's other shapes.
+///
+/// An arrow is a *pointer* — it has to carry across a whole screenshot at a
+/// glance — while a box or an ellipse is a frame around something you are
+/// meant to look *inside*. One stroke width for both left the arrow reading as
+/// a hairline; 1.7× overshot the other way and read as a road sign. Applied
+/// when the op is built, so it is stored in the op like every other width and
+/// nothing downstream has to know about it.
+pub const ARROW_WIDTH_SCALE: f32 = 1.35;
 
 /// The mosaic block a pixelate region uses, likewise tied to the width.
 pub fn pixelate_block_for(width: f32) -> f32 {
@@ -240,6 +258,20 @@ impl Default for Style {
 
 /// One annotation (§4.5). Ops are tiny by design — the undo stack is whole
 /// snapshots of the document, which is only reasonable because of that.
+///
+/// **Rotation.** The four rectangle ops carry an `angle`, in radians, clockwise
+/// on screen (the pixel grid's y runs down), about the centre of their
+/// rectangle ([`AnnotOp::pivot`]). The arrow and the pen stroke do **not**: an
+/// arrow's angle *is* its two endpoints and a squiggle's *is* its points, so
+/// rotating either one moves what it is made of and leaves nothing to store.
+/// Zero is the value every op is drawn with, which is why the bake's transform
+/// is skipped outright at zero rather than being a rotation by nothing.
+///
+/// **Text does not turn at all.** It is the one op you *edit* rather than only
+/// place, and editing it means an egui text field — a widget, which cannot be
+/// drawn at an angle. Turning a note therefore meant typing into an upright
+/// field over a note that was lying on its side, which is a worse experience
+/// than not being able to turn a note.
 #[derive(Debug, Clone, PartialEq)]
 pub enum AnnotOp {
     Arrow {
@@ -250,10 +282,12 @@ pub enum AnnotOp {
     Rect {
         rect: Rect,
         style: Style,
+        angle: f32,
     },
     Ellipse {
         rect: Rect,
         style: Style,
+        angle: f32,
     },
     Freehand {
         points: Vec<Point>,
@@ -269,11 +303,13 @@ pub enum AnnotOp {
     Highlight {
         rect: Rect,
         color: Color,
+        angle: f32,
     },
     /// Mosaic the region. Previewed as a shaded rect, exact at bake (§4.5).
     Pixelate {
         rect: Rect,
         block: f32,
+        angle: f32,
     },
 }
 
@@ -288,6 +324,98 @@ impl AnnotOp {
             AnnotOp::Text { .. } => "text",
             AnnotOp::Highlight { .. } => "highlight",
             AnnotOp::Pixelate { .. } => "pixelate",
+        }
+    }
+
+    /// How far this op is turned, in radians. Zero for the two ops whose shape
+    /// carries their own angle.
+    pub fn angle(&self) -> f32 {
+        match self {
+            AnnotOp::Rect { angle, .. }
+            | AnnotOp::Ellipse { angle, .. }
+            | AnnotOp::Highlight { angle, .. }
+            | AnnotOp::Pixelate { angle, .. } => *angle,
+            AnnotOp::Arrow { .. } | AnnotOp::Freehand { .. } | AnnotOp::Text { .. } => 0.0,
+        }
+    }
+
+    pub fn set_angle(&mut self, a: f32) {
+        match self {
+            AnnotOp::Rect { angle, .. }
+            | AnnotOp::Ellipse { angle, .. }
+            | AnnotOp::Highlight { angle, .. }
+            | AnnotOp::Pixelate { angle, .. } => *angle = a,
+            AnnotOp::Arrow { .. } | AnnotOp::Freehand { .. } | AnnotOp::Text { .. } => {}
+        }
+    }
+
+    /// The point [`AnnotOp::angle`] turns the op about: the centre of its
+    /// rectangle, for the ops that have one.
+    pub fn pivot(&self) -> Option<Point> {
+        match self {
+            AnnotOp::Rect { rect, .. }
+            | AnnotOp::Ellipse { rect, .. }
+            | AnnotOp::Highlight { rect, .. }
+            | AnnotOp::Pixelate { rect, .. } => Some(rect.center()),
+            AnnotOp::Arrow { .. } | AnnotOp::Freehand { .. } | AnnotOp::Text { .. } => None,
+        }
+    }
+
+    /// The unrotated rectangle a rectangle-shaped op occupies.
+    pub fn rect(&self) -> Option<Rect> {
+        match self {
+            AnnotOp::Rect { rect, .. }
+            | AnnotOp::Ellipse { rect, .. }
+            | AnnotOp::Highlight { rect, .. }
+            | AnnotOp::Pixelate { rect, .. } => Some(*rect),
+            _ => None,
+        }
+    }
+
+    pub fn set_rect(&mut self, r: Rect) {
+        match self {
+            AnnotOp::Rect { rect, .. }
+            | AnnotOp::Ellipse { rect, .. }
+            | AnnotOp::Highlight { rect, .. }
+            | AnnotOp::Pixelate { rect, .. } => *rect = r,
+            _ => {}
+        }
+    }
+
+    /// Move the whole annotation by `(dx, dy)` source pixels.
+    ///
+    /// The only mutation an op ever gets. Annotations are **non-destructive**
+    /// (§4.5's selection tool): they are a list you can still pick things out
+    /// of after the fact, and picking one up and putting it down somewhere
+    /// else is a translation of the points it is made of — not a new op, so
+    /// the undo stack sees one changed document rather than a delete and an
+    /// add.
+    pub fn translate(&mut self, dx: f32, dy: f32) {
+        fn point(p: &mut Point, dx: f32, dy: f32) {
+            p.x += dx;
+            p.y += dy;
+        }
+        fn rect(r: &mut Rect, dx: f32, dy: f32) {
+            r.x0 += dx;
+            r.x1 += dx;
+            r.y0 += dy;
+            r.y1 += dy;
+        }
+        match self {
+            AnnotOp::Arrow { from, to, .. } => {
+                point(from, dx, dy);
+                point(to, dx, dy);
+            }
+            AnnotOp::Rect { rect: r, .. }
+            | AnnotOp::Ellipse { rect: r, .. }
+            | AnnotOp::Highlight { rect: r, .. }
+            | AnnotOp::Pixelate { rect: r, .. } => rect(r, dx, dy),
+            AnnotOp::Freehand { points, .. } => {
+                for p in points {
+                    point(p, dx, dy);
+                }
+            }
+            AnnotOp::Text { at, .. } => point(at, dx, dy),
         }
     }
 
@@ -307,6 +435,55 @@ impl AnnotOp {
             AnnotOp::Text { text, .. } => text.trim().is_empty(),
         }
     }
+}
+
+/// Turn `v` by `angle` radians, clockwise on a y-down grid.
+pub fn rotate_vec(v: Point, angle: f32) -> Point {
+    if angle == 0.0 {
+        return v;
+    }
+    let (s, c) = angle.sin_cos();
+    Point::new(v.x * c - v.y * s, v.x * s + v.y * c)
+}
+
+/// Turn `p` about `c` by `angle` radians.
+pub fn rotate_about(p: Point, c: Point, angle: f32) -> Point {
+    let v = rotate_vec(Point::new(p.x - c.x, p.y - c.y), angle);
+    Point::new(c.x + v.x, c.y + v.y)
+}
+
+/// The four corners of `rect` turned by `angle` about `pivot`, in the order
+/// top-left, top-right, bottom-right, bottom-left of the **unrotated**
+/// rectangle — an order every corner handle, cursor and resize anchor is
+/// indexed by, so "the opposite corner" is always `(i + 2) % 4`.
+pub fn corners_of(rect: Rect, angle: f32, pivot: Point) -> [Point; 4] {
+    let c = [
+        Point::new(rect.x0, rect.y0),
+        Point::new(rect.x1, rect.y0),
+        Point::new(rect.x1, rect.y1),
+        Point::new(rect.x0, rect.y1),
+    ];
+    c.map(|p| rotate_about(p, pivot, angle))
+}
+
+/// The axis-aligned box that contains `points`.
+pub fn bounds_of(points: &[Point]) -> Rect {
+    let mut r = Rect {
+        x0: f32::MAX,
+        y0: f32::MAX,
+        x1: f32::MIN,
+        y1: f32::MIN,
+    };
+    for p in points {
+        r.x0 = r.x0.min(p.x);
+        r.y0 = r.y0.min(p.y);
+        r.x1 = r.x1.max(p.x);
+        r.y1 = r.y1.max(p.y);
+    }
+    if points.is_empty() {
+        return Rect::default();
+    }
+    r
 }
 
 /// The three points of an arrow head plus the point the shaft should stop at,
@@ -548,17 +725,54 @@ mod tests {
     #[test]
     fn degenerate_ops_are_recognized() {
         let tiny = Rect { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 };
-        assert!(AnnotOp::Rect { rect: tiny, style: style() }.is_degenerate());
+        assert!(AnnotOp::Rect { rect: tiny, style: style(), angle: 0.0 }.is_degenerate());
         assert!(AnnotOp::Freehand { points: vec![Point::default()], style: style() }.is_degenerate());
         assert!(AnnotOp::Text {
             at: Point::default(),
             text: "  ".into(),
             color: PALETTE[0].1,
-            size: 20.0
+            size: 20.0,
         }
         .is_degenerate());
         let real = Rect { x0: 0.0, y0: 0.0, x1: 40.0, y1: 30.0 };
-        assert!(!AnnotOp::Ellipse { rect: real, style: style() }.is_degenerate());
+        assert!(!AnnotOp::Ellipse { rect: real, style: style(), angle: 0.0 }.is_degenerate());
+    }
+
+    /// Every op moves as one piece, whatever it is made of — that is what
+    /// makes an annotation something you can pick up after you drew it.
+    #[test]
+    fn translating_an_op_moves_every_point_of_it() {
+        let r = Rect { x0: 10.0, y0: 20.0, x1: 40.0, y1: 60.0 };
+        let mut ops = vec![
+            AnnotOp::Arrow {
+                from: Point::new(0.0, 0.0),
+                to: Point::new(10.0, 5.0),
+                style: style(),
+            },
+            AnnotOp::Rect { rect: r, style: style(), angle: 0.0 },
+            AnnotOp::Ellipse { rect: r, style: style(), angle: 0.0 },
+            AnnotOp::Highlight { rect: r, color: PALETTE[0].1, angle: 0.0 },
+            AnnotOp::Pixelate { rect: r, block: 8.0, angle: 0.0 },
+            AnnotOp::Freehand {
+                points: vec![Point::new(1.0, 2.0), Point::new(3.0, 4.0)],
+                style: style(),
+            },
+            AnnotOp::Text {
+                at: Point::new(5.0, 6.0),
+                text: "hi".into(),
+                color: PALETTE[0].1,
+                size: 20.0,
+            },
+        ];
+        for op in &mut ops {
+            let before = op.clone();
+            op.translate(7.0, -3.0);
+            assert_ne!(*op, before, "{} did not move", op.label());
+            // …and back again, exactly: a move is reversible arithmetic, not a
+            // rebuild that rounds.
+            op.translate(-7.0, 3.0);
+            assert_eq!(*op, before, "{} did not come back", op.label());
+        }
     }
 
     #[test]
@@ -572,6 +786,7 @@ mod tests {
         doc.annots.push(AnnotOp::Rect {
             rect: Rect::from_size(10.0, 10.0),
             style: style(),
+            angle: 0.0,
         });
         assert_eq!(doc.summary(), "1 annotation, crop, grade");
     }
@@ -586,6 +801,7 @@ mod tests {
         doc.annots.push(AnnotOp::Rect {
             rect: Rect::from_size(10.0, 10.0),
             style: style(),
+            angle: 0.0,
         });
         history.checkpoint(&doc);
         doc.grade.exposure = 1.0;

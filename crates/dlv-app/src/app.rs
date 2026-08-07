@@ -145,6 +145,11 @@ enum Step {
     /// the flash that confirms it. `play-pause` is the keystroke and does not
     /// flash, on purpose, so there is no command spelling of this either.
     Tap,
+    /// `type=some words` — put text in the open annotation field and **leave
+    /// it open**, which `confirm=` cannot do because confirming is its whole
+    /// job. The field while it is being typed into is a thing with a look of
+    /// its own, and a script has to be able to photograph it.
+    Type(String),
 }
 
 impl Step {
@@ -154,6 +159,7 @@ impl Step {
             Step::Drag(..) => "drag",
             Step::Dismiss(..) => "dismiss",
             Step::Tap => "tap",
+            Step::Type(..) => "type",
         }
     }
 }
@@ -199,6 +205,10 @@ impl DebugScript {
             }
             if canonical == "tap" {
                 steps.push(Step::Tap);
+                continue;
+            }
+            if canonical == "type" {
+                steps.push(Step::Type(arg.clone().unwrap_or_default()));
                 continue;
             }
             if canonical == "drag" {
@@ -328,6 +338,7 @@ impl SynthDrag {
                 pressed: true,
                 released: false,
                 double: false,
+                shift: false,
             },
             1 => crate::edit::Pointer {
                 pos: Some(mid),
@@ -335,6 +346,7 @@ impl SynthDrag {
                 pressed: false,
                 released: false,
                 double: false,
+                shift: false,
             },
             2 => crate::edit::Pointer {
                 pos: Some(self.to),
@@ -342,12 +354,14 @@ impl SynthDrag {
                 pressed: false,
                 released: false,
                 double: false,
+                shift: false,
             },
             _ => crate::edit::Pointer {
                 pos: Some(self.to),
                 down: false,
                 pressed: false,
                 released: true,
+                shift: false,
                 double: false,
             },
         };
@@ -1360,6 +1374,14 @@ impl App {
                 }
             }
             Command::Confirm => self.confirm(),
+            // Non-destructive markup's other half: what is picked up can be
+            // put back down *or* thrown away. Silent with nothing selected —
+            // the key means nothing rather than something surprising.
+            Command::DeleteAnnot => {
+                if let Some(state) = &mut self.edit {
+                    state.delete_selected();
+                }
+            }
             Command::Color1
             | Command::Color2
             | Command::Color3
@@ -1611,6 +1633,7 @@ impl App {
         if let Some(state) = &mut self.edit {
             annotate::commit_text(state);
             state.drag = None;
+            state.clear_selection();
             // A rectangle the crop tool was still holding is applied on the
             // way out, like it is when the tool changes — `Tab` is not a
             // cancel, `Esc` is (`EditState::cancel`).
@@ -1695,6 +1718,11 @@ impl App {
         // silently dropping it.
         annotate::commit_text(state);
         state.drag = None;
+        // Reaching for a drawing tool puts the selection down — the outline
+        // belongs to the hand, and nothing else acts on it.
+        if tool != Tool::Pan {
+            state.clear_selection();
+        }
         state.close_menus();
         // The shape slot remembers: picking the pen from the list — or with
         // `p` — is what makes the slot a pen until something else changes it.
@@ -1796,6 +1824,7 @@ impl App {
         state.doc = dlv_doc::edit::EditDoc::default();
         state.text = None;
         state.drag = None;
+        state.clear_selection();
         state.pending_cut = None;
         if cropping {
             state.crop = Some(crop::CropState::start(None, bounds.unwrap_or_default()));
@@ -2116,6 +2145,7 @@ impl App {
                 pressed: input.pointer_pressed,
                 released: input.pointer_released,
                 double: input.pointer_double,
+                shift: input.shift,
             },
         };
         let Some(pos) = pointer.pos else { return false };
@@ -2308,6 +2338,10 @@ impl App {
         let Some(bounds) = self.edit_bounds() else {
             return false;
         };
+        // Only for measuring text (`annotate::text_extent`) — cloned rather
+        // than borrowed because the edit session is about to be borrowed
+        // mutably out of the same `self`.
+        let ctx = self.gfx.as_ref().map(|g| g.egui_ctx.clone());
         // A press that lands outside the picture is not an annotation.
         if pointer.pressed && !mapping.screen.expand(2.0).contains(pos) {
             pointer.pressed = false;
@@ -2342,7 +2376,17 @@ impl App {
         if over_picture && state.tool != Tool::Pan {
             self.cursor = Some(tool_cursor);
         }
-        annotate::update(state, &mapping, &pointer, bounds)
+        // …except over an annotation, where the hand is the selection tool and
+        // says so: the move cursor is the promise that this thing can be
+        // picked up (`delightful-ui` §2).
+        if state.tool == Tool::Pan && over_picture {
+            // A handle says what it does before it is grabbed: the corner
+            // arrows point the way the *turned* corner does, and the knob
+            // wears the grab pair every draggable here wears.
+            self.cursor = annotate::pointer_cursor(ctx.as_ref(), state, &mapping, pos)
+                .or(self.cursor);
+        }
+        annotate::update(state, &mapping, &pointer, bounds, ctx.as_ref())
     }
 
     /// One toolbar control, activated. Every arm goes through the same method
@@ -3397,6 +3441,7 @@ impl App {
                 pointer_pressed: i.pointer.primary_pressed(),
                 pointer_released: i.pointer.primary_released(),
                 pointer_double: i.pointer.button_double_clicked(egui::PointerButton::Primary),
+                shift: i.modifiers.shift,
                 pointer_delta: Vec2::new(i.pointer.delta().x, i.pointer.delta().y),
                 // egui reports points per second; the Carousel's momentum
                 // constant is in points per millisecond.
@@ -3890,6 +3935,13 @@ impl App {
                 self.flash_play(input.now);
             }
             Some(Step::Tap) => {}
+            Some(Step::Type(text)) => {
+                if let Some(entry) = self.edit.as_mut().and_then(|s| s.text.as_mut()) {
+                    entry.text = text.clone();
+                } else {
+                    log::warn!("DLV_DEBUG_CMDS: type= with no annotation field open");
+                }
+            }
             None => {}
         }
         // A click on the toast's Undo button is the same command the `u` key is
@@ -3932,6 +3984,13 @@ impl App {
         }
 
         self.ensure_edit_session();
+        // The text tool draws bold, which means a face egui does not ship
+        // (`annotate::install_bold_font`). Loading it is a font-database walk,
+        // so it happens the first time edit mode is actually open rather than
+        // on the cold-start path §4.1 measures.
+        if self.edit_mode {
+            annotate::install_bold_font(ui.ctx());
+        }
         self.tick_media(ui.ctx(), input.now);
         self.tick_vector(&input);
         self.tick_grade();
@@ -4350,19 +4409,34 @@ impl App {
         let Some(state) = &mut self.edit else { return };
         let Some(entry) = &mut state.text else { return };
         let at = mapping.to_screen(entry.at);
-        let size = (entry.size * mapping.scale()).clamp(9.0, 120.0);
+        // No upper clamp: the field draws the annotation, so a font size the
+        // field disagreed with would be a note that changed size the moment it
+        // was committed.
+        let size = (entry.size * mapping.scale()).max(9.0);
         let color = entry.color;
+        // **The box follows the string.** A fixed-width field scrolls once the
+        // text outgrows it, and a scrolled field puts its caret somewhere the
+        // annotation underneath it is not — which is what "typing nine
+        // characters goes strange" was. Sized to the text plus a caret's worth
+        // of room, it only ever scrolls when the words genuinely run out of
+        // window.
+        let (text_w, row_h) = annotate::text_extent(Some(ui.ctx()), &entry.text, size);
         let field = egui::Rect::from_min_size(
             at,
             egui::vec2(
-                (area.right() - at.x - 12.0).clamp(60.0, 420.0),
-                size * 1.5,
+                (text_w + size * 0.8).min(area.right() - at.x - 12.0).max(size * 0.8),
+                row_h,
             ),
         );
         let response = ui.put(
             field,
             egui::TextEdit::singleline(&mut entry.text)
-                .font(egui::FontId::proportional(size))
+                // The same bold face the committed annotation wears, so what
+                // is being typed already looks like what will be saved.
+                .font(annotate::text_font(size))
+                // …and in the same *place*: a margin here would offset every
+                // letter from where the committed annotation draws it.
+                .margin(egui::Margin::ZERO)
                 .text_color(egui::Color32::from_rgba_unmultiplied(
                     color[0], color[1], color[2], color[3],
                 ))
@@ -4375,8 +4449,11 @@ impl App {
             entry.fresh = false;
             response.request_focus();
         }
+        // Esc and Enter both **land** the text — see `EditState::cancel`.
+        // Esc is the one that also gets you out of edit mode on the next
+        // press, which is the layering §5 describes.
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-            state.text = None;
+            annotate::commit_text(state);
             return;
         }
         if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
@@ -4942,6 +5019,7 @@ mod tests {
         state.push(AnnotOp::Rect {
             rect: Rect { x0: 4.0, y0: 4.0, x1: 30.0, y1: 20.0 },
             style: Style::default(),
+            angle: 0.0,
         });
         // No grade and no crop: the annotation is the entire edit.
         assert!(state.doc.grade.is_identity());
@@ -5034,6 +5112,7 @@ mod tests {
             annots: vec![AnnotOp::Rect {
                 rect: Rect { x0: 0.0, y0: 0.0, x1: 2.0, y1: 1.0 },
                 style: Style::default(),
+                angle: 0.0,
             }],
             ..Default::default()
         };

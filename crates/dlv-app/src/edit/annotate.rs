@@ -31,22 +31,30 @@ impl Drag {
     pub fn op(&self) -> Option<AnnotOp> {
         let rect = Rect::from_corners(self.start, self.current);
         Some(match self.tool {
+            // The one tool whose width is not the preset's own: an arrow has
+            // to carry across a whole screenshot (`ARROW_WIDTH_SCALE`).
             Tool::Arrow => AnnotOp::Arrow {
                 from: self.start,
                 to: self.current,
-                style: self.style,
+                style: Style {
+                    width: self.style.width * dlv_doc::edit::ARROW_WIDTH_SCALE,
+                    ..self.style
+                },
             },
             Tool::Box => AnnotOp::Rect {
                 rect,
                 style: self.style,
+                angle: 0.0,
             },
             Tool::Ellipse => AnnotOp::Ellipse {
                 rect,
                 style: self.style,
+                angle: 0.0,
             },
             Tool::Highlight => AnnotOp::Highlight {
                 rect,
                 color: self.style.color,
+                angle: 0.0,
             },
             Tool::Pen => AnnotOp::Freehand {
                 points: self.points.clone(),
@@ -55,6 +63,7 @@ impl Drag {
             Tool::Pixelate => AnnotOp::Pixelate {
                 rect,
                 block: pixelate_block_for(self.style.width),
+                angle: 0.0,
             },
             Tool::Pan | Tool::Text | Tool::Crop => return None,
         })
@@ -65,13 +74,43 @@ impl Drag {
 /// 60 Hz drag would otherwise store a thousand points for one squiggle.
 const PEN_MIN_STEP: f32 = 1.5;
 
+/// How near an annotation the pointer has to be, in **screen** points, for the
+/// selection tool to consider it grabbed. Generous on purpose: a one-pixel
+/// stroke on a picture zoomed out to fit is a target nobody can hit
+/// (`delightful-ui` §2).
+const SELECT_SLOP: f32 = 8.0;
+
+/// How far a press has to travel, in screen points, before it is a *move* and
+/// not a click that happened to wobble. Below this nothing is written, so
+/// selecting an annotation costs no undo step.
+const MOVE_THRESHOLD: f32 = 2.0;
+
 /// One frame of the annotation tools. Returns true when the pointer belongs to
 /// the edit layer this frame, so the caller knows not to hand it to the
 /// gesture machine as well.
-pub fn update(state: &mut EditState, mapping: &Mapping, pointer: &Pointer, bounds: Rect) -> bool {
+///
+/// `ctx` is only wanted for measuring text, and is `None` in the headless
+/// tests — see [`text_extent`].
+pub fn update(
+    state: &mut EditState,
+    mapping: &Mapping,
+    pointer: &Pointer,
+    bounds: Rect,
+    ctx: Option<&egui::Context>,
+) -> bool {
+    // The hand is also the **selection** tool (§the non-destructive
+    // annotations): a press that lands on an annotation picks it up, and one
+    // that lands anywhere else is a pan, exactly as it was.
+    if state.tool == Tool::Pan {
+        return select(state, mapping, pointer, bounds, ctx);
+    }
     if !state.tool.claims_drag() || state.tool == Tool::Crop {
         return false;
     }
+    // Drawing anything puts the selection down: the handles of the last thing
+    // you moved have nothing to do with the arrow you are drawing now.
+    state.selected = None;
+    state.grab = None;
     let Some(pos) = pointer.pos else {
         // The pointer left the window mid-drag: commit what there is rather
         // than losing it.
@@ -86,15 +125,22 @@ pub fn update(state: &mut EditState, mapping: &Mapping, pointer: &Pointer, bound
 
     if pointer.pressed {
         if state.tool == Tool::Text {
-            // Committing the field that is open, then opening a new one where
-            // the click landed, is what every annotator does.
-            commit_text(state);
+            // A click while a field is open **ends the edit** and does not
+            // start another one: "click away to stop typing" is what the
+            // gesture means everywhere else, and a fresh empty field appearing
+            // wherever you happened to click is not what anyone asked for. The
+            // next click, with nothing open, is the one that starts a note.
+            if state.text.is_some() {
+                commit_text(state);
+                return true;
+            }
             state.text = Some(TextEntry {
                 at,
                 text: String::new(),
                 size: text_size_for(state.stroke_width(bounds)),
                 color: state.color(),
                 fresh: true,
+                editing: None,
             });
             return true;
         }
@@ -128,17 +174,764 @@ pub fn update(state: &mut EditState, mapping: &Mapping, pointer: &Pointer, bound
     true
 }
 
-/// Commit whatever is in the text field and close it. Empty text just closes.
+/// The selection tool (`v`), which is the hand wearing a second hat.
+///
+/// **Why the hand and not a tenth slot.** The hand's whole job was already
+/// "the pointer means the picture, not a mark on it" — and picking a mark up
+/// is the same kind of act. A press that finds nothing under it still falls
+/// through to the gesture machine untouched, so the tool that pans still pans.
+fn select(
+    state: &mut EditState,
+    m: &Mapping,
+    pointer: &Pointer,
+    bounds: Rect,
+    ctx: Option<&egui::Context>,
+) -> bool {
+    let Some(pos) = pointer.pos else {
+        state.grab = None;
+        return false;
+    };
+    let at = m.to_image(pos);
+
+    // Clicking anywhere with a field open lands what is in it — including on
+    // another annotation, which then gets selected by the same press.
+    if pointer.pressed && state.text.is_some() {
+        commit_text(state);
+    }
+
+    // A double-click on a text annotation reopens it for typing — the one
+    // thing about an annotation that can be *edited* rather than only moved,
+    // because a typo in a note is the mistake you actually make.
+    if pointer.double {
+        if let Some(i) = hit_test(ctx, state, m, pos) {
+            if matches!(state.doc.annots[i], AnnotOp::Text { .. }) {
+                edit_text(state, i);
+                return true;
+            }
+        }
+    }
+
+    if pointer.pressed {
+        // A handle on the selection outranks everything, including the
+        // annotation *under* it: handles sit outside the shape they belong to
+        // precisely so they can be grabbed without hitting it.
+        if let Some((index, handle)) = grab_handle(ctx, state, m, pos) {
+            state.selected = Some(index);
+            state.grab = Some(Grab::start(&state.doc.annots[index], handle, at, ctx));
+            return true;
+        }
+        match hit_test(ctx, state, m, pos) {
+            Some(i) => {
+                state.selected = Some(i);
+                state.grab = Some(Grab::start(&state.doc.annots[i], Handle::Body, at, ctx));
+                return true;
+            }
+            // Clicking off everything is how you deselect, and it is also
+            // still the start of a pan.
+            None => {
+                state.selected = None;
+                state.grab = None;
+                return false;
+            }
+        }
+    }
+
+    let Some(index) = state.selected else {
+        return false;
+    };
+    let Some(grab) = &state.grab else {
+        return false;
+    };
+    let travel = (at.x - grab.start.x).hypot(at.y - grab.start.y) * m.scale();
+    if !grab.moved && travel < MOVE_THRESHOLD {
+        // Still a click. Nothing written, so selecting costs no undo step.
+        if pointer.released || !pointer.down {
+            state.grab = None;
+        }
+        return true;
+    }
+    let first = !grab.moved;
+    // Every gesture is computed from the op **as it was when the pointer went
+    // down**, not from the op as it is now: an accumulated transform drifts,
+    // and a rotation that drifts is one you can watch shrink.
+    let Some(next) = grab.applied(clamp(at, bounds), bounds, pointer.shift, ctx) else {
+        state.grab = None;
+        return true;
+    };
+    if state.doc.annots.get(index) != Some(&next) {
+        if first {
+            // One checkpoint for the whole drag, taken the moment it becomes
+            // one.
+            state.checkpoint();
+        }
+        if let Some(op) = state.doc.annots.get_mut(index) {
+            *op = next;
+        }
+        state.saved = false;
+    }
+    if let Some(grab) = &mut state.grab {
+        grab.moved = true;
+    }
+    if pointer.released || !pointer.down {
+        state.grab = None;
+    }
+    true
+}
+
+// ── Handles ────────────────────────────────────────────────────────────────
+
+/// What the pointer has hold of on the selected annotation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Handle {
+    /// The shape itself: a move.
+    Body,
+    /// A corner of the frame, indexed as [`dlv_doc::edit::corners_of`] orders
+    /// them — so the anchor a resize pivots on is always `(i + 2) % 4`.
+    Corner(usize),
+    /// The knob on its stalk above the frame.
+    Rotate,
+    /// An arrow's tail (0) or point (1).
+    End(usize),
+}
+
+/// How near a handle, in screen points, counts as holding it. Larger than the
+/// dot that is drawn, because the dot is a *sight* and this is a *target*
+/// (`delightful-ui` §2).
+const HANDLE_HIT: f32 = 11.0;
+/// The radius the handle dots are drawn at, in screen points.
+const HANDLE_R: f32 = 4.5;
+/// How far above the frame the rotate knob floats, in screen points.
+const ROTATE_ARM: f32 = 26.0;
+/// A resized shape never gets smaller than this, in source pixels — a
+/// zero-width box is one you can no longer find to fix.
+const MIN_SIZE: f32 = 4.0;
+/// The detents a turn snaps to: the eight compass points, which are the
+/// angles anybody actually means when they turn a box on a screenshot.
+const SNAP_DEGREES: f32 = 45.0;
+/// How near a detent counts as being on it. Small enough that the free angles
+/// between detents are still reachable, big enough that upright is easy to
+/// come back to.
+const SNAP_TOLERANCE_DEGREES: f32 = 6.0;
+
+/// Where the selected annotation's handles are, in screen points.
+pub struct Handles {
+    /// The frame, turned — what the outline is drawn from. Empty for an arrow,
+    /// which has no frame: a box around a line says the line can be squashed,
+    /// and its two ends say what is actually true.
+    pub quad: Vec<egui::Pos2>,
+    pub points: Vec<(Handle, egui::Pos2)>,
+}
+
+/// The handles of `op`, in screen points.
+pub fn handles_of(ctx: Option<&egui::Context>, op: &AnnotOp, m: &Mapping) -> Handles {
+    // An arrow is its two ends and nothing else — you cannot stretch an arrow
+    // without also turning it, which is what dragging an end already does.
+    if let AnnotOp::Arrow { from, to, .. } = op {
+        return Handles {
+            quad: Vec::new(),
+            points: vec![
+                (Handle::End(0), m.to_screen(*from)),
+                (Handle::End(1), m.to_screen(*to)),
+            ],
+        };
+    }
+    let (rect, angle, pivot) = frame_of(ctx, op);
+    let corners = dlv_doc::edit::corners_of(rect, angle, pivot).map(|p| m.to_screen(p));
+    let mut points: Vec<(Handle, egui::Pos2)> = corners
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (Handle::Corner(i), *p))
+        .collect();
+    // A note does not turn — see `AnnotOp`'s note on why — so it is the one
+    // selection without a knob. It still resizes: that is a number, not a
+    // widget.
+    if matches!(op, AnnotOp::Text { .. }) {
+        return Handles {
+            quad: corners.to_vec(),
+            points,
+        };
+    }
+    // The knob hangs off the middle of the frame's top edge, along the edge's
+    // own outward normal, so it stays "above" the shape however far it is
+    // turned.
+    let top = egui::pos2(
+        (corners[0].x + corners[1].x) / 2.0,
+        (corners[0].y + corners[1].y) / 2.0,
+    );
+    let edge = corners[1] - corners[0];
+    let normal = egui::vec2(edge.y, -edge.x);
+    let normal = if normal.length() > 1e-3 {
+        normal / normal.length()
+    } else {
+        egui::vec2(0.0, -1.0)
+    };
+    points.push((Handle::Rotate, top + normal * ROTATE_ARM));
+    Handles {
+        quad: corners.to_vec(),
+        points,
+    }
+}
+
+/// The handle under `pos`, and which annotation it belongs to. Only the
+/// selection has handles — an unselected annotation is picked by its shape.
+fn grab_handle(
+    ctx: Option<&egui::Context>,
+    state: &EditState,
+    m: &Mapping,
+    pos: egui::Pos2,
+) -> Option<(usize, Handle)> {
+    let index = state.selected?;
+    let op = state.doc.annots.get(index)?;
+    let handles = handles_of(ctx, op, m);
+    handles
+        .points
+        .iter()
+        .filter(|(_, p)| (*p - pos).length() <= HANDLE_HIT)
+        // Nearest wins, so two handles that overlap on a small shape are still
+        // two handles rather than whichever came first in the list.
+        .min_by(|a, b| {
+            (a.1 - pos)
+                .length()
+                .total_cmp(&(b.1 - pos).length())
+        })
+        .map(|(h, _)| (index, *h))
+}
+
+/// The op's frame: the unrotated rectangle, its angle, and the point that
+/// angle turns it about. The one description every handle, hit test and
+/// outline is built from.
+pub fn frame_of(ctx: Option<&egui::Context>, op: &AnnotOp) -> (Rect, f32, Point) {
+    match op {
+        AnnotOp::Rect { rect, style, angle } | AnnotOp::Ellipse { rect, style, angle } => {
+            let r = expand(*rect, style.width / 2.0);
+            // The frame grows with the stroke, and so must the pivot's rect —
+            // but the *op's* pivot is the unpadded centre, which is the same
+            // point, since padding is symmetric.
+            (r, *angle, rect.center())
+        }
+        AnnotOp::Highlight { rect, angle, .. } | AnnotOp::Pixelate { rect, angle, .. } => {
+            (*rect, *angle, rect.center())
+        }
+        // The frame hugs the **letters**, not the line box they sit in — a
+        // third of a line box is empty space, and a selection that included it
+        // read as loose everywhere it was drawn.
+        AnnotOp::Text { at, text, size, .. } => {
+            let ink = text_ink(ctx, text, *size);
+            let r = Rect {
+                x0: at.x + ink.x0,
+                y0: at.y + ink.y0,
+                x1: at.x + ink.x1,
+                y1: at.y + ink.y1,
+            };
+            (r, 0.0, r.center())
+        }
+        // The squiggle's frame hugs the **path**, with no half-stroke padding
+        // on it. A resize scales the points and not the stroke, so a frame
+        // that included the stroke would hold a corner still that the points
+        // do not have — the outline would creep by half a width every drag.
+        AnnotOp::Freehand { points, .. } => {
+            let r = dlv_doc::edit::bounds_of(points);
+            (r, 0.0, r.center())
+        }
+        AnnotOp::Arrow { from, to, style } => {
+            let r = expand(Rect::from_corners(*from, *to), style.width);
+            (r, 0.0, r.center())
+        }
+    }
+}
+
+/// One gesture on the selection, from the moment the pointer went down.
+pub struct Grab {
+    pub handle: Handle,
+    /// Where the pointer went down, in source pixels.
+    pub start: Point,
+    /// The op as it was then. Every frame recomputes from this.
+    pub origin: AnnotOp,
+    /// The corner the gesture holds still, in source pixels — the one opposite
+    /// the one being dragged.
+    anchor: Point,
+    /// The frame at press, for the gestures that need its size or its middle.
+    frame: Rect,
+    pub moved: bool,
+}
+
+impl Grab {
+    pub fn start(op: &AnnotOp, handle: Handle, at: Point, ctx: Option<&egui::Context>) -> Grab {
+        let (frame, angle, pivot) = frame_of(ctx, op);
+        let anchor = match handle {
+            Handle::Corner(i) => dlv_doc::edit::corners_of(frame, angle, pivot)[(i + 2) % 4],
+            _ => frame.center(),
+        };
+        Grab {
+            handle,
+            start: at,
+            origin: op.clone(),
+            anchor,
+            frame,
+            moved: false,
+        }
+    }
+
+    /// The op this gesture says it should be, with the pointer at `at`.
+    fn applied(
+        &self,
+        at: Point,
+        bounds: Rect,
+        shift: bool,
+        ctx: Option<&egui::Context>,
+    ) -> Option<AnnotOp> {
+        match self.handle {
+            Handle::Body => Some(self.moved_to(at, bounds, ctx)),
+            Handle::Corner(i) => Some(self.resized_to(at, i, shift)),
+            Handle::Rotate => Some(self.rotated_to(at, shift)),
+            Handle::End(i) => self.end_moved_to(at, i),
+        }
+    }
+
+    fn moved_to(&self, at: Point, bounds: Rect, ctx: Option<&egui::Context>) -> AnnotOp {
+        let (dx, dy) = (at.x - self.start.x, at.y - self.start.y);
+        // The clamp is what the *annotation* can do, not the pointer: dragging
+        // a box past the edge parks it against the edge, rather than pushing
+        // half of it into the letterbox where the file has no pixels.
+        let extent = op_bounds(ctx, &self.origin);
+        let dx = dx.clamp(bounds.x0 - extent.x0, bounds.x1 - extent.x1);
+        let dy = dy.clamp(bounds.y0 - extent.y0, bounds.y1 - extent.y1);
+        let mut op = self.origin.clone();
+        op.translate(dx, dy);
+        op
+    }
+
+    /// Resize about the opposite corner, in the op's **own** turned frame.
+    ///
+    /// The whole gesture is three lines of vector arithmetic once it is stated
+    /// that way: put the pointer in the frame's upright coordinates, and the
+    /// vector from the anchor to it *is* the new diagonal.
+    fn resized_to(&self, at: Point, corner: usize, keep_aspect: bool) -> AnnotOp {
+        use dlv_doc::edit::{rotate_vec, AnnotOp as Op};
+        let angle = self.origin.angle();
+        let mut v = rotate_vec(
+            Point::new(at.x - self.anchor.x, at.y - self.anchor.y),
+            -angle,
+        );
+        let (w0, h0) = (self.frame.width().max(1e-3), self.frame.height().max(1e-3));
+        if keep_aspect {
+            // The longer side wins, so the shape follows the pointer rather
+            // than fighting it.
+            let k = (v.x.abs() / w0).max(v.y.abs() / h0);
+            v = Point::new(v.x.signum() * w0 * k, v.y.signum() * h0 * k);
+        }
+        match &self.origin {
+            // Text is scaled, not stretched: its size is one number, and a
+            // stretched letter is not a letter the bake could reproduce.
+            Op::Text {
+                at, text, color, size,
+            } => {
+                // How far along the original diagonal the pointer is.
+                let d0 = Point::new(
+                    if corner.is_multiple_of(3) { -w0 } else { w0 },
+                    if corner < 2 { -h0 } else { h0 },
+                );
+                let k = ((v.x * d0.x + v.y * d0.y) / (d0.x * d0.x + d0.y * d0.y)).max(0.05);
+                let new_size = (size * k).clamp(MIN_SIZE, 4000.0);
+                // …after the clamp, which is the scale that actually happened.
+                let k = new_size / size.max(1e-3);
+                // The corner you are *not* holding stays exactly where it is:
+                // the frame's top-left moves to `A − k·(offset of A from it)`,
+                // and the anchor the op stores is that corner less the ink's
+                // own offset, which scales with the type.
+                let off = Point::new(
+                    if corner.is_multiple_of(3) { w0 } else { 0.0 },
+                    if corner < 2 { h0 } else { 0.0 },
+                );
+                let top_left = Point::new(self.anchor.x - off.x * k, self.anchor.y - off.y * k);
+                let ink = Point::new(self.frame.x0 - at.x, self.frame.y0 - at.y);
+                Op::Text {
+                    at: Point::new(top_left.x - ink.x * k, top_left.y - ink.y * k),
+                    text: text.clone(),
+                    color: *color,
+                    size: new_size,
+                }
+            }
+            // A squiggle has no rectangle to set: it is scaled point by point
+            // about the corner that is staying put.
+            Op::Freehand { points, style } => {
+                let (kx, ky) = (
+                    (v.x / signed_extent(corner, w0, true)).max(0.02),
+                    (v.y / signed_extent(corner, h0, false)).max(0.02),
+                );
+                Op::Freehand {
+                    points: points
+                        .iter()
+                        .map(|p| {
+                            Point::new(
+                                self.anchor.x + (p.x - self.anchor.x) * kx,
+                                self.anchor.y + (p.y - self.anchor.y) * ky,
+                            )
+                        })
+                        .collect(),
+                    style: *style,
+                }
+            }
+            _ => {
+                let (hw, hh) = ((v.x.abs() / 2.0).max(MIN_SIZE), (v.y.abs() / 2.0).max(MIN_SIZE));
+                // The dragged corner ends up under the pointer, so the centre
+                // is half a diagonal back from the anchor.
+                let o = rotate_vec(Point::new(v.x.signum() * hw, v.y.signum() * hh), angle);
+                let c = Point::new(self.anchor.x + o.x, self.anchor.y + o.y);
+                let mut op = self.origin.clone();
+                // The frame is padded by half a stroke; the stored rectangle
+                // is not — and a thick stroke on a small box must not turn the
+                // rectangle inside out.
+                let pad = self.frame_padding();
+                let (iw, ih) = ((hw - pad).max(MIN_SIZE / 2.0), (hh - pad).max(MIN_SIZE / 2.0));
+                op.set_rect(Rect {
+                    x0: c.x - iw,
+                    y0: c.y - ih,
+                    x1: c.x + iw,
+                    y1: c.y + ih,
+                });
+                op
+            }
+        }
+    }
+
+    /// Turn about the middle of the frame, by however far the pointer has
+    /// swung since it went down.
+    fn rotated_to(&self, at: Point, snap: bool) -> AnnotOp {
+        use dlv_doc::edit::{rotate_about, AnnotOp as Op};
+        let c = self.frame.center();
+        let angle_at = |p: Point| (p.y - c.y).atan2(p.x - c.x);
+        let mut delta = angle_at(at) - angle_at(self.start);
+        // The turn snaps to 45° on its own when it lands near one, and Shift
+        // snaps it *always* — one gesture that lets go of the detents for the
+        // angles in between, rather than a modifier you have to remember to
+        // hold to get the angle you nearly always want.
+        let step = SNAP_DEGREES.to_radians();
+        let total = self.origin.angle() + delta;
+        let detent = (total / step).round() * step;
+        if snap || (total - detent).abs() <= SNAP_TOLERANCE_DEGREES.to_radians() {
+            delta = detent - self.origin.angle();
+        }
+        let mut op = self.origin.clone();
+        match &mut op {
+            // A squiggle and an arrow have no angle to set: turning one turns
+            // the points it is made of, which is the same picture and one
+            // fewer thing to store.
+            Op::Freehand { points, .. } => {
+                for p in points.iter_mut() {
+                    *p = rotate_about(*p, c, delta);
+                }
+            }
+            Op::Arrow { from, to, .. } => {
+                *from = rotate_about(*from, c, delta);
+                *to = rotate_about(*to, c, delta);
+            }
+            other => other.set_angle(other.angle() + delta),
+        }
+        op
+    }
+
+    /// One end of an arrow, dragged. The other end does not move, which is the
+    /// whole reason an arrow gets ends instead of a box.
+    fn end_moved_to(&self, at: Point, end: usize) -> Option<AnnotOp> {
+        let AnnotOp::Arrow { from, to, style } = &self.origin else {
+            return None;
+        };
+        Some(AnnotOp::Arrow {
+            from: if end == 0 { at } else { *from },
+            to: if end == 1 { at } else { *to },
+            style: *style,
+        })
+    }
+
+    /// Half the stroke width, for the ops whose frame is padded by it.
+    fn frame_padding(&self) -> f32 {
+        match &self.origin {
+            AnnotOp::Rect { style, .. } | AnnotOp::Ellipse { style, .. } => style.width / 2.0,
+            _ => 0.0,
+        }
+    }
+}
+
+/// The signed distance from the anchor to the dragged corner along one axis of
+/// the original frame — the denominator a freehand's scale factor divides by.
+fn signed_extent(corner: usize, size: f32, horizontal: bool) -> f32 {
+    let positive = if horizontal { !corner.is_multiple_of(3) } else { corner >= 2 };
+    if positive {
+        size
+    } else {
+        -size
+    }
+}
+
+/// Open the text field on an annotation that already exists (a double-click
+/// with the hand). The op stays in the list while it is being typed — `draw`
+/// skips it, `commit_text` writes over it and `Esc` leaves it exactly as it
+/// was, which is the only reading under which cancelling cancels.
+pub fn edit_text(state: &mut EditState, index: usize) {
+    // Whatever was already being typed lands first — and only then is the
+    // index read, since committing can remove an op and shift the list.
+    commit_text(state);
+    let Some(AnnotOp::Text {
+        at,
+        text,
+        color,
+        size,
+    }) = state.doc.annots.get(index).cloned()
+    else {
+        return;
+    };
+    state.selected = Some(index);
+    state.grab = None;
+    state.text = Some(TextEntry {
+        at,
+        text,
+        size,
+        color,
+        fresh: true,
+        editing: Some(index),
+    });
+}
+
+/// Commit whatever is in the text field and close it. Empty text just closes —
+/// or, when it is an existing annotation that has been emptied, removes it,
+/// because a note you deleted every character of is a note you deleted.
 pub fn commit_text(state: &mut EditState) {
     let Some(entry) = state.text.take() else {
         return;
     };
-    state.push(AnnotOp::Text {
+    let op = AnnotOp::Text {
         at: entry.at,
         text: entry.text,
         color: entry.color,
         size: entry.size,
+    };
+    match entry.editing {
+        Some(i) if i < state.doc.annots.len() => {
+            // Typing nothing new is not an edit, and must not cost an undo
+            // step that puts nothing back.
+            if state.doc.annots[i] == op {
+                return;
+            }
+            state.checkpoint();
+            if op.is_degenerate() {
+                state.doc.annots.remove(i);
+                state.selected = None;
+            } else {
+                state.doc.annots[i] = op;
+            }
+        }
+        _ => state.push(op),
+    }
+}
+
+// ── Picking ────────────────────────────────────────────────────────────────
+
+/// The topmost annotation under `pos`, if any. Topmost because that is the one
+/// drawn last, which is the one the eye says is under the pointer.
+pub fn hit_test(
+    ctx: Option<&egui::Context>,
+    state: &EditState,
+    m: &Mapping,
+    pos: egui::Pos2,
+) -> Option<usize> {
+    let at = m.to_image(pos);
+    // The slop is a constant number of *screen* points, so the target is the
+    // same size whether the picture is fitted or at 6×.
+    let tol = SELECT_SLOP / m.scale().max(1e-6);
+    state
+        .doc
+        .annots
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, op)| hits(ctx, op, at, tol))
+        .map(|(i, _)| i)
+}
+
+/// Is `p` on this op?
+///
+/// **Outlined shapes are picked by their outline**, not by the space they
+/// enclose — the rule every vector editor has, and the only one that leaves a
+/// box drawn around the whole picture still possible to click *through*.
+/// Shapes that are filled (the highlight, the mosaic, a word of text) are
+/// picked anywhere inside, because inside is what they are.
+fn hits(ctx: Option<&egui::Context>, op: &AnnotOp, p: Point, tol: f32) -> bool {
+    // A turned op is tested by turning the *pointer* back instead — every
+    // shape below stays the axis-aligned test it always was.
+    let p = match (op.angle(), op.pivot()) {
+        (a, Some(c)) if a != 0.0 => dlv_doc::edit::rotate_about(p, c, -a),
+        _ => p,
+    };
+    match op {
+        AnnotOp::Arrow { from, to, style } => {
+            distance_to_segment(p, *from, *to) <= tol + style.width
+        }
+        AnnotOp::Rect { rect, style, .. } => near_edge(*rect, p, tol + style.width),
+        AnnotOp::Ellipse { rect, style, .. } => near_ellipse(*rect, p, tol + style.width),
+        AnnotOp::Freehand { points, style } => points
+            .windows(2)
+            .any(|w| distance_to_segment(p, w[0], w[1]) <= tol + style.width),
+        AnnotOp::Highlight { rect, .. } | AnnotOp::Pixelate { rect, .. } => {
+            expand(*rect, tol).contains(p)
+        }
+        // Picked where the letters are, which is the same box the frame draws.
+        AnnotOp::Text { .. } => expand(frame_of(ctx, op).0, tol).contains(p),
+    }
+}
+
+/// The axis-aligned box an op occupies **after** it is turned — what keeps a
+/// move on the picture. The *outline* is the turned frame itself
+/// ([`handles_of`]); this is the box around that.
+pub fn op_bounds(ctx: Option<&egui::Context>, op: &AnnotOp) -> Rect {
+    let (rect, angle, pivot) = frame_of(ctx, op);
+    if angle == 0.0 {
+        return rect;
+    }
+    dlv_doc::edit::bounds_of(&dlv_doc::edit::corners_of(rect, angle, pivot))
+}
+
+/// The size a string occupies, in the units `size` is given in.
+///
+/// Measured at a fixed reference size and scaled rather than laid out at the
+/// real one: an annotation on a 4K picture is a 200-px font, and asking the
+/// atlas to rasterize that just to find out how wide it is would cost more
+/// than the drawing does. Font metrics are linear in the size, so the answer
+/// is the same one.
+///
+/// Without a context — the headless tests — it falls back to an average
+/// advance. Nothing on screen depends on that path.
+pub fn text_extent(ctx: Option<&egui::Context>, text: &str, size: f32) -> (f32, f32) {
+    match ctx {
+        Some(ctx) => {
+            let galley = ctx.fonts_mut(|f| {
+                f.layout_no_wrap(
+                    text.to_string(),
+                    text_font(MEASURE_AT),
+                    egui::Color32::WHITE,
+                )
+            });
+            let k = size / MEASURE_AT;
+            (galley.rect.width() * k, galley.rect.height() * k)
+        }
+        None => (
+            text.chars().count() as f32 * size * 0.55,
+            size * 1.25,
+        ),
+    }
+}
+
+/// The box the *ink* of a string occupies, relative to its anchor.
+///
+/// Not the same thing as [`text_extent`], which is the **line box** — a line
+/// box is roughly 1.36 em tall for a face whose capitals are 0.72 em, so a
+/// frame drawn around it has a third of its height in empty space above the
+/// words and below them. This is the web's `text-box: trim-both` by another
+/// route: epaint hands back, per glyph, the rectangle its bitmap actually
+/// covers (`uv_rect`), and the union of those is where the letters are.
+///
+/// Measured at [`MEASURE_AT`] and scaled, for the reason [`text_extent`] gives.
+pub fn text_ink(ctx: Option<&egui::Context>, text: &str, size: f32) -> Rect {
+    let Some(ctx) = ctx else {
+        // Headless: a plausible cap-height box, so the tests are testing the
+        // arithmetic around this and not this.
+        let (w, h) = text_extent(None, text, size);
+        return Rect {
+            x0: 0.0,
+            y0: h * 0.18,
+            x1: w,
+            y1: h * 0.94,
+        };
+    };
+    let galley = ctx.fonts_mut(|f| {
+        f.layout_no_wrap(text.to_string(), text_font(MEASURE_AT), egui::Color32::WHITE)
     });
+    let mut ink: Option<Rect> = None;
+    for row in &galley.rows {
+        for glyph in &row.row.glyphs {
+            if glyph.uv_rect.is_nothing() {
+                continue;
+            }
+            let min = row.pos + glyph.pos.to_vec2() + glyph.uv_rect.offset;
+            let r = Rect {
+                x0: min.x,
+                y0: min.y,
+                x1: min.x + glyph.uv_rect.size.x,
+                y1: min.y + glyph.uv_rect.size.y,
+            };
+            ink = Some(match ink {
+                None => r,
+                Some(a) => Rect {
+                    x0: a.x0.min(r.x0),
+                    y0: a.y0.min(r.y0),
+                    x1: a.x1.max(r.x1),
+                    y1: a.y1.max(r.y1),
+                },
+            });
+        }
+    }
+    // Nothing but spaces has no ink; the line box is the only answer left.
+    let ink = ink.unwrap_or(Rect {
+        x0: 0.0,
+        y0: 0.0,
+        x1: galley.rect.width(),
+        y1: galley.rect.height(),
+    });
+    let k = size / MEASURE_AT;
+    Rect {
+        x0: ink.x0 * k,
+        y0: ink.y0 * k,
+        x1: ink.x1 * k,
+        y1: ink.y1 * k,
+    }
+}
+
+fn expand(r: Rect, d: f32) -> Rect {
+    Rect {
+        x0: r.x0 - d,
+        y0: r.y0 - d,
+        x1: r.x1 + d,
+        y1: r.y1 + d,
+    }
+}
+
+/// Within `band` of the rectangle's outline, from either side.
+fn near_edge(r: Rect, p: Point, band: f32) -> bool {
+    if !expand(r, band).contains(p) {
+        return false;
+    }
+    let inner = Rect {
+        x0: r.x0 + band,
+        y0: r.y0 + band,
+        x1: r.x1 - band,
+        y1: r.y1 - band,
+    };
+    // A rectangle thinner than the band is all outline.
+    inner.width() <= 0.0 || inner.height() <= 0.0 || !inner.contains(p)
+}
+
+/// Within `band` of the ellipse's outline. The radial form of the same test:
+/// the squared normalized radius is 1 on the curve, and the band is how much
+/// of a radius `band` is worth.
+fn near_ellipse(r: Rect, p: Point, band: f32) -> bool {
+    let (rx, ry) = (r.width() / 2.0, r.height() / 2.0);
+    if rx <= 0.0 || ry <= 0.0 {
+        return false;
+    }
+    let c = r.center();
+    let radius = (((p.x - c.x) / rx).powi(2) + ((p.y - c.y) / ry).powi(2)).sqrt();
+    let slack = band / rx.min(ry);
+    radius <= 1.0 + slack && radius >= (1.0 - slack).max(0.0)
+}
+
+fn distance_to_segment(p: Point, a: Point, b: Point) -> f32 {
+    let (dx, dy) = (b.x - a.x, b.y - a.y);
+    let len2 = dx * dx + dy * dy;
+    if len2 <= f32::EPSILON {
+        return (p.x - a.x).hypot(p.y - a.y);
+    }
+    let t = (((p.x - a.x) * dx + (p.y - a.y) * dy) / len2).clamp(0.0, 1.0);
+    (p.x - (a.x + t * dx)).hypot(p.y - (a.y + t * dy))
 }
 
 fn clamp(p: Point, bounds: Rect) -> Point {
@@ -154,38 +947,249 @@ fn color32(c: Color) -> egui::Color32 {
     egui::Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3])
 }
 
+/// The family the text tool draws with, once [`install_bold_font`] has found
+/// one. Not an egui default: egui ships one weight of one proportional face.
+const BOLD: &str = "annot-bold";
+
+/// Is the bold face on the context yet? Process-global because the font atlas
+/// is: one context, one set of fonts, and every caller of [`text_font`] is
+/// asking about the same one.
+static BOLD_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The font a text annotation is drawn in, at `size` points.
+///
+/// **Bold, deliberately.** A note lands on a screenshot, over whatever the
+/// screenshot happens to be of, and the light weight egui ships was hard to
+/// read against half of them. Falls back to the default proportional face when
+/// the system has no bold sans at all — asking egui for a family it does not
+/// have is a panic, not a fallback.
+pub fn text_font(size: f32) -> egui::FontId {
+    if BOLD_READY.load(std::sync::atomic::Ordering::Relaxed) {
+        egui::FontId::new(size, egui::FontFamily::Name(BOLD.into()))
+    } else {
+        egui::FontId::proportional(size)
+    }
+}
+
+/// Load a bold sans off the system and bind it to [`BOLD`]. Called once, when
+/// edit mode first opens on something that can be drawn on — the font database
+/// walk costs tens of milliseconds and the cold-start path (§4.1) cannot
+/// afford it, while `Tab` comfortably can.
+pub fn install_bold_font(ctx: &egui::Context) {
+    use std::sync::atomic::Ordering::Relaxed;
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    /// Handed to the context, but not yet in the atlas.
+    static PENDING: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    // `set_fonts` lands at the start of the *next* pass, and asking egui for a
+    // family it has not built yet is a panic rather than a fallback — so the
+    // switch is thrown one frame later, by the next call.
+    if PENDING.load(Relaxed) && !BOLD_READY.load(Relaxed) {
+        BOLD_READY.store(true, Relaxed);
+        return;
+    }
+    ONCE.call_once(|| {
+        let Some((bytes, index)) = dlv_doc::vector::svg::bold_sans() else {
+            log::info!("no bold sans on this system: text annotations stay light");
+            return;
+        };
+        let mut fonts = egui::FontDefinitions::default();
+        // A `.ttc` holds several faces; `index` says which one was picked.
+        let mut data = egui::FontData::from_owned(bytes);
+        data.index = index;
+        fonts
+            .font_data
+            .insert(BOLD.to_string(), std::sync::Arc::new(data));
+        // Its own family, not a replacement for the UI's: the chrome is not
+        // bold, and this is the one thing that is.
+        fonts.families.insert(
+            egui::FontFamily::Name(BOLD.into()),
+            vec![BOLD.to_string()],
+        );
+        ctx.set_fonts(fonts);
+        PENDING.store(true, Relaxed);
+    });
+}
+
 /// Draw every committed annotation, plus the one being dragged out.
 pub fn draw(painter: &egui::Painter, state: &EditState, mapping: &Mapping) {
     let painter = painter.with_clip_rect(mapping.screen);
-    for op in &state.doc.annots {
+    // The annotation the text field is open on is drawn by the field itself:
+    // painting both would double every stroke of every letter.
+    let editing = state.text.as_ref().and_then(|t| t.editing);
+    for (i, op) in state.doc.annots.iter().enumerate() {
+        if editing == Some(i) {
+            continue;
+        }
         draw_op(&painter, op, mapping);
+    }
+    // The selection, last, so it sits over what it is pointing at.
+    if let Some(op) = state.selected.and_then(|i| state.doc.annots.get(i)) {
+        if editing.is_none() {
+            draw_selection(&painter, op, mapping);
+        }
     }
     if let Some(op) = state.drag.as_ref().and_then(Drag::op) {
         draw_op(&painter, &op, mapping);
     }
     if let Some(entry) = &state.text {
-        // The caret is what says "type here" before there is any text to see.
+        // **Being in a text field has to look like being in a text field.**
+        // The field is frameless so that what is typed already looks like the
+        // annotation, which left no sign at all that the keyboard was going
+        // somewhere. A plate and an accent border around the words is that
+        // sign: it hugs the letters as they are typed, so it reads as a
+        // caption box rather than a dialog parked on the picture.
+        //
+        // The words themselves are drawn by the **field**, and only by it
+        // (`App::draw_text_field`). Painting them here as well used to put two
+        // copies on screen, and the moment the string outgrew the widget the
+        // widget scrolled and this one did not: two overlapping strings and a
+        // caret that belonged to neither.
         let at = mapping.to_screen(entry.at);
         let size = entry.size * mapping.scale();
-        painter.text(
-            at,
-            egui::Align2::LEFT_TOP,
-            &entry.text,
-            egui::FontId::proportional(size.max(6.0)),
-            color32(entry.color),
+        let ink = text_ink(Some(painter.ctx()), &entry.text, size);
+        let field = egui::Rect::from_min_max(
+            egui::pos2(at.x + ink.x0, at.y + ink.y0),
+            egui::pos2(at.x + ink.x1, at.y + ink.y1),
         );
-        let x = at.x + painter.layout_no_wrap(
-            entry.text.clone(),
-            egui::FontId::proportional(size.max(6.0)),
-            egui::Color32::WHITE,
+        // An empty field is still a field, and has to be visible before there
+        // is a single letter in it.
+        let field = egui::Rect::from_min_size(
+            field.min,
+            egui::vec2(field.width().max(size * 0.4), field.height().max(size * 0.7)),
         )
-        .rect
-        .width();
-        painter.line_segment(
-            [egui::pos2(x + 1.0, at.y), egui::pos2(x + 1.0, at.y + size)],
-            egui::Stroke::new(1.5, color32(entry.color)),
+        .expand(6.0);
+        painter.rect_filled(field, 5.0, egui::Color32::from_black_alpha(130));
+        painter.rect_stroke(
+            field,
+            5.0,
+            egui::Stroke::new(1.5, color32(dlv_doc::edit::PALETTE[8].1)),
+            egui::StrokeKind::Middle,
         );
     }
+}
+
+/// What "this one is selected" looks like: a thin accent outline around the
+/// annotation with a handle on each corner and a knob on a stalk above it —
+/// or, for an arrow, just the two ends, since an arrow's "frame" would promise
+/// a squash that is really a turn.
+///
+/// Drawn over a dark halo, because a light outline on a white picture is an
+/// outline nobody can see.
+fn draw_selection(painter: &egui::Painter, op: &AnnotOp, m: &Mapping) {
+    let accent = color32(dlv_doc::edit::PALETTE[8].1);
+    let halo = egui::Color32::from_rgba_unmultiplied(0, 0, 0, 90);
+    let h = handles_of(Some(painter.ctx()), op, m);
+    if h.quad.len() == 4 {
+        let outline: Vec<egui::Pos2> = h.quad.clone();
+        painter.add(egui::Shape::closed_line(
+            outline.clone(),
+            egui::Stroke::new(3.0, halo),
+        ));
+        painter.add(egui::Shape::closed_line(
+            outline,
+            egui::Stroke::new(1.5, accent),
+        ));
+        // The stalk the rotate knob sits on, so the knob reads as belonging to
+        // this shape rather than floating near it.
+        if let Some((_, knob)) = h.points.iter().find(|(k, _)| *k == Handle::Rotate) {
+            let top = egui::pos2(
+                (h.quad[0].x + h.quad[1].x) / 2.0,
+                (h.quad[0].y + h.quad[1].y) / 2.0,
+            );
+            painter.line_segment([top, *knob], egui::Stroke::new(3.0, halo));
+            painter.line_segment([top, *knob], egui::Stroke::new(1.5, accent));
+        }
+    }
+    for (kind, p) in &h.points {
+        let r = match kind {
+            // The knob is round and a touch smaller: a different shape for a
+            // different verb, which is cheaper to learn than a legend.
+            Handle::Rotate => HANDLE_R - 0.5,
+            _ => HANDLE_R,
+        };
+        painter.circle_filled(*p, r + 1.5, halo);
+        painter.circle(
+            *p,
+            r,
+            egui::Color32::WHITE,
+            egui::Stroke::new(1.5, accent),
+        );
+    }
+}
+
+/// What the pointer should look like over the picture with the hand in hand:
+/// a handle's own cursor, then the move cursor over an annotation, then
+/// nothing — which leaves the gesture layer to say whether there is a pan.
+pub fn pointer_cursor(
+    ctx: Option<&egui::Context>,
+    state: &EditState,
+    m: &Mapping,
+    pos: egui::Pos2,
+) -> Option<egui::CursorIcon> {
+    if let Some(grab) = &state.grab {
+        return Some(match grab.handle {
+            Handle::Rotate => egui::CursorIcon::Grabbing,
+            other => handle_cursor(other, &selection_quad(ctx, state, m)),
+        });
+    }
+    if let Some((index, handle)) = grab_handle(ctx, state, m, pos) {
+        let _ = index;
+        return Some(handle_cursor(handle, &selection_quad(ctx, state, m)));
+    }
+    hit_test(ctx, state, m, pos).map(|_| egui::CursorIcon::Move)
+}
+
+fn selection_quad(
+    ctx: Option<&egui::Context>,
+    state: &EditState,
+    m: &Mapping,
+) -> Vec<egui::Pos2> {
+    state
+        .selected
+        .and_then(|i| state.doc.annots.get(i))
+        .map(|op| handles_of(ctx, op, m).quad)
+        .unwrap_or_default()
+}
+
+/// The cursor a handle asks for. Resize arrows are picked from where the
+/// corner actually *is* on screen, so a turned shape's corners point the way
+/// they look rather than the way they were stored.
+pub fn handle_cursor(handle: Handle, quad: &[egui::Pos2]) -> egui::CursorIcon {
+    match handle {
+        Handle::Body => egui::CursorIcon::Move,
+        // No rotate cursor exists in egui's set; the grab pair is what every
+        // other draggable here wears.
+        Handle::Rotate => egui::CursorIcon::Grab,
+        Handle::End(_) => egui::CursorIcon::Crosshair,
+        Handle::Corner(i) => {
+            if quad.len() != 4 {
+                return egui::CursorIcon::Move;
+            }
+            let c = egui::pos2(
+                (quad[0].x + quad[2].x) / 2.0,
+                (quad[0].y + quad[2].y) / 2.0,
+            );
+            let v = quad[i] - c;
+            // Eight sectors, four cursors: the diagonal pair either side of
+            // each axis-aligned one.
+            let octant = ((v.y.atan2(v.x) / std::f32::consts::FRAC_PI_4).round() as i32).rem_euclid(8);
+            match octant {
+                0 | 4 => egui::CursorIcon::ResizeHorizontal,
+                2 | 6 => egui::CursorIcon::ResizeVertical,
+                1 | 5 => egui::CursorIcon::ResizeNwSe,
+                _ => egui::CursorIcon::ResizeNeSw,
+            }
+        }
+    }
+}
+
+/// The four screen corners of a turned rectangle.
+fn quad_of(rect: Rect, angle: f32, pivot: Point, m: &Mapping) -> Vec<egui::Pos2> {
+    dlv_doc::edit::corners_of(rect, angle, pivot)
+        .iter()
+        .map(|p| m.to_screen(*p))
+        .collect()
 }
 
 pub fn draw_op(painter: &egui::Painter, op: &AnnotOp, m: &Mapping) {
@@ -201,21 +1205,44 @@ pub fn draw_op(painter: &egui::Painter, op: &AnnotOp, m: &Mapping) {
                 egui::Stroke::NONE,
             ));
         }
-        AnnotOp::Rect { rect, style } => {
-            painter.rect_stroke(
-                m.rect_to_screen(*rect),
-                0,
-                egui::Stroke::new((style.width * k).max(1.0), color32(style.color)),
-                egui::StrokeKind::Middle,
-            );
+        AnnotOp::Rect { rect, style, angle } => {
+            let stroke = egui::Stroke::new((style.width * k).max(1.0), color32(style.color));
+            if *angle == 0.0 {
+                painter.rect_stroke(
+                    m.rect_to_screen(*rect),
+                    0,
+                    stroke,
+                    egui::StrokeKind::Middle,
+                );
+            } else {
+                painter.add(egui::Shape::closed_line(
+                    quad_of(*rect, *angle, rect.center(), m),
+                    stroke,
+                ));
+            }
         }
-        AnnotOp::Ellipse { rect, style } => {
-            let r = m.rect_to_screen(*rect);
-            painter.add(egui::Shape::Ellipse(egui::epaint::EllipseShape::stroke(
-                r.center(),
-                r.size() / 2.0,
-                egui::Stroke::new((style.width * k).max(1.0), color32(style.color)),
-            )));
+        AnnotOp::Ellipse { rect, style, angle } => {
+            let stroke = egui::Stroke::new((style.width * k).max(1.0), color32(style.color));
+            if *angle == 0.0 {
+                let r = m.rect_to_screen(*rect);
+                painter.add(egui::Shape::Ellipse(egui::epaint::EllipseShape::stroke(
+                    r.center(),
+                    r.size() / 2.0,
+                    stroke,
+                )));
+            } else {
+                // epaint's ellipse cannot be turned, so a turned one is the
+                // same curve walked as a polygon. At `ELLIPSE_STEPS` the
+                // chord error is well under a pixel at any zoom this viewer
+                // reaches, and the bake still writes a true oval.
+                painter.add(egui::Shape::closed_line(
+                    ellipse_points(*rect, *angle)
+                        .into_iter()
+                        .map(|p| m.to_screen(p))
+                        .collect(),
+                    stroke,
+                ));
+            }
         }
         AnnotOp::Freehand { points, style } => {
             painter.add(egui::Shape::line(
@@ -223,10 +1250,18 @@ pub fn draw_op(painter: &egui::Painter, op: &AnnotOp, m: &Mapping) {
                 egui::Stroke::new((style.width * k).max(1.0), color32(style.color)),
             ));
         }
-        AnnotOp::Highlight { rect, color } => {
+        AnnotOp::Highlight { rect, color, angle } => {
             let mut c = *color;
             c[3] = HIGHLIGHT_ALPHA;
-            painter.rect_filled(m.rect_to_screen(*rect), 0, color32(c));
+            if *angle == 0.0 {
+                painter.rect_filled(m.rect_to_screen(*rect), 0, color32(c));
+            } else {
+                painter.add(egui::Shape::convex_polygon(
+                    quad_of(*rect, *angle, rect.center(), m),
+                    color32(c),
+                    egui::Stroke::NONE,
+                ));
+            }
         }
         AnnotOp::Text {
             at,
@@ -238,30 +1273,59 @@ pub fn draw_op(painter: &egui::Painter, op: &AnnotOp, m: &Mapping) {
                 m.to_screen(*at),
                 egui::Align2::LEFT_TOP,
                 text,
-                egui::FontId::proportional((size * k).max(6.0)),
+                text_font((size * k).max(6.0)),
                 color32(*color),
             );
         }
         // §4.5: previewed as a shaded rect, exact at bake. Mosaicking the
         // *texture* would mean a readback or a second pipeline for something
         // the eye only needs to be told the shape of.
-        AnnotOp::Pixelate { rect, block } => {
-            let r = m.rect_to_screen(*rect);
-            painter.rect_filled(r, 0, egui::Color32::from_rgba_unmultiplied(20, 20, 24, 190));
-            let step = (block * k).max(4.0);
+        AnnotOp::Pixelate { rect, block, angle } => {
+            let shade = egui::Color32::from_rgba_unmultiplied(20, 20, 24, 190);
             let grid = egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(90, 90, 100, 140));
-            let mut x = r.left();
-            while x < r.right() {
-                painter.line_segment([egui::pos2(x, r.top()), egui::pos2(x, r.bottom())], grid);
-                x += step;
+            let step = (block * k).max(4.0);
+            let pivot = rect.center();
+            painter.add(egui::Shape::convex_polygon(
+                quad_of(*rect, *angle, pivot, m),
+                shade,
+                egui::Stroke::NONE,
+            ));
+            // The cells are laid out in the region's own frame and turned with
+            // it, which is what the bake does to decide where they fall.
+            let turned = |x: f32, y: f32| {
+                m.to_screen(dlv_doc::edit::rotate_about(Point::new(x, y), pivot, *angle))
+            };
+            let mut x = rect.x0;
+            while x < rect.x1 {
+                painter.line_segment([turned(x, rect.y0), turned(x, rect.y1)], grid);
+                x += step / k.max(1e-6);
             }
-            let mut y = r.top();
-            while y < r.bottom() {
-                painter.line_segment([egui::pos2(r.left(), y), egui::pos2(r.right(), y)], grid);
-                y += step;
+            let mut y = rect.y0;
+            while y < rect.y1 {
+                painter.line_segment([turned(rect.x0, y), turned(rect.x1, y)], grid);
+                y += step / k.max(1e-6);
             }
         }
     }
+}
+
+/// The size text is measured at before being scaled to the size it is drawn
+/// at — see [`text_extent`].
+const MEASURE_AT: f32 = 16.0;
+
+/// How many segments a turned ellipse is walked as.
+const ELLIPSE_STEPS: usize = 96;
+
+fn ellipse_points(rect: Rect, angle: f32) -> Vec<Point> {
+    let c = rect.center();
+    let (rx, ry) = (rect.width() / 2.0, rect.height() / 2.0);
+    (0..ELLIPSE_STEPS)
+        .map(|i| {
+            let t = i as f32 / ELLIPSE_STEPS as f32 * std::f32::consts::TAU;
+            let p = Point::new(c.x + rx * t.cos(), c.y + ry * t.sin());
+            dlv_doc::edit::rotate_about(p, c, angle)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -293,6 +1357,7 @@ mod tests {
             pressed: true,
             released: false,
             double: false,
+            shift: false,
         }
     }
     fn hold(x: f32, y: f32) -> Pointer {
@@ -302,6 +1367,7 @@ mod tests {
             pressed: false,
             released: false,
             double: false,
+            shift: false,
         }
     }
     fn release(x: f32, y: f32) -> Pointer {
@@ -311,15 +1377,16 @@ mod tests {
             pressed: false,
             released: true,
             double: false,
+            shift: false,
         }
     }
 
     fn drag(s: &mut EditState, from: (f32, f32), to: (f32, f32)) {
         let m = mapping();
         let bounds = m.content;
-        update(s, &m, &press(from.0, from.1), bounds);
-        update(s, &m, &hold((from.0 + to.0) / 2.0, (from.1 + to.1) / 2.0), bounds);
-        update(s, &m, &release(to.0, to.1), bounds);
+        update(s, &m, &press(from.0, from.1), bounds, None);
+        update(s, &m, &hold((from.0 + to.0) / 2.0, (from.1 + to.1) / 2.0), bounds, None);
+        update(s, &m, &release(to.0, to.1), bounds, None);
     }
 
     #[test]
@@ -331,7 +1398,13 @@ mod tests {
             AnnotOp::Arrow { from, to, style } => {
                 assert_eq!(*from, Point::new(20.0, 30.0));
                 assert_eq!(*to, Point::new(200.0, 130.0));
-                assert_eq!(style.width, StrokeSize::Medium.width_for(400.0, 300.0));
+                // The arrow is the one tool that draws fatter than its
+                // preset — a pointer has to carry.
+                assert_eq!(
+                    style.width,
+                    StrokeSize::Medium.width_for(400.0, 300.0)
+                        * dlv_doc::edit::ARROW_WIDTH_SCALE
+                );
             }
             other => panic!("{other:?}"),
         }
@@ -386,12 +1459,12 @@ mod tests {
         let mut s = state(Tool::Pen);
         let m = mapping();
         let b = m.content;
-        update(&mut s, &m, &press(10.0, 10.0), b);
+        update(&mut s, &m, &press(10.0, 10.0), b, None);
         for i in 0..20 {
             // Half of these are sub-threshold repeats of the previous point.
-            update(&mut s, &m, &hold(10.0 + (i / 2) as f32 * 4.0, 10.0), b);
+            update(&mut s, &m, &hold(10.0 + (i / 2) as f32 * 4.0, 10.0), b, None);
         }
-        update(&mut s, &m, &release(50.0, 10.0), b);
+        update(&mut s, &m, &release(50.0, 10.0), b, None);
         match &s.doc.annots[0] {
             AnnotOp::Freehand { points, .. } => {
                 assert!(points.len() >= 8 && points.len() <= 12, "{}", points.len())
@@ -404,7 +1477,7 @@ mod tests {
     fn a_click_with_the_text_tool_opens_a_field_and_commits_on_close() {
         let mut s = state(Tool::Text);
         let m = mapping();
-        assert!(update(&mut s, &m, &press(60.0, 40.0), m.content));
+        assert!(update(&mut s, &m, &press(60.0, 40.0), m.content, None));
         let entry = s.text.as_mut().expect("field");
         assert_eq!(entry.at, Point::new(60.0, 40.0));
         entry.text = "note".into();
@@ -421,7 +1494,7 @@ mod tests {
             other => panic!("{other:?}"),
         }
         // A second click opens a new field rather than stacking two.
-        update(&mut s, &m, &press(10.0, 10.0), m.content);
+        update(&mut s, &m, &press(10.0, 10.0), m.content, None);
         assert!(s.text.is_some());
         assert_eq!(s.doc.annots.len(), 1);
     }
@@ -430,7 +1503,7 @@ mod tests {
     fn an_empty_text_field_leaves_nothing_behind() {
         let mut s = state(Tool::Text);
         let m = mapping();
-        update(&mut s, &m, &press(60.0, 40.0), m.content);
+        update(&mut s, &m, &press(60.0, 40.0), m.content, None);
         commit_text(&mut s);
         assert!(s.doc.annots.is_empty());
         assert!(!s.is_dirty());
@@ -442,9 +1515,717 @@ mod tests {
     fn the_pan_tool_leaves_the_pointer_to_the_gesture_layer() {
         let mut s = state(Tool::Pan);
         let m = mapping();
-        assert!(!update(&mut s, &m, &press(10.0, 10.0), m.content));
+        assert!(!update(&mut s, &m, &press(10.0, 10.0), m.content, None));
         assert!(s.drag.is_none());
         assert!(s.doc.annots.is_empty());
+    }
+
+    // ── The selection tool ─────────────────────────────────────────────────
+
+    fn double_click(x: f32, y: f32) -> Pointer {
+        Pointer {
+            pos: Some(egui::pos2(x, y)),
+            down: true,
+            pressed: true,
+            released: false,
+            double: true,
+            shift: false,
+        }
+    }
+
+    /// A picture with one box on it, and the hand in hand.
+    fn with_a_box() -> EditState {
+        let mut s = state(Tool::Box);
+        drag(&mut s, (100.0, 100.0), (200.0, 180.0));
+        s.tool = Tool::Pan;
+        s.history.clear();
+        // As if it had just been saved, so the tests below can ask whether
+        // *this* gesture wrote anything.
+        s.saved = true;
+        s
+    }
+
+    /// The whole point: an annotation is still there to be picked up after it
+    /// has been drawn — and a press that finds nothing still belongs to the
+    /// gesture machine, so the hand still pans.
+    #[test]
+    fn the_hand_picks_up_an_annotation_and_lets_everything_else_through() {
+        let mut s = with_a_box();
+        let m = mapping();
+        // On the outline.
+        assert!(update(&mut s, &m, &press(100.0, 140.0), m.content, None));
+        assert_eq!(s.selected, Some(0));
+        // Inside it, away from the edge: a box is picked by its outline, so
+        // this is a miss and a pan.
+        assert!(!update(&mut s, &m, &press(150.0, 140.0), m.content, None));
+        assert_eq!(s.selected, None);
+        // Nowhere near it.
+        assert!(!update(&mut s, &m, &press(10.0, 10.0), m.content, None));
+        assert_eq!(s.selected, None);
+        assert!(!s.is_dirty(), "picking things up is not an edit");
+    }
+
+    /// Dragging the selection moves it, in one undo step that puts it back
+    /// exactly where it was.
+    #[test]
+    fn dragging_the_selection_moves_it_in_one_undo_step() {
+        let mut s = with_a_box();
+        let m = mapping();
+        let before = s.doc.annots[0].clone();
+        update(&mut s, &m, &press(100.0, 140.0), m.content, None);
+        update(&mut s, &m, &hold(120.0, 150.0), m.content, None);
+        update(&mut s, &m, &hold(140.0, 160.0), m.content, None);
+        assert!(update(&mut s, &m, &release(140.0, 160.0), m.content, None));
+        match &s.doc.annots[0] {
+            AnnotOp::Rect { rect, .. } => {
+                assert_eq!(*rect, Rect { x0: 140.0, y0: 120.0, x1: 240.0, y1: 200.0 })
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(s.grab.is_none());
+        assert!(s.undo());
+        assert_eq!(s.doc.annots[0], before);
+        assert!(!s.undo(), "one drag is one step");
+    }
+
+    /// A click that wobbles is still a click: nothing is written, so selecting
+    /// an annotation never costs an undo step you did not ask for.
+    #[test]
+    fn a_click_that_barely_moves_is_not_a_move() {
+        let mut s = with_a_box();
+        let m = mapping();
+        let before = s.doc.annots[0].clone();
+        update(&mut s, &m, &press(100.0, 140.0), m.content, None);
+        update(&mut s, &m, &hold(101.0, 140.5), m.content, None);
+        update(&mut s, &m, &release(101.0, 140.5), m.content, None);
+        assert_eq!(s.doc.annots[0], before);
+        assert!(!s.history.can_undo());
+        assert!(!s.is_dirty());
+    }
+
+    /// An annotation cannot be dragged off the picture — the letterbox is not
+    /// in the file, so nothing can be parked there.
+    #[test]
+    fn a_move_is_clamped_to_the_picture() {
+        let mut s = with_a_box();
+        let m = mapping();
+        update(&mut s, &m, &press(100.0, 140.0), m.content, None);
+        update(&mut s, &m, &hold(-900.0, -900.0), m.content, None);
+        update(&mut s, &m, &release(-900.0, -900.0), m.content, None);
+        match &s.doc.annots[0] {
+            // Flush against the top-left corner, still its own size — the
+            // stroke's half-width is what the bounds include.
+            AnnotOp::Rect { rect, style, .. } => {
+                assert!((rect.x0 - style.width / 2.0).abs() < 0.01, "{rect:?}");
+                assert!((rect.y0 - style.width / 2.0).abs() < 0.01, "{rect:?}");
+                assert!((rect.width() - 100.0).abs() < 0.01, "{rect:?}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The selected annotation, deleted — and undo brings it back.
+    #[test]
+    fn delete_removes_the_selection_and_undo_puts_it_back() {
+        let mut s = with_a_box();
+        let m = mapping();
+        assert!(!s.delete_selected(), "nothing selected, nothing deleted");
+        update(&mut s, &m, &press(100.0, 140.0), m.content, None);
+        assert!(s.delete_selected());
+        assert!(s.doc.annots.is_empty());
+        assert_eq!(s.selected, None);
+        assert!(s.undo());
+        assert_eq!(s.doc.annots.len(), 1);
+    }
+
+    /// A typo in a note is the mistake people actually make: double-clicking a
+    /// text annotation reopens it, and committing writes over it **in place**
+    /// so it keeps its position in the stacking order.
+    #[test]
+    fn double_clicking_text_retypes_it_in_place() {
+        let mut s = state(Tool::Text);
+        let m = mapping();
+        update(&mut s, &m, &press(40.0, 40.0), m.content, None);
+        s.text.as_mut().expect("field").text = "helo".into();
+        commit_text(&mut s);
+        // A second annotation on top, so "in place" means something.
+        s.tool = Tool::Box;
+        drag(&mut s, (200.0, 200.0), (260.0, 250.0));
+        s.tool = Tool::Pan;
+
+        assert!(update(&mut s, &m, &double_click(45.0, 45.0), m.content, None));
+        let entry = s.text.as_mut().expect("reopened");
+        assert_eq!(entry.editing, Some(0));
+        assert_eq!(entry.text, "helo");
+        entry.text = "hello".into();
+        commit_text(&mut s);
+        assert_eq!(s.doc.annots.len(), 2);
+        match &s.doc.annots[0] {
+            AnnotOp::Text { text, at, .. } => {
+                assert_eq!(text, "hello");
+                assert_eq!(*at, Point::new(40.0, 40.0));
+            }
+            other => panic!("{other:?} — the note moved out of its place"),
+        }
+        // …and it is one undo step back to the typo.
+        assert!(s.undo());
+        assert_eq!(s.doc.annots[0].label(), "text");
+        match &s.doc.annots[0] {
+            AnnotOp::Text { text, .. } => assert_eq!(text, "helo"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Esc out of a reopened field **lands** what was typed. The key people
+    /// reach for to stop typing must not be the one that loses the sentence —
+    /// `u` is the key that takes an edit back.
+    #[test]
+    fn escape_lands_a_retype_rather_than_dropping_it() {
+        let mut s = state(Tool::Text);
+        let m = mapping();
+        update(&mut s, &m, &press(40.0, 40.0), m.content, None);
+        s.text.as_mut().expect("field").text = "note".into();
+        commit_text(&mut s);
+        s.tool = Tool::Pan;
+        s.history.clear();
+
+        update(&mut s, &m, &double_click(45.0, 45.0), m.content, None);
+        s.text.as_mut().expect("reopened").text = "better".into();
+        assert!(s.cancel());
+        assert!(s.text.is_none());
+        match &s.doc.annots[0] {
+            AnnotOp::Text { text, .. } => assert_eq!(text, "better"),
+            other => panic!("{other:?}"),
+        }
+        // …and it is one step back to what it said before, for the one press
+        // that really does mean "take that back".
+        assert!(s.undo());
+        match &s.doc.annots[0] {
+            AnnotOp::Text { text, .. } => assert_eq!(text, "note"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A click away from the field ends the edit — and does not open another
+    /// field wherever the click landed.
+    #[test]
+    fn clicking_away_ends_the_edit() {
+        let mut s = state(Tool::Text);
+        let m = mapping();
+        update(&mut s, &m, &press(40.0, 40.0), m.content, None);
+        s.text.as_mut().expect("field").text = "note".into();
+        update(&mut s, &m, &release(40.0, 40.0), m.content, None);
+        // Somewhere else entirely.
+        assert!(update(&mut s, &m, &press(300.0, 200.0), m.content, None));
+        assert!(s.text.is_none(), "the field stayed open");
+        assert_eq!(s.doc.annots.len(), 1, "the note did not land");
+        // The *next* click is the one that starts a new note.
+        update(&mut s, &m, &release(300.0, 200.0), m.content, None);
+        update(&mut s, &m, &press(300.0, 200.0), m.content, None);
+        assert!(s.text.is_some());
+        assert_eq!(s.doc.annots.len(), 1);
+    }
+
+    /// The same, with the hand: a press anywhere lands what is being typed.
+    #[test]
+    fn a_press_with_the_hand_lands_the_open_field() {
+        let mut s = state(Tool::Text);
+        let m = mapping();
+        update(&mut s, &m, &press(40.0, 40.0), m.content, None);
+        s.text.as_mut().expect("field").text = "note".into();
+        s.tool = Tool::Pan;
+        update(&mut s, &m, &press(300.0, 220.0), m.content, None);
+        assert!(s.text.is_none());
+        assert_eq!(s.doc.annots.len(), 1);
+    }
+
+    /// Emptying a note is how you delete it with the keyboard already under
+    /// your hands.
+    #[test]
+    fn emptying_a_reopened_note_removes_it() {
+        let mut s = state(Tool::Text);
+        let m = mapping();
+        update(&mut s, &m, &press(40.0, 40.0), m.content, None);
+        s.text.as_mut().expect("field").text = "note".into();
+        commit_text(&mut s);
+        s.tool = Tool::Pan;
+
+        update(&mut s, &m, &double_click(45.0, 45.0), m.content, None);
+        s.text.as_mut().expect("reopened").text = String::new();
+        commit_text(&mut s);
+        assert!(s.doc.annots.is_empty());
+        assert_eq!(s.selected, None);
+        assert!(s.undo());
+        assert_eq!(s.doc.annots.len(), 1);
+    }
+
+    /// Every kind of annotation can be picked up, and each by the part of it
+    /// you would point at.
+    #[test]
+    fn every_op_is_pickable_by_the_shape_it_looks_like() {
+        let m = mapping();
+        let style = Style {
+            color: dlv_doc::edit::PALETTE[0].1,
+            width: 4.0,
+        };
+        let rect = Rect { x0: 100.0, y0: 100.0, x1: 200.0, y1: 180.0 };
+        for (op, on, off) in [
+            (
+                AnnotOp::Arrow {
+                    from: Point::new(100.0, 100.0),
+                    to: Point::new(200.0, 100.0),
+                    style,
+                },
+                (150.0, 101.0),
+                (150.0, 160.0),
+            ),
+            (AnnotOp::Rect { rect, style, angle: 0.0 }, (100.0, 140.0), (150.0, 140.0)),
+            (
+                AnnotOp::Ellipse { rect, style, angle: 0.0 },
+                (150.0, 100.0),
+                (150.0, 140.0),
+            ),
+            (
+                AnnotOp::Highlight { rect, color: style.color, angle: 0.0 },
+                // Filled, so anywhere inside it is on it.
+                (150.0, 140.0),
+                (250.0, 250.0),
+            ),
+            (
+                AnnotOp::Pixelate { rect, block: 12.0, angle: 0.0 },
+                (150.0, 140.0),
+                (250.0, 250.0),
+            ),
+            (
+                AnnotOp::Freehand {
+                    points: vec![
+                        Point::new(100.0, 100.0),
+                        Point::new(140.0, 140.0),
+                        Point::new(180.0, 100.0),
+                    ],
+                    style,
+                },
+                (140.0, 140.0),
+                (140.0, 100.0),
+            ),
+            (
+                AnnotOp::Text {
+                    at: Point::new(100.0, 100.0),
+                    text: "note".into(),
+                    color: style.color,
+                    size: 24.0,
+                },
+                (104.0, 106.0),
+                (100.0, 250.0),
+            ),
+        ] {
+            let mut s = state(Tool::Pan);
+            let label = op.label();
+            s.doc.annots.push(op);
+            assert!(
+                update(&mut s, &m, &press(on.0, on.1), m.content, None),
+                "{label} could not be picked up at {on:?}"
+            );
+            assert_eq!(s.selected, Some(0), "{label}");
+            assert!(
+                !update(&mut s, &m, &press(off.0, off.1), m.content, None),
+                "{label} swallowed a click at {off:?} that was not on it"
+            );
+            assert_eq!(s.selected, None, "{label}");
+        }
+    }
+
+    // ── Handles ────────────────────────────────────────────────────────────
+
+    fn shift_press(x: f32, y: f32) -> Pointer {
+        Pointer {
+            shift: true,
+            ..press(x, y)
+        }
+    }
+    fn shift_hold(x: f32, y: f32) -> Pointer {
+        Pointer {
+            shift: true,
+            ..hold(x, y)
+        }
+    }
+
+    /// Press at `from`, drag to `to`, let go — with the hand in hand, which is
+    /// what makes it a handle gesture rather than a drawing one.
+    fn handle_drag(s: &mut EditState, from: (f32, f32), to: (f32, f32)) {
+        let m = mapping();
+        update(s, &m, &press(from.0, from.1), m.content, None);
+        update(s, &m, &hold(to.0, to.1), m.content, None);
+        update(s, &m, &release(to.0, to.1), m.content, None);
+    }
+
+    fn corner_at(s: &EditState, i: usize) -> egui::Pos2 {
+        let op = &s.doc.annots[s.selected.expect("a selection")];
+        handles_of(None, op, &mapping())
+            .points
+            .iter()
+            .find(|(h, _)| *h == Handle::Corner(i))
+            .expect("a corner")
+            .1
+    }
+
+    fn knob_at(s: &EditState) -> egui::Pos2 {
+        let op = &s.doc.annots[s.selected.expect("a selection")];
+        handles_of(None, op, &mapping())
+            .points
+            .iter()
+            .find(|(h, _)| *h == Handle::Rotate)
+            .expect("the knob")
+            .1
+    }
+
+    fn rect_of(s: &EditState) -> Rect {
+        s.doc.annots[0].rect().expect("a rectangle")
+    }
+
+    /// Dragging a corner moves that corner and holds the opposite one still —
+    /// which is the whole definition of a resize.
+    #[test]
+    fn a_corner_resizes_about_the_opposite_corner() {
+        let mut s = with_a_box();
+        let m = mapping();
+        update(&mut s, &m, &press(100.0, 140.0), m.content, None);
+        let before = rect_of(&s);
+        // The bottom-right corner, out to (260, 240).
+        let corner = corner_at(&s, 2);
+        handle_drag(&mut s, (corner.x, corner.y), (260.0, 240.0));
+        let after = rect_of(&s);
+        // The top-left is where it was…
+        assert!((after.x0 - before.x0).abs() < 0.01, "{after:?}");
+        assert!((after.y0 - before.y0).abs() < 0.01, "{after:?}");
+        // …and the bottom-right followed the pointer, less the half-stroke the
+        // frame is padded by.
+        let pad = match &s.doc.annots[0] {
+            AnnotOp::Rect { style, .. } => style.width / 2.0,
+            other => panic!("{other:?}"),
+        };
+        assert!((after.x1 - (260.0 - pad)).abs() < 0.5, "{after:?}");
+        assert!((after.y1 - (240.0 - pad)).abs() < 0.5, "{after:?}");
+        // One drag, one undo step, all the way back.
+        assert!(s.undo());
+        assert_eq!(rect_of(&s), before);
+    }
+
+    /// Shift keeps the proportions.
+    #[test]
+    fn shift_resizes_a_box_in_proportion() {
+        let mut s = with_a_box();
+        let m = mapping();
+        update(&mut s, &m, &press(100.0, 140.0), m.content, None);
+        let before = rect_of(&s);
+        let aspect = before.width() / before.height();
+        let corner = corner_at(&s, 2);
+        update(&mut s, &m, &shift_press(corner.x, corner.y), m.content, None);
+        // Far more x than y: without the constraint this would be a much wider
+        // box than it is tall.
+        update(&mut s, &m, &shift_hold(340.0, 200.0), m.content, None);
+        let after = rect_of(&s);
+        assert!(
+            ((after.width() / after.height()) - aspect).abs() < 0.02,
+            "{after:?} is not {aspect}"
+        );
+        assert!(after.width() > before.width());
+    }
+
+    /// The knob turns the shape by however far the pointer has swung about the
+    /// middle of it — and the rectangle it is stored as does not move.
+    #[test]
+    fn the_knob_turns_the_shape_about_its_middle() {
+        let mut s = with_a_box();
+        let m = mapping();
+        update(&mut s, &m, &press(100.0, 140.0), m.content, None);
+        let before = rect_of(&s);
+        let knob = knob_at(&s);
+        let c = before.center();
+        // Swing the knob a quarter turn clockwise: from above the middle to
+        // the right of it.
+        let radius = (knob.y - c.y).abs();
+        handle_drag(&mut s, (knob.x, knob.y), (c.x + radius, c.y));
+        let angle = s.doc.annots[0].angle();
+        assert!(
+            (angle - std::f32::consts::FRAC_PI_2).abs() < 0.02,
+            "{angle} is not a quarter turn"
+        );
+        // The stored rectangle is untouched: a turn is an angle, not new
+        // coordinates.
+        assert_eq!(rect_of(&s), before);
+        assert!(s.undo());
+        assert_eq!(s.doc.annots[0].angle(), 0.0);
+    }
+
+    /// The turn finds the eight compass points on its own — you do not have
+    /// to hold anything to get a box that is square to the picture, or at a
+    /// clean 45°.
+    #[test]
+    fn a_turn_snaps_to_the_nearest_45_on_its_own() {
+        // Just short of a detent snaps onto it; halfway between two is left
+        // exactly where it was put.
+        for (asked, want) in [(43.0f32, 45.0f32), (2.0, 0.0), (30.0, 30.0), (88.0, 90.0)] {
+            let mut s = with_a_box();
+            let m = mapping();
+            update(&mut s, &m, &press(100.0, 140.0), m.content, None);
+            let c = rect_of(&s).center();
+            let knob = knob_at(&s);
+            let radius = (knob.y - c.y).abs();
+            update(&mut s, &m, &press(knob.x, knob.y), m.content, None);
+            let a = (-90.0 + asked).to_radians();
+            update(
+                &mut s,
+                &m,
+                &hold(c.x + radius * a.cos(), c.y + radius * a.sin()),
+                m.content,
+                None,
+            );
+            let got = s.doc.annots[0].angle().to_degrees();
+            assert!((got - want).abs() < 0.5, "asked for {asked}, got {got}");
+        }
+    }
+
+    /// Shift snaps the turn to 45° from anywhere.
+    #[test]
+    fn shift_snaps_the_turn() {
+        let mut s = with_a_box();
+        let m = mapping();
+        update(&mut s, &m, &press(100.0, 140.0), m.content, None);
+        let c = rect_of(&s).center();
+        let knob = knob_at(&s);
+        let radius = (knob.y - c.y).abs();
+        update(&mut s, &m, &shift_press(knob.x, knob.y), m.content, None);
+        // 40° is well outside the detent's own pull, and Shift lands it on
+        // 45° anyway.
+        let a = (-90.0f32 + 40.0).to_radians();
+        update(
+            &mut s,
+            &m,
+            &shift_hold(c.x + radius * a.cos(), c.y + radius * a.sin()),
+            m.content,
+            None,
+        );
+        let degrees = s.doc.annots[0].angle().to_degrees();
+        assert!((degrees - 45.0).abs() < 0.01, "{degrees}");
+    }
+
+    /// A turned shape resizes in its **own** frame: the corner you are not
+    /// holding stays exactly where it is on the picture, however far round the
+    /// shape has been swung.
+    #[test]
+    fn a_turned_box_resizes_about_its_own_anchor() {
+        let mut s = with_a_box();
+        s.doc.annots[0].set_angle(0.7);
+        s.selected = Some(0);
+        let anchor_before = dlv_doc::edit::corners_of(
+            frame_of(None, &s.doc.annots[0]).0,
+            0.7,
+            rect_of(&s).center(),
+        )[0];
+        let corner = corner_at(&s, 2);
+        handle_drag(&mut s, (corner.x, corner.y), (corner.x + 40.0, corner.y + 25.0));
+        let after = &s.doc.annots[0];
+        let pivot = after.pivot().expect("a rectangle has a pivot");
+        let anchor_after =
+            dlv_doc::edit::corners_of(frame_of(None, after).0, after.angle(), pivot)[0];
+        assert!(
+            (anchor_after.x - anchor_before.x).abs() < 0.5
+                && (anchor_after.y - anchor_before.y).abs() < 0.5,
+            "{anchor_after:?} vs {anchor_before:?}"
+        );
+        assert_eq!(after.angle(), 0.7, "a resize is not a turn");
+    }
+
+    /// An arrow gets its two ends and no frame — dragging one moves it and
+    /// leaves the other exactly where it is.
+    #[test]
+    fn an_arrow_has_two_ends_and_no_box() {
+        let mut s = state(Tool::Arrow);
+        drag(&mut s, (40.0, 40.0), (200.0, 120.0));
+        s.tool = Tool::Pan;
+        let m = mapping();
+        update(&mut s, &m, &press(120.0, 80.0), m.content, None);
+        assert_eq!(s.selected, Some(0));
+        let h = handles_of(None, &s.doc.annots[0], &m);
+        assert!(h.quad.is_empty(), "an arrow must not wear a frame");
+        assert_eq!(h.points.len(), 2);
+        // Drag the point.
+        handle_drag(&mut s, (200.0, 120.0), (300.0, 60.0));
+        match &s.doc.annots[0] {
+            AnnotOp::Arrow { from, to, .. } => {
+                assert_eq!(*from, Point::new(40.0, 40.0), "the tail moved");
+                assert_eq!(*to, Point::new(300.0, 60.0));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Text is scaled, never stretched: one number is its size, and the corner
+    /// you are not holding stays put.
+    #[test]
+    fn a_text_corner_scales_the_type() {
+        let mut s = state(Tool::Text);
+        let m = mapping();
+        update(&mut s, &m, &press(60.0, 60.0), m.content, None);
+        s.text.as_mut().expect("field").text = "note".into();
+        commit_text(&mut s);
+        s.tool = Tool::Pan;
+        update(&mut s, &m, &press(64.0, 66.0), m.content, None);
+        assert_eq!(s.selected, Some(0));
+        let size_before = match &s.doc.annots[0] {
+            AnnotOp::Text { size, .. } => *size,
+            other => panic!("{other:?}"),
+        };
+        let frame_before = frame_of(None, &s.doc.annots[0]).0;
+        // Drag the bottom-right corner out and away.
+        let corner = corner_at(&s, 2);
+        handle_drag(
+            &mut s,
+            (corner.x, corner.y),
+            (corner.x + 60.0, corner.y + 40.0),
+        );
+        match &s.doc.annots[0] {
+            AnnotOp::Text { size, .. } => {
+                assert!(*size > size_before * 1.2, "{size} vs {size_before}");
+            }
+            other => panic!("{other:?}"),
+        }
+        // The corner opposite the one that was dragged did not move. It is the
+        // **frame's** corner that is anchored, not the op's `at` — the anchor
+        // the document stores sits a little above and left of the letters, and
+        // that offset scales with the type like everything else.
+        let frame_after = frame_of(None, &s.doc.annots[0]).0;
+        assert!((frame_after.x0 - frame_before.x0).abs() < 0.5, "{frame_after:?}");
+        assert!((frame_after.y0 - frame_before.y0).abs() < 0.5, "{frame_after:?}");
+    }
+
+    /// A squiggle has no rectangle and no angle of its own, so both gestures
+    /// land on the points it is made of — and both have to keep it a squiggle.
+    #[test]
+    fn a_squiggle_scales_and_turns_by_its_points() {
+        let mut s = state(Tool::Pen);
+        let m = mapping();
+        update(&mut s, &m, &press(100.0, 100.0), m.content, None);
+        for i in 1..=10 {
+            update(&mut s, &m, &hold(100.0 + i as f32 * 8.0, 100.0 + i as f32 * 4.0), m.content, None);
+        }
+        update(&mut s, &m, &release(180.0, 140.0), m.content, None);
+        s.tool = Tool::Pan;
+        update(&mut s, &m, &press(140.0, 120.0), m.content, None);
+        assert_eq!(s.selected, Some(0));
+        let count = match &s.doc.annots[0] {
+            AnnotOp::Freehand { points, .. } => points.len(),
+            other => panic!("{other:?}"),
+        };
+        let before = op_bounds(None, &s.doc.annots[0]);
+
+        // Wider, by the bottom-right corner.
+        let corner = corner_at(&s, 2);
+        handle_drag(&mut s, (corner.x, corner.y), (corner.x + 80.0, corner.y));
+        let after = op_bounds(None, &s.doc.annots[0]);
+        assert!(after.width() > before.width() * 1.5, "{after:?}");
+        assert!((after.height() - before.height()).abs() < 1.0, "{after:?}");
+        assert!((after.x0 - before.x0).abs() < 0.5, "the left edge moved");
+
+        // …and turned a quarter turn, which for a squiggle is new points and
+        // still no angle.
+        let c = op_bounds(None, &s.doc.annots[0]).center();
+        let knob = knob_at(&s);
+        let radius = (knob.y - c.y).abs();
+        handle_drag(&mut s, (knob.x, knob.y), (c.x + radius, c.y));
+        match &s.doc.annots[0] {
+            AnnotOp::Freehand { points, .. } => {
+                assert_eq!(points.len(), count, "the squiggle lost points");
+                let turned = op_bounds(None, &s.doc.annots[0]);
+                // The quarter turn swapped which way it runs.
+                assert!(turned.height() > turned.width(), "{turned:?}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(s.doc.annots[0].angle(), 0.0);
+    }
+
+    /// The frame around a note hugs the **letters**, not the line box they sit
+    /// in — the web's `text-box: trim-both`, by measuring the ink.
+    #[test]
+    fn the_text_frame_is_tighter_than_the_line_box() {
+        let op = AnnotOp::Text {
+            at: Point::new(50.0, 50.0),
+            text: "note".into(),
+            color: dlv_doc::edit::PALETTE[0].1,
+            size: 40.0,
+        };
+        let (frame, angle, _) = frame_of(None, &op);
+        let (_, line_height) = text_extent(None, "note", 40.0);
+        assert!(
+            frame.height() < line_height * 0.9,
+            "{frame:?} is the whole line box"
+        );
+        // …and it still starts where the letters start, not above them.
+        assert!(frame.y0 > 50.0, "{frame:?}");
+        assert!(frame.y1 <= 50.0 + line_height, "{frame:?}");
+        // A note does not turn, and that is now a property of the op itself.
+        assert_eq!(angle, 0.0);
+        assert_eq!(op.angle(), 0.0);
+        assert!(op.pivot().is_none());
+    }
+
+    /// A handle is grabbed in preference to whatever is under it, including
+    /// the annotation it belongs to — that is what lets a corner be caught at
+    /// all on a shape that fills the picture.
+    #[test]
+    fn a_handle_outranks_the_shape_under_it() {
+        let mut s = with_a_box();
+        let m = mapping();
+        update(&mut s, &m, &press(100.0, 140.0), m.content, None);
+        let corner = corner_at(&s, 0);
+        update(&mut s, &m, &press(corner.x, corner.y), m.content, None);
+        assert!(matches!(
+            s.grab.as_ref().map(|g| g.handle),
+            Some(Handle::Corner(0))
+        ));
+    }
+
+    /// Turning a shape turns what you can click on, too.
+    #[test]
+    fn a_turned_shape_is_picked_where_it_is_drawn() {
+        let mut s = with_a_box();
+        let m = mapping();
+        // A wide, short box, turned a quarter turn about its middle.
+        s.doc.annots[0].set_rect(Rect { x0: 100.0, y0: 140.0, x1: 220.0, y1: 160.0 });
+        s.doc.annots[0].set_angle(std::f32::consts::FRAC_PI_2);
+        // The left edge of the upright box is no longer under the pointer…
+        assert!(!update(&mut s, &m, &press(100.0, 150.0), m.content, None));
+        // …it is where the quarter turn put it: the top edge of a tall box.
+        assert!(update(&mut s, &m, &press(160.0, 90.0), m.content, None));
+        assert_eq!(s.selected, Some(0));
+    }
+
+    /// Two annotations under one point: the one drawn last is the one on top,
+    /// and the one on top is the one you get.
+    #[test]
+    fn the_topmost_annotation_wins() {
+        let mut s = state(Tool::Box);
+        drag(&mut s, (100.0, 100.0), (200.0, 180.0));
+        drag(&mut s, (100.0, 100.0), (200.0, 180.0));
+        s.tool = Tool::Pan;
+        let m = mapping();
+        update(&mut s, &m, &press(100.0, 140.0), m.content, None);
+        assert_eq!(s.selected, Some(1));
+    }
+
+    /// Reaching for a drawing tool puts the selection down: the outline
+    /// belongs to the hand and to nothing else.
+    #[test]
+    fn drawing_something_new_drops_the_selection() {
+        let mut s = with_a_box();
+        let m = mapping();
+        update(&mut s, &m, &press(100.0, 140.0), m.content, None);
+        assert_eq!(s.selected, Some(0));
+        s.tool = Tool::Arrow;
+        drag(&mut s, (10.0, 10.0), (60.0, 60.0));
+        assert_eq!(s.selected, None);
     }
 
     /// The op the preview draws and the op that gets committed are the same
@@ -453,10 +2234,10 @@ mod tests {
     fn the_live_preview_is_the_op_that_commits() {
         let mut s = state(Tool::Ellipse);
         let m = mapping();
-        update(&mut s, &m, &press(10.0, 20.0), m.content);
-        update(&mut s, &m, &hold(90.0, 70.0), m.content);
+        update(&mut s, &m, &press(10.0, 20.0), m.content, None);
+        update(&mut s, &m, &hold(90.0, 70.0), m.content, None);
         let live = s.drag.as_ref().and_then(Drag::op).expect("live op");
-        update(&mut s, &m, &release(90.0, 70.0), m.content);
+        update(&mut s, &m, &release(90.0, 70.0), m.content, None);
         assert_eq!(s.doc.annots[0], live);
     }
 }

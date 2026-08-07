@@ -561,6 +561,9 @@ pub struct Input {
     /// tuned to touch); this is egui's, and it is what the *chrome* uses —
     /// double-clicking a slider is a mouse idiom and wants the mouse's timing.
     pub pointer_double: bool,
+    /// Is Shift held? Read by the edit layer, where it keeps a resize's
+    /// proportions and snaps a rotation to 15°.
+    pub shift: bool,
     pub pointer_delta: Vec2,
     /// Points per millisecond, from egui's pointer velocity.
     pub velocity: Vec2,
@@ -1538,6 +1541,7 @@ mod tests {
             pointer_pressed: false,
             pointer_released: false,
             pointer_double: false,
+            shift: false,
             pointer_delta: Vec2::ZERO,
             velocity: Vec2::ZERO,
             ctrl: false,

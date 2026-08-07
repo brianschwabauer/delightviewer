@@ -499,6 +499,7 @@ mod tests {
         edit.annots.push(AnnotOp::Rect {
             rect: Rect { x0: 4.0, y0: 4.0, x1: 28.0, y1: 20.0 },
             style: Style::default(),
+            angle: 0.0,
         });
         saver.submit(Job::Still(StillJob {
             dest: dest.clone(),
