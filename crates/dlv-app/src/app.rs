@@ -65,6 +65,13 @@ const JUMP_STEP: i32 = 10;
 /// exactly as much here.
 const PLAY_FLASH: Duration = Duration::from_millis(420);
 
+/// How long a transport key pressed before the controller existed is held for
+/// replay. Long enough to cover opening a file — a hardware-decoder probe and a
+/// trial decode, a few hundred milliseconds on a cold cache — and short enough
+/// that a key from a file that never finished opening is dropped rather than
+/// firing much later against something the user has moved on from.
+const PENDING_TRANSPORT_MAX_AGE: Duration = Duration::from_millis(2000);
+
 /// How long the seek handle takes to spring back after a drag has stretched it
 /// past the end of the track (delightstack `Range`'s release).
 const SCRUB_SPRING: Duration = Duration::from_millis(420);
@@ -815,6 +822,13 @@ pub struct App {
 
     /// Deadline for the next scheduled repaint (repaint-on-event policy).
     repaint_at: Option<Instant>,
+    /// A transport key pressed before the controller for the file existed: the
+    /// command, whether it came from key repeat, the file it was meant for, and
+    /// when. `open_temporal` replays it, and only for that same file and within
+    /// [`PENDING_TRANSPORT_MAX_AGE`] — which is also what keeps a transport key
+    /// pressed on a *still* from ever firing at a video opened later. Last press
+    /// wins; there is only ever one key in flight here.
+    pending_transport: Option<(Command, bool, PathBuf, Instant)>,
     /// One-shot latch so the window-map timestamp is logged exactly once.
     logged_first_frame: bool,
 }
@@ -885,6 +899,7 @@ impl App {
             debug: DebugScript::from_env(),
             quit: false,
             repaint_at: None,
+            pending_transport: None,
             logged_first_frame: false,
         }
     }
@@ -1103,6 +1118,23 @@ impl App {
             .player
             .get_or_insert_with(|| Player::new(&gfx.device, &gfx.queue, now));
         player.open(path, info, now);
+        // A transport key pressed while this file was still opening.
+        if let Some((cmd, held, at)) = self.take_pending_transport(path, now) {
+            self.transport(cmd, at, held);
+        }
+    }
+
+    /// The deferred transport key, if it is still the right one to replay: same
+    /// file, and recent enough that it is still the keypress the user is
+    /// waiting on rather than one they have forgotten making.
+    fn take_pending_transport(
+        &mut self,
+        path: &Path,
+        now: Instant,
+    ) -> Option<(Command, bool, Instant)> {
+        let (cmd, held, for_path, at) = self.pending_transport.take()?;
+        (for_path == path && now.duration_since(at) < PENDING_TRANSPORT_MAX_AGE)
+            .then_some((cmd, held, at))
     }
 
     // ── Navigation ─────────────────────────────────────────────────────────
@@ -3438,6 +3470,15 @@ impl App {
             }
         }
         let Some(player) = self.player.as_mut().filter(|p| p.kind().is_some()) else {
+            // The controller does not exist yet: this is a temporal file that
+            // is still being opened. §4.1 defers cpal init until something
+            // plays, which is exactly what makes this window exist — and the
+            // window lands on the most likely moment to press a transport key,
+            // the first few hundred milliseconds after the window appears. A
+            // quick-look viewer that swallows the space bar you hit on launch
+            // is a quick-look viewer that looks broken, so hold the key and
+            // replay it when the controller arrives.
+            self.pending_transport = Some((cmd, held, self.path(), now));
             return;
         };
         match cmd {

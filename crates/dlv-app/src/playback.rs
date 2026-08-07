@@ -359,26 +359,28 @@ impl Player {
 
     pub fn play_pause(&mut self, now: Instant) {
         self.note_activity(now);
-        if self.pb.is_playing() {
-            self.pb.pause();
-            // The clock is the audio clock while audio is audible (§4.4), so
-            // this line is also the evidence that the cpal stream is running.
-            log::info!(
-                "t+{:>6.1}ms  playback-paused  at {} µs",
-                crate::since_start_ms(),
-                self.pb.position_us()
-            );
-        } else {
-            // Play always resumes at 1×: a `k` after shuttling at 32× means
-            // "watch this", not "keep flying".
-            if self.pb.rate() != 1.0 {
-                self.pb.set_rate(1.0);
-            }
-            if self.pb.position_us() + 20_000 >= self.pb.duration_us() {
-                self.pb.seek(0);
-            }
-            self.pb.play();
-        }
+        // One command, resolved on the controller thread — *not* a local
+        // `if is_playing() { pause } else { play }`.
+        //
+        // `is_playing` reports what the controller last processed, not what it
+        // has been asked to do, and opening a file costs it a hardware-decoder
+        // probe and a trial decode. A second press inside that window read the
+        // stale `false` and sent a second play, so the key did nothing.
+        //
+        // The two policies this used to apply itself — resume at 1× after
+        // shuttling, restart from the top when parked at the end — already live
+        // in the controller's own play handling, where they apply to every
+        // route into playing rather than to this one key.
+        self.pb.toggle_play();
+        // The clock is the audio clock while audio is audible (§4.4), so this
+        // line is also the evidence that the cpal stream is running. It records
+        // the position the key was pressed at; which way the toggle went is the
+        // controller's answer, a moment later.
+        log::info!(
+            "t+{:>6.1}ms  playback-toggled  at {} µs",
+            crate::since_start_ms(),
+            self.pb.position_us()
+        );
     }
 
     pub fn shuttle(&mut self, dir: f64, held: bool, now: Instant) {
