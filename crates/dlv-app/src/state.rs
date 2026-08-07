@@ -164,13 +164,21 @@ pub struct Library {
 impl Library {
     /// Start the pipeline for `first` (§4.1): T1 on its own thread, T2/T3 on
     /// the worker that will go on serving every later request.
-    pub fn start(first: &Path) -> Library {
+    ///
+    /// `first` is `None` for a bare `delightviewer`, which has no file to race
+    /// the window against. The workers still start here — the blank state's
+    /// whole job is to be one keystroke away from a file, and paying for the
+    /// threads at that keystroke instead would put them on the critical path
+    /// of the one moment §4.1 exists to protect.
+    pub fn start(first: Option<&Path>) -> Library {
         let (msg_tx, rx) = mpsc::channel();
         let (requests, req_rx) = mpsc::channel::<Request>();
         let (vectors, vec_rx) = mpsc::channel::<VecRequest>();
         let waker: Arc<OnceLock<Waker>> = Arc::new(OnceLock::new());
 
-        spawn_placeholder(first.to_path_buf(), msg_tx.clone(), waker.clone());
+        if let Some(first) = first {
+            spawn_placeholder(first.to_path_buf(), msg_tx.clone(), waker.clone());
+        }
         spawn_vector_worker(vec_rx, msg_tx.clone(), waker.clone());
         spawn_worker(req_rx, msg_tx, vectors.clone(), waker.clone());
 
@@ -185,7 +193,9 @@ impl Library {
             deferred: HashMap::new(),
             failed: HashMap::new(),
         };
-        lib.request(first);
+        if let Some(first) = first {
+            lib.request(first);
+        }
         lib
     }
 

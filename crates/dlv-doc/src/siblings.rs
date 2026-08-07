@@ -111,6 +111,17 @@ impl Siblings {
         Siblings { files, index }
     }
 
+    /// No file at all — a bare `delightviewer`, or the folder emptying out
+    /// under a run of `d`. Every accessor already answers `None` for it; this
+    /// only names the state so callers do not have to fake one with a path
+    /// that does not exist.
+    pub fn empty() -> Siblings {
+        Siblings {
+            files: Vec::new(),
+            index: 0,
+        }
+    }
+
     /// A one-file list, for the degenerate case (no readable directory).
     pub fn single(path: &Path) -> Siblings {
         Siblings {

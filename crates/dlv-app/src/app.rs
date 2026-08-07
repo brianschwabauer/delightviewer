@@ -561,7 +561,8 @@ impl AnimState {
         for f in &self.anim.frames {
             acc += f.delay_us;
             if t < f.delay_us {
-                return now + Duration::from_micros((acc - elapsed.rem_euclid(total)).max(1) as u64);
+                return now
+                    + Duration::from_micros((acc - elapsed.rem_euclid(total)).max(1) as u64);
             }
             t -= f.delay_us;
         }
@@ -837,11 +838,29 @@ pub struct App {
     pending_transport: Option<(Command, bool, PathBuf, Instant)>,
     /// One-shot latch so the window-map timestamp is logged exactly once.
     logged_first_frame: bool,
+
+    /// A file chooser that is up, waiting to be answered (`o`). The dialog is
+    /// somebody else's window on somebody else's thread, so what the app holds
+    /// is the channel it will answer on — and while it is held, a second `o`
+    /// does nothing rather than opening a second picker.
+    picker: Option<std::sync::mpsc::Receiver<fileops::Picked>>,
+
+    /// Where the blank state's buttons landed last frame, when it is what is
+    /// on screen — and their own hover/press fades, which cannot share the
+    /// toolbar's because they are keyed by a different kind of control.
+    blank_hits: Option<ui::blank::Hits>,
+    blank_hovers: ui::hover::Hovers<ui::blank::BlankHit>,
+    blank_press: Option<ui::blank::BlankHit>,
 }
 
 impl App {
-    pub fn new(path: PathBuf, library: Library) -> App {
-        let siblings = Siblings::for_file(&path);
+    /// `path` is `None` for a bare `delightviewer` — a window with no file in
+    /// it, which is the blank state rather than an error (§the empty state).
+    pub fn new(path: Option<PathBuf>, library: Library) -> App {
+        let siblings = match &path {
+            Some(p) => Siblings::for_file(p),
+            None => Siblings::empty(),
+        };
         let mut keymap = Keymap::default_bindings();
         if let Some(config) = Keymap::user_overrides_path() {
             if let Ok(text) = std::fs::read_to_string(&config) {
@@ -908,6 +927,10 @@ impl App {
             repaint_at: None,
             pending_transport: None,
             logged_first_frame: false,
+            picker: None,
+            blank_hits: None,
+            blank_hovers: ui::hover::Hovers::new(),
+            blank_press: None,
         }
     }
 
@@ -916,6 +939,13 @@ impl App {
             .current()
             .map(Path::to_path_buf)
             .unwrap_or_default()
+    }
+
+    /// Is there a file open at all? `false` is the blank state — a bare
+    /// `delightviewer`, or the last file in a folder trashed out from under
+    /// the viewer. Everything that would act on "the current file" has to ask.
+    fn has_file(&self) -> bool {
+        self.siblings.current().is_some()
     }
 
     /// The window title is the file name — that is what a quick look is
@@ -968,6 +998,33 @@ impl App {
         Ok(())
     }
 
+    /// Has the file chooser answered? `true` when something happened, which is
+    /// what tells the event loop it has a frame to draw.
+    fn poll_picker(&mut self) -> bool {
+        let Some(rx) = &self.picker else { return false };
+        let answer = match rx.try_recv() {
+            Ok(a) => a,
+            // Empty is the normal case — the dialog is still up. Disconnected
+            // means the thread went away without answering, which is the same
+            // thing as no picker at all.
+            Err(std::sync::mpsc::TryRecvError::Empty) => return false,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.picker = None;
+                return false;
+            }
+        };
+        self.picker = None;
+        match answer {
+            fileops::Picked::File(path) => self.open_path(path, Instant::now()),
+            // Closing the chooser is a decision, not a failure: nothing to say.
+            fileops::Picked::Cancelled => {}
+            fileops::Picked::Failed(e) => self
+                .toasts
+                .notify(format!("Could not open a file: {e}"), true),
+        }
+        true
+    }
+
     /// Drain everything the workers have produced. Textures cannot be built
     /// here (no egui context yet on the very first pass), so frames are
     /// parked and uploaded inside the redraw.
@@ -984,6 +1041,7 @@ impl App {
         for done in saves {
             self.finish_save(done);
         }
+        got |= self.poll_picker();
         let (messages, decoded) = self.library.poll();
         got |= decoded;
         for msg in messages {
@@ -1264,14 +1322,22 @@ impl App {
             self.promoted = None;
         }
         // The file being shown is requested first, so the single worker's queue
-        // is already a priority queue (state.rs).
-        self.library.request(&path);
-        if let Some(doc) = self.library.get(&path).cloned() {
-            self.pending_doc = Some((path.clone(), doc));
-        } else if let Some(e) = self.library.error(&path) {
-            self.error = Some(e.to_string());
+        // is already a priority queue (state.rs). With no file at all there is
+        // nothing to ask for, and asking anyway would classify the empty path
+        // and paint its failure over the blank state.
+        if self.has_file() {
+            self.library.request(&path);
+            if let Some(doc) = self.library.get(&path).cloned() {
+                self.pending_doc = Some((path.clone(), doc));
+            } else if let Some(e) = self.library.error(&path) {
+                self.error = Some(e.to_string());
+            }
+            self.preload_neighbours();
+        } else {
+            self.image = None;
+            self.outgoing = None;
+            self.neighbours.clear();
         }
-        self.preload_neighbours();
 
         if let Some(gfx) = &self.gfx {
             gfx.window.set_title(&self.title());
@@ -1383,6 +1449,65 @@ impl App {
 
     fn execute(&mut self, cmd: Command, input: &gesture::Input, held: bool, mods: Mods) {
         self.key_mods = mods;
+        // **Nothing that acts on "the current file" may run when there is not
+        // one.** Most of the table is already inert on a blank window — there
+        // is nothing to zoom, play or navigate — but the file operations are
+        // not, and one of them is genuinely dangerous: `path()` answers the
+        // empty path with no file open, and `gio trash ""` resolves that
+        // against the working directory. A `d` on the blank state trashed the
+        // **directory delightviewer was launched from**. `y` was the same bug
+        // wearing a harmless coat (an empty path onto the clipboard) and `r`
+        // opened a rename field over nothing.
+        //
+        // Swallowed here as one rule rather than guarded call by call, so a
+        // command added later cannot forget to ask.
+        if !self.has_file()
+            && matches!(
+                cmd,
+                Command::CopyImage
+                    | Command::CopyPath
+                    | Command::Trash
+                    | Command::Delete
+                    | Command::Rename
+                    | Command::RenameFresh
+                    | Command::Save
+                    | Command::SaveAs
+                    | Command::SaveFrame
+                    | Command::SaveFrameAs
+                    | Command::SaveOverwrite
+                    | Command::ToggleEdit
+                    | Command::ToolPan
+                    | Command::ToolArrow
+                    | Command::ToolBox
+                    | Command::ToolEllipse
+                    | Command::ToolHighlight
+                    | Command::ToolPen
+                    | Command::ToolText
+                    | Command::ToolPixelate
+                    | Command::ToolCrop
+                    | Command::GradePanel
+            )
+        {
+            return;
+        }
+        // **A save does not need an edit to exist.** Every save path reads its
+        // document out of the edit session, which used to mean `s` in preview
+        // mode wrote nothing at all — and "the file was not edited" is not a
+        // reason to refuse to write it. Re-encoding *is* a thing you do to an
+        // untouched file: an avif of a 4 MB screenshot, a jpeg of a png, a
+        // clip remuxed to mp4. So a save opens a session first if there is not
+        // one, and an empty session bakes the identity — the same pixels,
+        // through the same pipeline, into whatever format was asked for.
+        if matches!(
+            cmd,
+            Command::Save
+                | Command::SaveOverwrite
+                | Command::SaveFrame
+                | Command::SaveAs
+                | Command::SaveFrameAs
+        ) {
+            self.ensure_save_session();
+        }
         match cmd {
             Command::Quit => self.quit = true,
             Command::Escape => self.escape(input),
@@ -1421,7 +1546,11 @@ impl App {
             Command::GradePrev | Command::GradeNext => {
                 let delta = if cmd == Command::GradePrev { -1 } else { 1 };
                 if self.nudge_crop(
-                    if delta < 0 { crop::Edge::Top } else { crop::Edge::Bottom },
+                    if delta < 0 {
+                        crop::Edge::Top
+                    } else {
+                        crop::Edge::Bottom
+                    },
                     mods,
                 ) {
                 } else if let Some(state) = self.edit.as_mut().filter(|s| s.grade_open) {
@@ -1435,7 +1564,11 @@ impl App {
             Command::GradeLess | Command::GradeMore => {
                 let steps = if cmd == Command::GradeLess { -1.0 } else { 1.0 };
                 if self.nudge_crop(
-                    if steps < 0.0 { crop::Edge::Left } else { crop::Edge::Right },
+                    if steps < 0.0 {
+                        crop::Edge::Left
+                    } else {
+                        crop::Edge::Right
+                    },
                     mods,
                 ) {
                 } else if let Some(state) = self.edit.as_mut().filter(|s| s.grade_open) {
@@ -1552,6 +1685,7 @@ impl App {
             Command::Fullscreen => self.toggle_fullscreen(),
 
             Command::CopyImage => self.copy_image(),
+            Command::OpenFile => self.open_picker(),
             Command::CopyPath => self.copy_path(),
             // `d` means the trash and nothing else. It used to double as the
             // unsaved-edits discard while that question was up — and the
@@ -1667,7 +1801,8 @@ impl App {
         let path = view.path.clone();
         match view.step_page(delta, viewport, scale) {
             PageStep::Render(key) => {
-                self.library.render_page(&path, key.page, key.width, key.height);
+                self.library
+                    .render_page(&path, key.page, key.width, key.height);
             }
             PageStep::Switched(direction) => {
                 self.gestures.start_page_slide(direction, input, input.now);
@@ -1698,7 +1833,8 @@ impl App {
             )
         };
         if let Some((path, key)) = request {
-            self.library.render_page(&path, key.page, key.width, key.height);
+            self.library
+                .render_page(&path, key.page, key.width, key.height);
         }
         if let Some(tex) = texture {
             self.image = Some(Texture {
@@ -1835,6 +1971,29 @@ impl App {
         self.edit = Some(EditState::new(&path, crate::edit::Media::from_kind(kind)));
     }
 
+    /// Open a session on the current file purely so that a save has something
+    /// to read, without entering edit mode or touching one that already exists.
+    ///
+    /// The difference from [`Self::ensure_edit_session`] is what it is *for*:
+    /// that one follows edit mode from file to file, this one is what makes
+    /// `s` mean something in preview mode. It is deliberately silent about
+    /// documents that cannot be saved — a PDF has no save path, and `s` on one
+    /// is a no-op rather than a complaint about a key that is simply not for
+    /// this kind of file.
+    fn ensure_save_session(&mut self) {
+        let path = self.path();
+        if self.edit.as_ref().is_some_and(|s| s.path == path) {
+            return;
+        }
+        let kind = match self.library.get(&path) {
+            Some(Doc::Still(_)) => DocKind::Still,
+            Some(Doc::Animated(_)) => DocKind::AnimatedStill,
+            Some(Doc::Temporal(info)) => info.kind,
+            Some(Doc::Vector(_)) | None => return,
+        };
+        self.edit = Some(EditState::new(&path, crate::edit::Media::from_kind(kind)));
+    }
+
     fn set_tool(&mut self, tool: Tool) {
         // Reaching for a tool is itself a request to edit: `Tab` toggles edit
         // mode, but it is not the only way in, and having to press it before
@@ -1850,11 +2009,7 @@ impl App {
         // A tool this document does not have is not a mis-press to complain
         // about, it is a key that means nothing here — the toolbar already
         // says which ones exist.
-        if !self
-            .edit
-            .as_ref()
-            .is_some_and(|s| s.media.allows(tool))
-        {
+        if !self.edit.as_ref().is_some_and(|s| s.media.allows(tool)) {
             return;
         }
         let bounds = self.edit_bounds().unwrap_or_default();
@@ -1990,7 +2145,9 @@ impl App {
             self.commit_save_as();
             return;
         }
-        let Some(bounds) = self.edit_bounds() else { return };
+        let Some(bounds) = self.edit_bounds() else {
+            return;
+        };
         let Some(state) = &mut self.edit else { return };
         if state.text.is_some() {
             annotate::commit_text(state);
@@ -2106,7 +2263,9 @@ impl App {
         if self.edit_mode || !self.showing_edits() {
             return false;
         }
-        let Some(state) = &self.edit else { return false };
+        let Some(state) = &self.edit else {
+            return false;
+        };
         if state.doc.is_clean() {
             return false;
         }
@@ -2236,12 +2395,7 @@ impl App {
             self.gestures.handoff_offset(now),
             self.gestures.dismiss_offset(now) + self.gestures.page_offset(now),
         );
-        Some(Mapping::new(
-            area,
-            content,
-            self.gestures.view(),
-            offset,
-        ))
+        Some(Mapping::new(area, content, self.gestures.view(), offset))
     }
 
     /// The edit layer's share of the pointer. Returns true when it took the
@@ -2272,9 +2426,7 @@ impl App {
                 p
             }
             None => crate::edit::Pointer {
-                pos: input
-                    .pointer
-                    .map(|p| area.center() + egui::vec2(p.x, p.y)),
+                pos: input.pointer.map(|p| area.center() + egui::vec2(p.x, p.y)),
                 down: input.pointer_down,
                 pressed: input.pointer_pressed,
                 released: input.pointer_released,
@@ -2295,9 +2447,10 @@ impl App {
         // The chrome first: a click on the toolbar is not a click on the
         // picture, and neither is a drag on a grade slider.
         let bar = {
-            let painter = self.gfx.as_ref().map(|g| {
-                g.egui_ctx.layer_painter(egui::LayerId::background())
-            });
+            let painter = self
+                .gfx
+                .as_ref()
+                .map(|g| g.egui_ctx.layer_painter(egui::LayerId::background()));
             match (&self.edit, painter) {
                 (Some(state), Some(p)) => Some(ui::editbar::layout(area, state, &p)),
                 _ => None,
@@ -2469,7 +2622,11 @@ impl App {
             // A handle that says what it does before it is grabbed is the
             // difference between a crop tool and a rectangle. Off the handles,
             // the crosshair says a fresh rectangle is what a drag would make.
-            self.cursor = cursor.or(if over_picture { Some(tool_cursor) } else { None });
+            self.cursor = cursor.or(if over_picture {
+                Some(tool_cursor)
+            } else {
+                None
+            });
             return claimed;
         }
         // The hand is left to the gesture layer, which knows whether there is
@@ -2684,7 +2841,9 @@ impl App {
                 .notify("Only a clip has a range to cut".to_string(), false);
             return;
         };
-        let Some(pending) = self.edit.as_ref().map(|s| s.pending_cut) else { return };
+        let Some(pending) = self.edit.as_ref().map(|s| s.pending_cut) else {
+            return;
+        };
         self.apply_cut_press(trim::start_cut(pending, at));
     }
 
@@ -2695,7 +2854,9 @@ impl App {
                 .notify("Only a clip has a range to cut".to_string(), false);
             return;
         };
-        let Some(pending) = self.edit.as_ref().map(|s| s.pending_cut) else { return };
+        let Some(pending) = self.edit.as_ref().map(|s| s.pending_cut) else {
+            return;
+        };
         self.apply_cut_press(trim::end_cut(pending, at));
     }
 
@@ -2710,7 +2871,9 @@ impl App {
     }
 
     fn apply_cut_press(&mut self, press: trim::CutPress) {
-        let Some((info, _)) = self.edit_clip() else { return };
+        let Some((info, _)) = self.edit_clip() else {
+            return;
+        };
         let Some(state) = &mut self.edit else { return };
         match press {
             trim::CutPress::Mark(t) => {
@@ -2733,8 +2896,10 @@ impl App {
                 self.toasts.notify("Cut cancelled".to_string(), false);
             }
             trim::CutPress::NoMark => {
-                self.toasts
-                    .notify("No cut started — ; marks where one begins".to_string(), false);
+                self.toasts.notify(
+                    "No cut started — ; marks where one begins".to_string(),
+                    false,
+                );
             }
             trim::CutPress::Commit(range) => {
                 state.pending_cut = None;
@@ -2774,7 +2939,9 @@ impl App {
         use ui::saveas::Target;
 
         let Some(pos) = pointer.pos else { return true };
-        let Some(dialog) = &self.saveas else { return true };
+        let Some(dialog) = &self.saveas else {
+            return true;
+        };
         let target = ui::saveas::hit(area, dialog, pos, now);
         let covers = ui::saveas::covers(area, dialog, pos, now);
         let sliding = dialog.sliding;
@@ -2863,8 +3030,8 @@ impl App {
 
         if pointer.released {
             if let Some((pressed, _, _)) = self.bar_press.take() {
-                let same = target
-                    .map(|t| ui::editbar::Hit::ExportRow(ui::saveas::hover_id(t)) == pressed);
+                let same =
+                    target.map(|t| ui::editbar::Hit::ExportRow(ui::saveas::hover_id(t)) == pressed);
                 if same == Some(true) {
                     match target {
                         Some(Target::Save) => self.commit_save_as(),
@@ -2899,9 +3066,7 @@ impl App {
             ),
             DocKind::Audio => SaveAs::clip(
                 Media::Audio,
-                crate::videoexport::Container::Audio(crate::videoexport::AudioOnly::same_as(
-                    &path,
-                )),
+                crate::videoexport::Container::Audio(crate::videoexport::AudioOnly::same_as(&path)),
                 has_audio,
             ),
             DocKind::AnimatedStill => SaveAs::animation(dlv_doc::AnimFormat::same_as(&path)),
@@ -3087,8 +3252,7 @@ impl App {
         }));
         // avif is seconds, not milliseconds — say something immediately, and
         // replace it when the file lands.
-        self.toasts
-            .notify(format!("Saving {name}…"), false);
+        self.saving_toast(format!("Saving {name}…"));
         if let Some(state) = &mut self.edit {
             state.saved = true;
         }
@@ -3136,7 +3300,7 @@ impl App {
                 overwrite,
             },
         )));
-        self.toasts.notify(format!("Saving {name}…"), false);
+        self.saving_toast(format!("Saving {name}…"));
         if let Some(state) = &mut self.edit {
             state.saved = true;
         }
@@ -3184,8 +3348,7 @@ impl App {
             edit,
             overwrite,
         }));
-        self.toasts
-            .notify(format!("Saving frame {} as {name}…", index + 1), false);
+        self.saving_toast(format!("Saving frame {} as {name}…", index + 1));
     }
 
     /// `Alt`+`s`: the frame on screen, as a picture, edits and all.
@@ -3251,10 +3414,10 @@ impl App {
                 queue,
             },
         )));
-        self.toasts.notify(
-            format!("Saving frame at {} as {name}…", ui::transport::timecode(at)),
-            false,
-        );
+        self.saving_toast(format!(
+            "Saving frame at {} as {name}…",
+            ui::transport::timecode(at)
+        ));
     }
 
     /// Why the "trim only (no re-encode)" row is unavailable, or `None` when it
@@ -3346,18 +3509,22 @@ impl App {
         };
         // The device is only cloned for the walk that needs it — the stream
         // copy and an audio save never touch the GPU.
-        let (device, queue) = match (has_video && mode == crate::videoexport::Mode::Exact, &self.gfx)
-        {
+        let (device, queue) = match (
+            has_video && mode == crate::videoexport::Mode::Exact,
+            &self.gfx,
+        ) {
             (true, Some(gfx)) => (Some(gfx.device.clone()), Some(gfx.queue.clone())),
             _ => (None, None),
         };
-        saver.submit(crate::export::Job::Video(Box::new(crate::export::VideoJob {
-            plan,
-            overwrite,
-            device,
-            queue,
-        })));
-        self.toasts.notify(format!("Saving {name}…"), false);
+        saver.submit(crate::export::Job::Video(Box::new(
+            crate::export::VideoJob {
+                plan,
+                overwrite,
+                device,
+                queue,
+            },
+        )));
+        self.saving_toast(format!("Saving {name}…"));
         if let Some(state) = &mut self.edit {
             state.saved = true;
         }
@@ -3376,6 +3543,41 @@ impl App {
         })));
     }
 
+    /// The notice a save puts up the moment it is submitted.
+    ///
+    /// Sticky, because a save that is still running is a *state* and not an
+    /// event — an avif still is seconds and a clip is minutes, and a notice
+    /// that faded after two of them would be describing something that is
+    /// still true. And it carries the Cancel, because this toast is the only
+    /// thing on screen that knows a save is happening at all.
+    fn saving_toast(&mut self, message: String) {
+        self.toasts.notify_sticky_with(
+            format!("{message} · Esc to cancel"),
+            false,
+            &[("Cancel", ui::toast::ToastAction::Cancel, true)],
+        );
+    }
+
+    /// Stop whatever is being written. Nothing is left behind: every writer in
+    /// the tree is temp-then-rename, so a cancelled save never replaced a good
+    /// file with half of one and never created a new one at all.
+    ///
+    /// `false` when there was nothing to stop — which is what lets `Esc` fall
+    /// through to its next meaning rather than being swallowed by a save that
+    /// finished while the key was on its way.
+    fn cancel_saves(&mut self) -> bool {
+        let Some(saver) = &mut self.saver else {
+            return false;
+        };
+        if !saver.is_busy() {
+            return false;
+        }
+        saver.cancel_all();
+        // The worker answers with `Cancelled` and that is what writes the
+        // toast; saying so here as well would be two messages for one press.
+        true
+    }
+
     /// A finished save: the toast, and — for an overwrite — throwing away both
     /// the decoded pixels and the edits, because the file on disk now *is* the
     /// edit and applying it twice would double it.
@@ -3386,10 +3588,29 @@ impl App {
             // last update, so a minute-long video export spent most of its
             // life looking like nothing was happening. The next `Progress`
             // replaces this, and the `Ok` at the end retires it.
-            self.toasts.notify_sticky(done.message(), false);
+            //
+            // It is also the only place a save can be called off, so the
+            // notice carries the button that does it — and says which key does
+            // the same thing, because a minutes-long encode is exactly the
+            // moment nobody wants to go looking for the mouse.
+            self.toasts.notify_sticky_with(
+                format!("{} · Esc to cancel", done.message()),
+                false,
+                &[("Cancel", ui::toast::ToastAction::Cancel, true)],
+            );
             return;
         }
         self.toasts.notify(done.message(), done.is_error());
+        // Cancelled is neither a save nor a failure: nothing was written, so
+        // there is no file to re-read and no edit state to reconcile — but the
+        // session is still dirty, because the save that would have cleaned it
+        // never happened.
+        if matches!(done, crate::export::Done::Cancelled { .. }) {
+            if let Some(state) = &mut self.edit {
+                state.saved = false;
+            }
+            return;
+        }
         let crate::export::Done::Ok {
             dest, overwrite, ..
         } = &done
@@ -3593,8 +3814,8 @@ impl App {
                     -crate::playback::VOLUME_STEP
                 };
                 let v = player.nudge_volume(step, now);
-                self.toasts
-                    .notify(format!("Volume {}%", (v * 100.0).round() as i32), false);
+                let pct = (v * 100.0).round() as i32;
+                self.toasts.notify(format!("Volume {pct}%"), false);
             }
             _ => {}
         }
@@ -3609,12 +3830,18 @@ impl App {
     /// way, so the two never disagree about what you are hearing.
     fn volume_or_gain(&mut self, up: bool, now: Instant, held: bool) {
         let editing = self.edit_mode
-            && self
-                .edit
-                .as_ref()
-                .is_some_and(|s| matches!(s.media, crate::edit::Media::Video | crate::edit::Media::Audio));
+            && self.edit.as_ref().is_some_and(|s| {
+                matches!(
+                    s.media,
+                    crate::edit::Media::Video | crate::edit::Media::Audio
+                )
+            });
         if !editing {
-            let cmd = if up { Command::VolumeUp } else { Command::VolumeDown };
+            let cmd = if up {
+                Command::VolumeUp
+            } else {
+                Command::VolumeDown
+            };
             self.transport(cmd, now, held);
             return;
         }
@@ -3757,6 +3984,7 @@ impl App {
             rows.push(Row::Cmd(Command::Rename, "Rename…".into()));
             rows.push(Row::Cmd(Command::Trash, "Move to trash".into()));
             rows.push(Row::Separator);
+            rows.push(Row::Cmd(Command::OpenFile, "Open a file…".into()));
             rows.push(Row::Cmd(Command::Help, "Keyboard shortcuts".into()));
             rows.push(Row::Cmd(Command::Quit, "Quit".into()));
         }
@@ -3767,8 +3995,8 @@ impl App {
         // separator means beats a dozen conditions that have to agree.
         let mut tidy: Vec<Row> = Vec::with_capacity(rows.len());
         for row in rows {
-            let doubled = matches!(row, Row::Separator)
-                && matches!(tidy.last(), None | Some(Row::Separator));
+            let doubled =
+                matches!(row, Row::Separator) && matches!(tidy.last(), None | Some(Row::Separator));
             if !doubled {
                 tidy.push(row);
             }
@@ -3851,6 +4079,15 @@ impl App {
             self.toasts.clear();
             return;
         }
+        // A save that is still running outranks the rest of the ladder while
+        // it lasts. It is the most transient thing on screen and the one with
+        // a clock attached — a clip export is minutes — and its own toast says
+        // this is the key, so the rung cannot be a surprise. Everything below
+        // is exactly one press further away for exactly as long as the encode
+        // takes.
+        if self.cancel_saves() {
+            return;
+        }
         if self.saveas.take().is_some() {
             return;
         }
@@ -3906,12 +4143,7 @@ impl App {
             self.copy_path();
             return;
         };
-        match fileops::encode_png(
-            frame.width,
-            frame.height,
-            &frame.rgba,
-            frame.orientation,
-        ) {
+        match fileops::encode_png(frame.width, frame.height, &frame.rgba, frame.orientation) {
             Ok(png) => {
                 let result = fileops::copy_image_png(&png);
                 self.toasts
@@ -3942,13 +4174,13 @@ impl App {
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 self.library.forget(&path);
-                let remaining = self.siblings.remove_current().is_some();
-                if remaining {
-                    self.after_file_change(None, now);
-                } else {
-                    // The folder is empty now; there is nothing left to look at.
-                    self.quit = true;
-                }
+                self.siblings.remove_current();
+                // Emptying the folder used to quit, which took the undo with
+                // it: the one moment you most want "put that back" is the
+                // moment the window closed. It lands on the blank state
+                // instead — the toast survives, `u` still works, and `o` is
+                // right there if it does not.
+                self.after_file_change(None, now);
                 self.toasts.notify_undoable(
                     format!("Trashed {name}"),
                     ui::toast::Undoable::Trash(trashed),
@@ -3976,18 +4208,63 @@ impl App {
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 self.library.forget(&path);
-                if self.siblings.remove_current().is_some() {
-                    self.after_file_change(None, now);
-                } else {
-                    self.quit = true;
-                }
-                self.toasts.notify(format!("Deleted {name} — permanently"), false);
+                self.siblings.remove_current();
+                self.after_file_change(None, now);
+                self.toasts
+                    .notify(format!("Deleted {name} — permanently"), false);
             }
             Err(e) => {
                 log::warn!("delete {}: {e}", path.display());
                 self.toasts.notify(format!("Delete failed: {e}"), true);
             }
         }
+    }
+
+    /// `o` — ask the desktop for a file (`dbus.rs`).
+    ///
+    /// The dialog is another process's window and it blocks for as long as
+    /// someone is looking at it, so nothing here waits for it: the request
+    /// goes to a thread and `poll_workers` picks the answer up. The viewer
+    /// stays completely live in the meantime — you can go on arrowing through
+    /// the folder you are in while the chooser is open.
+    fn open_picker(&mut self) {
+        if self.picker.is_some() {
+            // A second `o` on a chooser that is already up would be a second
+            // chooser, and the first one would still be there to answer.
+            return;
+        }
+        // Opening another file is a departure, so unsaved edits get the same
+        // question a navigation gets — asked *here*, before a dialog goes up,
+        // rather than after someone has already chosen. A second `o` is the
+        // "press again to discard" the question asks for.
+        if self.guard_navigation(0) {
+            return;
+        }
+        let waker = self.library.waker_handle();
+        self.picker = Some(fileops::pick_file(std::sync::Arc::new(move || {
+            if let Some(w) = waker.get() {
+                w();
+            }
+        })));
+    }
+
+    /// A file the chooser handed back: open it, and take its folder with it so
+    /// `←`/`→` walk the new directory rather than the one we arrived in.
+    fn open_path(&mut self, path: PathBuf, now: Instant) {
+        if !path.exists() {
+            self.toasts
+                .notify(format!("{} does not exist", path.display()), true);
+            return;
+        }
+        let path = path.canonicalize().unwrap_or(path);
+        if Some(path.as_path()) == self.siblings.current() {
+            return;
+        }
+        // Re-decoded rather than trusted: the chooser may well have been used
+        // to point at a file this session has already seen and since written.
+        self.library.forget(&path);
+        self.siblings = Siblings::for_file(&path);
+        self.after_file_change(None, now);
     }
 
     fn undo(&mut self) {
@@ -4045,12 +4322,10 @@ impl App {
             // the gesture layer wants the real page aspect from the first frame
             // — not the placeholder's, and not 1×1.
             .or_else(|| {
-                self.vector
-                    .as_ref()
-                    .map(|v| {
-                        let (w, h) = v.nominal();
-                        Vec2::new(w as f32, h as f32)
-                    })
+                self.vector.as_ref().map(|v| {
+                    let (w, h) = v.nominal();
+                    Vec2::new(w as f32, h as f32)
+                })
             })
             .or_else(|| self.placeholder.as_ref().map(Texture::display_size))
             .unwrap_or(Vec2::new(1.0, 1.0));
@@ -4095,7 +4370,9 @@ impl App {
                 pointer_down: i.pointer.primary_down(),
                 pointer_pressed: i.pointer.primary_pressed(),
                 pointer_released: i.pointer.primary_released(),
-                pointer_double: i.pointer.button_double_clicked(egui::PointerButton::Primary),
+                pointer_double: i
+                    .pointer
+                    .button_double_clicked(egui::PointerButton::Primary),
                 shift: i.modifiers.shift,
                 secondary_pressed: i.pointer.button_pressed(egui::PointerButton::Secondary),
                 pointer_delta: Vec2::new(i.pointer.delta().x, i.pointer.delta().y),
@@ -4125,7 +4402,9 @@ impl App {
         let (events, wheel) = ctx.input(|i| (i.events.clone(), i.smooth_scroll_delta.y));
         for event in events {
             match event {
-                egui::Event::Key { key, pressed: true, .. } => match key {
+                egui::Event::Key {
+                    key, pressed: true, ..
+                } => match key {
                     egui::Key::Escape => {
                         self.help.close();
                         return;
@@ -4264,12 +4543,7 @@ impl App {
             return out;
         }
         // Same for the text-annotation field: `q` types a q.
-        if self.edit_mode
-            && self
-                .edit
-                .as_ref()
-                .is_some_and(|s| s.text.is_some())
-        {
+        if self.edit_mode && self.edit.as_ref().is_some_and(|s| s.text.is_some()) {
             return out;
         }
         // …and for the help sheet, which is a filter field the moment it is up.
@@ -4474,6 +4748,8 @@ impl App {
             // A hover fading out after the pointer has left produces no input
             // events of its own; without this the trail freezes half-lit.
             || self.hovers.animating()
+            // The blank state's buttons keep their own, for the same reason.
+            || self.blank_hovers.animating()
             // …and the menu's rows have fades of their own, on their own
             // tracker.
             || self.menu.as_ref().is_some_and(ui::menu::Menu::animating)
@@ -4641,6 +4917,10 @@ impl App {
                 // The rest of the chrome: a button is a button wherever it is.
                 let on_button = self.toasts.button_hit(pos).is_some()
                     || self
+                        .blank_hits
+                        .as_ref()
+                        .is_some_and(|h| h.at(pos).is_some())
+                    || self
                         .transport_hits
                         .as_ref()
                         .is_some_and(|h| h.glyph.contains(pos));
@@ -4726,6 +5006,19 @@ impl App {
         // question rather than to a bindable command.
         if input.pointer_released && !modal {
             if let Some(pos) = ui.ctx().input(|i| i.pointer.interact_pos()) {
+                // The blank state's buttons are the keys they advertise, so
+                // they go through the router exactly as the keys do.
+                if let Some(hit) = self.blank_hits.as_ref().and_then(|h| h.at(pos)) {
+                    commands.push((
+                        match hit {
+                            ui::blank::BlankHit::Open => Command::OpenFile,
+                            ui::blank::BlankHit::Help => Command::Help,
+                            ui::blank::BlankHit::Quit => Command::Quit,
+                        },
+                        false,
+                        Mods::NONE,
+                    ));
+                }
                 match self.toasts.button_hit(pos) {
                     Some(ui::toast::ToastAction::Undo) => {
                         commands.push((Command::Undo, false, Mods::NONE));
@@ -4734,6 +5027,9 @@ impl App {
                         commands.push((Command::Save, false, Mods::NONE));
                     }
                     Some(ui::toast::ToastAction::Discard) => self.discard_and_navigate(),
+                    Some(ui::toast::ToastAction::Cancel) => {
+                        self.cancel_saves();
+                    }
                     Some(ui::toast::ToastAction::Delete)
                         if self.delete_confirm.take().is_some() =>
                     {
@@ -4792,8 +5088,40 @@ impl App {
         self.tick_vector(&input);
         self.tick_grade();
         self.tick_preview_bake(ui.ctx());
-        self.draw_content(&painter, area, input.now, pointer_pos, input.pointer_down);
+        if self.has_file() {
+            self.blank_hits = None;
+            self.blank_hovers.tick(None, None, input.now);
+            self.draw_content(&painter, area, input.now, pointer_pos, input.pointer_down);
+        } else {
+            self.draw_blank(&painter, area, &input, pointer_pos);
+        }
         self.draw_overlays(ui, area, input.now);
+    }
+
+    /// The empty window: the panel, its fades, and its pointer.
+    ///
+    /// It answers the pointer itself rather than going through the gesture
+    /// layer, because there is nothing to gesture at — no picture to swipe,
+    /// zoom or dismiss. What there is, is three buttons.
+    fn draw_blank(
+        &mut self,
+        painter: &egui::Painter,
+        area: egui::Rect,
+        input: &gesture::Input,
+        pointer: Option<egui::Pos2>,
+    ) {
+        let hot = pointer
+            .filter(|_| self.menu.is_none() && !self.help.open)
+            .and_then(|p| self.blank_hits.as_ref().and_then(|h| h.at(p)));
+        if input.pointer_pressed {
+            self.blank_press = hot;
+        }
+        if !input.pointer_down {
+            self.blank_press = None;
+        }
+        self.blank_hovers
+            .tick(hot, self.blank_press.filter(|p| Some(*p) == hot), input.now);
+        self.blank_hits = Some(ui::blank::draw(painter, area, &self.blank_hovers));
     }
 
     // ── Temporal media ─────────────────────────────────────────────────────
@@ -4934,8 +5262,8 @@ impl App {
         }
         match self.scrub_spring {
             Some((from, at)) => {
-                let t = now.saturating_duration_since(at).as_secs_f32()
-                    / SCRUB_SPRING.as_secs_f32();
+                let t =
+                    now.saturating_duration_since(at).as_secs_f32() / SCRUB_SPRING.as_secs_f32();
                 if t >= 1.0 {
                     0.0
                 } else {
@@ -4982,7 +5310,9 @@ impl App {
         // clip is WYSIWYG at full playback rate and by construction — the
         // export walks the file through the same call.
         let Some(gfx) = &mut self.gfx else { return };
-        let Some(player) = &mut self.player else { return };
+        let Some(player) = &mut self.player else {
+            return;
+        };
         player.set_gain(gain);
         if let Some(frame) = player.frame(&gfx.device, &gfx.queue, &mut gfx.renderer, &grade) {
             self.image = Some(Texture {
@@ -5026,7 +5356,16 @@ impl App {
         if let (Some(out), Some(slide)) = (&self.outgoing, self.gestures.slide()) {
             let p = slide.progress(now);
             let out_x = x - slide.direction * area.width();
-            draw_item(painter, area, out, View::FIT, out_x, 0.0, 1.0 - p * 0.15, None);
+            draw_item(
+                painter,
+                area,
+                out,
+                View::FIT,
+                out_x,
+                0.0,
+                1.0 - p * 0.15,
+                None,
+            );
             let _ = p;
         } else if self.outgoing.is_some() {
             // No slide (instant keyboard switch): the old frame stands in until
@@ -5057,9 +5396,7 @@ impl App {
                     continue;
                 };
                 match self.neighbours.iter().find(|(p, _)| p == path) {
-                    Some((_, tex)) => {
-                        draw_item(painter, area, tex, View::FIT, nx, 0.0, 1.0, None)
-                    }
+                    Some((_, tex)) => draw_item(painter, area, tex, View::FIT, nx, 0.0, 1.0, None),
                     // No pixels yet (a video, a PDF, a still mid-decode): a
                     // quiet slab at the file's own aspect, riding the same
                     // offset — never its name.
@@ -5135,7 +5472,14 @@ impl App {
             (None, None) if self.vector.is_some() => {
                 if let Some(v) = &self.vector {
                     let (w, h) = v.nominal();
-                    draw_blank_page(painter, area, Vec2::new(w as f32, h as f32), view, x, dismiss);
+                    draw_blank_page(
+                        painter,
+                        area,
+                        Vec2::new(w as f32, h as f32),
+                        view,
+                        x,
+                        dismiss,
+                    );
                 }
             }
             // Nothing decoded yet. At rest the file name is the first frame
@@ -5188,7 +5532,11 @@ impl App {
             let edit_mode = self.edit_mode;
             if let Some(player) = &mut self.player {
                 let state = player.state_at(now);
-                let alpha = if edit_mode { 1.0 } else { player.strip_alpha(now) };
+                let alpha = if edit_mode {
+                    1.0
+                } else {
+                    player.strip_alpha(now)
+                };
                 self.transport_hits = ui::transport::draw(
                     painter,
                     area,
@@ -5196,10 +5544,12 @@ impl App {
                     alpha,
                     pointer,
                     grab,
-                    marks.as_ref().map(|(doc, pending_cut)| ui::transport::Marks {
-                        doc,
-                        pending_cut: *pending_cut,
-                    }),
+                    marks
+                        .as_ref()
+                        .map(|(doc, pending_cut)| ui::transport::Marks {
+                            doc,
+                            pending_cut: *pending_cut,
+                        }),
                 );
             }
         }
@@ -5299,7 +5649,9 @@ impl App {
         let field = egui::Rect::from_min_size(
             at,
             egui::vec2(
-                (text_w + size * 0.8).min(area.right() - at.x - 12.0).max(size * 0.8),
+                (text_w + size * 0.8)
+                    .min(area.right() - at.x - 12.0)
+                    .max(size * 0.8),
                 row_h,
             ),
         );
@@ -5437,11 +5789,7 @@ impl App {
         if bar_up {
             let (index, total) = (self.siblings.index(), self.siblings.len());
             let meta = self.meta.get_or_insert_with(|| {
-                Meta::read(
-                    self.siblings.current().unwrap_or(Path::new("")),
-                    None,
-                    None,
-                )
+                Meta::read(self.siblings.current().unwrap_or(Path::new("")), None, None)
             });
             let dates = ui::info::draw_bar(&painter, area, meta, index, total);
             // The raw stamp, for the pointer that went looking for it.
@@ -5507,8 +5855,7 @@ impl App {
         }
 
         if self.help.open {
-            self.help.scroll =
-                ui::help::draw(&painter, area, &self.keymap, &mut self.help);
+            self.help.scroll = ui::help::draw(&painter, area, &self.keymap, &mut self.help);
         }
 
         if let Some(rename) = &mut self.rename {
@@ -5750,8 +6097,7 @@ fn draw_item(
     };
     let fitted = gesture::fit_size(display, Vec2::new(rect.width(), rect.height()));
     let size = egui::vec2(fitted.x * view.scale, fitted.y * view.scale);
-    let centre = rect.center()
-        + egui::vec2(view.pan.x + x_offset, view.pan.y + y_offset);
+    let centre = rect.center() + egui::vec2(view.pan.x + x_offset, view.pan.y + y_offset);
     let placed = egui::Rect::from_center_size(centre, size);
 
     // Nothing outside the window needs tessellating — during a slide, half of
@@ -5766,14 +6112,7 @@ fn draw_item(
     let full = tex.display_size();
     let window = crop
         .filter(|c| c.width() >= 1.0 && c.height() >= 1.0)
-        .map(|c| {
-            [
-                c.x0 / full.x,
-                c.y0 / full.y,
-                c.x1 / full.x,
-                c.y1 / full.y,
-            ]
-        })
+        .map(|c| [c.x0 / full.x, c.y0 / full.y, c.x1 / full.x, c.y1 / full.y])
         .unwrap_or([0.0, 0.0, 1.0, 1.0]);
     push_oriented_quad(&mut mesh, placed, tex.orientation, tint, window);
     // Clip to the window so a zoomed or sliding image cannot paint over the
@@ -5927,7 +6266,12 @@ mod tests {
         let mut state = EditState::new(Path::new("/tmp/x.gif"), crate::edit::Media::Animated);
         assert!(!state.is_dirty(), "a fresh session is not dirty");
         state.push(AnnotOp::Rect {
-            rect: Rect { x0: 4.0, y0: 4.0, x1: 30.0, y1: 20.0 },
+            rect: Rect {
+                x0: 4.0,
+                y0: 4.0,
+                x1: 30.0,
+                y1: 20.0,
+            },
             style: Style::default(),
             angle: 0.0,
         });
@@ -5964,7 +6308,9 @@ mod tests {
         // Still frame 3, not frame 0: the loop was picked up, not restarted.
         assert_eq!(state.anim.frame_at(state.elapsed(later)), 3);
         assert_eq!(
-            state.anim.frame_at(state.elapsed(later + Duration::from_micros(200_000))),
+            state
+                .anim
+                .frame_at(state.elapsed(later + Duration::from_micros(200_000))),
             5
         );
     }
@@ -6018,9 +6364,19 @@ mod tests {
         state.frozen_at = Some(0);
 
         let doc = dlv_doc::edit::EditDoc {
-            crop: Some(Rect { x0: 1.0, y0: 0.0, x1: 3.0, y1: 2.0 }),
+            crop: Some(Rect {
+                x0: 1.0,
+                y0: 0.0,
+                x1: 3.0,
+                y1: 2.0,
+            }),
             annots: vec![AnnotOp::Rect {
-                rect: Rect { x0: 0.0, y0: 0.0, x1: 2.0, y1: 1.0 },
+                rect: Rect {
+                    x0: 0.0,
+                    y0: 0.0,
+                    x1: 2.0,
+                    y1: 1.0,
+                },
                 style: Style::default(),
                 angle: 0.0,
             }],

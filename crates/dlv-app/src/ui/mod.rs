@@ -11,6 +11,7 @@
 //! the window edge under white type — so they read as chrome the picture is
 //! *under* rather than as boxes sitting on it.
 
+pub mod blank;
 pub mod dismiss;
 pub mod editbar;
 pub mod gradepanel;

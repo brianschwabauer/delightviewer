@@ -157,12 +157,51 @@ pub fn save(
     orientation: Orientation,
     edit: &EditDoc,
 ) -> Result<u64> {
+    save_cancellable(dest, format, width, height, rgba, orientation, edit, &|| {
+        false
+    })
+}
+
+/// [`save`], with a way out.
+///
+/// A still is one bake and one encode with no loop to interrupt, so there is
+/// nowhere to poll *inside* it — but an avif still is seconds of libaom, and a
+/// queue of them is longer than that. `cancelled` is therefore asked at the
+/// two moments that exist: before the expensive part starts, and again before
+/// the rename that makes the file real. A cancel that arrives in between costs
+/// one wasted encode and changes nothing on disk, which is the honest trade
+/// for not being able to stop the encoder itself.
+#[allow(clippy::too_many_arguments)]
+pub fn save_cancellable(
+    dest: &Path,
+    format: Format,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    orientation: Orientation,
+    edit: &EditDoc,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<u64> {
+    if cancelled() {
+        return Err(DocError::Cancelled);
+    }
     let baked = bake(width, height, rgba, orientation, edit)?;
-    write(dest, &baked, format)
+    write_cancellable(dest, &baked, format, cancelled)
 }
 
 /// Encode `baked` and put it at `dest`. Returns the file size in bytes.
 pub fn write(dest: &Path, baked: &Baked, format: Format) -> Result<u64> {
+    write_cancellable(dest, baked, format, &|| false)
+}
+
+/// [`write`], asked once more whether it is still wanted before the rename —
+/// the last moment at which nothing has happened to the destination yet.
+pub fn write_cancellable(
+    dest: &Path,
+    baked: &Baked,
+    format: Format,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<u64> {
     let temp = temp_sibling(dest);
     let result = match format {
         Format::Png | Format::Jpeg(_) => {
@@ -174,6 +213,10 @@ pub fn write(dest: &Path, baked: &Baked, format: Format) -> Result<u64> {
     if let Err(e) = result {
         let _ = std::fs::remove_file(&temp);
         return Err(e);
+    }
+    if cancelled() {
+        let _ = std::fs::remove_file(&temp);
+        return Err(DocError::Cancelled);
     }
     if let Err(e) = std::fs::rename(&temp, dest) {
         let _ = std::fs::remove_file(&temp);
@@ -645,6 +688,63 @@ mod tests {
             baked.rgba[i + 2],
             baked.rgba[i + 3],
         ]
+    }
+
+    /// A cancelled save leaves the destination exactly as it found it — which
+    /// for an overwrite means the file that is already there is untouched, and
+    /// that is the whole reason the cancel is asked *before* the rename.
+    #[test]
+    fn a_cancelled_save_never_touches_the_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let fresh = dir.path().join("new.png");
+        let err = save_cancellable(
+            &fresh,
+            Format::Png,
+            8,
+            8,
+            &canvas(8, 8, 90),
+            Orientation::Normal,
+            &EditDoc::default(),
+            &|| true,
+        )
+        .expect_err("a cancel is an Err");
+        assert!(matches!(err, DocError::Cancelled), "{err}");
+        assert!(!fresh.exists(), "a cancelled save created a file");
+
+        // The same, over a file that already exists.
+        let existing = dir.path().join("old.png");
+        save(
+            &existing,
+            Format::Png,
+            8,
+            8,
+            &canvas(8, 8, 10),
+            Orientation::Normal,
+            &EditDoc::default(),
+        )
+        .unwrap();
+        let before = std::fs::read(&existing).unwrap();
+        let err = save_cancellable(
+            &existing,
+            Format::Png,
+            8,
+            8,
+            &canvas(8, 8, 250),
+            Orientation::Normal,
+            &EditDoc::default(),
+            &|| true,
+        )
+        .expect_err("a cancel is an Err");
+        assert!(matches!(err, DocError::Cancelled), "{err}");
+        assert_eq!(std::fs::read(&existing).unwrap(), before);
+        // …and no sibling temp file was left lying beside it.
+        let strays: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n != "old.png")
+            .collect();
+        assert!(strays.is_empty(), "left behind: {strays:?}");
     }
 
     /// A turned rectangle lands where it is turned to, and not where it was

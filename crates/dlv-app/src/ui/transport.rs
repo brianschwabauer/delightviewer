@@ -224,7 +224,12 @@ pub fn draw(
     // Right-hand labels: total duration, plus the shuttle rate and the mute
     // state when they are not the boring answer.
     let mut right = strip.right();
-    if state.muted || state.volume < 0.999 {
+    // A level above 100% is as much "not the boring answer" as one below it,
+    // and it is the one the eye should be able to find: a boost is the app
+    // adding something that is not in the file, so it says so in the accent
+    // colour rather than in the dim one a quiet level gets.
+    let boosted = state.volume > 1.001;
+    if state.muted || state.volume < 0.999 || boosted {
         let label = if state.muted {
             "muted".to_string()
         } else {
@@ -236,7 +241,14 @@ pub fn draw(
             Align2::RIGHT_CENTER,
             &label,
             font.clone(),
-            a(if state.muted { ACCENT } else { TEXT_DIM }, 1.0),
+            a(
+                if state.muted || boosted {
+                    ACCENT
+                } else {
+                    TEXT_DIM
+                },
+                1.0,
+            ),
         );
         right -= w + GAP;
     }

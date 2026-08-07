@@ -79,6 +79,15 @@ pub enum DocError {
 
     #[error("media error: {0}")]
     Media(#[from] dv_media::MediaError),
+
+    /// The caller asked for the save to stop, and it stopped. Not a failure:
+    /// nothing went wrong, someone changed their mind — so the app reports it
+    /// as its own kind of outcome rather than as an error toast.
+    ///
+    /// Every writer in this crate is temp-then-rename, so a cancelled save has
+    /// always left the destination exactly as it found it.
+    #[error("cancelled")]
+    Cancelled,
 }
 
 /// Result alias for this crate.

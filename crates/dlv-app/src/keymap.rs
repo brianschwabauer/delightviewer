@@ -425,7 +425,24 @@ impl Keymap {
         reg(View, vec![Chord::plain(Key::I)], Command::ToggleInfo);
         reg(View, vec![Chord::plain(Key::Y)], Command::CopyImage);
         reg(View, vec![Chord::shift(Key::Y)], Command::CopyPath);
+        // `o` opens **another file** — the desktop's own chooser, so a viewer
+        // that was launched on one picture is not stuck with the folder it
+        // arrived in. It is bound in View only: `o` in edit mode is the out
+        // point of a trim, and a key that changes the file out from under a
+        // half-marked clip is not a key anyone wants under their hand there.
+        reg(View, vec![Chord::plain(Key::O)], Command::OpenFile);
         reg(View, vec![Chord::plain(Key::D)], Command::Trash);
+        // The Delete key means what it means everywhere else on the machine,
+        // alongside `d`/`D`: gone-but-recoverable, and `Ctrl` for gone. Bound
+        // in View, so edit mode's Delete (the selected annotation) still
+        // shadows it — deleting a *file* while marking one up is never what
+        // the key in your hand was for.
+        reg(View, vec![Chord::plain(Key::Delete)], Command::Trash);
+        reg(
+            View,
+            vec![Chord { mods: Mods { ctrl: true, shift: false, alt: false }, key: Key::Delete }],
+            Command::Delete,
+        );
         // The shifted twin of the shifted-is-more-of-the-same pattern the rest
         // of this table follows: `d` is reversible, `D` is not — which is why
         // the router makes `D` ask before it acts (`ask_delete`): the two are
@@ -1171,6 +1188,26 @@ mod tests {
             km.lookup(&view, &[], Chord::shift(Key::R)),
             Lookup::Match(Command::RenameFresh)
         );
+        // Delete is the same pair on the key everything else on the machine
+        // uses for it — and in edit mode it still belongs to the annotation.
+        assert_eq!(
+            km.lookup(&view, &[], Chord::plain(Key::Delete)),
+            Lookup::Match(Command::Trash)
+        );
+        let ctrl_delete = Chord {
+            mods: Mods { ctrl: true, shift: false, alt: false },
+            key: Key::Delete,
+        };
+        assert_eq!(
+            km.lookup(&view, &[], ctrl_delete),
+            Lookup::Match(Command::Delete)
+        );
+        assert_eq!(
+            km.lookup(&edit, &[], Chord::plain(Key::Delete)),
+            Lookup::Match(Command::DeleteAnnot)
+        );
+        // …and the help sheet still teaches the letters, which are shorter.
+        assert_eq!(km.binding_label(Command::Trash).as_deref(), Some("d"));
         // `0` is one command in both modes — "put back whatever is on screen"
         // — and the router decides whether that is the edits or the view.
         for ctxs in [view.as_slice(), edit.as_slice()] {
@@ -1233,9 +1270,13 @@ mod tests {
         }
         // …and the help sheet teaches Ctrl+r, not one of the aliases.
         assert_eq!(km.binding_label(Command::Redo).as_deref(), Some("Ctrl+r"));
-        // `o` is only ever the out point now: OpenWith is gone, so the key
-        // means nothing in view mode and cannot launch anything by mistake.
-        assert_eq!(km.lookup(&view, &[], Chord::plain(Key::O)), Lookup::None);
+        // `o` is two things, one per mode, and neither of them is the old
+        // OpenWith: open *a file* in view mode, the out point of a trim in
+        // edit mode. Edit is the more specific context, so it wins there.
+        assert_eq!(
+            km.lookup(&view, &[], Chord::plain(Key::O)),
+            Lookup::Match(Command::OpenFile)
+        );
         assert_eq!(
             km.lookup(&edit, &[], Chord::plain(Key::O)),
             Lookup::Match(Command::SetOut)

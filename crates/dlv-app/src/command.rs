@@ -160,6 +160,7 @@ commands! {
     SaveFrameAs,      "save-frame-as",    "Save this frame as…",       Edit;
 
     // File operations (§5, §6 M1).
+    OpenFile,         "open-file",        "Open a file…",              File;
     CopyImage,        "copy-image",       "Copy image to clipboard",   File;
     CopyPath,         "copy-path",        "Copy file path",            File;
     Trash,            "trash",            "Move to trash",             File;

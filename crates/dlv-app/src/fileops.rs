@@ -134,6 +134,38 @@ fn orient_pixels(
     (dw, dh, out)
 }
 
+/// What an open-a-file request came back with. `Cancelled` is a first-class
+/// answer, not a failure: closing the picker is a decision.
+pub enum Picked {
+    File(PathBuf),
+    Cancelled,
+    Failed(String),
+}
+
+/// `o` — the desktop's own file chooser, off the event loop.
+///
+/// The dialog blocks for as long as someone is looking at it, which on a
+/// terminal file chooser is "until yazi exits". So it runs on a thread and
+/// answers on a channel, and the caller rings the event loop's doorbell when
+/// it does — the same shape every other worker in the app has.
+pub fn pick_file(waker: crate::state::Waker) -> std::sync::mpsc::Receiver<Picked> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let filter = dlv_doc::siblings::OPENABLE_EXTENSIONS;
+        let answer = match crate::dbus::pick_file("Open a media file", filter) {
+            Ok(Some(path)) => Picked::File(path),
+            Ok(None) => Picked::Cancelled,
+            Err(e) => {
+                log::warn!("file chooser: {e}");
+                Picked::Failed(e)
+            }
+        };
+        let _ = tx.send(answer);
+        waker();
+    });
+    rx
+}
+
 /// A trash that can be put back (§5 `d` + undo toast).
 #[derive(Debug, Clone)]
 pub struct Trashed {
@@ -145,8 +177,28 @@ pub struct Trashed {
     uri: Option<String>,
 }
 
+/// A destructive operation must never be handed a path that is not one.
+///
+/// This is not defensive padding; it is a real bug's fence. `App::path()`
+/// answers the **empty path** when no file is open, and `gio trash ""`
+/// resolves that against the process's working directory — so a `d` on the
+/// blank state trashed the whole directory delightviewer had been launched
+/// from. The router refuses those commands now, and this refuses them again
+/// here, because the router is a list somebody has to remember to add to and
+/// this is the last gate before a subprocess that deletes things.
+fn require_path(path: &Path) -> Result<(), String> {
+    if path.as_os_str().is_empty() {
+        return Err("no file is open".to_string());
+    }
+    if path.is_dir() {
+        return Err(format!("{} is a directory", path.display()));
+    }
+    Ok(())
+}
+
 /// `gio trash` the file. Returns the handle the undo toast needs.
 pub fn trash(path: &Path) -> Result<Trashed, String> {
+    require_path(path)?;
     let output = Command::new("gio")
         .arg("trash")
         .arg(path)
@@ -207,6 +259,7 @@ pub fn untrash(t: &Trashed) -> Result<(), String> {
 /// looked at the file and are sure. Nothing here is recoverable, which is why
 /// it is on the shifted key and why the toast that follows says so.
 pub fn delete(path: &Path) -> Result<(), String> {
+    require_path(path)?;
     std::fs::remove_file(path).map_err(|e| e.to_string())
 }
 
@@ -214,6 +267,7 @@ pub fn delete(path: &Path) -> Result<(), String> {
 /// directory, so typing a bare name is a rename and typing a path is a move —
 /// both of which are what someone editing the name would expect.
 pub fn rename(path: &Path, new_name: &str) -> Result<PathBuf, String> {
+    require_path(path)?;
     let new_name = new_name.trim();
     if new_name.is_empty() {
         return Err("name cannot be empty".to_string());
@@ -298,6 +352,24 @@ mod tests {
         let (w, h, out) = orient_pixels(2, 1, &rgba, dlv_doc::Orientation::Normal);
         assert_eq!((w, h), (2, 1));
         assert_eq!(out, rgba);
+    }
+
+    /// The blank-state bug, pinned. `App::path()` is the empty path with no
+    /// file open, and `gio trash ""` resolves it against the working
+    /// directory — which is how a stray `d` trashed a whole source tree.
+    /// Nothing destructive may accept a path that is not a file.
+    #[test]
+    fn the_destructive_operations_refuse_a_path_that_is_not_a_file() {
+        let empty = Path::new("");
+        assert!(trash(empty).is_err());
+        assert!(delete(empty).is_err());
+        assert!(rename(empty, "whatever.png").is_err());
+
+        // …and a directory is not a file either, whatever it is called.
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert!(trash(dir.path()).is_err());
+        assert!(delete(dir.path()).is_err());
+        assert!(dir.path().exists(), "a refused call still removed it");
     }
 
     #[test]

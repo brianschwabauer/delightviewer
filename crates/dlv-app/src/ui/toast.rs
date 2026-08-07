@@ -50,6 +50,8 @@ pub enum ToastAction {
     Save,
     Discard,
     Delete,
+    /// Stop the save this toast is reporting on.
+    Cancel,
 }
 
 struct Button {
@@ -100,6 +102,21 @@ impl Toasts {
     /// ([`STICKY_LIFETIME`]). Replacing it is what `notify` already does, so
     /// the *next* message clears it whatever kind that message is.
     pub fn notify_sticky(&mut self, message: impl Into<String>, error: bool) {
+        self.notify_sticky_with(message, error, &[]);
+    }
+
+    /// A sticky toast with something to press.
+    ///
+    /// The running-save toast is the case this exists for: it is a *state*
+    /// (`notify_sticky`) and it is also the only place the save can be called
+    /// off, so it needs both halves. A question's buttons expire with the
+    /// question; these do not, because the thing they act on is still running.
+    pub fn notify_sticky_with(
+        &mut self,
+        message: impl Into<String>,
+        error: bool,
+        buttons: &[(&'static str, ToastAction, bool)],
+    ) {
         self.current = Some(Toast {
             message: message.into(),
             error,
@@ -107,7 +124,15 @@ impl Toasts {
             born: Instant::now(),
             lifetime: STICKY_LIFETIME,
             sticky: true,
-            buttons: Vec::new(),
+            buttons: buttons
+                .iter()
+                .map(|&(label, action, danger)| Button {
+                    label,
+                    action,
+                    danger,
+                    rect: None,
+                })
+                .collect(),
         });
     }
 

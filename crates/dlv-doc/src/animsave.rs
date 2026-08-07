@@ -190,8 +190,20 @@ pub fn has_transparency(anim: &Animation) -> bool {
         .any(|f| f.rgba.chunks_exact(4).any(|p| p[3] != 255))
 }
 
+/// The progress callback, which is also the way out.
+///
+/// It is called once per frame with `0.0..=1.0`, and what it **returns** is
+/// "keep going". An animated save is the one still path with a real loop in
+/// it, so the frame boundary is where a cancel can be honoured promptly — and
+/// a callback that already runs once per frame is the natural place to ask,
+/// rather than a second channel that would have to be polled at the same rate
+/// to do the same job.
+pub type Progress<'a> = &'a mut dyn FnMut(f32) -> bool;
+
 /// Bake and write the whole animation, atomically. `progress` is called with
-/// `0.0..=1.0` as frames go by — §6 M6's "frame n/N" toast.
+/// `0.0..=1.0` as frames go by — §6 M6's "frame n/N" toast — and returning
+/// `false` from it stops the save with [`DocError::Cancelled`], leaving the
+/// destination untouched.
 ///
 /// Every write is temp-then-rename, exactly as `save::write` does it: an
 /// interrupted save must never leave a half-encoded animation where a good one
@@ -202,7 +214,7 @@ pub fn save_animation(
     anim: &Animation,
     orientation: Orientation,
     edit: &EditDoc,
-    progress: &mut dyn FnMut(f32),
+    progress: Progress,
 ) -> Result<u64> {
     if anim.frames.is_empty() {
         return Err(DocError::Decode("save: the animation has no frames".into()));
@@ -256,7 +268,7 @@ fn write_gif(
     anim: &Animation,
     orientation: Orientation,
     edit: &EditDoc,
-    progress: &mut dyn FnMut(f32),
+    progress: Progress,
 ) -> Result<()> {
     use image::codecs::gif::{GifEncoder, Repeat};
 
@@ -287,7 +299,9 @@ fn write_gif(
         encoder
             .encode_frame(frame)
             .map_err(|e| DocError::Decode(format!("gif: {e}")))?;
-        progress((i + 1) as f32 / n as f32);
+        if !progress((i + 1) as f32 / n as f32) {
+            return Err(DocError::Cancelled);
+        }
     }
     Ok(())
 }
@@ -303,7 +317,7 @@ fn write_apng(
     anim: &Animation,
     orientation: Orientation,
     edit: &EditDoc,
-    progress: &mut dyn FnMut(f32),
+    progress: Progress,
 ) -> Result<()> {
     let n = anim.frames.len();
     let first = bake_frame(anim, 0, orientation, edit)?;
@@ -340,7 +354,9 @@ fn write_apng(
         writer
             .write_image_data(&baked.rgba)
             .map_err(|e| DocError::Decode(format!("apng: {e}")))?;
-        progress((i + 1) as f32 / n as f32);
+        if !progress((i + 1) as f32 / n as f32) {
+            return Err(DocError::Cancelled);
+        }
     }
     writer
         .finish()
@@ -420,7 +436,7 @@ fn write_ffmpeg(
     anim: &Animation,
     orientation: Orientation,
     edit: &EditDoc,
-    progress: &mut dyn FnMut(f32),
+    progress: Progress,
 ) -> Result<()> {
     use std::process::{Command, Stdio};
 
@@ -481,7 +497,9 @@ fn write_ffmpeg(
             stdin
                 .write_all(&rgba)
                 .map_err(|e| DocError::Decode(format!("piping a frame to ffmpeg: {e}")))?;
-            progress((i + 1) as f32 / n as f32);
+            if !progress((i + 1) as f32 / n as f32) {
+                return Err(DocError::Cancelled);
+            }
         }
         stdin.flush().ok();
         Ok(()) // stdin drops here → EOF → ffmpeg finalizes
@@ -765,7 +783,10 @@ mod tests {
                 &source,
                 Orientation::Normal,
                 &edit,
-                &mut |f| seen.push(f),
+                &mut |f| {
+                    seen.push(f);
+                    true
+                },
             )
             .unwrap_or_else(|e| panic!("{name}: {e}"));
             assert!(bytes > 0, "{name} is empty");
@@ -836,7 +857,7 @@ mod tests {
                 &source,
                 Orientation::Normal,
                 &edit,
-                &mut |_| {},
+                &mut |_| true,
             )
             .unwrap_or_else(|e| panic!("{name}: {e}"));
             assert!(bytes > 0, "{name} is empty");
@@ -876,7 +897,7 @@ mod tests {
             &source,
             Orientation::Normal,
             &EditDoc::default(),
-            &mut |_| {},
+            &mut |_| true,
         )
         .unwrap();
         save_animation(
@@ -891,7 +912,7 @@ mod tests {
                 },
                 ..Default::default()
             },
-            &mut |_| {},
+            &mut |_| true,
         )
         .unwrap();
 
@@ -934,7 +955,7 @@ mod tests {
                 &source,
                 Orientation::Normal,
                 &EditDoc::default(),
-                &mut |_| {},
+                &mut |_| true,
             )
             .unwrap_or_else(|e| panic!("{name}: {e}"));
             let out = read_back(&dest);
@@ -960,7 +981,7 @@ mod tests {
             &anim(3, 100_000),
             Orientation::Normal,
             &EditDoc::default(),
-            &mut |_| {},
+            &mut |_| true,
         )
         .unwrap();
         let bytes = std::fs::read(&dest).unwrap();
@@ -983,7 +1004,7 @@ mod tests {
             &anim(5, 120_000),
             Orientation::Normal,
             &EditDoc::default(),
-            &mut |_| {},
+            &mut |_| true,
         )
         .unwrap();
         let bytes = std::fs::read(&dest).unwrap();
@@ -1038,7 +1059,7 @@ mod tests {
             &source,
             Orientation::Normal,
             &round_trip_edit(),
-            &mut |_| {},
+            &mut |_| true,
         )
         .expect("webp save");
 
@@ -1076,7 +1097,7 @@ mod tests {
             &source,
             Orientation::Normal,
             &EditDoc::default(),
-            &mut |_| {},
+            &mut |_| true,
         )
         .expect("webp save");
         let out = read_back(&dest);
@@ -1106,7 +1127,7 @@ mod tests {
             &source,
             Orientation::Normal,
             &round_trip_edit(),
-            &mut |_| {},
+            &mut |_| true,
         )
         .expect("avif save");
 
@@ -1146,7 +1167,7 @@ mod tests {
             &source,
             Orientation::Normal,
             &EditDoc::default(),
-            &mut |_| {},
+            &mut |_| true,
         )
         .expect("avif save");
         let out = read_back(&dest);

@@ -19,6 +19,7 @@
 //! `videoexport.rs`.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::Instant;
@@ -121,6 +122,27 @@ pub struct StillJob {
     pub overwrite: bool,
 }
 
+/// "Stop what you are doing", shared with the worker thread.
+///
+/// A high-water mark rather than a flag, because a cancel has to mean *these*
+/// jobs and not "everything from now on": it records the last job that had been
+/// submitted when the button was pressed, so a save started a moment later runs
+/// normally. One number covers both halves of the problem — a queued job is
+/// dropped before it starts, and a running one is stopped at its next progress
+/// tick.
+#[derive(Clone, Default)]
+pub struct Cancel(Arc<AtomicU64>);
+
+impl Cancel {
+    fn is_cancelled(&self, seq: u64) -> bool {
+        self.0.load(Ordering::Relaxed) >= seq
+    }
+
+    fn cancel_through(&self, seq: u64) {
+        self.0.fetch_max(seq, Ordering::Relaxed);
+    }
+}
+
 /// What came back.
 pub enum Done {
     Ok {
@@ -133,6 +155,9 @@ pub enum Done {
     },
     /// A long job reporting in: 0..=1 through the file it is writing.
     Progress { name: String, fraction: f32 },
+    /// Stopped on request. Not a failure — every writer here is
+    /// temp-then-rename, so nothing was left behind and nothing was replaced.
+    Cancelled { name: String },
     Failed(String),
 }
 
@@ -172,6 +197,7 @@ impl Done {
             Done::Progress { name, fraction } => {
                 format!("Saving {name}… {}%", (fraction * 100.0).round() as i32)
             }
+            Done::Cancelled { name } => format!("Cancelled {name} — nothing was written"),
             Done::Failed(e) => format!("Save failed: {e}"),
         }
     }
@@ -213,23 +239,42 @@ pub fn human_size(bytes: u64) -> String {
 /// of outputs already queued so `next_versioned` cannot hand out the same
 /// `-vN` twice while the first one is still encoding.
 pub struct Saver {
-    tx: Sender<Job>,
+    tx: Sender<(u64, Job)>,
     rx: Receiver<Done>,
     pending: Vec<PathBuf>,
+    /// Every job ever submitted gets one, so a cancel can name exactly the
+    /// work that existed when it was asked for.
+    submitted: u64,
+    cancel: Cancel,
+    /// Started and not yet answered. What tells the app whether there is
+    /// anything to *offer* to cancel.
+    running: usize,
 }
 
 impl Saver {
     pub fn new(waker: Waker) -> Saver {
-        let (tx, job_rx) = mpsc::channel::<Job>();
+        let (tx, job_rx) = mpsc::channel::<(u64, Job)>();
         let (done_tx, rx) = mpsc::channel::<Done>();
+        let cancel = Cancel::default();
+        let worker_cancel = cancel.clone();
         std::thread::spawn(move || {
-            for job in job_rx {
+            for (seq, job) in job_rx {
                 let t = Instant::now();
                 let dest = job.dest().to_path_buf();
                 let overwrite = job.overwrite();
                 let name = file_name(&dest);
+                // A cancel that arrives while this job is still queued costs
+                // nothing at all: it never starts.
+                if worker_cancel.is_cancelled(seq) {
+                    if done_tx.send(Done::Cancelled { name }).is_err() {
+                        return;
+                    }
+                    waker();
+                    continue;
+                }
+                let stop = worker_cancel.clone();
                 let result: Result<Option<i64>, String> = match job {
-                    Job::Still(j) => save::save(
+                    Job::Still(j) => save::save_cancellable(
                         &j.dest,
                         j.format,
                         j.frame.width,
@@ -237,6 +282,7 @@ impl Saver {
                         &j.frame.rgba,
                         j.frame.orientation,
                         &j.edit,
+                        &|| stop.is_cancelled(seq),
                     )
                     .map(|_| None)
                     .map_err(|e| e.to_string()),
@@ -249,10 +295,14 @@ impl Saver {
                         let name = name.clone();
                         let frames = j.anim.frames.len().max(1);
                         let mut last = -1i32;
+                        let stop = stop.clone();
                         let mut report = move |f: f32| {
+                            if stop.is_cancelled(seq) {
+                                return false;
+                            }
                             let n = (f * frames as f32).round() as i32;
                             if n == last {
-                                return;
+                                return true;
                             }
                             last = n;
                             let _ = tx.send(Done::Progress {
@@ -260,6 +310,7 @@ impl Saver {
                                 fraction: f,
                             });
                             waker();
+                            true
                         };
                         animsave::save_animation(
                             &j.dest,
@@ -279,7 +330,7 @@ impl Saver {
                         &j.queue,
                     )
                     .and_then(|(w, h, rgba)| {
-                        save::save(
+                        save::save_cancellable(
                             &j.dest,
                             j.format,
                             w,
@@ -290,6 +341,7 @@ impl Saver {
                             // preview does not apply one either.
                             dlv_doc::Orientation::Normal,
                             &j.edit,
+                            &|| stop.is_cancelled(seq),
                         )
                         .map_err(|e| e.to_string())
                     })
@@ -300,12 +352,17 @@ impl Saver {
                         let tx = done_tx.clone();
                         let waker = waker.clone();
                         let name = name.clone();
+                        let stop = stop.clone();
                         let mut report = move |f: f32| {
+                            if stop.is_cancelled(seq) {
+                                return false;
+                            }
                             let _ = tx.send(Done::Progress {
                                 name: name.clone(),
                                 fraction: f,
                             });
                             waker();
+                            true
                         };
                         crate::videoexport::run(
                             &j.plan,
@@ -333,6 +390,13 @@ impl Saver {
                             snap_us,
                         }
                     }
+                    // A cancel unwinds through the same `Err` every real
+                    // failure does — the two paths are told apart here, once,
+                    // rather than by every writer growing a second return type.
+                    Err(e) if crate::videoexport::is_cancelled(&e) || e == "cancelled" => {
+                        log::info!("save {} cancelled", dest.display());
+                        Done::Cancelled { name }
+                    }
                     Err(e) => {
                         log::warn!("save {}: {e}", dest.display());
                         Done::Failed(e)
@@ -348,6 +412,9 @@ impl Saver {
             tx,
             rx,
             pending: Vec::new(),
+            submitted: 0,
+            cancel,
+            running: 0,
         }
     }
 
@@ -368,9 +435,28 @@ impl Saver {
     }
 
     pub fn submit(&mut self, job: Job) {
-        if self.tx.send(job).is_err() {
+        self.submitted += 1;
+        self.running += 1;
+        if self.tx.send((self.submitted, job)).is_err() {
+            self.running -= 1;
             log::warn!("the save worker is gone");
         }
+    }
+
+    /// Is there a save in flight to offer a Cancel for?
+    pub fn is_busy(&self) -> bool {
+        self.running > 0
+    }
+
+    /// Stop everything submitted so far. A save started *after* this call runs
+    /// normally, which is what makes the button safe to press: it cancels the
+    /// save you can see, not saving in general.
+    pub fn cancel_all(&mut self) {
+        if self.running == 0 {
+            return;
+        }
+        log::info!("save: cancelling {} job(s)", self.running);
+        self.cancel.cancel_through(self.submitted);
     }
 
     /// Drain finished jobs.
@@ -381,11 +467,12 @@ impl Saver {
                 out.push(done);
                 continue;
             }
+            self.running = self.running.saturating_sub(1);
             if let Done::Ok { dest, .. } = &done {
                 self.pending.retain(|p| p != dest);
             } else {
-                // A failure releases *a* reservation; which one no longer
-                // matters, because the file it named was never created.
+                // A failure or a cancel releases *a* reservation; which one no
+                // longer matters, because the file it named was never created.
                 self.pending.pop();
             }
             out.push(done);
@@ -460,6 +547,103 @@ mod tests {
         };
         assert_eq!(done.message(), "Saving clip-v1.mp4… 43%");
         assert!(!done.is_error());
+    }
+
+    /// The cancel: a queued job never starts, nothing lands on disk, and the
+    /// reservation it was holding comes back.
+    #[test]
+    fn a_cancelled_save_writes_nothing_and_gives_its_name_back() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = dir.path().join("shot.png");
+        let mut saver = Saver::new(Arc::new(|| {}));
+        assert!(!saver.is_busy(), "a fresh saver has nothing to cancel");
+
+        // An avif, because it is the slow one: this has to be cancelled before
+        // the worker can possibly have finished it.
+        let dest = saver.reserve_ext(&source, "avif");
+        saver.submit(Job::Still(StillJob {
+            dest: dest.clone(),
+            format: Format::Avif { crf: 35, speed: 4 },
+            frame: Arc::new(Frame {
+                width: 640,
+                height: 480,
+                rgba: [90u8, 90, 90, 255].repeat(640 * 480),
+                orientation: dlv_doc::Orientation::Normal,
+                kind: dlv_doc::DocKind::Still,
+            }),
+            edit: EditDoc::default(),
+            overwrite: false,
+        }));
+        assert!(saver.is_busy());
+        saver.cancel_all();
+
+        let deadline = Instant::now() + std::time::Duration::from_secs(20);
+        let mut results = Vec::new();
+        while results.is_empty() && Instant::now() < deadline {
+            results = saver
+                .poll()
+                .into_iter()
+                .filter(|d| !matches!(d, Done::Progress { .. }))
+                .collect();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(results.len(), 1);
+        assert!(
+            matches!(&results[0], Done::Cancelled { name } if name == "shot-v1.avif"),
+            "{}",
+            results[0].message()
+        );
+        assert!(!results[0].is_error(), "a cancel is not a failure");
+        assert!(!dest.exists(), "a cancelled save left a file behind");
+        assert!(!saver.is_busy());
+        // The reservation was released, so the next save is -v1 again.
+        assert_eq!(
+            saver.peek_ext(&source, "avif"),
+            dir.path().join("shot-v1.avif")
+        );
+    }
+
+    /// A cancel names the jobs that existed when it was asked for, and only
+    /// those — pressing it must not poison every save for the rest of the run.
+    #[test]
+    fn a_save_submitted_after_the_cancel_still_runs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = dir.path().join("shot.png");
+        let mut saver = Saver::new(Arc::new(|| {}));
+        let frame = || {
+            Arc::new(Frame {
+                width: 8,
+                height: 8,
+                rgba: [90u8, 90, 90, 255].repeat(8 * 8),
+                orientation: dlv_doc::Orientation::Normal,
+                kind: dlv_doc::DocKind::Still,
+            })
+        };
+        saver.cancel_all(); // nothing in flight: a no-op, and it must stay one
+        let dest = saver.reserve_ext(&source, "png");
+        saver.submit(Job::Still(StillJob {
+            dest: dest.clone(),
+            format: Format::Png,
+            frame: frame(),
+            edit: EditDoc::default(),
+            overwrite: false,
+        }));
+
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        let mut results = Vec::new();
+        while results.is_empty() && Instant::now() < deadline {
+            results = saver.poll();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            matches!(results.first(), Some(Done::Ok { .. })),
+            "{}",
+            results
+                .first()
+                .map(Done::message)
+                .unwrap_or_else(|| "nothing came back".into())
+        );
+        assert!(dest.exists());
     }
 
     /// Two saves in a row, before either finishes, must not both be `-v1`.

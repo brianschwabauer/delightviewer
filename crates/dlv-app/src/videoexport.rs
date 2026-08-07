@@ -556,8 +556,24 @@ pub fn concat_args(list: &Path, dest: &Path, muxer: &str) -> Vec<String> {
 
 // ── Running one ────────────────────────────────────────────────────────────
 
-/// What a save reports back as it goes. `progress` is 0..=1.
-pub type Progress<'a> = &'a mut dyn FnMut(f32);
+/// What a save reports back as it goes, and how it is told to stop.
+///
+/// The argument is 0..=1; the **return** is "keep going". A clip export is
+/// minutes of work, so it needs a way out — and the one thing it already does
+/// at a fine grain is report progress, so that is where the question is asked.
+/// Returning `false` unwinds with [`CANCELLED`]: the ffmpeg child is killed,
+/// the scratch files go with it (`Scratch`'s `Drop`), and the destination is
+/// never renamed into place.
+pub type Progress<'a> = &'a mut dyn FnMut(f32) -> bool;
+
+/// The error a cancelled export unwinds with. A sentinel rather than a variant
+/// because every failure on this path is already a `String` from ffmpeg;
+/// [`is_cancelled`] is the only thing that ever looks at it.
+pub const CANCELLED: &str = "\0cancelled";
+
+pub fn is_cancelled(e: &str) -> bool {
+    e == CANCELLED
+}
 
 #[derive(Debug)]
 pub struct Outcome {
@@ -765,7 +781,9 @@ fn walk(
             let p = (written as f32 / expected as f32).clamp(0.0, 1.0);
             if p - last_reported >= 0.01 {
                 last_reported = p;
-                progress(p);
+                if !progress(p) {
+                    return Err(CANCELLED.into());
+                }
             }
         }
     }
@@ -865,15 +883,26 @@ fn wait_with_progress(mut child: Child, total_us: i64, progress: Progress) -> Re
         }
         lines.join("\n")
     });
+    let mut cancelled = false;
     if let Some(out) = child.stdout.take() {
         for line in BufReader::new(out).lines().map_while(Result::ok) {
             if let Some(us) = line.strip_prefix("out_time_us=").and_then(|v| v.trim().parse::<i64>().ok()) {
-                progress((us as f32 / total_us.max(1) as f32).clamp(0.0, 1.0));
+                if !progress((us as f32 / total_us.max(1) as f32).clamp(0.0, 1.0)) {
+                    // Stop the encoder rather than merely stop watching it: an
+                    // abandoned ffmpeg would go on writing the `.part` file
+                    // that `Scratch` is about to delete out from under it.
+                    let _ = child.kill();
+                    cancelled = true;
+                    break;
+                }
             }
         }
     }
     let status = child.wait().map_err(|e| format!("waiting for ffmpeg: {e}"))?;
     let tail = tail.join().unwrap_or_default();
+    if cancelled {
+        return Err(CANCELLED.into());
+    }
     if !status.success() {
         return Err(if tail.is_empty() {
             format!("ffmpeg exited {status}")
@@ -1334,7 +1363,10 @@ mod tests {
         let dest = dir.path().join("clip-v1.mp4");
         let plan = base_plan(&src, dest.clone(), vec![(1_000_000, 2_000_000)]);
         let mut seen = 0.0f32;
-        run(&plan, Some(&device), Some(&queue), &mut |p| seen = seen.max(p))
+        run(&plan, Some(&device), Some(&queue), &mut |p| {
+            seen = seen.max(p);
+            true
+        })
             .expect("the exact export");
         assert!(dest.exists());
         assert!(seen > 0.9, "progress only reached {seen}");
@@ -1353,7 +1385,7 @@ mod tests {
         let graded_dest = dir.path().join("clip-graded.mp4");
         let mut graded = base_plan(&src, graded_dest.clone(), vec![(1_000_000, 2_000_000)]);
         graded.grade.exposure = 1.0;
-        run(&graded, Some(&device), Some(&queue), &mut |_| {}).expect("the graded export");
+        run(&graded, Some(&device), Some(&queue), &mut |_| true).expect("the graded export");
 
         let plain = mean_luma(&frame_rgb(&dest, 0.2, dir.path()));
         let bright = mean_luma(&frame_rgb(&graded_dest, 0.2, dir.path()));
@@ -1388,7 +1420,7 @@ mod tests {
             x1: 200.0,
             y1: 150.0,
         });
-        run(&plan, Some(&device), Some(&queue), &mut |_| {}).expect("the cropped export");
+        run(&plan, Some(&device), Some(&queue), &mut |_| true).expect("the cropped export");
         let info = probe(&dest, "stream=width,height");
         assert_eq!(field(&info, "width="), 160.0);
         assert_eq!(field(&info, "height="), 120.0);
@@ -1410,7 +1442,7 @@ mod tests {
         let mut plan = base_plan(&src, dest.clone(), vec![(1_200_000, 1_700_000)]);
         plan.mode = Mode::StreamCopy;
         let t = std::time::Instant::now();
-        let outcome = run(&plan, None, None, &mut |_| {}).expect("the stream copy");
+        let outcome = run(&plan, None, None, &mut |_| true).expect("the stream copy");
         let elapsed = t.elapsed();
         // 300 ms out and 200 ms in; the toast reports the worse of the two.
         assert_eq!(outcome.snap_us, Some(300_000));
@@ -1434,7 +1466,7 @@ mod tests {
         let mut plan = base_plan(&src, dest.clone(), vec![(500_000, 2_000_000)]);
         plan.has_video = false;
         plan.container = Container::Audio(AudioOnly::M4a);
-        run(&plan, None, None, &mut |_| {}).expect("the audio trim");
+        run(&plan, None, None, &mut |_| true).expect("the audio trim");
         let info = probe(&dest, "format=duration:stream=codec_type,codec_name");
         assert!(info.contains("codec_type=audio"));
         assert!(!info.contains("codec_type=video"));
@@ -1451,7 +1483,7 @@ mod tests {
             dir.path().join("out.mp4"),
             Vec::new(),
         );
-        let err = run(&plan, None, None, &mut |_| {}).expect_err("should refuse");
+        let err = run(&plan, None, None, &mut |_| true).expect_err("should refuse");
         assert!(err.contains("every frame has been cut"), "{err}");
         assert!(!dir.path().join("out.mp4").exists());
     }

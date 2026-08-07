@@ -7,6 +7,7 @@
 
 mod app;
 mod command;
+mod dbus;
 mod edit;
 mod export;
 mod fileops;
@@ -52,10 +53,12 @@ delightviewer — view any media file
 
 usage:
   delightviewer <file>
+  delightviewer            open with nothing in it — press o for a file
   delightviewer --help | --version
 
 keys:
   ?             show the full keymap
+  o             open a file — the desktop's own chooser
   q, Esc        quit
   ←/→, Home/End previous / next file, first / last
   PgUp/PgDn     back / forward 10 files
@@ -66,7 +69,9 @@ keys:
   [ / ]         jump to the previous / next mark (in, out, cut edges)
   i             info bar — name, format, size and dates along the top
   y / Y         copy image / copy path
+  o             open another file (the desktop's own chooser)
   d / u         trash / undo · D delete permanently
+                (Del and Ctrl+Del do the same two things)
   r / R         rename · rename from scratch (keeps the extension)
   Tab, a b e …  edit mode — Tab toggles it, and any tool key enters it:
                 v pan · a arrow · c crop · x pixelate · g grade
@@ -85,16 +90,20 @@ fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
     // Argv by hand (§4.1): a clap parse is measurable next to a 250 ms budget,
-    // and there is exactly one argument.
+    // and there is at most one argument.
     let path = match parse_args() {
-        Ok(Some(p)) => p,
-        Ok(None) => return,
+        Ok(Args::Open(p)) => Some(p),
+        // A bare `delightviewer` opens a window with nothing in it rather than
+        // printing usage and leaving. Usage is what `--help` is for; a viewer
+        // that can open a file from inside itself has somewhere to put you.
+        Ok(Args::Blank) => None,
+        Ok(Args::Done) => return,
         Err(code) => std::process::exit(code),
     };
 
     // Workers first, window second — the decode is already running while wgpu
     // negotiates an adapter (§4.1).
-    let library = state::Library::start(&path);
+    let library = state::Library::start(path.as_deref());
 
     let event_loop = match EventLoop::<Wake>::with_user_event().build() {
         Ok(e) => e,
@@ -114,19 +123,28 @@ fn main() {
     }
 }
 
-/// `Ok(Some(path))` to open, `Ok(None)` when we already printed and are done,
-/// `Err(exit_code)` on a usage error.
-fn parse_args() -> Result<Option<PathBuf>, i32> {
+/// What the command line asked for.
+#[derive(Debug, PartialEq, Eq)]
+enum Args {
+    Open(PathBuf),
+    /// No file named: a window with nothing in it.
+    Blank,
+    /// Already printed something and there is nothing left to do.
+    Done,
+}
+
+/// `Err(exit_code)` on a usage error; everything else is an [`Args`].
+fn parse_args() -> Result<Args, i32> {
     let mut file: Option<PathBuf> = None;
     for arg in std::env::args_os().skip(1) {
         match arg.to_str() {
             Some("-h") | Some("--help") => {
                 print!("{HELP}");
-                return Ok(None);
+                return Ok(Args::Done);
             }
             Some("-V") | Some("--version") => {
                 println!("delightviewer {}", env!("CARGO_PKG_VERSION"));
-                return Ok(None);
+                return Ok(Args::Done);
             }
             Some(s) if s.starts_with('-') && s.len() > 1 => {
                 eprintln!("error: unknown option {s}\n\n{HELP}");
@@ -143,14 +161,13 @@ fn parse_args() -> Result<Option<PathBuf>, i32> {
         // Canonicalized once, here, so that every later comparison — decode
         // results against the displayed file, the sibling list against its
         // members — is comparing the same spelling of the same path.
-        Some(p) if p.exists() => Ok(Some(p.canonicalize().unwrap_or(p))),
+        Some(p) if p.exists() => Ok(Args::Open(p.canonicalize().unwrap_or(p))),
+        // A **named** file that is not there is still an error: the caller
+        // said which file they wanted and it is not the blank state they get.
         Some(p) => {
             eprintln!("error: {} does not exist", p.display());
             Err(1)
         }
-        None => {
-            eprint!("{HELP}");
-            Err(2)
-        }
+        None => Ok(Args::Blank),
     }
 }

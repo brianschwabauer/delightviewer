@@ -30,8 +30,16 @@ pub const SHUTTLE_MAX: f64 = 128.0;
 pub const SHUTTLE_HOLD_STEP: Duration = Duration::from_millis(550);
 /// `J`/`L` skip.
 pub const SKIP_US: i64 = 10_000_000;
-/// One `Shift+↑`/`↓` step.
+/// One `↑`/`↓` step.
 pub const VOLUME_STEP: f32 = 0.1;
+/// How far past the source's own level `↑` will go — 200%.
+///
+/// A media player whose volume stops at "exactly what is in the file" has no
+/// answer for a file that is simply quiet, which is most phone clips and every
+/// voice memo. The mixer's soft knee (`dv-playback`'s `audio.rs`) is what
+/// makes the top of this range listenable rather than square: below ~-3 dBFS a
+/// boosted sample is scaled and nothing else, and only the peaks bend.
+pub const VOLUME_MAX: f32 = 2.0;
 /// How long the transport strip stays up after the last pointer or transport
 /// activity.
 pub const STRIP_LINGER: Duration = Duration::from_millis(2500);
@@ -453,15 +461,18 @@ impl Player {
     }
 
     fn push_volume(&mut self) {
-        // The mixer has no headroom above unity, so a boost is heard as far as
-        // the level allows and written in full — the file is where the gain
-        // really lives.
-        self.pb.set_volume((self.volume * self.gain).clamp(0.0, 1.0));
+        // The *edit's* gain and the listening level are one number to the
+        // mixer. Both may sit above unity now, and the mixer's soft knee is
+        // what keeps their product from squaring off against the rail — but
+        // the file is still where an edit's gain really lives, so a clip
+        // written at +12 dB is written in full whatever this preview does.
+        self.pb
+            .set_volume((self.volume * self.gain).clamp(0.0, VOLUME_MAX));
     }
 
     pub fn nudge_volume(&mut self, delta: f32, now: Instant) -> f32 {
         self.note_activity(now);
-        self.volume = (self.volume + delta).clamp(0.0, 1.0);
+        self.volume = (self.volume + delta).clamp(0.0, VOLUME_MAX);
         self.push_volume();
         // Nudging the volume up is also how you unmute — a level nobody can
         // hear because of a mute they forgot about is a bug report.
