@@ -180,8 +180,8 @@ pub fn draw(
     super::scrim(
         painter,
         area,
-        HEIGHT + MARGIN,
-        0.7 * alpha.clamp(0.0, 1.0),
+        (HEIGHT + MARGIN) / 2.0,
+        0.8 * alpha.clamp(0.0, 1.0),
         false,
     );
 
@@ -265,16 +265,23 @@ pub fn draw(
     // minus the room the rubber band needs to stretch into at either end
     // without shoving the handle through a label.
     let bar = Rect::from_min_max(
-        egui::pos2(left_x + elapsed_w + GAP + OVERSHOOT_ROOM, mid - BAR_HEIGHT / 2.0),
+        egui::pos2(
+            left_x + elapsed_w + GAP + OVERSHOOT_ROOM,
+            mid - BAR_HEIGHT / 2.0,
+        ),
         egui::pos2(right - OVERSHOOT_ROOM, mid + BAR_HEIGHT / 2.0),
     );
     if bar.width() < 20.0 {
         return None;
     }
-    let hits = Hits { bar, glyph: glyph_rect };
+    let hits = Hits {
+        bar,
+        glyph: glyph_rect,
+    };
 
     // ── The Range, painted (delightstack `Range.svelte`) ───────────────────
-    let hovered = scrubbing || pointer.is_some_and(|p| bar.expand2(egui::vec2(4.0, 10.0)).contains(p));
+    let hovered =
+        scrubbing || pointer.is_some_and(|p| bar.expand2(egui::vec2(4.0, 10.0)).contains(p));
     let f = progress(state);
     // The handle's *visual* position, which is the value's position plus the
     // rubber band when a drag has run off the end of the track. The track
@@ -319,9 +326,8 @@ pub fn draw(
     // looking at.
     if let Some(marks) = &marks {
         let duration = state.duration_us.max(1);
-        let at = |us: i64| {
-            bar.left() + bar.width() * (us.clamp(0, duration) as f32 / duration as f32)
-        };
+        let at =
+            |us: i64| bar.left() + bar.width() * (us.clamp(0, duration) as f32 / duration as f32);
         let band = |from: i64, to: i64| {
             Rect::from_min_max(
                 egui::pos2(at(from), mid - BAND_H / 2.0),
@@ -336,7 +342,11 @@ pub fn draw(
         // what is *lit*.
         for (from, to) in [(0, in_us), (out_us, duration)] {
             if to > from {
-                painter.rect_filled(band(from, to), CornerRadius::same(2), a(Color32::BLACK, 0.62));
+                painter.rect_filled(
+                    band(from, to),
+                    CornerRadius::same(2),
+                    a(Color32::BLACK, 0.62),
+                );
             }
         }
         // Cuts on top, so an explicit removal reads as a removal rather than
@@ -356,10 +366,7 @@ pub fn draw(
                 let (top, bottom) = (mid - BAND_H / 2.0, mid + BAND_H / 2.0);
                 painter.line_segment([egui::pos2(x, top), egui::pos2(x, bottom)], stroke);
                 for y in [top + 1.0, bottom - 1.0] {
-                    painter.line_segment(
-                        [egui::pos2(x, y), egui::pos2(x + dir * 5.0, y)],
-                        stroke,
-                    );
+                    painter.line_segment([egui::pos2(x, y), egui::pos2(x + dir * 5.0, y)], stroke);
                 }
             }
         }
@@ -377,7 +384,6 @@ pub fn draw(
             }
         }
     }
-
 
     // The handle: a pill that widens under the pointer and squashes slightly
     // while held, with a halo saying how engaged it is.
@@ -404,12 +410,17 @@ pub fn draw(
             let hover_f = ((p.x - bar.left()) / bar.width().max(1.0)).clamp(0.0, 1.0);
             let label = timecode((hover_f as f64 * state.duration_us as f64) as i64);
             let w = crate::ui::text_width(painter, &label, FONT_SIZE);
-            let cx = p.x.clamp(area.left() + w / 2.0 + 8.0, area.right() - w / 2.0 - 8.0);
+            let cx =
+                p.x.clamp(area.left() + w / 2.0 + 8.0, area.right() - w / 2.0 - 8.0);
             let tip = Rect::from_center_size(
                 egui::pos2(cx, bar.top() - 18.0),
                 egui::vec2(w + 12.0, 20.0),
             );
-            painter.rect_filled(tip, CornerRadius::same(4), a(Color32::from_rgb(0, 0, 0), 0.85));
+            painter.rect_filled(
+                tip,
+                CornerRadius::same(4),
+                a(Color32::from_rgb(0, 0, 0), 0.85),
+            );
             painter.text(
                 tip.center(),
                 Align2::CENTER_CENTER,
@@ -462,7 +473,11 @@ mod tests {
         assert!(overshoot_for(-40.0) < 0.0);
         // Monotonic, and with diminishing returns — 20 px more of drag past
         // the end buys less the further out you already are.
-        let (a, b, c) = (overshoot_for(20.0), overshoot_for(40.0), overshoot_for(60.0));
+        let (a, b, c) = (
+            overshoot_for(20.0),
+            overshoot_for(40.0),
+            overshoot_for(60.0),
+        );
         assert!(a < b && b < c);
         assert!(b - a > c - b, "{a} {b} {c}");
         // …and it stops, however hard the drag pulls.

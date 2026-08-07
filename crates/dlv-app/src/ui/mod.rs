@@ -86,7 +86,7 @@ pub fn card(painter: &egui::Painter, rect: egui::Rect) {
 pub const SCRIM_FADE: f32 = 132.0;
 /// Bias on the falloff. 1 is a plain raised cosine; higher pulls the darkness
 /// toward the edge, so the ramp can be long without greying the picture.
-const SCRIM_BIAS: f32 = 1.9;
+const SCRIM_BIAS: f32 = 2.5;
 /// How many quads the ramp is built from. Each one interpolates linearly
 /// between its two ends, so this is how finely the curve is sampled — high
 /// enough that the per-band corners are far below one step of alpha.
@@ -215,10 +215,7 @@ mod tests {
             assert_eq!(bands.len(), SCRIM_BANDS + 1);
             assert_eq!(bands[0].0, edge, "the strip starts at the window edge");
             for pair in bands.windows(2) {
-                assert_eq!(
-                    pair[0].1, pair[1].0,
-                    "a gap the picture could show through"
-                );
+                assert_eq!(pair[0].1, pair[1].0, "a gap the picture could show through");
             }
         }
     }
@@ -232,7 +229,11 @@ mod tests {
         assert_eq!(bands[0].2, 1.0);
         assert_eq!(bands[0].3, 1.0, "the hold is flat");
         let last = bands.last().expect("bands");
-        assert!(last.3.abs() < 1e-6, "the tail reaches nothing, got {}", last.3);
+        assert!(
+            last.3.abs() < 1e-6,
+            "the tail reaches nothing, got {}",
+            last.3
+        );
         for (i, b) in bands.iter().enumerate() {
             assert!(b.3 <= b.2 + 1e-6, "band {i} brightens: {b:?}");
         }
@@ -241,7 +242,10 @@ mod tests {
         // the steepest one in the middle.
         let steps: Vec<f32> = bands[1..].iter().map(|b| b.2 - b.3).collect();
         let steepest = steps.iter().cloned().fold(0.0f32, f32::max);
-        assert!(steps[0] < steepest / 4.0, "a corner where it leaves the chrome");
+        assert!(
+            steps[0] < steepest / 4.0,
+            "a corner where it leaves the chrome"
+        );
         assert!(
             steps[steps.len() - 1] < steepest / 4.0,
             "a corner where it meets the picture"

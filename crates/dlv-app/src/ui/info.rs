@@ -41,7 +41,7 @@ const BAR_FAINT: Color32 = Color32::from_rgb(120, 120, 132);
 const SEPARATOR: &str = "\u{00B7}";
 /// How dark the scrim is under the bar itself. How far it reaches past it, and
 /// the shape of the falloff, are the overlays' own ([`super::scrim`]).
-const PEAK: f32 = 0.70;
+const PEAK: f32 = 0.8;
 /// Between the fields on the right.
 const FIELD_GAP: f32 = 16.0;
 /// Between the position and the file name.
@@ -163,7 +163,7 @@ pub fn draw_bar(
 /// reaches the picture. Painted rather than a card, so the bar has no bottom
 /// edge to read as a box sitting on the image.
 fn scrim(painter: &Painter, area: Rect) {
-    super::scrim(painter, area, HEIGHT, PEAK, true);
+    super::scrim(painter, area, HEIGHT / 4.0, PEAK, true);
 }
 
 /// The raw timestamps, as a tooltip under the dates the pointer is on.
@@ -193,13 +193,7 @@ pub fn draw_date_tooltip(painter: &Painter, anchor: Rect, raw: &str) {
         Stroke::new(1.0, CARD_EDGE),
         StrokeKind::Inside,
     );
-    painter.text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        raw,
-        font,
-        TEXT,
-    );
+    painter.text(rect.center(), Align2::CENTER_CENTER, raw, font, TEXT);
 }
 
 /// Trim `text` with a trailing ellipsis until it fits `max`. Character-wise
@@ -321,7 +315,10 @@ mod tests {
             // Narrow enough that the two groups genuinely compete.
             let narrow = Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(560.0, 400.0));
             let hit = draw_bar(ui.painter(), narrow, &meta, 9, 250).expect("dates");
-            assert!(hit.left() > narrow.left(), "the dates were pushed off {hit:?}");
+            assert!(
+                hit.left() > narrow.left(),
+                "the dates were pushed off {hit:?}"
+            );
             assert!(hit.right() <= narrow.right() - MARGIN + 0.01);
         });
     }
