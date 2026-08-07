@@ -39,7 +39,7 @@ use dlv_doc::edit::{StrokeSize, PALETTE};
 use crate::edit::{EditState, Media, Tool};
 
 use super::hover::{pressed_rect, Hovers};
-use super::{card, key_font, text_width, text_width_in, ACCENT, MARGIN, TEXT, TEXT_DIM};
+use super::{card, key_font, mix, text_width, text_width_in, ACCENT, MARGIN, TEXT, TEXT_DIM};
 
 const HEIGHT: f32 = 42.0;
 /// The strip's own inner padding, and the inset the close button sits at.
@@ -977,13 +977,6 @@ fn tooltip(painter: &Painter, strip: Rect, anchor: Rect, name: &str, key: &str, 
             fade(Color32::from_rgb(140, 168, 210)),
         );
     }
-}
-
-/// Blend two colours — the hover ramp, in the absence of a cascade.
-fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
-    let t = t.clamp(0.0, 1.0);
-    let lerp = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t) as u8;
-    Color32::from_rgb(lerp(a.r(), b.r()), lerp(a.g(), b.g()), lerp(a.b(), b.b()))
 }
 
 /// A button's backing: the accent box when it is on, a wash of white under the

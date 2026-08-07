@@ -132,7 +132,7 @@ commands! {
     WidthUp,          "width-up",         "Thicker stroke",            Edit;
     WidthDown,        "width-down",       "Thinner stroke",            Edit;
     Confirm,          "confirm",          "Apply / commit",            Edit;
-    DeleteAnnot,      "delete-annot",     "Delete the selected annotation", Edit;
+    DeleteAnnot,      "delete-annot",     "Delete the selected annotations", Edit;
     Color1,           "color-1",          "Colour 1 (red)",            Edit;
     Color2,           "color-2",          "Colour 2 (orange)",         Edit;
     Color3,           "color-3",          "Colour 3 (yellow)",         Edit;

@@ -238,6 +238,33 @@ pub struct TextEntry {
     pub editing: Option<usize>,
 }
 
+/// A selection rectangle being dragged out with the hand, in source pixels.
+///
+/// **Why the hand's empty space and not a tenth tool.** With the swipe gone
+/// from edit mode (`Gestures::set_swipe_navigates`) a drag on a fitted picture
+/// with the hand in hand did *nothing at all* — the picture already fits, so
+/// there is no pan, and there is no longer a file to hand off to. That empty
+/// gesture is the one every editor spends on a marquee, and it is the gesture
+/// anybody would try first.
+///
+/// It stands down the moment the drag would mean something else: with the
+/// picture zoomed in a drag is a pan, and with any tool but the hand a drag is
+/// the mark that tool makes.
+pub struct Marquee {
+    /// Where the drag started, and where it is now.
+    pub start: Point,
+    pub current: Point,
+    /// What was selected before it began. Empty unless Shift was held at the
+    /// press, which is what makes the rectangle *add* rather than replace.
+    pub base: Vec<usize>,
+}
+
+impl Marquee {
+    pub fn rect(&self) -> Rect {
+        Rect::from_corners(self.start, self.current)
+    }
+}
+
 /// The whole edit session for one file.
 pub struct EditState {
     /// The file these edits belong to. Edits do not follow the viewer to the
@@ -271,14 +298,24 @@ pub struct EditState {
     pub grade_row: usize,
     /// An annotation being dragged out.
     pub drag: Option<annotate::Drag>,
-    /// The annotation the hand has hold of, as an index into `doc.annots`.
+    /// The annotations the hand has hold of, as indices into `doc.annots`.
     ///
     /// Annotations are **non-destructive**: every one of them can be picked up
-    /// again with `v`, moved, deleted, and — for text — retyped. Kept as an
-    /// index rather than an id because the list is short, is only ever
+    /// again with `v`, moved, deleted, and — for text — retyped. Kept as
+    /// indices rather than ids because the list is short, is only ever
     /// appended to and removed from in one place, and every operation that
     /// reorders it (undo, redo, reset) puts the selection down.
-    pub selected: Option<usize>,
+    ///
+    /// **A list, not one.** A marquee ([`Marquee`]) can pick up several at
+    /// once, and several at once is exactly what "move that group down a bit"
+    /// and "get rid of all of those" want. One selected annotation is still
+    /// the case that wears handles: a corner and a knob describe *a* shape,
+    /// and what a rotate knob on a set of six would even mean is a question
+    /// with no answer anyone would guess. So a set moves and deletes, and
+    /// resizing and turning stay the single selection's.
+    pub selected: Vec<usize>,
+    /// The selection rectangle being dragged out, if any.
+    pub marquee: Option<Marquee>,
     /// The gesture in progress on the selection — a move, a corner, the
     /// rotate knob, or one end of an arrow.
     pub grab: Option<annotate::Grab>,
@@ -317,7 +354,8 @@ impl EditState {
             grade_open: false,
             grade_row: 0,
             drag: None,
-            selected: None,
+            selected: Vec::new(),
+            marquee: None,
             grab: None,
             crop: None,
             text: None,
@@ -387,22 +425,51 @@ impl EditState {
     /// same list points at the wrong annotation, which is worse than pointing
     /// at none.
     pub fn clear_selection(&mut self) {
-        self.selected = None;
+        self.selected.clear();
+        self.marquee = None;
         self.grab = None;
     }
 
-    /// `Delete` — remove the selected annotation, in one undo step. False when
-    /// there was nothing selected, so the key can mean something else.
+    /// The one selected annotation, when there is exactly one — the case that
+    /// wears handles and can be resized, turned and retyped.
+    pub fn only_selected(&self) -> Option<usize> {
+        match self.selected.as_slice() {
+            [i] => Some(*i),
+            _ => None,
+        }
+    }
+
+    pub fn is_selected(&self, index: usize) -> bool {
+        self.selected.contains(&index)
+    }
+
+    /// Select exactly one, replacing whatever was selected.
+    pub fn select_only(&mut self, index: usize) {
+        self.selected.clear();
+        self.selected.push(index);
+    }
+
+    /// `Delete` — remove every selected annotation, in **one** undo step.
+    /// False when there was nothing selected, so the key can mean something
+    /// else.
     pub fn delete_selected(&mut self) -> bool {
-        let Some(i) = self.selected else {
-            return false;
-        };
-        if i >= self.doc.annots.len() {
+        // Descending, so each removal cannot shift an index still to come.
+        let mut doomed: Vec<usize> = self
+            .selected
+            .iter()
+            .copied()
+            .filter(|i| *i < self.doc.annots.len())
+            .collect();
+        doomed.sort_unstable();
+        doomed.dedup();
+        if doomed.is_empty() {
             self.clear_selection();
             return false;
         }
         self.checkpoint();
-        self.doc.annots.remove(i);
+        for i in doomed.into_iter().rev() {
+            self.doc.annots.remove(i);
+        }
         self.clear_selection();
         true
     }
@@ -450,9 +517,15 @@ impl EditState {
         if self.drag.take().is_some() {
             return true;
         }
+        // A half-dragged selection rectangle is inside the selection it would
+        // have made, so it goes first.
+        if self.marquee.take().is_some() {
+            return true;
+        }
         // A selection is a visible state, so Esc has to be able to put it down
         // before it starts closing the mode around it.
-        if self.selected.take().is_some() {
+        if !self.selected.is_empty() {
+            self.selected.clear();
             self.grab = None;
             return true;
         }

@@ -91,6 +91,23 @@ const GAIN_STEP: f32 = 1.0;
 const GAIN_MIN: f32 = -30.0;
 const GAIN_MAX: f32 = 24.0;
 
+/// The command that reaches for a tool. The context menu offers tools as rows,
+/// and a row *is* a command here — which is what makes the key beside it come
+/// from the keymap rather than from a second table that could drift.
+fn tool_command(tool: Tool) -> Command {
+    match tool {
+        Tool::Pan => Command::ToolPan,
+        Tool::Arrow => Command::ToolArrow,
+        Tool::Box => Command::ToolBox,
+        Tool::Ellipse => Command::ToolEllipse,
+        Tool::Highlight => Command::ToolHighlight,
+        Tool::Pen => Command::ToolPen,
+        Tool::Text => Command::ToolText,
+        Tool::Pixelate => Command::ToolPixelate,
+        Tool::Crop => Command::ToolCrop,
+    }
+}
+
 /// Does this control act on release, because holding it means something else?
 fn defers_to_hold(hit: ui::editbar::Hit) -> bool {
     match hit {
@@ -150,6 +167,11 @@ enum Step {
     /// job. The field while it is being typed into is a thing with a look of
     /// its own, and a script has to be able to photograph it.
     Type(String),
+    /// `menu=x:y` — open the right-click menu at a point, in window points.
+    /// The second button has no keyboard spelling and `drag=` is the *primary*
+    /// one, so this is the only way a script can reach the one overlay whose
+    /// entire content is decided by what else is on screen.
+    Menu(egui::Pos2),
 }
 
 impl Step {
@@ -160,6 +182,7 @@ impl Step {
             Step::Dismiss(..) => "dismiss",
             Step::Tap => "tap",
             Step::Type(..) => "type",
+            Step::Menu(..) => "menu",
         }
     }
 }
@@ -200,6 +223,17 @@ impl DebugScript {
                 match arg.as_deref().and_then(|a| a.trim().parse::<f32>().ok()) {
                     Some(drop) => steps.push(Step::Dismiss(drop)),
                     None => log::warn!("DLV_DEBUG_CMDS: dismiss wants a drop in points"),
+                }
+                continue;
+            }
+            if canonical == "menu" {
+                match arg
+                    .as_deref()
+                    .and_then(|a| a.split_once(':'))
+                    .and_then(|(x, y)| Some((x.trim().parse().ok()?, y.trim().parse().ok()?)))
+                {
+                    Some((x, y)) => steps.push(Step::Menu(egui::pos2(x, y))),
+                    None => log::warn!("DLV_DEBUG_CMDS: menu wants x:y in window points"),
                 }
                 continue;
             }
@@ -689,6 +723,8 @@ pub struct App {
     /// bar's date tooltip is hit-tested against, and the one thing
     /// `draw_overlays` needs that it does not otherwise have.
     pointer_pos: Option<egui::Pos2>,
+    /// The open right-click menu, if any (`ui::menu`).
+    menu: Option<ui::menu::Menu>,
     /// A click that toggled playback: when, and what it turned it into. The
     /// flash drawn over the middle of the picture (`PLAY_FLASH`).
     play_flash: Option<(Instant, bool)>,
@@ -781,6 +817,7 @@ impl App {
             pending_chords: Vec::new(),
             info_open: false,
             pointer_pos: None,
+            menu: None,
             play_flash: None,
             swallow_press: false,
             help: ui::help::Help::default(),
@@ -2332,6 +2369,12 @@ impl App {
             }
         }
 
+        // May a drag on empty picture sweep out a selection? Not while the
+        // picture is zoomed in: there a drag is a pan, and the pan is the only
+        // way to reach the part of the picture that is off screen. At fit
+        // there is nothing to pan and — since edit mode gave up the swipe —
+        // nothing else the gesture could mean.
+        let marquee_allowed = !self.gestures.is_zoomed();
         let Some(mapping) = self.mapping(area, input.now) else {
             return false;
         };
@@ -2384,9 +2427,19 @@ impl App {
             // arrows point the way the *turned* corner does, and the knob
             // wears the grab pair every draggable here wears.
             self.cursor = annotate::pointer_cursor(ctx.as_ref(), state, &mapping, pos)
+                // …and over empty picture, the crosshair is what says a drag
+                // here sweeps out a selection rather than doing nothing.
+                .or(marquee_allowed.then_some(egui::CursorIcon::Crosshair))
                 .or(self.cursor);
         }
-        annotate::update(state, &mapping, &pointer, bounds, ctx.as_ref())
+        annotate::update(
+            state,
+            &mapping,
+            &pointer,
+            bounds,
+            ctx.as_ref(),
+            marquee_allowed,
+        )
     }
 
     /// One toolbar control, activated. Every arm goes through the same method
@@ -3184,9 +3237,205 @@ impl App {
         );
     }
 
+    // ── The right-click menu (`ui::menu`) ──────────────────────────────────
+
+    /// What the menu offers, for whatever is on screen right now.
+    ///
+    /// Two lists, because there are two modes and they want opposite things.
+    /// **Preview** is about the picture and the file: the way in to edit mode,
+    /// the view controls, and the four things you do to a file you are looking
+    /// at. **Edit** is about the marks: the way back out, every tool this
+    /// document actually has, and what can be done to the selection — which is
+    /// the one part that changes as you work, since "delete" with nothing
+    /// selected is a row that would do nothing.
+    fn context_menu(&self, at: egui::Pos2) -> ui::menu::Menu {
+        use ui::menu::Row;
+        let mut rows: Vec<Row> = Vec::new();
+        let has_transport = self.has_transport();
+
+        if self.edit_mode {
+            rows.push(Row::Cmd(Command::ToggleEdit, "Back to preview".into()));
+            rows.push(Row::Separator);
+            if let Some(state) = &self.edit {
+                // The toolbar's own list, so the menu cannot offer a tool the
+                // strip does not have — a clip has no arrow, and audio has no
+                // tools at all.
+                let mut tools = Vec::new();
+                for tool in state.media.toolbar(state.shape) {
+                    tools.push(tool);
+                    // The strip's one shape slot wears whichever of five you
+                    // used last; the other four are only reachable by holding
+                    // it or by their own keys. They go **here**, right after
+                    // the slot they belong to — a list where "ellipse" turns
+                    // up four rows below "box" reads as two unrelated groups.
+                    if Some(tool) == state.media.shape_slot().map(|_| state.shape) {
+                        tools.extend(
+                            Tool::SHAPES
+                                .iter()
+                                .copied()
+                                .filter(|t| *t != state.shape && state.media.allows(*t)),
+                        );
+                    }
+                }
+                for tool in tools {
+                    let label = match tool {
+                        Tool::Pan => "Select / pan".to_string(),
+                        other => {
+                            let mut l = other.label().to_string();
+                            l[..1].make_ascii_uppercase();
+                            l
+                        }
+                    };
+                    let cmd = tool_command(tool);
+                    if state.tool == tool && !state.grade_open {
+                        rows.push(Row::Active(cmd, label));
+                    } else {
+                        rows.push(Row::Cmd(cmd, label));
+                    }
+                }
+                rows.push(Row::Separator);
+                if state.grade_open {
+                    rows.push(Row::Active(Command::GradePanel, "Grade panel".into()));
+                } else {
+                    rows.push(Row::Cmd(Command::GradePanel, "Grade panel".into()));
+                }
+                if !state.selected.is_empty() {
+                    let label = match state.selected.len() {
+                        1 => "Delete annotation".to_string(),
+                        n => format!("Delete {n} annotations"),
+                    };
+                    rows.push(Row::Cmd(Command::DeleteAnnot, label));
+                }
+                if state.history.can_undo() {
+                    rows.push(Row::Cmd(Command::Undo, "Undo".into()));
+                }
+                if state.history.can_redo() {
+                    rows.push(Row::Cmd(Command::Redo, "Redo".into()));
+                }
+                if !state.doc.is_clean() {
+                    rows.push(Row::Cmd(Command::ResetEdits, "Reset all edits".into()));
+                }
+                rows.push(Row::Separator);
+                rows.push(Row::Cmd(Command::Save, "Save a new version".into()));
+                rows.push(Row::Cmd(Command::Export, "Export…".into()));
+            }
+        } else {
+            rows.push(Row::Cmd(Command::ToggleEdit, "Edit…".into()));
+            rows.push(Row::Separator);
+            if has_transport {
+                let playing = self.player.as_ref().is_some_and(|p| p.is_playing());
+                rows.push(Row::Cmd(
+                    Command::PlayPause,
+                    if playing { "Pause" } else { "Play" }.into(),
+                ));
+            }
+            rows.push(Row::Cmd(Command::ZoomIn, "Zoom in".into()));
+            rows.push(Row::Cmd(Command::ZoomOut, "Zoom out".into()));
+            // A tick on "fit" is the answer to "am I zoomed", which is the one
+            // thing about the view you cannot always tell by looking.
+            if self.gestures.is_zoomed() {
+                rows.push(Row::Cmd(Command::ZoomFit, "Fit to window".into()));
+            } else {
+                rows.push(Row::Active(Command::ZoomFit, "Fit to window".into()));
+            }
+            rows.push(Row::Cmd(Command::Fullscreen, "Fullscreen".into()));
+            if self.info_open {
+                rows.push(Row::Active(Command::ToggleInfo, "Info bar".into()));
+            } else {
+                rows.push(Row::Cmd(Command::ToggleInfo, "Info bar".into()));
+            }
+            rows.push(Row::Separator);
+            // Only when there is a picture to put on the clipboard: the key
+            // falls back to copying the path, but a *row* saying "copy image"
+            // that copies a path instead is the menu lying about itself.
+            if self.library.still(&self.path()).is_some() {
+                rows.push(Row::Cmd(Command::CopyImage, "Copy image".into()));
+            }
+            rows.push(Row::Cmd(Command::CopyPath, "Copy file path".into()));
+            rows.push(Row::Cmd(Command::OpenWith, "Open with…".into()));
+            rows.push(Row::Cmd(Command::Rename, "Rename…".into()));
+            rows.push(Row::Cmd(Command::Trash, "Move to trash".into()));
+            rows.push(Row::Separator);
+            rows.push(Row::Cmd(Command::Help, "Keyboard shortcuts".into()));
+            rows.push(Row::Cmd(Command::Quit, "Quit".into()));
+        }
+        // The rules are written unconditionally above and the rows around them
+        // are not — an audio file has no tools, a clean edit has nothing to
+        // reset — so a group can come out empty and leave two rules touching.
+        // Tidied here rather than guarded at each push: one rule about what a
+        // separator means beats a dozen conditions that have to agree.
+        let mut tidy: Vec<Row> = Vec::with_capacity(rows.len());
+        for row in rows {
+            let doubled = matches!(row, Row::Separator)
+                && matches!(tidy.last(), None | Some(Row::Separator));
+            if !doubled {
+                tidy.push(row);
+            }
+        }
+        while matches!(tidy.last(), Some(Row::Separator)) {
+            tidy.pop();
+        }
+        ui::menu::Menu::new(at, tidy)
+    }
+
+    /// The menu's share of the pointer. Returns the command a click chose, if
+    /// one did.
+    ///
+    /// The menu is **modal for the pointer**: while it is up nothing under it
+    /// sees a click, for the reason the help sheet does not — a press meant
+    /// for a menu row that also seeks the video, picks a tool or starts a pan
+    /// is the app acting on a window nobody is looking at.
+    fn menu_pointer(&mut self, area: egui::Rect, input: &gesture::Input) -> Option<Command> {
+        // Taken out of `self` for the duration: the layout wants the keymap
+        // and the menu at once, and both live here.
+        let mut menu = self.menu.take()?;
+        let painter = match &self.gfx {
+            Some(g) => g.egui_ctx.layer_painter(egui::LayerId::background()),
+            None => {
+                self.menu = Some(menu);
+                return None;
+            }
+        };
+        let pos = input.pointer.map(|p| area.center() + egui::vec2(p.x, p.y));
+        let layout = ui::menu::layout(&painter, area, &menu, &self.keymap);
+        let over = pos.and_then(|p| ui::menu::hit(&layout, p));
+        menu.hot = over;
+        self.cursor = Some(match over {
+            Some(_) => egui::CursorIcon::PointingHand,
+            None => egui::CursorIcon::Default,
+        });
+        if input.pointer_pressed {
+            match over {
+                Some(i) => menu.pressed = Some(i),
+                // Clicking off a menu dismisses it — the thing every menu
+                // does, and the reason none of them needs a close button. The
+                // press is spent on the dismissal, so the release that follows
+                // cannot also press whatever was under it.
+                None => {
+                    self.swallow_press = true;
+                    return None;
+                }
+            }
+        }
+        if input.pointer_released {
+            let pressed = menu.pressed.take();
+            if over.is_some() && over == pressed {
+                return menu.rows[over?].cmd();
+            }
+        }
+        // Last, so the fades see this frame's hover and this frame's press.
+        menu.tick(input.now);
+        self.menu = Some(menu);
+        None
+    }
+
     /// §5's layered Esc: whatever is most "on top" goes away first, and only a
     /// plain view quits.
     fn escape(&mut self, input: &gesture::Input) {
+        // The outermost thing on screen, so the first thing Esc puts away.
+        if self.menu.take().is_some() {
+            return;
+        }
         if self.rename.take().is_some() {
             return;
         }
@@ -3442,6 +3691,7 @@ impl App {
                 pointer_released: i.pointer.primary_released(),
                 pointer_double: i.pointer.button_double_clicked(egui::PointerButton::Primary),
                 shift: i.modifiers.shift,
+                secondary_pressed: i.pointer.button_pressed(egui::PointerButton::Secondary),
                 pointer_delta: Vec2::new(i.pointer.delta().x, i.pointer.delta().y),
                 // egui reports points per second; the Carousel's momentum
                 // constant is in points per millisecond.
@@ -3742,6 +3992,9 @@ impl App {
             // A hover fading out after the pointer has left produces no input
             // events of its own; without this the trail freezes half-lit.
             || self.hovers.animating()
+            // …and the menu's rows have fades of their own, on their own
+            // tracker.
+            || self.menu.as_ref().is_some_and(ui::menu::Menu::animating)
             || self.toasts.next_repaint(now).is_some()
             // The click-landed flash, which is the one animation that exists
             // precisely because nothing else on screen is moving yet.
@@ -3766,6 +4019,10 @@ impl App {
         painter.rect_filled(area, 0, BG);
 
         let input = self.gather_input(ui.ctx(), area);
+        // Edit mode takes the swipe away — see `Gestures::set_swipe_navigates`.
+        // Re-stated every frame rather than at the `Tab`, so there is no path
+        // into or out of the mode that can forget to say it.
+        self.gestures.set_swipe_navigates(!self.edit_mode);
         self.upload_neighbours(ui.ctx(), &input);
         // Both are answered by whatever claims the pointer below; anything they
         // are still holding from last frame is stale.
@@ -3805,7 +4062,36 @@ impl App {
         if !input.pointer_down && !input.pointer_pressed {
             self.swallow_press = false;
         }
-        let modal = self.help.open || self.swallow_press;
+
+        // ── The right-click menu ────────────────────────────────────────────
+        //
+        // Opened by the right button anywhere but under the help sheet, and —
+        // like the sheet — modal for the pointer while it is up.
+        // Not over a modal that is waiting for an answer: a menu on top of the
+        // rename field or the export dialog would be two things asking at once.
+        let modal_up = self.help.open
+            || self.rename.is_some()
+            || self.export_dialog.is_some()
+            || self.nav_confirm.is_some();
+        if !modal_up && input.secondary_pressed {
+            if let Some(pos) = input.pointer.map(|p| area.center() + egui::vec2(p.x, p.y)) {
+                // A right-click puts down whatever a left one would have: a
+                // half-drawn marquee, an open dropdown, a live scrub. None of
+                // them is a thing you meant to leave running under a menu.
+                self.scrub = None;
+                self.bar_press = None;
+                if let Some(state) = &mut self.edit {
+                    state.close_menus();
+                    state.marquee = None;
+                }
+                self.menu = Some(self.context_menu(pos));
+            }
+        } else if self.menu.is_some() {
+            if let Some(cmd) = self.menu_pointer(area, &input) {
+                commands.push((cmd, false, Mods::NONE));
+            }
+        }
+        let modal = self.help.open || self.swallow_press || self.menu.is_some();
 
         // A press on a scrubber claims the pointer for the whole drag: a seek
         // is never also a swipe.
@@ -3927,6 +4213,7 @@ impl App {
                 });
             }
             Some(Step::Dismiss(drop)) => self.gestures.hold_dismiss(*drop),
+            Some(Step::Menu(at)) => self.menu = Some(self.context_menu(*at)),
             // Exactly what `GestureEvent::Tap` does above, which is the point:
             // a script that reproduced the flash some other way would not be
             // testing the flash.
@@ -4282,6 +4569,18 @@ impl App {
             }
             (None, _) => 0.0,
         };
+        // **The placeholder's job ends with the crossfade.** It was being kept
+        // until the file changed, which was invisible only for as long as the
+        // real picture happened to cover it — and a **crop** is precisely the
+        // thing that stops being true: the moment one is applied the picture
+        // on top shrinks, and yazi's thumbnail of the *whole* file is left
+        // showing around it. That is the "original image with the cropped one
+        // on top". `swapped_at` is set when the real pixels arrive, so a fade
+        // of 1 means they are up and fully opaque; there is nothing left for a
+        // second copy underneath to do but be wrong.
+        if fade >= 1.0 {
+            self.placeholder = None;
+        }
 
         // In edit mode the picture on screen is the *edited* one: the graded
         // copy when the grade is live (`tick_grade`), through the crop when
@@ -4654,6 +4953,13 @@ impl App {
                 ui::rename::RenameOutcome::Cancelled => self.rename = None,
                 ui::rename::RenameOutcome::Commit(name) => self.commit_rename(name),
             }
+        }
+
+        // The context menu, over everything: it was opened *at* a point on
+        // whatever is underneath, and anything that could cover it would be
+        // covering the thing the menu is about.
+        if let Some(menu) = &self.menu {
+            ui::menu::draw(&painter, area, menu, &self.keymap);
         }
     }
 }

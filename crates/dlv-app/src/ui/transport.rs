@@ -175,22 +175,15 @@ pub fn draw(
     };
     // The Video's scrim: a gradient rising from the bottom edge, so a bright
     // frame cannot swallow the controls and there is no box floating on the
-    // picture.
-    let scrim_top = area.bottom() - HEIGHT - MARGIN - 44.0;
-    let mut scrim = egui::Mesh::default();
-    let top_color = a(Color32::BLACK, 0.0);
-    let bottom_color = a(Color32::BLACK, 0.7);
-    let r = Rect::from_min_max(
-        egui::pos2(area.left(), scrim_top),
-        egui::pos2(area.right(), area.bottom()),
+    // picture. The strip and the margin under it are held at full dark; the
+    // falloff above them is the overlays' own (`ui::scrim`).
+    super::scrim(
+        painter,
+        area,
+        HEIGHT + MARGIN,
+        0.7 * alpha.clamp(0.0, 1.0),
+        false,
     );
-    scrim.colored_vertex(r.left_top(), top_color);
-    scrim.colored_vertex(r.right_top(), top_color);
-    scrim.colored_vertex(r.right_bottom(), bottom_color);
-    scrim.colored_vertex(r.left_bottom(), bottom_color);
-    scrim.add_triangle(0, 1, 2);
-    scrim.add_triangle(0, 2, 3);
-    painter.add(Shape::mesh(scrim));
 
     let font = FontId::proportional(FONT_SIZE);
     let mid = strip.center().y;

@@ -179,6 +179,10 @@ fn key_label(key: Key) -> &'static str {
         Key::Backtick => "`",
         Key::Minus => "-",
         Key::Equals => "=",
+        // egui's own name for this one is "Questionmark", which is what the
+        // help sheet and the context menu were printing beside `Keymap help` —
+        // a key nobody has, spelled out, where the glyph on the key goes.
+        Key::Questionmark => "?",
         other => other.name(),
     }
 }

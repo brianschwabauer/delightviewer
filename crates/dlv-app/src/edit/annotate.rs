@@ -13,7 +13,7 @@ use dlv_doc::edit::{
     HIGHLIGHT_ALPHA,
 };
 
-use super::{EditState, Mapping, Pointer, TextEntry, Tool};
+use super::{EditState, Mapping, Marquee, Pointer, TextEntry, Tool};
 
 /// An annotation being dragged out. `points` is only used by the pen.
 pub struct Drag {
@@ -97,20 +97,20 @@ pub fn update(
     pointer: &Pointer,
     bounds: Rect,
     ctx: Option<&egui::Context>,
+    marquee_allowed: bool,
 ) -> bool {
     // The hand is also the **selection** tool (§the non-destructive
     // annotations): a press that lands on an annotation picks it up, and one
-    // that lands anywhere else is a pan, exactly as it was.
+    // that lands anywhere else is a marquee or a pan.
     if state.tool == Tool::Pan {
-        return select(state, mapping, pointer, bounds, ctx);
+        return select(state, mapping, pointer, bounds, ctx, marquee_allowed);
     }
     if !state.tool.claims_drag() || state.tool == Tool::Crop {
         return false;
     }
     // Drawing anything puts the selection down: the handles of the last thing
     // you moved have nothing to do with the arrow you are drawing now.
-    state.selected = None;
-    state.grab = None;
+    state.clear_selection();
     let Some(pos) = pointer.pos else {
         // The pointer left the window mid-drag: commit what there is rather
         // than losing it.
@@ -186,6 +186,7 @@ fn select(
     pointer: &Pointer,
     bounds: Rect,
     ctx: Option<&egui::Context>,
+    marquee_allowed: bool,
 ) -> bool {
     let Some(pos) = pointer.pos else {
         state.grab = None;
@@ -212,33 +213,86 @@ fn select(
     }
 
     if pointer.pressed {
+        state.marquee = None;
         // A handle on the selection outranks everything, including the
         // annotation *under* it: handles sit outside the shape they belong to
         // precisely so they can be grabbed without hitting it.
         if let Some((index, handle)) = grab_handle(ctx, state, m, pos) {
-            state.selected = Some(index);
-            state.grab = Some(Grab::start(&state.doc.annots[index], handle, at, ctx));
+            state.select_only(index);
+            state.grab = Some(Grab::start(index, &state.doc.annots[index], handle, at, ctx));
             return true;
         }
         match hit_test(ctx, state, m, pos) {
             Some(i) => {
-                state.selected = Some(i);
-                state.grab = Some(Grab::start(&state.doc.annots[i], Handle::Body, at, ctx));
+                // Shift toggles one annotation's membership: the way every
+                // list on every platform adds one more to a selection, and the
+                // way you take back the one the marquee caught by accident.
+                if pointer.shift {
+                    if state.is_selected(i) {
+                        state.selected.retain(|&x| x != i);
+                        state.grab = None;
+                        return true;
+                    }
+                    state.selected.push(i);
+                } else if !state.is_selected(i) {
+                    // A plain press on something already in the set keeps the
+                    // set: it is the start of dragging the whole group, and
+                    // collapsing to one would make a group impossible to move
+                    // by grabbing a member of it — which is the only way
+                    // anyone would try.
+                    state.select_only(i);
+                }
+                state.grab = Some(Grab::start_set(state, i, Handle::Body, at, ctx));
                 return true;
             }
-            // Clicking off everything is how you deselect, and it is also
-            // still the start of a pan.
             None => {
-                state.selected = None;
+                // Empty space. With a marquee available this is the start of
+                // one; without, it is what it always was — a deselect, and
+                // still the start of a pan.
+                if marquee_allowed {
+                    let base = if pointer.shift {
+                        state.selected.clone()
+                    } else {
+                        Vec::new()
+                    };
+                    state.selected = base.clone();
+                    state.marquee = Some(Marquee {
+                        start: clamp(at, bounds),
+                        current: clamp(at, bounds),
+                        base,
+                    });
+                    state.grab = None;
+                    return true;
+                }
+                state.selected.clear();
                 state.grab = None;
                 return false;
             }
         }
     }
 
-    let Some(index) = state.selected else {
-        return false;
-    };
+    // ── A marquee in progress ───────────────────────────────────────────────
+    if let Some(mut mq) = state.marquee.take() {
+        mq.current = clamp(at, bounds);
+        let rect = mq.rect();
+        let mut picked = mq.base.clone();
+        for (i, op) in state.doc.annots.iter().enumerate() {
+            // **Touched, not enclosed.** A rectangle that only takes what it
+            // wholly contains is one you have to draw carefully, and the whole
+            // point of dragging a box over six arrows is not having to.
+            if !picked.contains(&i) && overlaps(op_bounds(ctx, op), rect) {
+                picked.push(i);
+            }
+        }
+        state.selected = picked;
+        // A marquee changes nothing about the document, so it costs no undo
+        // step and there is nothing to commit on release — it just ends.
+        if !(pointer.released || !pointer.down) {
+            state.marquee = Some(mq);
+        }
+        return true;
+    }
+
     let Some(grab) = &state.grab else {
         return false;
     };
@@ -251,21 +305,35 @@ fn select(
         return true;
     }
     let first = !grab.moved;
-    // Every gesture is computed from the op **as it was when the pointer went
-    // down**, not from the op as it is now: an accumulated transform drifts,
-    // and a rotation that drifts is one you can watch shrink.
-    let Some(next) = grab.applied(clamp(at, bounds), bounds, pointer.shift, ctx) else {
-        state.grab = None;
-        return true;
+    // Every gesture is computed from the ops **as they were when the pointer
+    // went down**, not as they are now: an accumulated transform drifts, and a
+    // rotation that drifts is one you can watch shrink.
+    let next: Vec<(usize, AnnotOp)> = match grab.handle {
+        // A move applies to the whole set, with one clamp taken across all of
+        // it — so a group parks against the edge keeping its own shape rather
+        // than collapsing as each member hits the side in turn.
+        Handle::Body => grab.moved_all(clamp(at, bounds), bounds, ctx),
+        _ => match grab.applied(clamp(at, bounds), bounds, pointer.shift, ctx) {
+            Some(op) => vec![(grab.index, op)],
+            None => {
+                state.grab = None;
+                return true;
+            }
+        },
     };
-    if state.doc.annots.get(index) != Some(&next) {
+    if next
+        .iter()
+        .any(|(i, op)| state.doc.annots.get(*i) != Some(op))
+    {
         if first {
             // One checkpoint for the whole drag, taken the moment it becomes
             // one.
             state.checkpoint();
         }
-        if let Some(op) = state.doc.annots.get_mut(index) {
-            *op = next;
+        for (i, op) in next {
+            if let Some(slot) = state.doc.annots.get_mut(i) {
+                *slot = op;
+            }
         }
         state.saved = false;
     }
@@ -276,6 +344,11 @@ fn select(
         state.grab = None;
     }
     true
+}
+
+/// Do two rectangles share any area? The marquee's membership test.
+fn overlaps(a: Rect, b: Rect) -> bool {
+    a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1
 }
 
 // ── Handles ────────────────────────────────────────────────────────────────
@@ -372,15 +445,16 @@ pub fn handles_of(ctx: Option<&egui::Context>, op: &AnnotOp, m: &Mapping) -> Han
     }
 }
 
-/// The handle under `pos`, and which annotation it belongs to. Only the
-/// selection has handles — an unselected annotation is picked by its shape.
+/// The handle under `pos`, and which annotation it belongs to. Only a *single*
+/// selection has handles — an unselected annotation is picked by its shape,
+/// and a set of them is moved and deleted rather than reshaped.
 fn grab_handle(
     ctx: Option<&egui::Context>,
     state: &EditState,
     m: &Mapping,
     pos: egui::Pos2,
 ) -> Option<(usize, Handle)> {
-    let index = state.selected?;
+    let index = state.only_selected()?;
     let op = state.doc.annots.get(index)?;
     let handles = handles_of(ctx, op, m);
     handles
@@ -445,8 +519,14 @@ pub struct Grab {
     pub handle: Handle,
     /// Where the pointer went down, in source pixels.
     pub start: Point,
+    /// Which annotation the gesture is *about* — the one under the pointer.
+    /// Everything but a move acts on this one alone.
+    pub index: usize,
     /// The op as it was then. Every frame recomputes from this.
     pub origin: AnnotOp,
+    /// Every op the gesture moves, as it was at the press. One entry for a
+    /// single selection; the whole set when several are selected at once.
+    origins: Vec<(usize, AnnotOp)>,
     /// The corner the gesture holds still, in source pixels — the one opposite
     /// the one being dragged.
     anchor: Point,
@@ -456,7 +536,13 @@ pub struct Grab {
 }
 
 impl Grab {
-    pub fn start(op: &AnnotOp, handle: Handle, at: Point, ctx: Option<&egui::Context>) -> Grab {
+    pub fn start(
+        index: usize,
+        op: &AnnotOp,
+        handle: Handle,
+        at: Point,
+        ctx: Option<&egui::Context>,
+    ) -> Grab {
         let (frame, angle, pivot) = frame_of(ctx, op);
         let anchor = match handle {
             Handle::Corner(i) => dlv_doc::edit::corners_of(frame, angle, pivot)[(i + 2) % 4],
@@ -465,11 +551,81 @@ impl Grab {
         Grab {
             handle,
             start: at,
+            index,
             origin: op.clone(),
+            origins: vec![(index, op.clone())],
             anchor,
             frame,
             moved: false,
         }
+    }
+
+    /// The same, but carrying every currently selected op — so a move takes
+    /// the whole set with it.
+    pub fn start_set(
+        state: &EditState,
+        index: usize,
+        handle: Handle,
+        at: Point,
+        ctx: Option<&egui::Context>,
+    ) -> Grab {
+        let mut grab = Grab::start(index, &state.doc.annots[index], handle, at, ctx);
+        if state.selected.len() > 1 {
+            grab.origins = state
+                .selected
+                .iter()
+                .filter_map(|i| state.doc.annots.get(*i).map(|op| (*i, op.clone())))
+                .collect();
+        }
+        grab
+    }
+
+    /// Every op in the gesture, translated by however far the pointer has come
+    /// — with the clamp taken once, across the union of them all.
+    fn moved_all(
+        &self,
+        at: Point,
+        bounds: Rect,
+        ctx: Option<&egui::Context>,
+    ) -> Vec<(usize, AnnotOp)> {
+        if self.origins.len() <= 1 {
+            return vec![(self.index, self.moved_to(at, bounds, ctx))];
+        }
+        let (mut dx, mut dy) = (at.x - self.start.x, at.y - self.start.y);
+        let mut union: Option<Rect> = None;
+        for (_, op) in &self.origins {
+            let b = op_bounds(ctx, op);
+            union = Some(match union {
+                Some(u) => Rect {
+                    x0: u.x0.min(b.x0),
+                    y0: u.y0.min(b.y0),
+                    x1: u.x1.max(b.x1),
+                    y1: u.y1.max(b.y1),
+                },
+                None => b,
+            });
+        }
+        if let Some(u) = union {
+            // A set already wider than the picture has no travel the clamp
+            // could allow, and asking for a range whose ends have crossed is a
+            // panic rather than a no-op — so it is left where it is.
+            let (lo, hi) = (bounds.x0 - u.x0, bounds.x1 - u.x1);
+            if lo <= hi {
+                dx = dx.clamp(lo, hi);
+            }
+            let (lo, hi) = (bounds.y0 - u.y0, bounds.y1 - u.y1);
+            if lo <= hi {
+                dy = dy.clamp(lo, hi);
+            }
+        }
+        self.origins
+            .iter()
+            .map(|(i, op)| {
+                let mut op = op.clone();
+                op.translate(dx, dy);
+                (*i, op)
+            })
+            .collect()
     }
 
     /// The op this gesture says it should be, with the pointer at `at`.
@@ -681,7 +837,7 @@ pub fn edit_text(state: &mut EditState, index: usize) {
     else {
         return;
     };
-    state.selected = Some(index);
+    state.select_only(index);
     state.grab = None;
     state.text = Some(TextEntry {
         at,
@@ -716,7 +872,7 @@ pub fn commit_text(state: &mut EditState) {
             state.checkpoint();
             if op.is_degenerate() {
                 state.doc.annots.remove(i);
-                state.selected = None;
+                state.selected.clear();
             } else {
                 state.doc.annots[i] = op;
             }
@@ -1024,10 +1180,26 @@ pub fn draw(painter: &egui::Painter, state: &EditState, mapping: &Mapping) {
         draw_op(&painter, op, mapping);
     }
     // The selection, last, so it sits over what it is pointing at.
-    if let Some(op) = state.selected.and_then(|i| state.doc.annots.get(i)) {
-        if editing.is_none() {
-            draw_selection(&painter, op, mapping);
+    if editing.is_none() {
+        let single = state.only_selected();
+        for &i in &state.selected {
+            let Some(op) = state.doc.annots.get(i) else {
+                continue;
+            };
+            match single {
+                Some(_) => draw_selection(&painter, op, mapping),
+                // A member of a set gets an outline and no handles: there is
+                // nothing on it to grab that would mean anything, and eight
+                // dots per shape over a dozen shapes is a picture of confetti.
+                None => draw_member(&painter, op, mapping),
+            }
         }
+        if state.selected.len() > 1 {
+            draw_set_bounds(&painter, state, mapping);
+        }
+    }
+    if let Some(mq) = &state.marquee {
+        draw_marquee(&painter, mq, mapping);
     }
     if let Some(op) = state.drag.as_ref().and_then(Drag::op) {
         draw_op(&painter, &op, mapping);
@@ -1118,6 +1290,107 @@ fn draw_selection(painter: &egui::Painter, op: &AnnotOp, m: &Mapping) {
     }
 }
 
+/// One annotation in a *set*: its turned frame, outlined, and nothing else.
+fn draw_member(painter: &egui::Painter, op: &AnnotOp, m: &Mapping) {
+    let accent = color32(dlv_doc::edit::PALETTE[8].1);
+    let halo = egui::Color32::from_rgba_unmultiplied(0, 0, 0, 90);
+    // An arrow has no frame ([`handles_of`]), so the box around it is the one
+    // thing that can say "this one too" — here it is a *marker*, not a promise
+    // that the arrow can be squashed, because a set has no resize.
+    let quad = match handles_of(Some(painter.ctx()), op, m) {
+        h if h.quad.len() == 4 => h.quad,
+        _ => rect_quad(op_bounds(Some(painter.ctx()), op), m),
+    };
+    painter.add(egui::Shape::closed_line(
+        quad.clone(),
+        egui::Stroke::new(3.0, halo),
+    ));
+    painter.add(egui::Shape::closed_line(
+        quad,
+        egui::Stroke::new(1.25, accent),
+    ));
+}
+
+/// The box around a whole set: the one thing that says the six outlines under
+/// it are *one* selection and will move as one.
+fn draw_set_bounds(painter: &egui::Painter, state: &EditState, m: &Mapping) {
+    let ctx = Some(painter.ctx());
+    let mut union: Option<Rect> = None;
+    for &i in &state.selected {
+        let Some(op) = state.doc.annots.get(i) else {
+            continue;
+        };
+        let b = op_bounds(ctx, op);
+        union = Some(match union {
+            Some(u) => Rect {
+                x0: u.x0.min(b.x0),
+                y0: u.y0.min(b.y0),
+                x1: u.x1.max(b.x1),
+                y1: u.y1.max(b.y1),
+            },
+            None => b,
+        });
+    }
+    let Some(u) = union else { return };
+    let r = egui::Rect::from_min_max(m.to_screen(Point::new(u.x0, u.y0)), m.to_screen(Point::new(u.x1, u.y1)))
+        .expand(6.0);
+    painter.rect_stroke(
+        r,
+        egui::CornerRadius::same(3),
+        egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 70)),
+        egui::StrokeKind::Middle,
+    );
+}
+
+/// The selection rectangle being dragged out: a wash with a dashed edge, which
+/// is what a marquee has looked like since 1984 and is instantly legible as
+/// "this is not a shape I am drawing".
+fn draw_marquee(painter: &egui::Painter, mq: &Marquee, m: &Mapping) {
+    let accent = color32(dlv_doc::edit::PALETTE[8].1);
+    let r = mq.rect();
+    let screen = egui::Rect::from_min_max(
+        m.to_screen(Point::new(r.x0, r.y0)),
+        m.to_screen(Point::new(r.x1, r.y1)),
+    );
+    painter.rect_filled(
+        screen,
+        0,
+        egui::Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 26),
+    );
+    let corners = [
+        screen.left_top(),
+        screen.right_top(),
+        screen.right_bottom(),
+        screen.left_bottom(),
+    ];
+    for i in 0..4 {
+        // A dark twin under each dash, for the same reason the selection
+        // outline has one: a light hairline on a white picture is invisible.
+        painter.add(egui::Shape::dashed_line(
+            &[corners[i], corners[(i + 1) % 4]],
+            egui::Stroke::new(2.5, egui::Color32::from_rgba_unmultiplied(0, 0, 0, 80)),
+            5.0,
+            4.0,
+        ));
+        painter.add(egui::Shape::dashed_line(
+            &[corners[i], corners[(i + 1) % 4]],
+            egui::Stroke::new(1.0, accent),
+            5.0,
+            4.0,
+        ));
+    }
+}
+
+/// The four screen corners of an upright rectangle.
+fn rect_quad(r: Rect, m: &Mapping) -> Vec<egui::Pos2> {
+    vec![
+        m.to_screen(Point::new(r.x0, r.y0)),
+        m.to_screen(Point::new(r.x1, r.y0)),
+        m.to_screen(Point::new(r.x1, r.y1)),
+        m.to_screen(Point::new(r.x0, r.y1)),
+    ]
+}
+
 /// What the pointer should look like over the picture with the hand in hand:
 /// a handle's own cursor, then the move cursor over an annotation, then
 /// nothing — which leaves the gesture layer to say whether there is a pan.
@@ -1127,6 +1400,11 @@ pub fn pointer_cursor(
     m: &Mapping,
     pos: egui::Pos2,
 ) -> Option<egui::CursorIcon> {
+    // A live marquee owns the cursor for the whole drag: whatever it sweeps
+    // over, the pointer is still drawing a rectangle.
+    if state.marquee.is_some() {
+        return Some(egui::CursorIcon::Crosshair);
+    }
     if let Some(grab) = &state.grab {
         return Some(match grab.handle {
             Handle::Rotate => egui::CursorIcon::Grabbing,
@@ -1146,7 +1424,7 @@ fn selection_quad(
     m: &Mapping,
 ) -> Vec<egui::Pos2> {
     state
-        .selected
+        .only_selected()
         .and_then(|i| state.doc.annots.get(i))
         .map(|op| handles_of(ctx, op, m).quad)
         .unwrap_or_default()
@@ -1338,6 +1616,26 @@ mod tests {
         let mut s = EditState::new(Path::new("/tmp/x.png"), crate::edit::Media::Still);
         s.tool = tool;
         s
+    }
+
+    /// The tools, driven with the marquee **off** — which is the zoomed-in
+    /// case, and is what every test written before the marquee existed meant
+    /// by a press on empty picture. Deliberately shadows [`super::update`], so
+    /// the marquee's own tests are the ones that have to say so
+    /// ([`marquee`]).
+    fn update(
+        s: &mut EditState,
+        m: &Mapping,
+        p: &Pointer,
+        b: Rect,
+        ctx: Option<&egui::Context>,
+    ) -> bool {
+        super::update(s, m, p, b, ctx, false)
+    }
+
+    /// The same, with the marquee available.
+    fn marquee(s: &mut EditState, m: &Mapping, p: &Pointer, b: Rect) -> bool {
+        super::update(s, m, p, b, None, true)
     }
 
     fn mapping() -> Mapping {
@@ -1554,14 +1852,14 @@ mod tests {
         let m = mapping();
         // On the outline.
         assert!(update(&mut s, &m, &press(100.0, 140.0), m.content, None));
-        assert_eq!(s.selected, Some(0));
+        assert_eq!(s.only_selected(), Some(0));
         // Inside it, away from the edge: a box is picked by its outline, so
         // this is a miss and a pan.
         assert!(!update(&mut s, &m, &press(150.0, 140.0), m.content, None));
-        assert_eq!(s.selected, None);
+        assert_eq!(s.only_selected(), None);
         // Nowhere near it.
         assert!(!update(&mut s, &m, &press(10.0, 10.0), m.content, None));
-        assert_eq!(s.selected, None);
+        assert_eq!(s.only_selected(), None);
         assert!(!s.is_dirty(), "picking things up is not an edit");
     }
 
@@ -1633,7 +1931,7 @@ mod tests {
         update(&mut s, &m, &press(100.0, 140.0), m.content, None);
         assert!(s.delete_selected());
         assert!(s.doc.annots.is_empty());
-        assert_eq!(s.selected, None);
+        assert_eq!(s.only_selected(), None);
         assert!(s.undo());
         assert_eq!(s.doc.annots.len(), 1);
     }
@@ -1754,7 +2052,7 @@ mod tests {
         s.text.as_mut().expect("reopened").text = String::new();
         commit_text(&mut s);
         assert!(s.doc.annots.is_empty());
-        assert_eq!(s.selected, None);
+        assert_eq!(s.only_selected(), None);
         assert!(s.undo());
         assert_eq!(s.doc.annots.len(), 1);
     }
@@ -1826,12 +2124,12 @@ mod tests {
                 update(&mut s, &m, &press(on.0, on.1), m.content, None),
                 "{label} could not be picked up at {on:?}"
             );
-            assert_eq!(s.selected, Some(0), "{label}");
+            assert_eq!(s.only_selected(), Some(0), "{label}");
             assert!(
                 !update(&mut s, &m, &press(off.0, off.1), m.content, None),
                 "{label} swallowed a click at {off:?} that was not on it"
             );
-            assert_eq!(s.selected, None, "{label}");
+            assert_eq!(s.only_selected(), None, "{label}");
         }
     }
 
@@ -1860,7 +2158,7 @@ mod tests {
     }
 
     fn corner_at(s: &EditState, i: usize) -> egui::Pos2 {
-        let op = &s.doc.annots[s.selected.expect("a selection")];
+        let op = &s.doc.annots[s.only_selected().expect("a selection")];
         handles_of(None, op, &mapping())
             .points
             .iter()
@@ -1870,7 +2168,7 @@ mod tests {
     }
 
     fn knob_at(s: &EditState) -> egui::Pos2 {
-        let op = &s.doc.annots[s.selected.expect("a selection")];
+        let op = &s.doc.annots[s.only_selected().expect("a selection")];
         handles_of(None, op, &mapping())
             .points
             .iter()
@@ -2017,7 +2315,7 @@ mod tests {
     fn a_turned_box_resizes_about_its_own_anchor() {
         let mut s = with_a_box();
         s.doc.annots[0].set_angle(0.7);
-        s.selected = Some(0);
+        s.select_only(0);
         let anchor_before = dlv_doc::edit::corners_of(
             frame_of(None, &s.doc.annots[0]).0,
             0.7,
@@ -2046,7 +2344,7 @@ mod tests {
         s.tool = Tool::Pan;
         let m = mapping();
         update(&mut s, &m, &press(120.0, 80.0), m.content, None);
-        assert_eq!(s.selected, Some(0));
+        assert_eq!(s.only_selected(), Some(0));
         let h = handles_of(None, &s.doc.annots[0], &m);
         assert!(h.quad.is_empty(), "an arrow must not wear a frame");
         assert_eq!(h.points.len(), 2);
@@ -2072,7 +2370,7 @@ mod tests {
         commit_text(&mut s);
         s.tool = Tool::Pan;
         update(&mut s, &m, &press(64.0, 66.0), m.content, None);
-        assert_eq!(s.selected, Some(0));
+        assert_eq!(s.only_selected(), Some(0));
         let size_before = match &s.doc.annots[0] {
             AnnotOp::Text { size, .. } => *size,
             other => panic!("{other:?}"),
@@ -2113,7 +2411,7 @@ mod tests {
         update(&mut s, &m, &release(180.0, 140.0), m.content, None);
         s.tool = Tool::Pan;
         update(&mut s, &m, &press(140.0, 120.0), m.content, None);
-        assert_eq!(s.selected, Some(0));
+        assert_eq!(s.only_selected(), Some(0));
         let count = match &s.doc.annots[0] {
             AnnotOp::Freehand { points, .. } => points.len(),
             other => panic!("{other:?}"),
@@ -2199,7 +2497,7 @@ mod tests {
         assert!(!update(&mut s, &m, &press(100.0, 150.0), m.content, None));
         // …it is where the quarter turn put it: the top edge of a tall box.
         assert!(update(&mut s, &m, &press(160.0, 90.0), m.content, None));
-        assert_eq!(s.selected, Some(0));
+        assert_eq!(s.only_selected(), Some(0));
     }
 
     /// Two annotations under one point: the one drawn last is the one on top,
@@ -2212,7 +2510,7 @@ mod tests {
         s.tool = Tool::Pan;
         let m = mapping();
         update(&mut s, &m, &press(100.0, 140.0), m.content, None);
-        assert_eq!(s.selected, Some(1));
+        assert_eq!(s.only_selected(), Some(1));
     }
 
     /// Reaching for a drawing tool puts the selection down: the outline
@@ -2222,10 +2520,10 @@ mod tests {
         let mut s = with_a_box();
         let m = mapping();
         update(&mut s, &m, &press(100.0, 140.0), m.content, None);
-        assert_eq!(s.selected, Some(0));
+        assert_eq!(s.only_selected(), Some(0));
         s.tool = Tool::Arrow;
         drag(&mut s, (10.0, 10.0), (60.0, 60.0));
-        assert_eq!(s.selected, None);
+        assert_eq!(s.only_selected(), None);
     }
 
     /// The op the preview draws and the op that gets committed are the same
@@ -2239,5 +2537,163 @@ mod tests {
         let live = s.drag.as_ref().and_then(Drag::op).expect("live op");
         update(&mut s, &m, &release(90.0, 70.0), m.content, None);
         assert_eq!(s.doc.annots[0], live);
+    }
+
+    // ── The marquee ────────────────────────────────────────────────────────
+
+    /// Three boxes in a row along the top, well clear of each other, and the
+    /// hand in hand.
+    fn with_three_boxes() -> EditState {
+        let mut s = state(Tool::Box);
+        drag(&mut s, (10.0, 10.0), (60.0, 60.0));
+        drag(&mut s, (100.0, 10.0), (150.0, 60.0));
+        drag(&mut s, (300.0, 200.0), (360.0, 260.0));
+        s.tool = Tool::Pan;
+        s.history.clear();
+        s.saved = true;
+        s
+    }
+
+    /// A drag across empty picture sweeps up everything it touched, and
+    /// touches nothing it did not.
+    #[test]
+    fn a_marquee_selects_everything_it_crosses() {
+        let mut s = with_three_boxes();
+        let m = mapping();
+        assert!(marquee(&mut s, &m, &press(5.0, 90.0), m.content));
+        marquee(&mut s, &m, &hold(120.0, 70.0), m.content);
+        // Still empty: the rectangle is below both of the top boxes.
+        assert!(s.selected.is_empty());
+        marquee(&mut s, &m, &hold(120.0, 5.0), m.content);
+        assert_eq!(s.selected, vec![0, 1]);
+        marquee(&mut s, &m, &release(120.0, 5.0), m.content);
+        assert!(s.marquee.is_none(), "the rectangle ends with the drag");
+        assert_eq!(s.selected, vec![0, 1]);
+        assert!(!s.is_dirty(), "selecting is not an edit");
+    }
+
+    /// Shift keeps what was already selected; a plain drag replaces it.
+    #[test]
+    fn shift_adds_to_the_selection_and_a_plain_drag_replaces_it() {
+        let mut s = with_three_boxes();
+        let m = mapping();
+        // The lone box in the corner, on its own.
+        marquee(&mut s, &m, &press(250.0, 150.0), m.content);
+        marquee(&mut s, &m, &hold(390.0, 290.0), m.content);
+        marquee(&mut s, &m, &release(390.0, 290.0), m.content);
+        assert_eq!(s.selected, vec![2]);
+        // …plus the two along the top.
+        marquee(&mut s, &m, &shift_press(200.0, 150.0), m.content);
+        marquee(&mut s, &m, &shift_hold(5.0, 5.0), m.content);
+        assert_eq!(s.selected, vec![2, 0, 1]);
+        marquee(&mut s, &m, &release(5.0, 5.0), m.content);
+        // A plain one starts over.
+        marquee(&mut s, &m, &press(90.0, 90.0), m.content);
+        marquee(&mut s, &m, &hold(5.0, 5.0), m.content);
+        assert_eq!(s.selected, vec![0]);
+    }
+
+    /// Zoomed in, a drag on empty picture is a pan — so it is handed straight
+    /// back to the gesture machine, exactly as it was before the marquee
+    /// existed.
+    #[test]
+    fn no_marquee_while_the_picture_can_be_panned() {
+        let mut s = with_three_boxes();
+        let m = mapping();
+        assert!(!update(&mut s, &m, &press(200.0, 150.0), m.content, None));
+        assert!(s.marquee.is_none());
+    }
+
+    /// The whole set moves together, in one undo step, and keeps its shape.
+    #[test]
+    fn a_set_moves_as_one_in_one_undo_step() {
+        let mut s = with_three_boxes();
+        let m = mapping();
+        let before: Vec<AnnotOp> = s.doc.annots.clone();
+        marquee(&mut s, &m, &press(200.0, 150.0), m.content);
+        marquee(&mut s, &m, &hold(5.0, 5.0), m.content);
+        marquee(&mut s, &m, &release(5.0, 5.0), m.content);
+        assert_eq!(s.selected, vec![0, 1]);
+        // Grab one member and drag: the other comes with it.
+        marquee(&mut s, &m, &press(10.0, 35.0), m.content);
+        marquee(&mut s, &m, &hold(30.0, 55.0), m.content);
+        marquee(&mut s, &m, &release(30.0, 55.0), m.content);
+        for i in [0, 1] {
+            let (a, b) = (op_bounds(None, &before[i]), op_bounds(None, &s.doc.annots[i]));
+            assert!(
+                (b.x0 - a.x0 - 20.0).abs() < 0.01 && (b.y0 - a.y0 - 20.0).abs() < 0.01,
+                "annotation {i} did not travel with the set"
+            );
+            assert!((b.width() - a.width()).abs() < 0.01, "{i} changed shape");
+        }
+        // The one that was not selected stayed put.
+        assert_eq!(s.doc.annots[2], before[2]);
+        assert!(s.undo(), "one step puts the whole move back");
+        assert_eq!(s.doc.annots, before);
+    }
+
+    /// Several selected, all deleted, in one step.
+    #[test]
+    fn delete_takes_the_whole_set() {
+        let mut s = with_three_boxes();
+        let m = mapping();
+        marquee(&mut s, &m, &press(200.0, 150.0), m.content);
+        marquee(&mut s, &m, &hold(5.0, 5.0), m.content);
+        marquee(&mut s, &m, &release(5.0, 5.0), m.content);
+        assert!(s.delete_selected());
+        assert_eq!(s.doc.annots.len(), 1, "only the untouched one is left");
+        assert!(s.undo());
+        assert_eq!(s.doc.annots.len(), 3);
+    }
+
+    /// A set has no handles: a corner and a rotate knob describe one shape,
+    /// and there is no answer to what they would mean for six.
+    #[test]
+    fn a_set_wears_no_handles() {
+        let mut s = with_three_boxes();
+        let m = mapping();
+        marquee(&mut s, &m, &press(200.0, 150.0), m.content);
+        marquee(&mut s, &m, &hold(5.0, 5.0), m.content);
+        marquee(&mut s, &m, &release(5.0, 5.0), m.content);
+        assert!(s.selected.len() > 1);
+        assert!(grab_handle(None, &s, &m, egui::pos2(10.0, 10.0)).is_none());
+        // …and one selected still does.
+        s.select_only(0);
+        let corner = handles_of(None, &s.doc.annots[0], &m).points[0].1;
+        assert!(grab_handle(None, &s, &m, corner).is_some());
+    }
+
+    /// Shift-clicking a member takes it back out — the way you undo the one
+    /// the rectangle caught by accident.
+    #[test]
+    fn shift_clicking_a_member_removes_it() {
+        let mut s = with_three_boxes();
+        let m = mapping();
+        marquee(&mut s, &m, &press(200.0, 150.0), m.content);
+        marquee(&mut s, &m, &hold(5.0, 5.0), m.content);
+        marquee(&mut s, &m, &release(5.0, 5.0), m.content);
+        assert_eq!(s.selected, vec![0, 1]);
+        // On the second box's outline.
+        marquee(&mut s, &m, &shift_press(100.0, 35.0), m.content);
+        assert_eq!(s.selected, vec![0]);
+        assert!(!s.is_dirty());
+    }
+
+    /// Esc puts a half-drawn rectangle down before it puts the selection down.
+    #[test]
+    fn escape_cancels_the_marquee_before_the_selection() {
+        let mut s = with_three_boxes();
+        let m = mapping();
+        s.select_only(2);
+        // Shift, so there is still a selection under the rectangle to put down
+        // second — a plain press starts the rectangle *from* nothing, which is
+        // what makes it replace rather than add.
+        marquee(&mut s, &m, &shift_press(200.0, 150.0), m.content);
+        assert!(s.marquee.is_some());
+        assert_eq!(s.selected, vec![2]);
+        assert!(s.cancel());
+        assert!(s.marquee.is_none());
+        assert!(s.cancel(), "and then the selection");
+        assert!(s.selected.is_empty());
     }
 }

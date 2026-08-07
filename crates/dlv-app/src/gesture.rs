@@ -564,6 +564,11 @@ pub struct Input {
     /// Is Shift held? Read by the edit layer, where it keeps a resize's
     /// proportions and snaps a rotation to 15°.
     pub shift: bool,
+    /// The right button, this frame. Nothing in the gesture machine reads it —
+    /// it belongs to the context menu (`ui::menu`) — but every pointer fact
+    /// the app acts on arrives through this struct, and a second channel for
+    /// one button would be one more thing to keep in step.
+    pub secondary_pressed: bool,
     pub pointer_delta: Vec2,
     /// Points per millisecond, from egui's pointer velocity.
     pub velocity: Vec2,
@@ -626,6 +631,9 @@ pub struct Gestures {
     /// [`WHEEL_AT_FIT_NAVIGATES`]; `DLV_WHEEL_NAV=1` flips it for a session, so
     /// both behaviours can be felt without a rebuild.
     pub wheel_navigates: bool,
+    /// May a *gesture* leave this file? Set false by edit mode — see
+    /// [`Gestures::set_swipe_navigates`].
+    swipe_navigates: bool,
 }
 
 impl Default for Gestures {
@@ -664,6 +672,37 @@ impl Gestures {
                 Ok("0") | Ok("false") => false,
                 _ => WHEEL_AT_FIT_NAVIGATES,
             },
+            swipe_navigates: true,
+        }
+    }
+
+    /// Whether a swipe or a wheel roll may step to the previous or next file.
+    ///
+    /// **Edit mode turns this off.** A drag in edit mode is a drawing gesture,
+    /// a pan, or — with the hand — a marquee, and the one thing it must never
+    /// be is "leave, taking the picture you were marking up off the screen".
+    /// The confusion is not hypothetical: a pen stroke that started a hair off
+    /// the picture, a pan on a photograph that turned out to be already fitted,
+    /// or a marquee that ran past the left edge would all carry you to the next
+    /// file, and the edits go with it. `←`/`→` still navigate — the keys are
+    /// deliberate in a way a drag is not — so nothing is unreachable, only
+    /// un-*swipeable*.
+    ///
+    /// Only the *navigation* is off. Zoom, the pan that goes with it, and the
+    /// dismiss drag are untouched: they act on the picture in front of you
+    /// rather than replacing it.
+    pub fn set_swipe_navigates(&mut self, yes: bool) {
+        if self.swipe_navigates == yes {
+            return;
+        }
+        self.swipe_navigates = yes;
+        if !yes {
+            // Anything already accumulated belongs to the mode that is ending.
+            // Zeroed rather than sprung back: the offset it would spring from
+            // is one the picture is no longer drawn at.
+            self.handoff = 0.0;
+            self.handoff_settle = None;
+            self.wheel_nav = 0.0;
         }
     }
 
@@ -899,6 +938,7 @@ impl Gestures {
         // only while fitted and only when the wheel is not being used as an
         // explicit ctrl+wheel zoom.
         if self.anim.is_none()
+            && self.swipe_navigates
             && wheel_action(self.view.scale, input.ctrl, self.wheel_navigates)
                 == WheelAction::Navigate
         {
@@ -1073,7 +1113,7 @@ impl Gestures {
                 let clamped = clamp_pan(wanted, fitted, input.viewport, self.view.scale);
                 let leftover = wanted - clamped;
                 self.view.pan = clamped;
-                if leftover.x != 0.0 {
+                if leftover.x != 0.0 && self.swipe_navigates {
                     self.handoff += leftover.x;
                 }
                 // The vertical leftover is the page edge: panning past the top
@@ -1085,7 +1125,15 @@ impl Gestures {
                 }
             }
             Phase::PanX => {
-                self.handoff += d.x;
+                // With navigation locked there is nothing for a horizontal
+                // drag at fit to *do*: the picture already fits, so it cannot
+                // pan, and the file it would have handed off to is not
+                // reachable this way. The drag is inert rather than springy —
+                // sliding the picture and then putting it back would promise a
+                // handoff that never comes.
+                if self.swipe_navigates {
+                    self.handoff += d.x;
+                }
             }
             Phase::PanYDismiss => {
                 if self.page_drag {
@@ -1542,6 +1590,7 @@ mod tests {
             pointer_released: false,
             pointer_double: false,
             shift: false,
+            secondary_pressed: false,
             pointer_delta: Vec2::ZERO,
             velocity: Vec2::ZERO,
             ctrl: false,
@@ -1799,6 +1848,53 @@ mod tests {
         let mut i = input(t0 + Duration::from_millis(400));
         i.pointer_released = true;
         assert_eq!(g.update(&i), vec![GestureEvent::Navigate(1)]);
+    }
+
+    /// …unless navigation is locked, which is what edit mode does. The same
+    /// drag, and the same flick, produce nothing at all — and the picture does
+    /// not slide under the finger either, so nothing promises a handoff that
+    /// is not coming.
+    #[test]
+    fn a_locked_swipe_navigates_nowhere_and_does_not_slide() {
+        for velocity in [0.0f32, -10.0] {
+            let mut g = Gestures::new();
+            g.set_swipe_navigates(false);
+            let t0 = Instant::now();
+            let mut i = input(t0);
+            i.pointer_pressed = true;
+            i.pointer_down = true;
+            g.update(&i);
+            let mut i = input(t0 + Duration::from_millis(200));
+            i.pointer_down = true;
+            i.pointer_delta = Vec2::new(-400.0, 0.0);
+            g.update(&i);
+            assert_eq!(g.handoff_offset(i.now), 0.0, "the picture moved");
+            let mut i = input(t0 + Duration::from_millis(400));
+            i.pointer_released = true;
+            i.velocity = Vec2::new(velocity, 0.0);
+            assert!(g.update(&i).is_empty(), "at v={velocity}");
+        }
+    }
+
+    /// The keys are untouched: `←`/`→` navigate in edit mode, which is what
+    /// makes taking the swipe away costless.
+    #[test]
+    fn a_lock_leaves_the_zoom_and_the_dismiss_alone() {
+        let mut g = Gestures::new();
+        g.set_swipe_navigates(false);
+        let t0 = Instant::now();
+        let mut i = input(t0);
+        i.pointer_pressed = true;
+        i.pointer_down = true;
+        g.update(&i);
+        // Straight down at fit is still the quick-look dismiss.
+        let mut i = input(t0 + Duration::from_millis(100));
+        i.pointer_down = true;
+        i.pointer_delta = Vec2::new(0.0, 300.0);
+        g.update(&i);
+        let mut i = input(t0 + Duration::from_millis(200));
+        i.pointer_released = true;
+        assert_eq!(g.update(&i), vec![GestureEvent::Dismiss]);
     }
 
     /// A short drag with a fast flick commits too, even well under a third.

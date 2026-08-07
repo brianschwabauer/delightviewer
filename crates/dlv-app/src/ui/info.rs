@@ -16,7 +16,7 @@
 //! hover away.
 
 use dlv_doc::Meta;
-use egui::{Align2, Color32, CornerRadius, FontId, Painter, Rect, Shape, Stroke, StrokeKind, Vec2};
+use egui::{Align2, Color32, CornerRadius, FontId, Painter, Rect, Stroke, StrokeKind, Vec2};
 
 use super::{text_width_in, CARD_EDGE, FONT_SIZE, MARGIN, TEXT, TEXT_DIM};
 
@@ -39,9 +39,9 @@ const BAR_FAINT: Color32 = Color32::from_rgb(120, 120, 132);
 /// The one dot between two fields. Named so the glyph-coverage test can check
 /// it against the font — see `every_character_the_bar_can_print_has_a_glyph`.
 const SEPARATOR: &str = "\u{00B7}";
-/// How far the scrim reaches past the bar before it is gone. The transport's
-/// is 44 px past a 30 px strip; this is the same ramp, flipped.
-const SCRIM_FADE: f32 = 44.0;
+/// How dark the scrim is under the bar itself. How far it reaches past it, and
+/// the shape of the falloff, are the overlays' own ([`super::scrim`]).
+const PEAK: f32 = 0.70;
 /// Between the fields on the right.
 const FIELD_GAP: f32 = 16.0;
 /// Between the position and the file name.
@@ -163,20 +163,7 @@ pub fn draw_bar(
 /// reaches the picture. Painted rather than a card, so the bar has no bottom
 /// edge to read as a box sitting on the image.
 fn scrim(painter: &Painter, area: Rect) {
-    let r = Rect::from_min_max(
-        egui::pos2(area.left(), area.top()),
-        egui::pos2(area.right(), area.top() + HEIGHT + SCRIM_FADE),
-    );
-    let top = Color32::from_rgba_unmultiplied(0, 0, 0, 179);
-    let bottom = Color32::from_rgba_unmultiplied(0, 0, 0, 0);
-    let mut mesh = egui::Mesh::default();
-    mesh.colored_vertex(r.left_top(), top);
-    mesh.colored_vertex(r.right_top(), top);
-    mesh.colored_vertex(r.right_bottom(), bottom);
-    mesh.colored_vertex(r.left_bottom(), bottom);
-    mesh.add_triangle(0, 1, 2);
-    mesh.add_triangle(0, 2, 3);
-    painter.add(Shape::mesh(mesh));
+    super::scrim(painter, area, HEIGHT, PEAK, true);
 }
 
 /// The raw timestamps, as a tooltip under the dates the pointer is on.

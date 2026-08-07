@@ -18,6 +18,13 @@ use std::time::Instant;
 
 use crate::ui::editbar::Hit;
 
+/// What a control has to be for [`Hovers`] to track it: nothing but comparable
+/// and cheap to copy. The toolbar's key is its [`Hit`]; the context menu's is
+/// the row index, because a menu is built fresh each time it opens and a row
+/// has no identity beyond where it is in the list.
+pub trait Key: Copy + PartialEq {}
+impl<T: Copy + PartialEq> Key for T {}
+
 /// Hover fade-out, delightstack's 300 ms colour transition rounded to the
 /// length that still reads as a trail rather than as lag.
 pub const FADE: f32 = 0.24;
@@ -29,23 +36,32 @@ pub const PRESS_FADE: f32 = 0.16;
 /// stops the app repainting forever for a fade nobody can see.
 const EPSILON: f32 = 0.004;
 
-#[derive(Default)]
-pub struct Hovers {
+pub struct Hovers<K: Key = Hit> {
     /// `(control, hover amount, press amount)`. A `Vec` rather than a map: the
     /// toolbar has a couple of dozen controls and at most a handful of them are
     /// ever warm at once.
-    items: Vec<(Hit, f32, f32)>,
+    items: Vec<(K, f32, f32)>,
     last: Option<Instant>,
 }
 
-impl Hovers {
-    pub fn new() -> Hovers {
+// Derived `Default` would demand `K: Default`, which a key never needs to be.
+impl<K: Key> Default for Hovers<K> {
+    fn default() -> Hovers<K> {
+        Hovers {
+            items: Vec::new(),
+            last: None,
+        }
+    }
+}
+
+impl<K: Key> Hovers<K> {
+    pub fn new() -> Hovers<K> {
         Hovers::default()
     }
 
     /// Advance every amount one frame: `hot` is snapped to 1, `pressed` is
     /// snapped to 1, and everything else decays.
-    pub fn tick(&mut self, hot: Option<Hit>, pressed: Option<Hit>, now: Instant) {
+    pub fn tick(&mut self, hot: Option<K>, pressed: Option<K>, now: Instant) {
         let dt = self
             .last
             .map(|t| now.saturating_duration_since(t).as_secs_f32())
@@ -84,15 +100,15 @@ impl Hovers {
             .retain(|(_, hover, press)| *hover > EPSILON || *press > EPSILON);
     }
 
-    pub fn hover(&self, hit: Hit) -> f32 {
+    pub fn hover(&self, hit: K) -> f32 {
         self.amount(hit).0
     }
 
-    pub fn press(&self, hit: Hit) -> f32 {
+    pub fn press(&self, hit: K) -> f32 {
         self.amount(hit).1
     }
 
-    fn amount(&self, hit: Hit) -> (f32, f32) {
+    fn amount(&self, hit: K) -> (f32, f32) {
         self.items
             .iter()
             .find(|(h, _, _)| *h == hit)
@@ -105,7 +121,7 @@ impl Hovers {
     /// Reading it back out of the fade rather than taking "what is hovered
     /// *now*" is what makes the tooltip leave the way it arrived: it belongs to
     /// the button whose hover is still on its way down, and it dims with it.
-    pub fn hottest(&self) -> Option<(Hit, f32)> {
+    pub fn hottest(&self) -> Option<(K, f32)> {
         self.items
             .iter()
             .filter(|(_, hover, _)| *hover > 0.0)
