@@ -211,6 +211,7 @@ const TOOL_KEYS: &[(Key, Command)] = &[
     (Key::H, Command::ToolHighlight),
     (Key::P, Command::ToolPen),
     (Key::T, Command::ToolText),
+    (Key::N, Command::ToolSignature),
     (Key::X, Command::ToolPixelate),
     (Key::C, Command::ToolCrop),
 ];
@@ -468,6 +469,9 @@ impl Keymap {
         for (key, cmd) in TOOL_KEYS {
             reg(View, vec![Chord::plain(*key)], *cmd);
         }
+        // `n` reaches for the signature in hand; `N` makes another one — the
+        // shifted-is-more-of-the-same pattern `r`/`R` already follows.
+        reg(View, vec![Chord::shift(Key::N)], Command::AdoptSignature);
 
         // Saving is not a *mode*, it is what you do with the edits — and the
         // edits are just as visible in preview mode, which is the whole point
@@ -494,6 +498,7 @@ impl Keymap {
         for (key, cmd) in TOOL_KEYS {
             reg(Edit, vec![Chord::plain(*key)], *cmd);
         }
+        reg(Edit, vec![Chord::shift(Key::N)], Command::AdoptSignature);
         reg(Edit, vec![Chord::plain(Key::G)], Command::GradePanel);
         // `u` is Undo in both contexts — one command whose meaning is "undo
         // the thing that is on screen", which in edit mode is an edit. The

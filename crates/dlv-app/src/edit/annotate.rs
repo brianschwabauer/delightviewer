@@ -22,6 +22,11 @@ pub struct Drag {
     pub current: Point,
     pub points: Vec<Point>,
     pub style: Style,
+    /// The signature the tool would place, and how tall it is when the drag
+    /// turns out to be a click (§6 M9). Taken at the press, like the style
+    /// beside it, so changing the selection mid-drag cannot swap the mark under
+    /// the pointer.
+    pub signature: Option<(dlv_doc::Signature, f32)>,
 }
 
 impl Drag {
@@ -65,10 +70,42 @@ impl Drag {
                 block: pixelate_block_for(self.style.width),
                 angle: 0.0,
             },
+            // **A signature keeps its own shape.** Every other tool draws
+            // whatever rectangle the pointer describes; a signature that did
+            // that would be somebody's name squashed, which is the one thing it
+            // must never be. The drag says how big and where, and the signature
+            // says what shape — and a *click* is a drag with nothing in it, so
+            // it places one at a sensible height rather than nothing at all.
+            Tool::Signature => {
+                let (sig, height) = self.signature.as_ref()?;
+                let box_ = Rect::from_corners(self.start, self.current);
+                let rect = if box_.width() < SIGNATURE_CLICK || box_.height() < SIGNATURE_CLICK {
+                    sig.rect_at(self.start, *height)
+                } else {
+                    sig.fit_into(box_)
+                };
+                AnnotOp::Signature {
+                    rect,
+                    angle: 0.0,
+                    ink: sig.ink.clone(),
+                    color: self.style.color,
+                }
+            }
             Tool::Pan | Tool::Text | Tool::Crop => return None,
         })
     }
 }
+
+/// A drag shorter than this in either axis, in source units, is a **click**:
+/// the signature goes down at its default height rather than at the size of the
+/// wobble.
+const SIGNATURE_CLICK: f32 = 6.0;
+
+/// How tall a clicked signature is, as a fraction of the picture's height. On
+/// an A4 page that is a 67 pt signature — about what a person writes on a line
+/// — and it scales with the picture, so it is the same *apparent* size on a
+/// screenshot and on a photograph.
+pub const SIGNATURE_HEIGHT: f32 = 0.08;
 
 /// A freehand point closer than this to the last one is not a new point — a
 /// 60 Hz drag would otherwise store a thousand points for one squiggle.
@@ -150,6 +187,9 @@ pub fn update(
             current: at,
             points: vec![at],
             style: state.style(bounds),
+            signature: state
+                .chosen_signature()
+                .map(|s| (s.clone(), bounds.height() * SIGNATURE_HEIGHT)),
         });
         return true;
     }
@@ -276,13 +316,13 @@ fn select(
         mq.current = clamp(at, bounds);
         let rect = mq.rect();
         let mut picked = mq.base.clone();
-        let now = state.now_us();
+        let viewing = state.viewing();
         for (i, a) in state.doc.annots.iter().enumerate() {
             // **Touched, not enclosed.** A rectangle that only takes what it
             // wholly contains is one you have to draw carefully, and the whole
             // point of dragging a box over six arrows is not having to.
             if !picked.contains(&i)
-                && a.visible_at(now)
+                && a.shows(viewing)
                 && overlaps(op_bounds(ctx, a), rect)
             {
                 picked.push(i);
@@ -489,9 +529,9 @@ pub fn frame_of(ctx: Option<&egui::Context>, op: &AnnotOp) -> (Rect, f32, Point)
             // point, since padding is symmetric.
             (r, *angle, rect.center())
         }
-        AnnotOp::Highlight { rect, angle, .. } | AnnotOp::Pixelate { rect, angle, .. } => {
-            (*rect, *angle, rect.center())
-        }
+        AnnotOp::Highlight { rect, angle, .. }
+        | AnnotOp::Pixelate { rect, angle, .. }
+        | AnnotOp::Signature { rect, angle, .. } => (*rect, *angle, rect.center()),
         // The frame hugs the **letters**, not the line box they sit in — a
         // third of a line box is empty space, and a selection that included it
         // read as loose everywhere it was drawn.
@@ -644,7 +684,18 @@ impl Grab {
     ) -> Option<AnnotOp> {
         match self.handle {
             Handle::Body => Some(self.moved_to(at, bounds, ctx)),
-            Handle::Corner(i) => Some(self.resized_to(at, i, shift)),
+            // **A signature is always resized in proportion**, as if Shift
+            // were held and whether or not it is. Every other op is a shape
+            // you drew and may stretch; a signature is somebody's name, and a
+            // name that has been squashed is the one thing it must never be —
+            // the same rule the tool already follows when it *places* one
+            // (`Drawing::op`), extended to the only other gesture that can
+            // change its shape.
+            Handle::Corner(i) => Some(self.resized_to(
+                at,
+                i,
+                shift || matches!(self.origin, dlv_doc::edit::AnnotOp::Signature { .. }),
+            )),
             Handle::Rotate => Some(self.rotated_to(at, shift)),
             Handle::End(i) => self.end_moved_to(at, i),
         }
@@ -903,16 +954,17 @@ pub fn hit_test(
     // The slop is a constant number of *screen* points, so the target is the
     // same size whether the picture is fitted or at 6×.
     let tol = SELECT_SLOP / m.scale().max(1e-6);
-    let now = state.now_us();
+    let viewing = state.viewing();
     state
         .doc
         .annots
         .iter()
         .enumerate()
         .rev()
-        // An annotation whose window has passed is not on the picture, so the
-        // pointer cannot be on it either.
-        .find(|(_, a)| a.visible_at(now) && hits(ctx, a, at, tol))
+        // An annotation whose window has passed — or whose page has been
+        // turned — is not on the picture, so the pointer cannot be on it
+        // either.
+        .find(|(_, a)| a.shows(viewing) && hits(ctx, a, at, tol))
         .map(|(i, _)| i)
 }
 
@@ -939,9 +991,12 @@ fn hits(ctx: Option<&egui::Context>, op: &AnnotOp, p: Point, tol: f32) -> bool {
         AnnotOp::Freehand { points, style } => points
             .windows(2)
             .any(|w| distance_to_segment(p, w[0], w[1]) <= tol + style.width),
-        AnnotOp::Highlight { rect, .. } | AnnotOp::Pixelate { rect, .. } => {
-            expand(*rect, tol).contains(p)
-        }
+        // Picked anywhere inside: a signature is a picture of a name, and
+        // hunting for the one pixel a descender happens to be on is not a
+        // selection anybody could make.
+        AnnotOp::Highlight { rect, .. }
+        | AnnotOp::Pixelate { rect, .. }
+        | AnnotOp::Signature { rect, .. } => expand(*rect, tol).contains(p),
         // Picked where the letters are, which is the same box the frame draws.
         AnnotOp::Text { .. } => expand(frame_of(ctx, op).0, tol).contains(p),
     }
@@ -1118,10 +1173,35 @@ fn color32(c: Color) -> egui::Color32 {
 /// one. Not an egui default: egui ships one weight of one proportional face.
 const BOLD: &str = "annot-bold";
 
+/// The family name the **vendored handwriting face** is bound to (§6 M9).
+/// `dlv-doc` owns the bytes — the bake is what genuinely needs them — and this
+/// is the name egui knows them by.
+pub const HAND: &str = "signature-hand";
+
 /// Is the bold face on the context yet? Process-global because the font atlas
 /// is: one context, one set of fonts, and every caller of [`text_font`] is
 /// asking about the same one.
 static BOLD_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The same, for the handwriting face. Two flags rather than one because the
+/// bold is a *system* face that may not exist and the hand is vendored and
+/// always does — they are installed together and fall back separately.
+static HAND_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Is the handwriting face on the context yet? A typed signature falls back to
+/// the proportional face until it is, because asking egui for a family it has
+/// not built is a panic rather than a fallback.
+pub fn hand_ready() -> bool {
+    HAND_READY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The face a typed signature is previewed in, at `size` points.
+pub fn hand_font(size: f32) -> egui::FontId {
+    match hand_ready() {
+        true => egui::FontId::new(size.max(1.0), egui::FontFamily::Name(HAND.into())),
+        false => egui::FontId::proportional(size.max(1.0)),
+    }
+}
 
 /// The font a text annotation is drawn in, at `size` points.
 ///
@@ -1138,41 +1218,58 @@ pub fn text_font(size: f32) -> egui::FontId {
     }
 }
 
-/// Load a bold sans off the system and bind it to [`BOLD`]. Called once, when
-/// edit mode first opens on something that can be drawn on — the font database
-/// walk costs tens of milliseconds and the cold-start path (§4.1) cannot
-/// afford it, while `Tab` comfortably can.
-pub fn install_bold_font(ctx: &egui::Context) {
+/// Bind the two faces the edit layer draws with: a bold sans off the system for
+/// a text annotation, and the vendored hand for a typed signature.
+///
+/// Called once, when edit mode first opens on something that can be drawn on —
+/// the font-database walk costs tens of milliseconds and the cold-start path
+/// (§4.1) cannot afford it, while `Tab` comfortably can. **Both go in one
+/// call**: `set_fonts` replaces the whole definition, so a second one built
+/// from `FontDefinitions::default()` would take the first face back out again.
+pub fn install_fonts(ctx: &egui::Context) {
     use std::sync::atomic::Ordering::Relaxed;
     static ONCE: std::sync::Once = std::sync::Once::new();
-    /// Handed to the context, but not yet in the atlas.
-    static PENDING: std::sync::atomic::AtomicBool =
-        std::sync::atomic::AtomicBool::new(false);
+    /// Handed to the context, but not yet in the atlas — and which of the two
+    /// actually went in.
+    static PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static HAS_BOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     // `set_fonts` lands at the start of the *next* pass, and asking egui for a
     // family it has not built yet is a panic rather than a fallback — so the
     // switch is thrown one frame later, by the next call.
-    if PENDING.load(Relaxed) && !BOLD_READY.load(Relaxed) {
-        BOLD_READY.store(true, Relaxed);
+    if PENDING.load(Relaxed) && !HAND_READY.load(Relaxed) {
+        BOLD_READY.store(HAS_BOLD.load(Relaxed), Relaxed);
+        HAND_READY.store(true, Relaxed);
         return;
     }
     ONCE.call_once(|| {
-        let Some((bytes, index)) = dlv_doc::vector::svg::bold_sans() else {
-            log::info!("no bold sans on this system: text annotations stay light");
-            return;
-        };
         let mut fonts = egui::FontDefinitions::default();
-        // A `.ttc` holds several faces; `index` says which one was picked.
-        let mut data = egui::FontData::from_owned(bytes);
-        data.index = index;
-        fonts
-            .font_data
-            .insert(BOLD.to_string(), std::sync::Arc::new(data));
-        // Its own family, not a replacement for the UI's: the chrome is not
-        // bold, and this is the one thing that is.
-        fonts.families.insert(
-            egui::FontFamily::Name(BOLD.into()),
-            vec![BOLD.to_string()],
+        match dlv_doc::vector::svg::bold_sans() {
+            Some((bytes, index)) => {
+                // A `.ttc` holds several faces; `index` says which one was
+                // picked.
+                let mut data = egui::FontData::from_owned(bytes);
+                data.index = index;
+                fonts
+                    .font_data
+                    .insert(BOLD.to_string(), std::sync::Arc::new(data));
+                // Its own family, not a replacement for the UI's: the chrome is
+                // not bold, and this is the one thing that is.
+                fonts
+                    .families
+                    .insert(egui::FontFamily::Name(BOLD.into()), vec![BOLD.to_string()]);
+                HAS_BOLD.store(true, Relaxed);
+            }
+            None => log::info!("no bold sans on this system: text annotations stay light"),
+        }
+        fonts.font_data.insert(
+            HAND.to_string(),
+            std::sync::Arc::new(egui::FontData::from_static(
+                dlv_doc::signature::HAND_FONT,
+            )),
         );
+        fonts
+            .families
+            .insert(egui::FontFamily::Name(HAND.into()), vec![HAND.to_string()]);
         ctx.set_fonts(fonts);
         PENDING.store(true, Relaxed);
     });
@@ -1185,10 +1282,11 @@ pub fn draw(painter: &egui::Painter, state: &EditState, mapping: &Mapping) {
     // painting both would double every stroke of every letter.
     let editing = state.text.as_ref().and_then(|t| t.editing);
     // On a clip, only the annotations whose window covers the playhead — which
-    // is the whole feature: an arrow points at a moment and then goes.
-    let now = state.now_us();
+    // is the whole feature: an arrow points at a moment and then goes — and on
+    // a document, only the ones on the page that is open.
+    let viewing = state.viewing();
     for (i, a) in state.doc.annots.iter().enumerate() {
-        if editing == Some(i) || !a.visible_at(now) {
+        if editing == Some(i) || !a.shows(viewing) {
             continue;
         }
         draw_op(&painter, a, mapping);
@@ -1197,7 +1295,7 @@ pub fn draw(painter: &egui::Painter, state: &EditState, mapping: &Mapping) {
     if editing.is_none() {
         let single = state.only_selected();
         for &i in &state.selected {
-            let Some(op) = state.doc.annots.get(i).filter(|a| a.visible_at(now)) else {
+            let Some(op) = state.doc.annots.get(i).filter(|a| a.shows(viewing)) else {
                 continue;
             };
             match single {
@@ -1422,57 +1520,80 @@ pub fn pointer_cursor(
     if let Some(grab) = &state.grab {
         return Some(match grab.handle {
             Handle::Rotate => egui::CursorIcon::Grabbing,
-            other => handle_cursor(other, &selection_quad(ctx, state, m)),
+            other => selection_cursor(ctx, state, m, other),
         });
     }
     if let Some((index, handle)) = grab_handle(ctx, state, m, pos) {
         let _ = index;
-        return Some(handle_cursor(handle, &selection_quad(ctx, state, m)));
+        return Some(selection_cursor(ctx, state, m, handle));
     }
     hit_test(ctx, state, m, pos).map(|_| egui::CursorIcon::Move)
 }
 
-fn selection_quad(
+/// The cursor for a handle of whatever is selected right now.
+fn selection_cursor(
     ctx: Option<&egui::Context>,
     state: &EditState,
     m: &Mapping,
-) -> Vec<egui::Pos2> {
+    handle: Handle,
+) -> egui::CursorIcon {
     state
         .only_selected()
         .and_then(|i| state.doc.annots.get(i))
-        .map(|op| handles_of(ctx, op, m).quad)
-        .unwrap_or_default()
+        .map(|op| handle_cursor(handle, &handles_of(ctx, op, m)))
+        .unwrap_or(egui::CursorIcon::Move)
 }
 
-/// The cursor a handle asks for. Resize arrows are picked from where the
-/// corner actually *is* on screen, so a turned shape's corners point the way
-/// they look rather than the way they were stored.
-pub fn handle_cursor(handle: Handle, quad: &[egui::Pos2]) -> egui::CursorIcon {
+/// The cursor a handle asks for.
+///
+/// A corner's arrow is picked from where the handle actually **is on screen**,
+/// relative to the middle of the selection — which is what makes a turned shape
+/// point the way it looks rather than the way it was stored, and it costs
+/// nothing to get right because the position is already known. A corner is
+/// always one of the two *diagonals*: it moves in both axes at once, and
+/// `ResizeHorizontal` on a corner is a promise the drag does not keep.
+pub fn handle_cursor(handle: Handle, h: &Handles) -> egui::CursorIcon {
     match handle {
         Handle::Body => egui::CursorIcon::Move,
         // No rotate cursor exists in egui's set; the grab pair is what every
         // other draggable here wears.
         Handle::Rotate => egui::CursorIcon::Grab,
-        Handle::End(_) => egui::CursorIcon::Crosshair,
-        Handle::Corner(i) => {
-            if quad.len() != 4 {
+        // An arrow's two ends and a rectangle's four corners take the same
+        // rule, which on an arrow reads as the arrow's own direction: the ends
+        // sit either side of its middle, so the diagonal they get is the one
+        // the shaft lies along.
+        Handle::Corner(_) | Handle::End(_) => {
+            let Some(at) = h.points.iter().find(|(k, _)| *k == handle).map(|(_, p)| *p) else {
                 return egui::CursorIcon::Move;
-            }
-            let c = egui::pos2(
-                (quad[0].x + quad[2].x) / 2.0,
-                (quad[0].y + quad[2].y) / 2.0,
-            );
-            let v = quad[i] - c;
-            // Eight sectors, four cursors: the diagonal pair either side of
-            // each axis-aligned one.
-            let octant = ((v.y.atan2(v.x) / std::f32::consts::FRAC_PI_4).round() as i32).rem_euclid(8);
-            match octant {
-                0 | 4 => egui::CursorIcon::ResizeHorizontal,
-                2 | 6 => egui::CursorIcon::ResizeVertical,
-                1 | 5 => egui::CursorIcon::ResizeNwSe,
-                _ => egui::CursorIcon::ResizeNeSw,
-            }
+            };
+            diagonal(at - middle_of(h))
         }
+    }
+}
+
+/// The middle of the selection in screen points: the average of the handles
+/// that sit *on* it, which is the quad's centre for a frame and the shaft's
+/// midpoint for an arrow. The knob is left out — it floats off the shape, and
+/// counting it would tug the centre upwards.
+fn middle_of(h: &Handles) -> egui::Pos2 {
+    let on_shape = h.points.iter().filter(|(k, _)| *k != Handle::Rotate);
+    let (sum, n) = on_shape.fold((egui::Vec2::ZERO, 0.0f32), |(s, n), (_, p)| {
+        (s + p.to_vec2(), n + 1.0)
+    });
+    match n > 0.0 {
+        true => (sum / n).to_pos2(),
+        false => egui::Pos2::ZERO,
+    }
+}
+
+/// Which diagonal a handle lying `v` from the middle drags along: north-west to
+/// south-east when it is out along `╲`, north-east to south-west along `╱`.
+/// Screen coordinates, so `y` grows downwards and the two are told apart by
+/// nothing more than the sign of `x · y`.
+fn diagonal(v: egui::Vec2) -> egui::CursorIcon {
+    match v.x * v.y >= 0.0 {
+        true => egui::CursorIcon::ResizeNwSe,
+        false => egui::CursorIcon::ResizeNeSw,
     }
 }
 
@@ -1569,6 +1690,37 @@ pub fn draw_op(painter: &egui::Painter, op: &AnnotOp, m: &Mapping) {
                 color32(*color),
             );
         }
+        // A signature draws as what it is: a drawn one is its own strokes,
+        // re-stroked at this zoom, which is why it is stored as strokes and not
+        // as a picture; a typed one is the name, set in the vendored
+        // handwriting face the app registered with egui at startup.
+        //
+        // The typed preview is a *preview*: egui lays a string out in its own
+        // way and the bake lays it out through resvg, so the two are the same
+        // face at the same size in the same box rather than the same pixels —
+        // the divergence the text annotation has always had, for the same
+        // reason.
+        AnnotOp::Signature {
+            rect,
+            angle,
+            ink,
+            color,
+        } => {
+            let stroke = egui::Stroke::new(
+                (dlv_doc::signature::nib_width(*rect) * k).max(1.0),
+                color32(*color),
+            );
+            for line in ink.strokes_in(*rect, *angle) {
+                painter.add(egui::Shape::line(
+                    line.iter().map(|p| m.to_screen(*p)).collect(),
+                    stroke,
+                ));
+            }
+            if let dlv_doc::signature::Ink::Typed { text, .. } = ink {
+                let r = m.rect_to_screen(*rect);
+                draw_hand(painter, text, r, *angle, color32(*color));
+            }
+        }
         // §4.5: previewed as a shaded rect, exact at bake. Mosaicking the
         // *texture* would mean a readback or a second pipeline for something
         // the eye only needs to be told the shape of.
@@ -1600,6 +1752,46 @@ pub fn draw_op(painter: &egui::Painter, op: &AnnotOp, m: &Mapping) {
         }
     }
 }
+
+/// A name set in the vendored handwriting face, laid into `rect` and turned
+/// with it — the preview half of a typed signature.
+///
+/// Laid out **twice**: once at a nominal size to find out how wide the name is
+/// in this face, and once at the size that makes it fill the box. A font size
+/// guessed from the rectangle's height alone would be right only for names of
+/// one particular length.
+pub fn draw_hand(
+    painter: &egui::Painter,
+    text: &str,
+    rect: egui::Rect,
+    angle: f32,
+    color: egui::Color32,
+) {
+    let font = hand_font;
+    let measured = painter.layout_no_wrap(text.to_string(), font(HAND_MEASURE_AT), color);
+    let (mw, mh) = (measured.size().x.max(1.0), measured.size().y.max(1.0));
+    let size = HAND_MEASURE_AT * (rect.width() / mw).min(rect.height() / mh);
+    let galley = painter.layout_no_wrap(text.to_string(), font(size), color);
+    let at = rect.center() - galley.size() / 2.0;
+    // `TextShape`'s angle turns the text about its own anchor, so the anchor is
+    // where the upright top-left lands once the whole box has been turned.
+    let anchor = match angle == 0.0 {
+        true => at,
+        false => {
+            let p = dlv_doc::edit::rotate_about(
+                Point::new(at.x, at.y),
+                Point::new(rect.center().x, rect.center().y),
+                angle,
+            );
+            egui::pos2(p.x, p.y)
+        }
+    };
+    painter.add(egui::epaint::TextShape::new(anchor, galley, color).with_angle(angle));
+}
+
+/// The size a handwritten name is measured at before being scaled to the size
+/// it is drawn at.
+const HAND_MEASURE_AT: f32 = 64.0;
 
 /// The size text is measured at before being scaled to the size it is drawn
 /// at — see [`text_extent`].
@@ -1699,6 +1891,68 @@ mod tests {
         update(s, &m, &press(from.0, from.1), bounds, None);
         update(s, &m, &hold((from.0 + to.0) / 2.0, (from.1 + to.1) / 2.0), bounds, None);
         update(s, &m, &release(to.0, to.1), bounds, None);
+    }
+
+    /// The signature tool: a drag places one at the size of the drag but at
+    /// the *signature's* own shape, and a click places one at a sensible height
+    /// rather than leaving nothing behind. With none adopted the tool draws
+    /// nothing at all — the toolbar's job is to ask which one first.
+    #[test]
+    fn the_signature_tool_places_one_by_drag_and_by_click() {
+        let sig = dlv_doc::Signature {
+            label: "7 Aug 2026".into(),
+            ink: dlv_doc::signature::Ink::Drawn(vec![vec![
+                Point::new(0.0, 1.0),
+                Point::new(1.0, 0.0),
+            ]]),
+            aspect: 4.0,
+            path: None,
+        };
+        let mut s = state(Tool::Signature);
+        // Nothing adopted: a drag commits nothing.
+        drag(&mut s, (20.0, 30.0), (220.0, 90.0));
+        assert!(s.doc.annots.is_empty(), "a tool with no signature drew one");
+
+        s.set_signatures(vec![sig.clone()]);
+        assert_eq!(s.signature, Some(0));
+        drag(&mut s, (20.0, 30.0), (220.0, 90.0));
+        assert_eq!(s.doc.annots.len(), 1);
+        let rect = match &s.doc.annots[0].op {
+            AnnotOp::Signature { rect, ink, .. } => {
+                assert_eq!(*ink, sig.ink, "the ink travels with the mark");
+                *rect
+            }
+            other => panic!("{other:?}"),
+        };
+        // Anchored where the drag started, at the signature's own shape rather
+        // than at the box the pointer described.
+        assert_eq!((rect.x0, rect.y0), (20.0, 30.0));
+        assert!((rect.width() / rect.height() - 4.0).abs() < 1e-3, "{rect:?}");
+        assert!(rect.width() <= 200.0 + 1e-3 && rect.height() <= 60.0 + 1e-3, "{rect:?}");
+
+        // A click — a press that never travelled — places one at the default
+        // height rather than nothing at all.
+        let mut s = state(Tool::Signature);
+        s.set_signatures(vec![sig]);
+        drag(&mut s, (100.0, 100.0), (101.0, 101.0));
+        assert_eq!(s.doc.annots.len(), 1);
+        match &s.doc.annots[0].op {
+            AnnotOp::Signature { rect, .. } => {
+                assert_eq!((rect.x0, rect.y0), (100.0, 100.0));
+                // 8 % of a 300 px picture's height.
+                assert!((rect.height() - 24.0).abs() < 1e-3, "{rect:?}");
+                assert!((rect.width() - 96.0).abs() < 1e-3, "{rect:?}");
+            }
+            other => panic!("{other:?}"),
+        }
+        // …and it is selectable, movable and turnable like every other
+        // rectangle op, because that is all it is.
+        let op = s.doc.annots[0].op.clone();
+        assert!(op.rect().is_some() && op.pivot().is_some());
+        let (frame, angle, _) = frame_of(None, &op);
+        assert_eq!(angle, 0.0);
+        assert!(hits(None, &op, frame.center(), 0.0), "the middle is not on it");
+        assert!(!hits(None, &op, Point::new(10.0, 10.0), 0.0));
     }
 
     #[test]
@@ -2195,6 +2449,73 @@ mod tests {
         s.doc.annots[0].rect().expect("a rectangle")
     }
 
+    /// **A corner points along the diagonal it is on**, whatever shape the
+    /// selection is and whichever way it is turned.
+    ///
+    /// The bug this pins: the arrows were picked by the *angle* to the corner,
+    /// which on a wide, short selection — a signature, a line of text, most
+    /// highlights — is near enough horizontal at all four corners, so every
+    /// handle wore `ResizeHorizontal` and promised a drag that only ever went
+    /// sideways.
+    #[test]
+    fn a_corner_wears_the_diagonal_it_sits_on() {
+        use egui::CursorIcon::{Grab, Move, ResizeNeSw, ResizeNwSe};
+        let m = mapping();
+        let cursor_of = |op: &AnnotOp, h: Handle| handle_cursor(h, &handles_of(None, op, &m));
+        let style = Style {
+            color: dlv_doc::edit::PALETTE[0].1,
+            width: 4.0,
+        };
+        // Corners run top-left, top-right, bottom-right, bottom-left, so the
+        // two diagonals alternate — and a wide box is no different from a tall
+        // one.
+        for rect in [
+            Rect { x0: 40.0, y0: 40.0, x1: 340.0, y1: 120.0 }, // wide and short
+            Rect { x0: 40.0, y0: 40.0, x1: 90.0, y1: 280.0 },  // tall and thin
+            Rect { x0: 40.0, y0: 40.0, x1: 140.0, y1: 140.0 }, // square
+        ] {
+            let op = AnnotOp::Rect { rect, style, angle: 0.0 };
+            for (i, want) in [(0, ResizeNwSe), (1, ResizeNeSw), (2, ResizeNwSe), (3, ResizeNeSw)] {
+                assert_eq!(cursor_of(&op, Handle::Corner(i)), want, "corner {i} of {rect:?}");
+            }
+            // The knob and the body keep what they always wore.
+            assert_eq!(cursor_of(&op, Handle::Rotate), Grab);
+            assert_eq!(cursor_of(&op, Handle::Body), Move);
+        }
+        // Turned a quarter turn, the corner that *looks* top-left is the one
+        // that reads north-west — which is what taking the direction off the
+        // screen position buys, and what a nominal corner could never say.
+        let turned = AnnotOp::Rect {
+            rect: Rect { x0: 40.0, y0: 40.0, x1: 340.0, y1: 120.0 },
+            style,
+            angle: std::f32::consts::FRAC_PI_2,
+        };
+        for (i, want) in [(0, ResizeNeSw), (1, ResizeNwSe), (2, ResizeNeSw), (3, ResizeNwSe)] {
+            assert_eq!(cursor_of(&turned, Handle::Corner(i)), want, "turned corner {i}");
+        }
+        // An arrow's two ends read as the shaft they are on: one diagonal
+        // pointing down-right, the other pointing up-right.
+        for (to, want) in [
+            (Point::new(300.0, 200.0), ResizeNwSe),
+            (Point::new(300.0, 20.0), ResizeNeSw),
+        ] {
+            let arrow = AnnotOp::Arrow { from: Point::new(100.0, 100.0), to, style };
+            assert_eq!(cursor_of(&arrow, Handle::End(0)), want);
+            assert_eq!(cursor_of(&arrow, Handle::End(1)), want, "both ends, one shaft");
+        }
+        // Nothing anywhere on a selection asks for the sideways arrows any
+        // more: a corner moves in both axes, always.
+        let op = AnnotOp::Rect {
+            rect: Rect { x0: 40.0, y0: 40.0, x1: 340.0, y1: 120.0 },
+            style,
+            angle: 0.3,
+        };
+        for i in 0..4 {
+            let c = cursor_of(&op, Handle::Corner(i));
+            assert!(c == ResizeNwSe || c == ResizeNeSw, "corner {i} wore {c:?}");
+        }
+    }
+
     /// Dragging a corner moves that corner and holds the opposite one still —
     /// which is the whole definition of a resize.
     #[test]
@@ -2242,6 +2563,50 @@ mod tests {
             "{after:?} is not {aspect}"
         );
         assert!(after.width() > before.width());
+    }
+
+    /// A **signature** keeps its proportions with no Shift and against one:
+    /// it is a name, and a squashed name is not a signature. Shift changes
+    /// nothing, which is the point — there is no way to ask for the other
+    /// behaviour because there is no other behaviour to ask for.
+    #[test]
+    fn a_signature_always_resizes_in_proportion() {
+        let sig = dlv_doc::Signature {
+            label: "7 Aug 2026".into(),
+            ink: dlv_doc::signature::Ink::Drawn(vec![vec![
+                Point::new(0.0, 1.0),
+                Point::new(1.0, 0.0),
+            ]]),
+            aspect: 4.0,
+            path: None,
+        };
+        let m = mapping();
+        for held in [false, true] {
+            let mut s = state(Tool::Signature);
+            s.set_signatures(vec![sig.clone()]);
+            drag(&mut s, (40.0, 60.0), (240.0, 110.0));
+            let before = rect_of(&s);
+            let aspect = before.width() / before.height();
+            assert!((aspect - 4.0).abs() < 1e-3, "{before:?}");
+            s.tool = Tool::Pan;
+            update(&mut s, &m, &press(before.center().x, before.center().y), m.content, None);
+            let corner = corner_at(&s, 2);
+            type At = fn(f32, f32) -> Pointer;
+            let (down, moved): (At, At) = match held {
+                true => (shift_press, shift_hold),
+                false => (press, hold),
+            };
+            update(&mut s, &m, &down(corner.x, corner.y), m.content, None);
+            // Far more x than y: a freeform resize would come out much wider
+            // than it is tall.
+            update(&mut s, &m, &moved(390.0, 140.0), m.content, None);
+            let after = rect_of(&s);
+            assert!(after.width() > before.width(), "{after:?} (shift {held})");
+            assert!(
+                ((after.width() / after.height()) - aspect).abs() < 0.02,
+                "{after:?} is not {aspect} (shift {held})"
+            );
+        }
     }
 
     /// The knob turns the shape by however far the pointer has swung about the
@@ -2799,6 +3164,51 @@ mod tests {
             // …and the painter runs over exactly that set without panicking.
             let _ = ctx.run_ui(Default::default(), |ui| draw(ui.painter(), &s, &m));
         }
+    }
+
+    /// §6 M7's other axis, checked exactly where the clip's is: a mark drawn
+    /// on one page is drawn, hit-tested and swept up on that page and on no
+    /// other — the same rule, through the same one question.
+    #[test]
+    fn a_page_shows_only_its_own_marks() {
+        let mut s = EditState::new(std::path::Path::new("/tmp/x.pdf"), crate::edit::Media::Document);
+        s.tool = Tool::Box;
+        s.set_page(Some(0));
+        drag(&mut s, (20.0, 20.0), (120.0, 100.0));
+        s.set_page(Some(2));
+        drag(&mut s, (200.0, 20.0), (300.0, 100.0));
+        assert_eq!(s.doc.annots.len(), 2);
+        assert_eq!(s.doc.annots[0].page, Some(0));
+        assert_eq!(s.doc.annots[1].page, Some(2));
+
+        let m = mapping();
+        let ctx = egui::Context::default();
+        for (page, want, at) in [(0usize, 1usize, (20.0f32, 60.0f32)), (2, 1, (200.0, 60.0))] {
+            s.set_page(Some(page));
+            let visible = s.doc.annots.iter().filter(|a| a.shows(s.viewing())).count();
+            assert_eq!(visible, want, "page {page}");
+            // The pointer finds this page's mark…
+            assert!(
+                hit_test(None, &s, &m, egui::pos2(at.0, at.1)).is_some(),
+                "page {page} cannot be clicked"
+            );
+            // …and never the other page's, wherever it is.
+            let other = if page == 0 { (200.0, 60.0) } else { (20.0, 60.0) };
+            assert!(
+                hit_test(None, &s, &m, egui::pos2(other.0, other.1)).is_none(),
+                "page {page} answered for another page's mark"
+            );
+            let _ = ctx.run_ui(Default::default(), |ui| draw(ui.painter(), &s, &m));
+        }
+
+        // A marquee over the whole page takes this page's mark and leaves the
+        // other one where it is.
+        s.set_page(Some(0));
+        s.tool = Tool::Pan;
+        marquee(&mut s, &m, &press(2.0, 2.0), m.content);
+        marquee(&mut s, &m, &hold(390.0, 290.0), m.content);
+        marquee(&mut s, &m, &release(390.0, 290.0), m.content);
+        assert_eq!(s.selected, vec![0], "the marquee crossed a page");
     }
 
     /// Retyping a note leaves its window where it was: it is the same

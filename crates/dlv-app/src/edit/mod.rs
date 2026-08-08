@@ -14,9 +14,12 @@
 //! the region is the *crop* when there is one, a cropped picture needs no
 //! special case anywhere: the crop simply changes what "the content" is.
 //!
-//! Edit mode targets **stills**, since M5 **video and audio**, and since M6
-//! **animated stills**. `Tab` on a document still says so and stays in view
-//! mode (annotating a PDF page is M3's-handoff's problem). On a clip the grade
+//! Edit mode targets **stills**, since M5 **video and audio**, since M6
+//! **animated stills**, and since M7 **PDFs** — where the marks are stored in
+//! page points and belong to the page they were drawn on
+//! ([`EditState::new_page`]), and where the one thing missing is the grade
+//! (`Media::has_grade`). `Tab` on an SVG still says so and stays in view mode.
+//! On a clip the grade
 //! and the crop preview live through the frame shader and `i`/`o`/`;`/`'` cut
 //! it down — see [`trim`] — and the full still tool set draws on it too, each
 //! mark anchored at the playhead for as long as the editbar's slider says
@@ -33,7 +36,7 @@ pub mod trim;
 use std::path::{Path, PathBuf};
 
 use dlv_doc::edit::{
-    Annot, AnnotOp, EditDoc, History, Point, Rect, Span, Style, StrokeSize,
+    Annot, AnnotOp, EditDoc, History, Point, Rect, Span, Style, StrokeSize, Viewing,
     ANNOT_DURATION_DEFAULT_US, ANNOT_DURATION_MAX_US, ANNOT_DURATION_MIN_US, PALETTE,
 };
 use dlv_doc::Orientation;
@@ -54,6 +57,9 @@ pub enum Tool {
     Highlight,
     Pen,
     Text,
+    /// Place an adopted signature (§6 M9). Not a *shape* — the mark it makes is
+    /// already decided, and the drag only says where and how big.
+    Signature,
     Pixelate,
     Crop,
 }
@@ -75,6 +81,7 @@ impl Tool {
         Tool::Highlight,
         Tool::Pen,
         Tool::Text,
+        Tool::Signature,
         Tool::Pixelate,
         Tool::Crop,
     ];
@@ -110,6 +117,7 @@ impl Tool {
             Tool::Highlight => "highlight",
             Tool::Pen => "pen",
             Tool::Text => "text",
+            Tool::Signature => "signature",
             Tool::Pixelate => "pixelate",
             Tool::Crop => "crop",
         }
@@ -125,6 +133,7 @@ impl Tool {
             Tool::Highlight => "h",
             Tool::Pen => "p",
             Tool::Text => "t",
+            Tool::Signature => "n",
             Tool::Pixelate => "x",
             Tool::Crop => "c",
         }
@@ -153,6 +162,9 @@ impl Tool {
             // The spreadsheet cell cursor: a crosshair that says "a region of
             // this grid", which is exactly what a mosaic is.
             Tool::Pixelate => egui::CursorIcon::Cell,
+            // The same crosshair the drawn shapes wear: a signature is dragged
+            // out of a corner like a box, and only its aspect is fixed.
+            Tool::Signature => egui::CursorIcon::Crosshair,
             Tool::Crop => egui::CursorIcon::Crosshair,
         }
     }
@@ -180,6 +192,12 @@ pub enum Media {
     Animated,
     Video,
     Audio,
+    /// A PDF (§6 M7). Every annotation tool and the crop, drawn in **page
+    /// points** on whichever page is on screen — and no grade: a document's
+    /// colours are its author's, the ink is the ink, and an exposure slider
+    /// over a page of text is a control with nothing to say. No trim either;
+    /// a page has no clock, it has neighbours.
+    Document,
 }
 
 impl Media {
@@ -195,8 +213,15 @@ impl Media {
     /// whichever of [`Tool::SHAPES`] is in hand.
     pub fn toolbar(self, shape: Tool) -> Vec<Tool> {
         match self {
-            Media::Still | Media::Animated | Media::Video => {
-                vec![Tool::Pan, Tool::Arrow, shape, Tool::Pixelate, Tool::Crop]
+            Media::Still | Media::Animated | Media::Video | Media::Document => {
+                vec![
+                    Tool::Pan,
+                    Tool::Arrow,
+                    shape,
+                    Tool::Signature,
+                    Tool::Pixelate,
+                    Tool::Crop,
+                ]
             }
             Media::Audio => Vec::new(),
         }
@@ -205,7 +230,7 @@ impl Media {
     /// Which slot of [`Media::toolbar`] is the shape slot, if any.
     pub fn shape_slot(self) -> Option<usize> {
         match self {
-            Media::Still | Media::Animated | Media::Video => Some(2),
+            Media::Still | Media::Animated | Media::Video | Media::Document => Some(2),
             Media::Audio => None,
         }
     }
@@ -215,10 +240,30 @@ impl Media {
         !matches!(self, Media::Audio)
     }
 
+    /// Is there a colour grade to offer?
+    ///
+    /// A sound file has no picture to grade and a **document** has a picture
+    /// nobody wants graded: a PDF is ink on paper, and lifting its shadows is
+    /// not a thing anybody has ever wanted to do to a contract. The toolbar
+    /// simply does not carry the button, the same way audio's does not — an
+    /// absent control is a clearer statement than a disabled one — and `g`
+    /// says so out loud, because a key that silently does nothing reads as
+    /// broken.
+    pub fn has_grade(self) -> bool {
+        !matches!(self, Media::Audio | Media::Document)
+    }
+
     /// Does an annotation drawn here get a time window — and therefore does the
     /// editbar carry the slider that sets how long one lasts?
     pub fn is_timed(self) -> bool {
         matches!(self, Media::Video)
+    }
+
+    /// Does an annotation drawn here belong to one **page** rather than to the
+    /// whole document? The paged counterpart of [`Media::is_timed`], and the
+    /// only two axes there are.
+    pub fn is_paged(self) -> bool {
+        matches!(self, Media::Document)
     }
 
     pub fn from_kind(kind: dlv_doc::DocKind) -> Media {
@@ -226,6 +271,7 @@ impl Media {
             dlv_doc::DocKind::AnimatedStill => Media::Animated,
             dlv_doc::DocKind::Video => Media::Video,
             dlv_doc::DocKind::Audio => Media::Audio,
+            dlv_doc::DocKind::Pdf => Media::Document,
             _ => Media::Still,
         }
     }
@@ -292,10 +338,33 @@ pub struct EditState {
     /// Is the shape slot's dropdown showing? Opened by the caret, or by
     /// pressing and holding the slot itself.
     pub shape_menu_open: bool,
+    /// The signatures that have been adopted (§6 M9), oldest first — a copy of
+    /// the app's own list, taken when the session opened and appended to when
+    /// one is adopted while it is open.
+    ///
+    /// **On the session, not looked up on demand.** A placed signature carries
+    /// its own ink (`AnnotOp::Signature`), so this list is only ever the
+    /// *menu*: what the toolbar offers, and what the tool arms itself with.
+    pub signatures: Vec<dlv_doc::Signature>,
+    /// Which of them the tool would place — an index into `signatures`. `None`
+    /// when none has been adopted, which is what a first run looks like and
+    /// what makes reaching for the tool open the modal instead.
+    pub signature: Option<usize>,
+    /// Is the signature slot's dropdown showing? Same grammar as the shape
+    /// slot's, because it is the same control.
+    pub signature_menu_open: bool,
     /// Is the save button's dropdown showing?
     pub save_menu_open: bool,
     /// Index into [`PALETTE`].
     pub color: usize,
+    /// Has anybody actually *chosen* a colour, or is this still the default?
+    ///
+    /// One thing rests on it: **a signature is ink**, and reaching for the
+    /// signature tool with the palette untouched moves it to black, because a
+    /// red signature is not a signature. Once a colour has been picked on
+    /// purpose the app never moves it again — a control that overrides a
+    /// deliberate choice is worse than one that starts on the wrong value.
+    pub color_chosen: bool,
     /// Is the palette dropdown showing? The toolbar wears one swatch — the one
     /// you are drawing with — because in practice one colour does almost every
     /// job; the other eight are a click or a number key away.
@@ -340,6 +409,15 @@ pub struct EditState {
     /// the transport ([`EditState::set_clock`]). `None` for everything with no
     /// time axis, which is what makes a still's annotations timeless.
     pub clock: Option<Clock>,
+    /// Which page is on screen, restated every frame from the vector view
+    /// ([`EditState::set_page`]) exactly as `clock` is from the transport.
+    /// `None` for everything that is not paged, which is what makes every
+    /// other document's annotations belong to the whole of it.
+    ///
+    /// A page turn in edit mode is allowed and means only one thing: which
+    /// marks are visible and hittable. Nothing is carried across — an arrow
+    /// drawn on page 3 is a fact about page 3.
+    pub page: Option<usize>,
     /// How long a **new** annotation lasts, in microseconds — the editbar's
     /// scrubbable number. Only new ones: once an annotation exists its window
     /// is a fact about the document, and changing this must not reach back and
@@ -386,8 +464,12 @@ impl EditState {
             },
             shape: Tool::Box,
             shape_menu_open: false,
+            signatures: Vec::new(),
+            signature: None,
+            signature_menu_open: false,
             save_menu_open: false,
             color: 0,
+            color_chosen: false,
             palette_open: false,
             size: StrokeSize::default(),
             grade_open: false,
@@ -400,6 +482,7 @@ impl EditState {
             text: None,
             pending_cut: None,
             clock: None,
+            page: None,
             annot_duration_us: ANNOT_DURATION_DEFAULT_US,
             duration_field: None,
             saved: true,
@@ -413,9 +496,33 @@ impl EditState {
         self.clock = clock;
     }
 
+    /// Restate which page is showing. Called once a frame while a document is
+    /// open, for the reason [`EditState::set_clock`] is: no path into or out of
+    /// the mode, and no page turn, can leave the overlay drawing the page of a
+    /// moment ago.
+    pub fn set_page(&mut self, page: Option<usize>) {
+        self.page = page;
+    }
+
     /// The playhead, for everything that asks "is this one on screen".
     pub fn now_us(&self) -> Option<i64> {
         self.clock.map(|c| c.now_us)
+    }
+
+    /// Where and when the document is being looked at — the one question
+    /// `draw`, `hit_test` and the marquee ask, so a mark on another page and a
+    /// mark whose moment has passed are hidden by the same rule.
+    pub fn viewing(&self) -> Viewing {
+        Viewing {
+            now_us: self.now_us(),
+            page: self.page,
+        }
+    }
+
+    /// The page a mark committed **right now** belongs to — `None` on
+    /// everything unpaged, which is the identity every still relies on.
+    pub fn new_page(&self) -> Option<usize> {
+        self.page.filter(|_| self.media.is_paged())
     }
 
     /// The window an annotation committed **right now** would get. `None` on a
@@ -425,13 +532,14 @@ impl EditState {
             .map(|c| Span::at(c.now_us, self.annot_duration_us, c.end_us))
     }
 
-    /// Drop anything from the selection that the playhead has run past. The
-    /// handles of a mark that is no longer on screen are handles on nothing.
+    /// Drop anything from the selection that is no longer on screen — the
+    /// playhead has run past it, or the page it lives on has been turned. The
+    /// handles of a mark nobody can see are handles on nothing.
     pub fn prune_selection(&mut self) {
-        let now = self.now_us();
+        let viewing = self.viewing();
         let annots = &self.doc.annots;
         self.selected
-            .retain(|i| annots.get(*i).is_some_and(|a| a.visible_at(now)));
+            .retain(|i| annots.get(*i).is_some_and(|a| a.shows(viewing)));
         if self.selected.is_empty() {
             self.grab = None;
         }
@@ -515,8 +623,9 @@ impl EditState {
             return;
         }
         let shown = self.new_span();
+        let page = self.new_page();
         self.checkpoint();
-        self.doc.annots.push(Annot { op, shown });
+        self.doc.annots.push(Annot { op, shown, page });
     }
 
     pub fn undo(&mut self) -> bool {
@@ -607,7 +716,27 @@ impl EditState {
     pub fn close_menus(&mut self) {
         self.palette_open = false;
         self.shape_menu_open = false;
+        self.signature_menu_open = false;
         self.save_menu_open = false;
+    }
+
+    /// Pick a colour, and remember that it was picked.
+    pub fn set_color(&mut self, index: usize) {
+        self.color = index.min(PALETTE.len() - 1);
+        self.color_chosen = true;
+    }
+
+    /// The signature the tool would place, if there is one.
+    pub fn chosen_signature(&self) -> Option<&dlv_doc::Signature> {
+        self.signatures.get(self.signature?)
+    }
+
+    /// Hand the session the app's list, keeping the selection on the **last**
+    /// one — the most recent adoption, which is the one somebody just made and
+    /// the one they are most likely to want again.
+    pub fn set_signatures(&mut self, signatures: Vec<dlv_doc::Signature>) {
+        self.signature = signatures.len().checked_sub(1);
+        self.signatures = signatures;
     }
 
     /// `+`/`-` — one step along small → medium → large.
@@ -619,7 +748,11 @@ impl EditState {
     /// Returns false when there was nothing to cancel and Esc should fall
     /// through to leaving edit mode.
     pub fn cancel(&mut self) -> bool {
-        if self.palette_open || self.shape_menu_open || self.save_menu_open {
+        if self.palette_open
+            || self.shape_menu_open
+            || self.signature_menu_open
+            || self.save_menu_open
+        {
             self.close_menus();
             return true;
         }
@@ -1159,12 +1292,90 @@ mod tests {
         assert!(s.grade_open);
     }
 
+    // ── Annotations on a page ──────────────────────────────────────────────
+
+    fn document(page: usize) -> EditState {
+        let mut s = EditState::new(Path::new("/tmp/x.pdf"), Media::Document);
+        s.set_page(Some(page));
+        s
+    }
+
+    /// §6 M7: a PDF is a still, tool for tool, minus the one control a
+    /// document has no use for.
+    #[test]
+    fn a_document_gets_every_tool_but_the_grade() {
+        assert_eq!(
+            Media::Document.toolbar(Tool::Box),
+            Media::Still.toolbar(Tool::Box)
+        );
+        for &tool in Tool::ALL {
+            assert!(Media::Document.allows(tool), "{tool:?}");
+        }
+        assert!(Media::Document.has_annotations());
+        assert!(!Media::Document.has_grade());
+        // …and it is the only kind with a picture that says no to the grade.
+        for media in [Media::Still, Media::Animated, Media::Video] {
+            assert!(media.has_grade(), "{media:?}");
+        }
+        assert!(!Media::Audio.has_grade());
+        assert_eq!(Media::from_kind(dlv_doc::DocKind::Pdf), Media::Document);
+        // An SVG never reaches edit mode, and must not be mistaken for one.
+        assert_eq!(Media::from_kind(dlv_doc::DocKind::Svg), Media::Still);
+        // It opens on the arrow, like a screenshot does.
+        assert_eq!(document(0).tool, Tool::Arrow);
+    }
+
+    /// A mark made on a page belongs to that page, and to no other — the
+    /// paged counterpart of the clip's window, through the same wrapper.
+    #[test]
+    fn a_mark_on_a_page_belongs_to_that_page() {
+        let mut s = document(2);
+        assert!(Media::Document.is_paged());
+        assert!(!Media::Document.is_timed());
+        s.push(a_box());
+        assert_eq!(s.doc.annots[0].page, Some(2));
+        assert!(s.doc.annots[0].shown.is_none(), "a page has no clock");
+        assert_eq!(s.viewing().page, Some(2));
+        assert!(s.doc.annots[0].shows(s.viewing()));
+
+        // Turn the page: the mark is still in the document and no longer on
+        // screen — and the selection lets go of it, because handles on a page
+        // you are not looking at are handles on nothing.
+        s.select_only(0);
+        s.set_page(Some(1));
+        assert!(!s.doc.annots[0].shows(s.viewing()));
+        s.prune_selection();
+        assert!(s.selected.is_empty());
+        assert_eq!(s.doc.annots.len(), 1);
+
+        // A mark made here is this page's.
+        s.push(a_box());
+        assert_eq!(s.doc.annots[1].page, Some(1));
+        assert_eq!(s.doc.annotated_pages(), vec![1, 2]);
+    }
+
+    /// Nothing unpaged ever grows a page, which is what keeps every still,
+    /// animation and clip untouched by §6 M7.
+    #[test]
+    fn only_a_document_anchors_a_mark_to_a_page() {
+        for media in [Media::Still, Media::Animated, Media::Video, Media::Audio] {
+            let mut s = EditState::new(Path::new("/tmp/x"), media);
+            // Even told what page it is on — which nothing does — an unpaged
+            // document cannot make a paged mark.
+            s.set_page(Some(3));
+            assert!(s.new_page().is_none(), "{media:?}");
+            s.push(a_box());
+            assert_eq!(s.doc.annots[0].page, None, "{media:?}");
+            assert!(!media.is_paged(), "{media:?}");
+        }
+    }
+
     /// Only a clip has a duration to give a mark, so only a clip carries the
     /// number.
     #[test]
     fn only_a_clip_is_timed() {
         assert!(Media::Video.is_timed());
-        for media in [Media::Still, Media::Animated, Media::Audio] {
+        for media in [Media::Still, Media::Animated, Media::Audio, Media::Document] {
             assert!(!media.is_timed(), "{media:?}");
         }
     }

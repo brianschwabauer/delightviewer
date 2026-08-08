@@ -333,7 +333,14 @@ fn format_unix_secs(secs: i64) -> String {
 }
 
 /// `(year, month, day)` for a Unix timestamp.
-fn civil_from_secs(secs: i64) -> (i64, i64, i64) {
+///
+/// Public because it is the crate's only civil calendar and the app layer needs
+/// one too: a signature adopted today wears the date it was adopted
+/// (`dlv-app/ui/signature.rs`). Two copies of era arithmetic is exactly the
+/// kind of duplication that is worth a shared home — it is not obvious, it is
+/// not short, and a divergence between the two would be a wrong date nobody
+/// would ever look for.
+pub fn civil_from_secs(secs: i64) -> (i64, i64, i64) {
     let days = secs.div_euclid(86_400);
     let z = days + 719_468;
     let era = z.div_euclid(146_097);

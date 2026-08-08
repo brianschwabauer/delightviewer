@@ -311,6 +311,28 @@ pub enum AnnotOp {
         block: f32,
         angle: f32,
     },
+    /// An adopted signature, placed (§6 M9).
+    ///
+    /// **It carries the ink, not a reference to it.** A signature lives in a
+    /// small file under the data directory, but an annotation that named one
+    /// would be an annotation that stopped meaning anything the moment that
+    /// file was deleted — and an undo stack full of documents whose marks are
+    /// only valid while a directory says so. The ink is a few hundred bytes;
+    /// carrying it is what makes a placed signature the same kind of thing as
+    /// every other op: self-contained, snapshot-able, and saveable by a worker
+    /// that has never heard of the data directory.
+    ///
+    /// A rectangle op like the four above it, so selection, resize, rotation
+    /// and the move all come from the machinery that already exists — the only
+    /// difference is that the tool keeps its **aspect** when it places one, and
+    /// the pen's width follows the box rather than being remembered beside it
+    /// (`crate::signature::nib_width`).
+    Signature {
+        rect: Rect,
+        angle: f32,
+        ink: crate::signature::Ink,
+        color: Color,
+    },
 }
 
 impl AnnotOp {
@@ -324,6 +346,7 @@ impl AnnotOp {
             AnnotOp::Text { .. } => "text",
             AnnotOp::Highlight { .. } => "highlight",
             AnnotOp::Pixelate { .. } => "pixelate",
+            AnnotOp::Signature { .. } => "signature",
         }
     }
 
@@ -334,7 +357,8 @@ impl AnnotOp {
             AnnotOp::Rect { angle, .. }
             | AnnotOp::Ellipse { angle, .. }
             | AnnotOp::Highlight { angle, .. }
-            | AnnotOp::Pixelate { angle, .. } => *angle,
+            | AnnotOp::Pixelate { angle, .. }
+            | AnnotOp::Signature { angle, .. } => *angle,
             AnnotOp::Arrow { .. } | AnnotOp::Freehand { .. } | AnnotOp::Text { .. } => 0.0,
         }
     }
@@ -344,7 +368,8 @@ impl AnnotOp {
             AnnotOp::Rect { angle, .. }
             | AnnotOp::Ellipse { angle, .. }
             | AnnotOp::Highlight { angle, .. }
-            | AnnotOp::Pixelate { angle, .. } => *angle = a,
+            | AnnotOp::Pixelate { angle, .. }
+            | AnnotOp::Signature { angle, .. } => *angle = a,
             AnnotOp::Arrow { .. } | AnnotOp::Freehand { .. } | AnnotOp::Text { .. } => {}
         }
     }
@@ -356,7 +381,8 @@ impl AnnotOp {
             AnnotOp::Rect { rect, .. }
             | AnnotOp::Ellipse { rect, .. }
             | AnnotOp::Highlight { rect, .. }
-            | AnnotOp::Pixelate { rect, .. } => Some(rect.center()),
+            | AnnotOp::Pixelate { rect, .. }
+            | AnnotOp::Signature { rect, .. } => Some(rect.center()),
             AnnotOp::Arrow { .. } | AnnotOp::Freehand { .. } | AnnotOp::Text { .. } => None,
         }
     }
@@ -367,7 +393,8 @@ impl AnnotOp {
             AnnotOp::Rect { rect, .. }
             | AnnotOp::Ellipse { rect, .. }
             | AnnotOp::Highlight { rect, .. }
-            | AnnotOp::Pixelate { rect, .. } => Some(*rect),
+            | AnnotOp::Pixelate { rect, .. }
+            | AnnotOp::Signature { rect, .. } => Some(*rect),
             _ => None,
         }
     }
@@ -377,7 +404,8 @@ impl AnnotOp {
             AnnotOp::Rect { rect, .. }
             | AnnotOp::Ellipse { rect, .. }
             | AnnotOp::Highlight { rect, .. }
-            | AnnotOp::Pixelate { rect, .. } => *rect = r,
+            | AnnotOp::Pixelate { rect, .. }
+            | AnnotOp::Signature { rect, .. } => *rect = r,
             _ => {}
         }
     }
@@ -409,7 +437,8 @@ impl AnnotOp {
             AnnotOp::Rect { rect: r, .. }
             | AnnotOp::Ellipse { rect: r, .. }
             | AnnotOp::Highlight { rect: r, .. }
-            | AnnotOp::Pixelate { rect: r, .. } => rect(r, dx, dy),
+            | AnnotOp::Pixelate { rect: r, .. }
+            | AnnotOp::Signature { rect: r, .. } => rect(r, dx, dy),
             AnnotOp::Freehand { points, .. } => {
                 for p in points {
                     point(p, dx, dy);
@@ -431,6 +460,9 @@ impl AnnotOp {
             | AnnotOp::Ellipse { rect, .. }
             | AnnotOp::Highlight { rect, .. }
             | AnnotOp::Pixelate { rect, .. } => rect.width() < MIN || rect.height() < MIN,
+            AnnotOp::Signature { rect, ink, .. } => {
+                rect.width() < MIN || rect.height() < MIN || ink.is_empty()
+            }
             AnnotOp::Freehand { points, .. } => points.len() < 2,
             AnnotOp::Text { text, .. } => text.trim().is_empty(),
         }
@@ -564,34 +596,97 @@ impl Span {
     }
 }
 
-/// One annotation, and when it is on screen.
+/// Where and when a document is being looked at, as the one question every
+/// annotation is asked before it is drawn, clicked or baked.
+///
+/// Two axes, and a picture has neither: a clip has a playhead, a PDF has a
+/// page, and a screenshot has nothing at all. `None` on an axis means "do not
+/// ask about that one" — which is what makes [`Viewing::default`] the answer
+/// that shows everything there is, and what every still path passes without
+/// knowing the type exists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Viewing {
+    /// The playhead, in source microseconds.
+    pub now_us: Option<i64>,
+    /// The page on screen, zero-based.
+    pub page: Option<usize>,
+}
+
+impl Viewing {
+    /// Everything, unfiltered — a still's whole answer, and what the bake asks
+    /// when it wants every mark in the document.
+    pub const ALL: Viewing = Viewing {
+        now_us: None,
+        page: None,
+    };
+
+    pub fn at(now_us: i64) -> Viewing {
+        Viewing {
+            now_us: Some(now_us),
+            page: None,
+        }
+    }
+
+    pub fn on_page(page: usize) -> Viewing {
+        Viewing {
+            now_us: None,
+            page: Some(page),
+        }
+    }
+}
+
+/// One annotation, and where and when it is on screen.
 ///
 /// **Why a wrapper and not a field on every variant.** `AnnotOp` is what an
 /// annotation *is* — seven shapes in source pixels — and it is the same seven
-/// on a screenshot, a gif and a clip. When it is shown is a fact about the
-/// document it lives in, not about the shape, so it rides beside the op rather
-/// than inside it: the still paths keep passing `AnnotOp`s around and every
-/// piece of drawing, hit-testing and baking code is untouched by time.
+/// on a screenshot, a gif, a clip and a PDF page. *Where* it applies is a fact
+/// about the document it lives in, not about the shape, so it rides beside the
+/// op rather than inside it: the still paths keep passing `AnnotOp`s around and
+/// every piece of drawing, hit-testing and baking code is untouched by either
+/// axis.
 ///
-/// `shown: None` is **always visible**, which is what a still and an animated
-/// still make every one of theirs — the identity, so `EditDoc::default()` and
-/// every existing test mean what they always meant.
+/// `shown: None` is **always visible** and `page: None` is **on every page**,
+/// which is what a still and an animated still make every one of theirs — the
+/// identity, so `EditDoc::default()` and every existing test mean what they
+/// always meant. Nothing carries both: a page has no clock and a clip has no
+/// pages.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Annot {
     pub op: AnnotOp,
     pub shown: Option<Span>,
+    /// The page this mark is on, zero-based — `None` for everything that is
+    /// not paged. A PDF's ops are in **page points**, y-down from the page's
+    /// top-left corner (`crate::pdfsave` flips them at the save boundary),
+    /// which is why the page has to travel with them: the same coordinates
+    /// mean a different place on a different page.
+    pub page: Option<usize>,
 }
 
 impl Annot {
-    /// Timeless: a mark on a picture that has no clock.
+    /// Timeless and unpaged: a mark on a picture that has neither clock nor
+    /// pages.
     pub fn always(op: AnnotOp) -> Annot {
-        Annot { op, shown: None }
+        Annot {
+            op,
+            shown: None,
+            page: None,
+        }
     }
 
     pub fn timed(op: AnnotOp, shown: Span) -> Annot {
         Annot {
             op,
             shown: Some(shown),
+            page: None,
+        }
+    }
+
+    /// A mark on one page of a document, in that page's points.
+    pub fn paged(op: AnnotOp, page: usize) -> Annot {
+        Annot {
+            op,
+            shown: None,
+            page: Some(page),
         }
     }
 
@@ -603,6 +698,23 @@ impl Annot {
             (Some(_), None) => true,
             (None, _) => true,
         }
+    }
+
+    /// Is this one on `page`? Asking without naming a page (`None`) is asking
+    /// about the document rather than about one leaf of it, and every mark in
+    /// it answers yes.
+    pub fn on_page(&self, page: Option<usize>) -> bool {
+        match (self.page, page) {
+            (Some(mine), Some(shown)) => mine == shown,
+            _ => true,
+        }
+    }
+
+    /// Both axes at once — the question `draw`, `hit_test` and the marquee all
+    /// ask, so neither of them can be forgotten in one place and asked in
+    /// another.
+    pub fn shows(&self, v: Viewing) -> bool {
+        self.visible_at(v.now_us) && self.on_page(v.page)
     }
 }
 
@@ -631,6 +743,55 @@ impl std::ops::DerefMut for Annot {
     }
 }
 
+/// An answer typed into one of a document's own form fields (§6 M8).
+///
+/// **Beside the ops, not among them.** An annotation is a mark somebody made
+/// *on* a document; a fill is an answer to a question the document asked, into
+/// a hole its author left. They are stored the same way `page` and `shown` are
+/// stored — as a second thing an [`EditDoc`] carries — and they meet nowhere
+/// else: `crate::form` writes a fill into the field's own object and
+/// `crate::pdfsave` paints an op into the page's content.
+///
+/// The field is named by `(page, index)` rather than by its name, for the
+/// reason [`crate::form::Field`] gives: a radio group's buttons all share one
+/// name, and the index in the page's annotation list is the only identity a
+/// single widget has.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Fill {
+    pub page: usize,
+    /// The widget's index in its page's annotation list.
+    pub index: usize,
+    pub value: FillValue,
+}
+
+/// What was answered. One variant per kind of question, so a checkbox cannot
+/// be handed a string and a text field cannot be handed a boolean.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FillValue {
+    /// Typed into a text field. Newlines are kept — a multi-line field lays
+    /// them out and a single-line one flattens them, which is what typing into
+    /// either would have done.
+    Text(String),
+    /// A checkbox set or cleared, or a radio button pressed. `false` on a radio
+    /// button is never written: see `crate::form::press`.
+    Toggle(bool),
+    /// A combo box, by the index of the option in the author's own list —
+    /// two options may carry the same label, so the label is not a name.
+    Choice(usize),
+}
+
+impl Fill {
+    /// The one-line form the toast and the tests read.
+    pub fn describe(&self) -> String {
+        match &self.value {
+            FillValue::Text(t) => t.replace('\n', " "),
+            FillValue::Toggle(true) => "on".into(),
+            FillValue::Toggle(false) => "off".into(),
+            FillValue::Choice(i) => format!("option {i}"),
+        }
+    }
+}
+
 /// Everything an edit session holds for one document (§4.5).
 ///
 /// The first three fields describe a *picture*; the last two describe a
@@ -640,6 +801,10 @@ impl std::ops::DerefMut for Annot {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct EditDoc {
     pub annots: Vec<Annot>,
+    /// Answers typed into the document's own form fields (§6 M8). Only a PDF
+    /// ever has any; every other kind of file leaves it empty, exactly as it
+    /// leaves `trim` and `cuts` empty.
+    pub fills: Vec<Fill>,
     /// In display-oriented source pixels. `None` = the whole picture.
     pub crop: Option<Rect>,
     pub grade: GradeParams,
@@ -661,11 +826,36 @@ impl EditDoc {
     /// screen, so there is nothing to warn about on the way out.
     pub fn is_clean(&self) -> bool {
         self.annots.is_empty()
+            && self.fills.is_empty()
             && self.crop.is_none()
             && self.grade.is_identity()
             && self.trim.is_none()
             && self.cuts.is_empty()
             && self.gain_db == 0.0
+    }
+
+    /// Answer the field at `(page, index)`, replacing whatever was answered
+    /// before. A field holds **one** answer: typing into the same box twice is
+    /// correcting it, not two fills of it, and a list that grew a second entry
+    /// would be a save that wrote both in an order nobody chose.
+    pub fn set_fill(&mut self, page: usize, index: usize, value: FillValue) {
+        match self
+            .fills
+            .iter_mut()
+            .find(|f| f.page == page && f.index == index)
+        {
+            Some(existing) => existing.value = value,
+            None => self.fills.push(Fill { page, index, value }),
+        }
+    }
+
+    /// What has been answered for the field at `(page, index)`, if anything —
+    /// what the app draws over the page while the answer is still unsaved.
+    pub fn fill_for(&self, page: usize, index: usize) -> Option<&FillValue> {
+        self.fills
+            .iter()
+            .find(|f| f.page == page && f.index == index)
+            .map(|f| &f.value)
     }
 
     /// The gain as a linear multiplier — what a mixer wants, and what ffmpeg's
@@ -681,6 +871,11 @@ impl EditDoc {
             0 => {}
             1 => parts.push("1 annotation".to_string()),
             n => parts.push(format!("{n} annotations")),
+        }
+        match self.fills.len() {
+            0 => {}
+            1 => parts.push("1 field".to_string()),
+            n => parts.push(format!("{n} fields")),
         }
         if self.crop.is_some() {
             parts.push("crop".to_string());
@@ -710,6 +905,26 @@ impl EditDoc {
             .filter(|a| a.visible_at(now_us))
             .map(|a| &a.op)
             .collect()
+    }
+
+    /// The ops on screen under `v`, in drawing order — the page-aware form of
+    /// [`EditDoc::ops_at`], and what a paged document asks.
+    pub fn ops_shown(&self, v: Viewing) -> Vec<&AnnotOp> {
+        self.annots
+            .iter()
+            .filter(|a| a.shows(v))
+            .map(|a| &a.op)
+            .collect()
+    }
+
+    /// Every page that carries a mark, in ascending order. What the PDF save
+    /// walks: a fifty-page document with two annotations on it is two pages of
+    /// work, not fifty.
+    pub fn annotated_pages(&self) -> Vec<usize> {
+        let mut pages: Vec<usize> = self.annots.iter().filter_map(|a| a.page).collect();
+        pages.sort_unstable();
+        pages.dedup();
+        pages
     }
 
     /// The stretches of the clip that carry at least one annotation, merged,
@@ -1043,6 +1258,60 @@ mod tests {
         assert_eq!(doc.ops_at(None).len(), 3);
     }
 
+    /// The second axis, which is the first one's shape exactly: a mark that
+    /// names a page is on that page and nowhere else, one that names none is
+    /// on the whole document, and asking without naming a page is asking about
+    /// the document.
+    #[test]
+    fn a_paged_annotation_belongs_to_its_own_page() {
+        let op = AnnotOp::Rect {
+            rect: Rect::from_size(10.0, 10.0),
+            style: style(),
+            angle: 0.0,
+        };
+        let third = Annot::paged(op.clone(), 2);
+        assert!(third.on_page(Some(2)));
+        assert!(!third.on_page(Some(0)));
+        assert!(third.on_page(None), "the document holds it wherever it is");
+        assert!(third.shown.is_none(), "a page has no clock to be on");
+
+        let unpaged = Annot::always(op);
+        for page in [None, Some(0), Some(99)] {
+            assert!(unpaged.on_page(page), "{page:?}");
+        }
+        // Both axes at once, through the one question everything else asks.
+        assert!(third.shows(Viewing::on_page(2)));
+        assert!(!third.shows(Viewing::on_page(1)));
+        assert!(third.shows(Viewing::ALL));
+        assert_eq!(Viewing::default(), Viewing::ALL);
+        assert_eq!(Viewing::at(7).now_us, Some(7));
+    }
+
+    /// What the PDF save walks — the pages that actually carry something, once
+    /// each and in order.
+    #[test]
+    fn a_document_lists_the_pages_it_has_marks_on() {
+        let op = || AnnotOp::Rect {
+            rect: Rect::from_size(10.0, 10.0),
+            style: style(),
+            angle: 0.0,
+        };
+        let doc = EditDoc {
+            annots: vec![
+                Annot::paged(op(), 2),
+                Annot::paged(op(), 0),
+                Annot::paged(op(), 2),
+                Annot::always(op()),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(doc.annotated_pages(), vec![0, 2]);
+        assert_eq!(doc.ops_shown(Viewing::on_page(2)).len(), 3);
+        assert_eq!(doc.ops_shown(Viewing::on_page(1)).len(), 1);
+        assert_eq!(doc.ops_shown(Viewing::ALL).len(), 4);
+        assert!(EditDoc::default().annotated_pages().is_empty());
+    }
+
     /// The transport lane's arithmetic: overlapping and abutting windows are
     /// one stretch, and the count is how many marks are inside it.
     #[test]
@@ -1119,6 +1388,36 @@ mod tests {
             .into(),
         );
         assert_eq!(doc.summary(), "1 annotation, crop, grade");
+    }
+
+    /// A form fill is an edit like any other: it makes the document dirty, the
+    /// navigation guard counts it, and answering the same field twice is one
+    /// answer rather than two (§6 M8).
+    #[test]
+    fn a_filled_field_is_an_unsaved_edit() {
+        let mut doc = EditDoc::default();
+        doc.set_fill(0, 3, FillValue::Text("Brian".into()));
+        assert!(!doc.is_clean());
+        assert_eq!(doc.summary(), "1 field");
+        assert_eq!(
+            doc.fill_for(0, 3),
+            Some(&FillValue::Text("Brian".into())),
+            "the answer is not where it was put"
+        );
+        // Correcting one is not a second answer to it.
+        doc.set_fill(0, 3, FillValue::Text("Brian S".into()));
+        assert_eq!(doc.fills.len(), 1);
+        assert_eq!(doc.fill_for(0, 3), Some(&FillValue::Text("Brian S".into())));
+        // The same index on another page is another field entirely — the page
+        // is half of a field's identity.
+        doc.set_fill(1, 3, FillValue::Toggle(true));
+        assert_eq!(doc.fills.len(), 2);
+        assert_eq!(doc.summary(), "2 fields");
+        assert_eq!(doc.fill_for(2, 3), None);
+        assert_eq!(doc.fills[1].describe(), "on");
+        // …and it says so alongside everything else an edit can be.
+        doc.crop = Some(Rect::from_size(10.0, 10.0));
+        assert_eq!(doc.summary(), "2 fields, crop");
     }
 
     #[test]

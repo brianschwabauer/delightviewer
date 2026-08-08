@@ -14,13 +14,16 @@
 pub mod blank;
 pub mod dismiss;
 pub mod editbar;
+pub mod formfill;
 pub mod gradepanel;
 pub mod help;
 pub mod hover;
 pub mod info;
 pub mod menu;
+pub mod pagejump;
 pub mod rename;
 pub mod saveas;
+pub mod signature;
 pub mod toast;
 pub mod transport;
 pub mod waveform;
@@ -36,6 +39,11 @@ pub const TEXT: Color32 = Color32::from_rgb(226, 226, 232);
 pub const TEXT_DIM: Color32 = Color32::from_rgb(138, 138, 150);
 pub const ACCENT: Color32 = Color32::from_rgb(126, 178, 255);
 pub const DANGER: Color32 = Color32::from_rgb(255, 138, 128);
+/// The plate under a field that is being typed into — the dark ground the
+/// accent border sits on, and the one thing on screen that says the keyboard is
+/// going *there*. Shared by the page number and the form field (§6 M8), which
+/// is what makes the two look like one control drawn in two places.
+pub const FIELD_PLATE: Color32 = Color32::from_black_alpha(150);
 
 pub const CARD_ROUNDING: u8 = 10;
 pub const CARD_PADDING: f32 = 14.0;

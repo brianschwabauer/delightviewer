@@ -23,6 +23,13 @@
 //! goes to. All four are windowless and unit-tested headless, which is the
 //! whole reason saves are baked here rather than read back off the GPU (§2.6).
 //!
+//! M7 added [`pdfsave`]: an [`edit::EditDoc`] written into a PDF's own pages —
+//! paths, text and a redaction's mosaic as page content objects, a CropBox for
+//! the crop — which is the one save in this crate that has no pixels of its own
+//! to bake. Its annotations are in **page points**, y-down like everything else
+//! the viewer draws, and `pdfsave::Frame` is the only place that meets
+//! pdfium's y-up page space.
+//!
 //! M5 added [`trim`]: the interval arithmetic behind a video edit — kept
 //! segments from a trim and a set of middle cuts, and the keyframe chooser a
 //! stream-copy save snaps them to. Same rule as the rest of the crate: it is
@@ -32,10 +39,13 @@ pub mod animated;
 pub mod animsave;
 pub mod classify;
 pub mod edit;
+pub mod form;
 pub mod grade;
 pub mod meta;
 pub mod naming;
+pub mod pdfsave;
 pub mod save;
+pub mod signature;
 pub mod siblings;
 pub mod still;
 pub mod trim;
@@ -48,6 +58,7 @@ pub use classify::{classify, DocKind};
 pub use edit::{AnnotOp, EditDoc, History, Style};
 pub use grade::GradeParams;
 pub use meta::Meta;
+pub use signature::Signature;
 pub use siblings::Siblings;
 pub use still::{decode_still, Orientation, Still};
 pub use trim::kept_segments;

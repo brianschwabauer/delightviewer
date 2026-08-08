@@ -28,9 +28,15 @@ kamadak-exif = "0.6"
 twox-hash = { version = "2", default-features = false, features = ["std", "xxhash3_128"] }
 # PDF (§2.4). No `static` feature: `libpdfium.so` is dlopen'd at runtime, so the
 # viewer builds — and everything but PDF runs — without it. See `vector/pdf.rs`.
+#
+# `image_025` is the *same* `image` crate this manifest already names, so it is
+# a feature rather than a dependency: it is what lets `pdfsave.rs` hand the
+# redaction's mosaic to pdfium as a page image object without a second pixel
+# type in between (§6 M7).
 pdfium-render = { version = "0.9.3", default-features = false, features = [
     "pdfium_7881",
     "thread_safe",
+    "image_025",
 ] }
 # SVG (§2.4), the version delightvideo's dv-graphic pins. Text is on and raster
 # embedding is off — the opposite of dv-graphic's choice, for opposite reasons.

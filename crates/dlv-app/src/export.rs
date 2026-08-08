@@ -39,6 +39,15 @@ pub enum Job {
     /// the source's own animated format.
     Animated(Box<AnimJob>),
     Video(Box<VideoJob>),
+    /// A PDF (§6 M7): the marks written into the pages' own content streams
+    /// and the document saved as a copy. The only job here that carries **no
+    /// pixels at all** — the source is re-opened on this thread and edited in
+    /// place, because pdfium's handles cannot cross one (`dlv_doc::pdfsave`).
+    Pdf(PdfJob),
+    /// A PDF's pages, as pictures (§6 M9's Image tab). Like [`PdfJob`] it
+    /// carries a path rather than pixels; unlike it, it writes **many** files
+    /// and counts them out loud.
+    PdfImages(Box<PdfImagesJob>),
     /// One frame of a clip, as a still (`Alt`+`s`). The decode is the only
     /// part that is not [`StillJob`]'s: the frame has to be pulled out of the
     /// file before there are any pixels to bake, and that is seconds of
@@ -53,6 +62,21 @@ impl Job {
             Job::Animated(j) => &j.dest,
             Job::Video(j) => &j.plan.dest,
             Job::VideoFrame(j) => &j.dest,
+            Job::Pdf(j) => &j.dest,
+            // The set's first member, which is what the toast names — one
+            // file's name is a poor description of forty, and the message says
+            // how many there were beside it.
+            Job::PdfImages(j) => j.dests.first().map(|p| p.as_path()).unwrap_or(&j.src),
+        }
+    }
+
+    /// **Every** file this job will write, which is what it reserved and what
+    /// it gives back when it ends. One for all of them except a page set,
+    /// which is the whole reason this is not `dest()`.
+    fn dests(&self) -> Vec<PathBuf> {
+        match self {
+            Job::PdfImages(j) => j.dests.clone(),
+            other => vec![other.dest().to_path_buf()],
         }
     }
 
@@ -61,6 +85,10 @@ impl Job {
             Job::Still(j) => j.overwrite,
             Job::Animated(j) => j.overwrite,
             Job::Video(j) => j.overwrite,
+            Job::Pdf(j) => j.overwrite,
+            // A picture of a page is never an overwrite of the document it came
+            // out of: they are different kinds of file.
+            Job::PdfImages(_) => false,
             // Always a new file: the frame is not the clip, so there is
             // nothing it could sensibly overwrite.
             Job::VideoFrame(_) => false,
@@ -105,6 +133,36 @@ pub struct VideoJob {
     /// for the stream copy — neither renders a frame.
     pub device: Option<egui_wgpu::wgpu::Device>,
     pub queue: Option<egui_wgpu::wgpu::Queue>,
+}
+
+/// One PDF save.
+pub struct PdfJob {
+    pub dest: PathBuf,
+    /// The file to read the pages out of. A PDF save is the only one that
+    /// re-opens its source: the pages are the document's own and there is no
+    /// decoded form of them the app could have handed over.
+    pub src: PathBuf,
+    /// A snapshot, so drawing on while a save runs cannot change what is
+    /// being written.
+    pub edit: EditDoc,
+    pub overwrite: bool,
+    /// What *this write* does, as against what the document is — §6 M9's
+    /// flatten.
+    pub options: dlv_doc::pdfsave::Options,
+}
+
+/// A PDF's pages, written out as pictures.
+pub struct PdfImagesJob {
+    pub src: PathBuf,
+    /// Which pages, zero-based, and where each one goes — the two are the same
+    /// length by construction (`dlv_doc::naming::next_versioned_set`).
+    pub pages: Vec<usize>,
+    pub dests: Vec<PathBuf>,
+    pub format: Format,
+    pub dpi: u32,
+    /// A snapshot of the document, applied before anything is rasterized — so
+    /// what comes out is the page that would have been *saved*.
+    pub edit: EditDoc,
 }
 
 /// One still save.
@@ -235,13 +293,33 @@ pub fn human_size(bytes: u64) -> String {
     format!("{:.1} MB", b / (KB * KB))
 }
 
+/// The names one job has claimed and not yet written.
+///
+/// **A reservation is a set, and it is released as one.** A page-set export
+/// claims forty names at once (§6 M9), so "release *a* reservation when
+/// something finishes" is wrong twice over: it can release a *different*
+/// job's name — leaving two workers pointed at the same file — and it leaves
+/// the other thirty-nine of a cancelled set claimed forever, burning `-vN`
+/// numbers for the rest of the session. So the whole set goes back together,
+/// found by the sequence number the job was submitted with.
+struct Reservation {
+    /// `None` until the job that will write these names is submitted: the
+    /// names are claimed by the Save-as card *before* there is a job to carry
+    /// them, so that the card's preview and a second `s` agree about what the
+    /// next version is.
+    seq: Option<u64>,
+    dests: Vec<PathBuf>,
+}
+
 /// The save side of the app: a request channel out, results in, and the list
 /// of outputs already queued so `next_versioned` cannot hand out the same
 /// `-vN` twice while the first one is still encoding.
 pub struct Saver {
     tx: Sender<(u64, Job)>,
-    rx: Receiver<Done>,
-    pending: Vec<PathBuf>,
+    rx: Receiver<(u64, Done)>,
+    /// One entry per job's worth of names, released **whole** and by identity
+    /// when that job finishes — see [`Reservation`].
+    pending: Vec<Reservation>,
     /// Every job ever submitted gets one, so a cancel can name exactly the
     /// work that existed when it was asked for.
     submitted: u64,
@@ -254,7 +332,7 @@ pub struct Saver {
 impl Saver {
     pub fn new(waker: Waker) -> Saver {
         let (tx, job_rx) = mpsc::channel::<(u64, Job)>();
-        let (done_tx, rx) = mpsc::channel::<Done>();
+        let (done_tx, rx) = mpsc::channel::<(u64, Done)>();
         let cancel = Cancel::default();
         let worker_cancel = cancel.clone();
         std::thread::spawn(move || {
@@ -266,7 +344,7 @@ impl Saver {
                 // A cancel that arrives while this job is still queued costs
                 // nothing at all: it never starts.
                 if worker_cancel.is_cancelled(seq) {
-                    if done_tx.send(Done::Cancelled { name }).is_err() {
+                    if done_tx.send((seq, Done::Cancelled { name })).is_err() {
                         return;
                     }
                     waker();
@@ -305,10 +383,13 @@ impl Saver {
                                 return true;
                             }
                             last = n;
-                            let _ = tx.send(Done::Progress {
-                                name: name.clone(),
-                                fraction: f,
-                            });
+                            let _ = tx.send((
+                                seq,
+                                Done::Progress {
+                                    name: name.clone(),
+                                    fraction: f,
+                                },
+                            ));
                             waker();
                             true
                         };
@@ -318,6 +399,44 @@ impl Saver {
                             &j.anim,
                             j.orientation,
                             &j.edit,
+                            &mut report,
+                        )
+                        .map(|_| None)
+                        .map_err(|e| e.to_string())
+                    }
+                    Job::Pdf(j) => {
+                        dlv_doc::pdfsave::save_with(&j.src, &j.dest, &j.edit, j.options)
+                            .map(|_| None)
+                            .map_err(|e| e.to_string())
+                    }
+                    Job::PdfImages(j) => {
+                        // Every page is a render and an encode, so this is the
+                        // third job kind that has to count itself out loud.
+                        let tx = done_tx.clone();
+                        let waker = waker.clone();
+                        let name = name.clone();
+                        let stop = stop.clone();
+                        let mut report = move |f: f32| {
+                            if stop.is_cancelled(seq) {
+                                return false;
+                            }
+                            let _ = tx.send((
+                                seq,
+                                Done::Progress {
+                                    name: name.clone(),
+                                    fraction: f,
+                                },
+                            ));
+                            waker();
+                            true
+                        };
+                        dlv_doc::pdfsave::export_pages(
+                            &j.src,
+                            &j.edit,
+                            &j.pages,
+                            j.dpi,
+                            j.format,
+                            &j.dests,
                             &mut report,
                         )
                         .map(|_| None)
@@ -357,10 +476,13 @@ impl Saver {
                             if stop.is_cancelled(seq) {
                                 return false;
                             }
-                            let _ = tx.send(Done::Progress {
-                                name: name.clone(),
-                                fraction: f,
-                            });
+                            let _ = tx.send((
+                                seq,
+                                Done::Progress {
+                                    name: name.clone(),
+                                    fraction: f,
+                                },
+                            ));
                             waker();
                             true
                         };
@@ -402,7 +524,7 @@ impl Saver {
                         Done::Failed(e)
                     }
                 };
-                if done_tx.send(done).is_err() {
+                if done_tx.send((seq, done)).is_err() {
                     return;
                 }
                 waker();
@@ -421,9 +543,49 @@ impl Saver {
     /// The path `s` would write for `source` with extension `ext`, reserving
     /// it so a second `s` before the first finishes lands on `-v2`.
     pub fn reserve_ext(&mut self, source: &Path, ext: &str) -> PathBuf {
-        let dest = dlv_doc::naming::next_versioned_for(source, ext, &self.pending);
-        self.pending.push(dest.clone());
+        let dest = dlv_doc::naming::next_versioned_for(source, ext, &self.claimed());
+        self.pending.push(Reservation {
+            seq: None,
+            dests: vec![dest.clone()],
+        });
         dest
+    }
+
+    /// The whole of a page set's names (§6 M9), reserved together so a second
+    /// export before the first finishes lands on the next version rather than
+    /// fighting for this one.
+    pub fn reserve_page_set(&mut self, source: &Path, ext: &str, pages: usize) -> Vec<PathBuf> {
+        let dir = source.parent().unwrap_or_else(|| Path::new("."));
+        let stem = source
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("untitled");
+        let set = dlv_doc::naming::next_versioned_set(dir, stem, ext, pages, &self.claimed());
+        self.pending.push(Reservation {
+            seq: None,
+            dests: set.clone(),
+        });
+        set
+    }
+
+    /// Every name claimed and not yet written, flat — which is the shape
+    /// `dlv_doc::naming` wants when it asks what is already spoken for.
+    fn claimed(&self) -> Vec<PathBuf> {
+        self.pending
+            .iter()
+            .flat_map(|r| r.dests.iter().cloned())
+            .collect()
+    }
+
+    /// The set's names, without reserving them — the Save-as card's preview
+    /// line, which must not consume a version every time an arrow key moves.
+    pub fn peek_page_set(&self, source: &Path, ext: &str, pages: usize) -> Vec<PathBuf> {
+        let dir = source.parent().unwrap_or_else(|| Path::new("."));
+        let stem = source
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("untitled");
+        dlv_doc::naming::next_versioned_set(dir, stem, ext, pages, &self.claimed())
     }
 
     /// The path `s` *would* write, without reserving it — for the export
@@ -431,13 +593,28 @@ impl Saver {
     /// time an arrow key is pressed. By extension rather than by `Format`,
     /// because the containers a clip is written as are not `Format`s.
     pub fn peek_ext(&self, source: &Path, ext: &str) -> PathBuf {
-        dlv_doc::naming::next_versioned_for(source, ext, &self.pending)
+        dlv_doc::naming::next_versioned_for(source, ext, &self.claimed())
     }
 
     pub fn submit(&mut self, job: Job) {
         self.submitted += 1;
         self.running += 1;
-        if self.tx.send((self.submitted, job)).is_err() {
+        // The job's names are given the sequence number that will come back
+        // with its result, so the reservation is released by *identity* rather
+        // than by whichever entry happens to be last. A job whose destination
+        // was never reserved — an overwrite writes the file it was read from —
+        // gets an entry of its own here, so that every result has exactly one
+        // to release.
+        let dests = job.dests();
+        let seq = self.submitted;
+        match self.pending.iter_mut().find(|r| r.seq.is_none() && r.dests == dests) {
+            Some(reservation) => reservation.seq = Some(seq),
+            None => self.pending.push(Reservation {
+                seq: Some(seq),
+                dests,
+            }),
+        }
+        if self.tx.send((seq, job)).is_err() {
             self.running -= 1;
             log::warn!("the save worker is gone");
         }
@@ -462,19 +639,18 @@ impl Saver {
     /// Drain finished jobs.
     pub fn poll(&mut self) -> Vec<Done> {
         let mut out = Vec::new();
-        while let Ok(done) = self.rx.try_recv() {
+        while let Ok((seq, done)) = self.rx.try_recv() {
             if let Done::Progress { .. } = &done {
                 out.push(done);
                 continue;
             }
             self.running = self.running.saturating_sub(1);
-            if let Done::Ok { dest, .. } = &done {
-                self.pending.retain(|p| p != dest);
-            } else {
-                // A failure or a cancel releases *a* reservation; which one no
-                // longer matters, because the file it named was never created.
-                self.pending.pop();
-            }
+            // **However it ended, the job gives back exactly what it claimed.**
+            // A finished set has written its files, so its names are on disk
+            // and `next_versioned` will see them there; a failed or cancelled
+            // one wrote nothing, so its names are free again. Either way it is
+            // *this* job's set that goes, and no other job's.
+            self.pending.retain(|r| r.seq != Some(seq));
             out.push(done);
         }
         out
@@ -601,6 +777,81 @@ mod tests {
             saver.peek_ext(&source, "avif"),
             dir.path().join("shot-v1.avif")
         );
+    }
+
+    /// A page set reserves forty names and has to give back **all** of them —
+    /// and only its own. Releasing "a" reservation per result was wrong in both
+    /// directions at once: a cancelled set left the rest of its names claimed
+    /// for the session, and the one it did release could belong to a job that
+    /// was still going to write it.
+    #[test]
+    fn a_cancelled_page_set_gives_back_every_name_and_nobody_elses() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let doc = dir.path().join("doc.pdf");
+        let shot = dir.path().join("shot.png");
+        let mut saver = Saver::new(Arc::new(|| {}));
+
+        // A three-page export, of a document that is not there: whether the
+        // cancel catches it before it starts or the open fails first, nothing
+        // is written and all three names come back.
+        let set = saver.reserve_page_set(&doc, "png", 3);
+        assert_eq!(set.len(), 3);
+        saver.submit(Job::PdfImages(Box::new(PdfImagesJob {
+            src: doc.clone(),
+            pages: vec![0, 1, 2],
+            dests: set.clone(),
+            format: Format::Png,
+            dpi: 150,
+            edit: EditDoc::default(),
+        })));
+        saver.cancel_all();
+
+        // …and a save started *after* the cancel, which therefore runs. An
+        // avif, because it is the slow one: it is still encoding while the
+        // assertions below are made, so its name is still spoken for.
+        let avif = saver.reserve_ext(&shot, "avif");
+        saver.submit(Job::Still(StillJob {
+            dest: avif.clone(),
+            format: Format::Avif { crf: 35, speed: 4 },
+            frame: Arc::new(Frame {
+                width: 640,
+                height: 480,
+                rgba: (0..640 * 480)
+                    .flat_map(|i| [(i % 251) as u8, (i % 97) as u8, (i % 37) as u8, 255])
+                    .collect(),
+                orientation: dlv_doc::Orientation::Normal,
+                kind: dlv_doc::DocKind::Still,
+            }),
+            edit: EditDoc::default(),
+            overwrite: false,
+        }));
+
+        let deadline = Instant::now() + std::time::Duration::from_secs(20);
+        let mut results = Vec::new();
+        while results.is_empty() && Instant::now() < deadline {
+            results = saver
+                .poll()
+                .into_iter()
+                .filter(|d| !matches!(d, Done::Progress { .. }))
+                .collect();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(results.len(), 1, "the set answered once");
+        assert!(!set.iter().any(|p| p.exists()), "a cancelled set wrote a file");
+        // All three names are free again — the next export is `-v1`, not `-v2`.
+        assert_eq!(
+            saver.peek_page_set(&doc, "png", 3),
+            vec![
+                dir.path().join("doc-p1-v1.png"),
+                dir.path().join("doc-p2-v1.png"),
+                dir.path().join("doc-p3-v1.png"),
+            ]
+        );
+        // …and the running save's name is **still** reserved, which is the
+        // half that used to hand two workers the same file.
+        assert_eq!(saver.peek_ext(&shot, "avif"), dir.path().join("shot-v2.avif"));
+        assert!(saver.is_busy(), "the avif is still going");
+        saver.cancel_all();
     }
 
     /// A cancel names the jobs that existed when it was asked for, and only

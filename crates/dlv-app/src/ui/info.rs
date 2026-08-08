@@ -18,7 +18,7 @@
 use dlv_doc::Meta;
 use egui::{Align2, Color32, CornerRadius, FontId, Painter, Rect, Stroke, StrokeKind, Vec2};
 
-use super::{text_width_in, CARD_EDGE, FONT_SIZE, MARGIN, TEXT, TEXT_DIM};
+use super::{text_width_in, CARD_EDGE, MARGIN, TEXT};
 
 /// The bar's own height — the strip the text sits in, not the scrim behind it.
 pub const HEIGHT: f32 = 36.0;
@@ -246,24 +246,6 @@ pub fn draw_position(painter: &Painter, area: Rect, index: usize, total: usize, 
         text,
         FontId::proportional(BAR_FONT),
         Color32::from_rgba_unmultiplied(BAR_TEXT.r(), BAR_TEXT.g(), BAR_TEXT.b(), a),
-    );
-}
-
-/// `page 2 / 3` for a PDF, bottom-left (§6 M3).
-///
-/// It does not fade: which page you are on is a fact about what is on screen,
-/// not an event that just happened, and a document with no page number is a
-/// document you have to count your way through.
-pub fn draw_page_position(painter: &Painter, area: Rect, page: usize, total: usize) {
-    if total <= 1 {
-        return;
-    }
-    painter.text(
-        egui::pos2(area.left() + MARGIN, area.bottom() - MARGIN),
-        Align2::LEFT_BOTTOM,
-        format!("page {} / {}", page + 1, total),
-        FontId::proportional(FONT_SIZE),
-        TEXT_DIM,
     );
 }
 

@@ -100,6 +100,53 @@ struct DurationScrub {
     moved: bool,
 }
 
+/// A press on the page number, from the moment it went down — the same shape
+/// [`DurationScrub`] has, and for the same reason: one press means either a
+/// scrub or a click that opens the field, and `moved` is which it turned out
+/// to be.
+struct PageScrub {
+    from_x: f32,
+    from_page: usize,
+    moved: bool,
+}
+
+/// The page number, being typed into.
+struct PageField {
+    text: String,
+    /// Take focus on the first frame, as every other field here does.
+    fresh: bool,
+    /// The page to come back to if it is dismissed with Esc.
+    was: usize,
+}
+
+/// A form field being typed into (§6 M8) — the fifth `TextEdit` in the app,
+/// and the first that belongs to the *document* rather than to the app or to a
+/// session: it is a hole the page's author left, and it opens in **view mode**,
+/// where a form is read and answered.
+struct FieldEntry {
+    page: usize,
+    /// The widget's index in its page's annotation list — a field's identity,
+    /// for the reason `dlv_doc::form::Field` gives.
+    index: usize,
+    text: String,
+    /// Take focus on the first frame, as every other field here does.
+    fresh: bool,
+}
+
+/// A press that landed on a form field and has not been released.
+///
+/// It does **not** claim the pointer: a drag on a page is a pan wherever it
+/// starts, including on a field, so the press is only remembered and the
+/// gesture machine goes on reading it. What decides between them is the
+/// distance travelled by the time the button comes up — the gesture machine's
+/// own commit threshold, borrowed rather than reinvented so a press cannot
+/// become a pan and a fill at once.
+struct FieldPress {
+    /// Index into the placed fields of the page it went down on.
+    which: usize,
+    from: egui::Pos2,
+}
+
 /// One `↑`/`↓` step on a clip's gain, in decibels, and the range it is held
 /// to. A decibel is the unit the ear hears in; ±24 is as far as any sane
 /// recording needs pushing and −30 is quiet enough to be a fade to nothing.
@@ -110,6 +157,18 @@ const GAIN_MAX: f32 = 24.0;
 /// The command that reaches for a tool. The context menu offers tools as rows,
 /// and a row *is* a command here — which is what makes the key beside it come
 /// from the keymap rather than from a second table that could drift.
+/// A page out of the cache, as something the draw can put on screen. The
+/// handle is `None` for the same reason a video frame's is: the texture's life
+/// belongs to `PageCache`, and this is only an id with a shape.
+fn page_texture(page: crate::rerender::PageTexture) -> Texture {
+    Texture {
+        _handle: None,
+        id: page.id,
+        size: page.size,
+        orientation: page.orientation,
+    }
+}
+
 fn tool_command(tool: Tool) -> Command {
     match tool {
         Tool::Pan => Command::ToolPan,
@@ -119,6 +178,7 @@ fn tool_command(tool: Tool) -> Command {
         Tool::Highlight => Command::ToolHighlight,
         Tool::Pen => Command::ToolPen,
         Tool::Text => Command::ToolText,
+        Tool::Signature => Command::ToolSignature,
         Tool::Pixelate => Command::ToolPixelate,
         Tool::Crop => Command::ToolCrop,
     }
@@ -127,7 +187,7 @@ fn tool_command(tool: Tool) -> Command {
 /// Does this control act on release, because holding it means something else?
 fn defers_to_hold(hit: ui::editbar::Hit) -> bool {
     match hit {
-        ui::editbar::Hit::Tool(tool) => tool.is_shape(),
+        ui::editbar::Hit::Tool(tool) => tool.is_shape() || tool == Tool::Signature,
         ui::editbar::Hit::Save => true,
         _ => false,
     }
@@ -174,6 +234,18 @@ enum Step {
     /// would accept (a synthetic `drag=` is consumed by edit mode), and its
     /// whole job is a picture, so a script has to be able to hold it still.
     Dismiss(f32),
+    /// `pagedrag=<points>` — hold the pan-y **page** handoff at this offset,
+    /// positive downwards (which reveals the page *before* the one on screen).
+    /// The dismiss's own reason, for the dismiss's sibling: a page turn in
+    /// flight shows two pages moving as one strip, and that is a picture no
+    /// keyboard spelling and no synthetic press can produce.
+    PageDrag(f32),
+    /// `pagedrop=<points>` — the same hold, **let go** in the same step: what
+    /// the finger does at the end of a swipe, which decides between turning the
+    /// page and springing back. `pagedrag=` can hold a gesture still but never
+    /// end one, and how a release *continues* — from the drop, or from the far
+    /// edge all over again — is a thing only a release can show.
+    PageDrop(f32),
     /// `tap` — a click on the picture, which on a clip is play/pause *and*
     /// the flash that confirms it. `play-pause` is the keystroke and does not
     /// flash, on purpose, so there is no command spelling of this either.
@@ -196,6 +268,8 @@ impl Step {
             Step::Cmd(cmd, _) => cmd.name(),
             Step::Drag(..) => "drag",
             Step::Dismiss(..) => "dismiss",
+            Step::PageDrag(..) => "pagedrag",
+            Step::PageDrop(..) => "pagedrop",
             Step::Tap => "tap",
             Step::Type(..) => "type",
             Step::Menu(..) => "menu",
@@ -235,6 +309,20 @@ impl DebugScript {
             // Both spellings work: the shell-friendly `zoom_in` and the
             // canonical `zoom-in` that `keymap.toml` uses.
             let canonical = name.replace('_', "-");
+            if canonical == "pagedrag" {
+                match arg.as_deref().and_then(|a| a.trim().parse::<f32>().ok()) {
+                    Some(offset) => steps.push(Step::PageDrag(offset)),
+                    None => log::warn!("DLV_DEBUG_CMDS: pagedrag wants a number of points"),
+                }
+                continue;
+            }
+            if canonical == "pagedrop" {
+                match arg.as_deref().and_then(|a| a.trim().parse::<f32>().ok()) {
+                    Some(offset) => steps.push(Step::PageDrop(offset)),
+                    None => log::warn!("DLV_DEBUG_CMDS: pagedrop wants a number of points"),
+                }
+                continue;
+            }
             if canonical == "dismiss" {
                 match arg.as_deref().and_then(|a| a.trim().parse::<f32>().ok()) {
                     Some(drop) => steps.push(Step::Dismiss(drop)),
@@ -624,17 +712,21 @@ enum SaveRoute {
     Animated,
     /// A decode/render/encode walk or a stream copy (`videoexport`).
     Clip,
+    /// The marks written into the pages' own content and the whole document
+    /// saved as a copy (`dlv_doc::pdfsave`).
+    Document,
 }
 
 impl SaveRoute {
-    /// `None` when edit mode is not open on anything saveable — a PDF or an
-    /// SVG, which have no save path at all.
+    /// `None` when edit mode is not open on anything saveable — an SVG, which
+    /// is the one document kind that stays view-only.
     fn of(kind: Option<DocKind>) -> Option<SaveRoute> {
         match kind? {
             DocKind::Still => Some(SaveRoute::Still),
             DocKind::AnimatedStill => Some(SaveRoute::Animated),
             DocKind::Video | DocKind::Audio => Some(SaveRoute::Clip),
-            DocKind::Pdf | DocKind::Svg => None,
+            DocKind::Pdf => Some(SaveRoute::Document),
+            DocKind::Svg => None,
         }
     }
 }
@@ -741,6 +833,14 @@ pub struct App {
     saver: Option<Saver>,
     /// The Save-as dialog (§5 `S`), when it is up.
     saveas: Option<ui::saveas::SaveAs>,
+    /// The adopt-a-signature modal (§6 M9), when it is up.
+    sigpad: Option<ui::signature::Pad>,
+    /// Every adopted signature, oldest first — read from the XDG data
+    /// directory the first time anything asks for one, and appended to by an
+    /// adoption. `None` until then: it is a directory read of a handful of
+    /// tiny files, which is nothing at `Tab` and is not nothing on the
+    /// cold-start path §4.1 exists to protect.
+    signatures: Option<Vec<dlv_doc::Signature>>,
     /// A navigation held up by unsaved edits, waiting for `s` / the same
     /// navigation again / `Esc`, and the moment the question went up — it
     /// expires *with its own toast* ([`ui::toast::CONFIRM_LIFETIME`]), because
@@ -817,7 +917,22 @@ pub struct App {
 
     /// A page turn whose raster has landed and whose slide has not started yet
     /// (the slide needs the frame's `Input`, the upload does not).
-    page_turned: Option<i32>,
+    page_turned: Option<(i32, bool)>,
+    /// Does the page turn that is waiting for its raster deserve a slide? Only
+    /// a **swipe** does (§6 M7's review pass): a key and a typed number are
+    /// asking to *be* somewhere, not to travel there, and the file's own
+    /// left/right keys have always switched with no transition at all.
+    page_turn_slides: bool,
+    /// The pages either side of the one on screen, when the cache holds them
+    /// (§6 M7's review pass). They exist so the vertical swipe carries both
+    /// pages at once, the way the horizontal one carries both files.
+    page_above: Option<Texture>,
+    page_below: Option<Texture>,
+    /// A page typed into the number field and not yet jumped to. The field is
+    /// drawn from a `Ui` and the page machinery needs the frame's `Input`, so
+    /// the two are one frame apart — which is how the *committed* number gets
+    /// out of the widget and into the document at all.
+    page_jump: Option<usize>,
     /// egui's device scale, cached so the re-render can size a raster in
     /// *physical* pixels outside a frame closure.
     pixels_per_point: f32,
@@ -836,6 +951,33 @@ pub struct App {
     /// what the value was then, and whether it has travelled far enough to be
     /// a scrub rather than a click.
     duration_scrub: Option<DurationScrub>,
+    /// The same press, on the page number in the corner (§6 M7). It lives on
+    /// the app rather than on an edit session because the control does: a page
+    /// is turned while a document is *read*, and view mode has no session.
+    page_scrub: Option<PageScrub>,
+    page_field: Option<PageField>,
+    /// Is the pointer over the page number? One frame's answer, for its hover
+    /// fade and its tooltip.
+    page_hot: bool,
+    /// The form field the pointer is on this frame, as an index into the page's
+    /// placed fields — and its fade, which is keyed by the same index. A page
+    /// turn rebuilds the list, and a fade left over from the page before is a
+    /// glow on a box that is no longer there, so [`App::form_pointer`] clears
+    /// them together.
+    field_hot: Option<usize>,
+    field_hovers: ui::hover::Hovers<usize>,
+    field_press: Option<FieldPress>,
+    /// The field being typed into, and the combo list that is open. Never both:
+    /// they are two spellings of the same act, and each closes the other.
+    field_entry: Option<FieldEntry>,
+    field_choices: Option<ui::formfill::Choices>,
+    /// Where a finished scripted drag (§8) left its pointer, so the chrome
+    /// under it stays warm for the screenshot. `None` whenever a real pointer
+    /// is in the window, which is every session but a scripted one.
+    synth_rest: Option<egui::Pos2>,
+    /// The page a reloading document should open on — set by an overwrite,
+    /// which re-reads the file under a reader who has not moved.
+    restore_page: Option<usize>,
     /// The cursor whatever claimed the pointer this frame asked for. `None`
     /// falls back to the gesture layer's own answer (`frame`).
     cursor: Option<egui::CursorIcon>,
@@ -903,6 +1045,8 @@ impl App {
             grade_preview: None,
             saver: None,
             saveas: None,
+            sigpad: None,
+            signatures: None,
             nav_confirm: None,
             delete_confirm: None,
             preview_bake: None,
@@ -930,11 +1074,25 @@ impl App {
             bar_hot: None,
             bar_press: None,
             duration_scrub: None,
+            page_scrub: None,
+            page_field: None,
+            page_hot: false,
+            field_hot: None,
+            field_hovers: ui::hover::Hovers::new(),
+            field_press: None,
+            field_entry: None,
+            field_choices: None,
+            synth_rest: None,
+            restore_page: None,
             cursor: None,
             toasts: ui::toast::Toasts::new(),
             meta: None,
             navigated_at: None,
             page_turned: None,
+            page_turn_slides: false,
+            page_above: None,
+            page_below: None,
+            page_jump: None,
             pixels_per_point: 1.0,
             debug: DebugScript::from_env(),
             quit: false,
@@ -1149,7 +1307,13 @@ impl App {
                     info.page_size(0).0,
                     info.page_size(0).1
                 );
-                self.vector = Some(VectorView::new(path.clone(), (*info).clone()));
+                let mut view = VectorView::new(path.clone(), (*info).clone());
+                // An overwrite re-reads the file under the reader; it must not
+                // also send them back to page 1 (`finish_save`).
+                if let Some(page) = self.restore_page.take() {
+                    view.start_on(page);
+                }
+                self.vector = Some(view);
                 // The pages themselves arrive as rasters; the crossfade starts
                 // when the first one does, not now.
                 return;
@@ -1179,7 +1343,7 @@ impl App {
             let turned = view.accept(&gfx.device, &gfx.queue, &mut gfx.renderer, &raster);
             first |= !had && view.first_page_drawn;
             if let Some(direction) = turned {
-                self.page_turned = Some(direction);
+                self.page_turned = Some((direction, self.page_turn_slides));
             }
         }
         if first {
@@ -1305,6 +1469,11 @@ impl App {
         self.edit = None;
         self.preview_bake = None;
         self.saveas = None;
+        // The form's questions belong to the document that asked them, so a
+        // half-typed answer does not follow the viewer to the next file.
+        self.field_entry = None;
+        self.field_choices = None;
+        self.field_press = None;
         self.close_grade();
         // Same reasoning as the player below: a page texture is freed here, so
         // a PDF cannot be the thing that slides away.
@@ -1546,17 +1715,32 @@ impl App {
             Command::ToolPen => self.set_tool(Tool::Pen),
             Command::ToolText => self.set_tool(Tool::Text),
             Command::ToolPixelate => self.set_tool(Tool::Pixelate),
+            // Reaching for the signature tool with nothing adopted opens the
+            // modal instead of arming an empty hand: the request is "sign
+            // this", and the first answer to it is "with what?".
+            Command::ToolSignature => self.arm_signature(),
+            Command::AdoptSignature => self.open_signature_pad(),
             Command::ToolCrop => self.set_tool(Tool::Crop),
             // Like the tool keys, `g` is a door into edit mode and not only a
             // key you can press once you are already there: reaching for the
             // grade *is* the request to edit.
             Command::GradePanel => self.toggle_grade(),
-            // The arrows have three meanings in edit mode, in this order: the
-            // crop rectangle, then the grade panel, then — with neither up —
-            // the ones they have everywhere else, so edit mode never takes
-            // away the way out of a picture. Save-as is not in the list
-            // because it takes the keyboard whole while it is up
-            // (`route_save_as`), the way the help sheet does.
+            // The arrows have four meanings in edit mode, in this order: the
+            // crop rectangle, then the grade panel, then **the document's
+            // pages**, then — with none of those on screen — the ones they
+            // have everywhere else, so edit mode never takes away the way out
+            // of a picture. Save-as is not in the list because it takes the
+            // keyboard whole while it is up (`route_save_as`), the way the
+            // help sheet does.
+            //
+            // The pages are in the list because marking up a document is
+            // reading it: annotating page 3 means getting to page 3, and the
+            // `Pdf` context's own `↑`/`↓` are shadowed here by an `Edit`
+            // binding whose first two meanings a PDF mostly does not have (no
+            // grade is offered on one at all). The crop still wins when the
+            // crop tool is in hand — a tool deliberately picked up owns its
+            // keys — and `PgUp`/`PgDn`, `Home`/`End` and the page number reach
+            // the pages there.
             Command::GradePrev | Command::GradeNext => {
                 let delta = if cmd == Command::GradePrev { -1 } else { 1 };
                 if self.nudge_crop(
@@ -1569,6 +1753,8 @@ impl App {
                 ) {
                 } else if let Some(state) = self.edit.as_mut().filter(|s| s.grade_open) {
                     crate::edit::grade::focus(state, delta);
+                } else if self.vector.is_some() {
+                    self.page_step(delta, input, false);
                 } else {
                     // Nothing else wants the arrows: they are the volume, and
                     // in edit mode that is the clip's own gain.
@@ -1671,7 +1857,7 @@ impl App {
                     .unwrap_or(1)
                     .saturating_sub(1);
                 if let Some(state) = &mut self.edit {
-                    state.color = index.min(dlv_doc::edit::PALETTE.len() - 1);
+                    state.set_color(index);
                     // Reaching a colour by its number is also how you find out
                     // the dropdown was not needed — so it goes away.
                     state.palette_open = false;
@@ -1775,11 +1961,11 @@ impl App {
                 self.volume_or_gain(cmd == Command::VolumeUp, input.now, held)
             }
 
-            Command::PageUp => self.page_step(-1, input),
-            Command::PageDown => self.page_step(1, input),
+            Command::PageUp => self.page_step(-1, input, false),
+            Command::PageDown => self.page_step(1, input, false),
             Command::PageFirst => {
                 let to = self.vector.as_ref().map(|v| -(v.page as i32)).unwrap_or(0);
-                self.page_step(to, input);
+                self.page_step(to, input, false);
             }
             Command::PageLast => {
                 let to = self
@@ -1787,7 +1973,7 @@ impl App {
                     .as_ref()
                     .map(|v| v.page_count() as i32 - 1 - v.page as i32)
                     .unwrap_or(0);
-                self.page_step(to, input);
+                self.page_step(to, input, false);
             }
         }
     }
@@ -1805,7 +1991,14 @@ impl App {
     /// Turn `delta` pages. The page does **not** change until its raster
     /// exists (§4.4): the current page keeps drawing, so a page turn can be
     /// slow but is never blank.
-    fn page_step(&mut self, delta: i32, input: &gesture::Input) {
+    ///
+    /// `slide` says whether the turn is a *journey*. A committed swipe is —
+    /// the hand was already carrying the page across the window and the
+    /// transition is the rest of that motion — so it slides. A key, a typed
+    /// number and a drag on the page number are not: they name a page, and the
+    /// answer to "show me page 12" is page 12, at once. That is the same rule
+    /// `←`/`→` between files have always followed.
+    fn page_step(&mut self, delta: i32, input: &gesture::Input, slide: bool) {
         if delta == 0 {
             return;
         }
@@ -1815,12 +2008,14 @@ impl App {
         let path = view.path.clone();
         match view.step_page(delta, viewport, scale) {
             PageStep::Render(key) => {
+                self.page_turn_slides = slide;
                 self.library
                     .render_page(&path, key.page, key.width, key.height);
             }
-            PageStep::Switched(direction) => {
+            PageStep::Switched(direction) if slide => {
                 self.gestures.start_page_slide(direction, input, input.now);
             }
+            PageStep::Switched(direction) => self.gestures.land_on_page(direction, input),
             PageStep::None | PageStep::Waiting => {}
         }
     }
@@ -1830,10 +2025,18 @@ impl App {
     fn tick_vector(&mut self, input: &gesture::Input) {
         if self.vector.is_none() {
             self.gestures.set_pages(None);
+            self.page_jump = None;
             return;
         }
-        if let Some(direction) = self.page_turned.take() {
-            self.gestures.start_page_slide(direction, input, input.now);
+        // A page that was typed into the number field, landing one frame after
+        // the widget committed it (`draw_page_field`).
+        if let Some(to) = self.page_jump.take() {
+            self.jump_to_page(to, input);
+        }
+        match self.page_turned.take() {
+            Some((direction, true)) => self.gestures.start_page_slide(direction, input, input.now),
+            Some((direction, false)) => self.gestures.land_on_page(direction, input),
+            None => {}
         }
         let viewport = self.viewport_px(input);
         let scale = self.gestures.view().scale;
@@ -1849,6 +2052,22 @@ impl App {
         if let Some((path, key)) = request {
             self.library
                 .render_page(&path, key.page, key.width, key.height);
+        } else {
+            // Nothing the page on screen needs: spend the idle worker on the
+            // pages either side of it, so a swipe has something to slide
+            // (`VectorView::prerender`).
+            let ahead = {
+                let Some(view) = &self.vector else { return };
+                view.prerender(viewport, scale)
+                    .map(|key| (view.path.clone(), key))
+            };
+            if let Some((path, key)) = ahead {
+                if let Some(view) = &mut self.vector {
+                    view.requested(key);
+                }
+                self.library
+                    .render_page(&path, key.page, key.width, key.height);
+            }
         }
         if let Some(tex) = texture {
             self.image = Some(Texture {
@@ -1857,6 +2076,17 @@ impl App {
                 size: tex.size,
                 orientation: tex.orientation,
             });
+        }
+        // The pages above and below, for the swipe to carry along with the one
+        // in hand. Restated every frame off the cache: a neighbour that has
+        // not been rasterized yet is simply absent, and the strip is one page
+        // wide until it arrives.
+        self.page_above = None;
+        self.page_below = None;
+        if let Some(view) = &self.vector {
+            let (before, after) = view.neighbours();
+            self.page_above = before.and_then(|p| view.peek(p)).map(page_texture);
+            self.page_below = after.and_then(|p| view.peek(p)).map(page_texture);
         }
         self.gestures.set_pages(Some(pages));
     }
@@ -1872,6 +2102,11 @@ impl App {
         }
         self.pending_pages.clear();
         self.page_turned = None;
+        self.page_jump = None;
+        // The neighbours' ids have just been freed with the rest of the cache;
+        // nothing may go on holding one.
+        self.page_above = None;
+        self.page_below = None;
         // The id `image` (and any outgoing slide) is holding has just been
         // freed — the same trap `after_file_change` avoids for video frames.
         if self.image.as_ref().is_some_and(|t| t._handle.is_none()) {
@@ -1899,7 +2134,12 @@ impl App {
             Some(Doc::Temporal(_)) => None,
             // §6 M6: every still tool, on a picture that keeps moving.
             Some(Doc::Animated(_)) => None,
-            Some(Doc::Vector(_)) => Some("Documents cannot be edited"),
+            // A PDF is annotated and cropped (§6 M7); an SVG is a picture
+            // whose source is the picture, and stays view-only.
+            Some(Doc::Vector(info)) => match info.kind {
+                DocKind::Pdf => None,
+                _ => Some("Drawings cannot be edited"),
+            },
             None => Some("Nothing to edit yet"),
         };
         if let Some(reason) = reason {
@@ -1911,10 +2151,21 @@ impl App {
         let media = crate::edit::Media::from_kind(match self.library.get(&path) {
             Some(Doc::Animated(_)) => DocKind::AnimatedStill,
             Some(Doc::Temporal(info)) => info.kind,
+            Some(Doc::Vector(info)) => info.kind,
             _ => DocKind::Still,
         });
         if !matches!(&self.edit, Some(state) if state.path == path) {
             self.edit = Some(EditState::new(&path, media));
+        }
+        // The adopted signatures follow the session in, and are refreshed when
+        // the list has grown — a session opened by a *save* (`ensure_save_
+        // session`) never asked for them, and one adopted in another window is
+        // still one this one should offer.
+        let signatures = self.adopted().to_vec();
+        if let Some(state) = &mut self.edit {
+            if state.signatures.len() != signatures.len() {
+                state.set_signatures(signatures);
+            }
         }
         self.edit_mode = true;
         self.help.close();
@@ -1965,12 +2216,13 @@ impl App {
             Some(Doc::Still(_)) => DocKind::Still,
             Some(Doc::Animated(_)) => DocKind::AnimatedStill,
             Some(Doc::Temporal(info)) => info.kind,
-            // Nothing here can be edited, so the mode ends rather than
-            // following you into a document.
+            // A PDF keeps the mode; an SVG ends it rather than letting edit
+            // mode follow you into a document with no tools.
+            Some(Doc::Vector(info)) if info.kind == DocKind::Pdf => DocKind::Pdf,
             Some(Doc::Vector(_)) => {
                 self.leave_edit();
                 self.toasts
-                    .notify("Documents cannot be edited".to_string(), false);
+                    .notify("Drawings cannot be edited".to_string(), false);
                 return;
             }
             // Still decoding: come back next frame. A file that failed to
@@ -2003,6 +2255,7 @@ impl App {
             Some(Doc::Still(_)) => DocKind::Still,
             Some(Doc::Animated(_)) => DocKind::AnimatedStill,
             Some(Doc::Temporal(info)) => info.kind,
+            Some(Doc::Vector(info)) if info.kind == DocKind::Pdf => DocKind::Pdf,
             Some(Doc::Vector(_)) | None => return,
         };
         self.edit = Some(EditState::new(&path, crate::edit::Media::from_kind(kind)));
@@ -2043,6 +2296,16 @@ impl App {
         if tool.is_shape() {
             state.shape = tool;
         }
+        // **A signature is ink.** Reaching for it with the palette still on the
+        // default moves the colour to black, because red is the right default
+        // for an arrow on a screenshot and the wrong one for somebody's name on
+        // a contract. A colour picked on purpose is never overridden.
+        if tool == Tool::Signature && !state.color_chosen {
+            state.color = dlv_doc::edit::PALETTE
+                .iter()
+                .position(|(name, _)| *name == "black")
+                .unwrap_or(0);
+        }
         // The grade is a mode like any other, so reaching for a tool puts it
         // away. Drawing an arrow with the grade panel still up used to leave
         // two things claiming the arrow keys and no way to tell which had them.
@@ -2068,6 +2331,18 @@ impl App {
     /// closes it (`set_tool`). Two modes armed at once is two answers to what a
     /// drag means and two claimants for the arrow keys.
     fn toggle_grade(&mut self) {
+        // **A document has no grade**, and `g` says so rather than doing
+        // nothing: an absent control on the toolbar is a clear statement, but
+        // a key that silently ignores you reads as broken. The toolbar and the
+        // key therefore answer the same question in the two places somebody
+        // asks it.
+        if self.edit_kind() == Some(DocKind::Pdf)
+            || (!self.edit_mode && matches!(self.library.get(&self.path()), Some(Doc::Vector(info)) if info.kind == DocKind::Pdf))
+        {
+            self.toasts
+                .notify("A document has no grade — the ink is the file's".to_string(), false);
+            return;
+        }
         if !self.edit_mode {
             self.toggle_edit();
             if !self.edit_mode {
@@ -2155,8 +2430,29 @@ impl App {
     /// dispatches commands straight past the keyboard (§8), so this is the
     /// path a scripted `confirm` takes and both have to end in the same save.
     fn confirm(&mut self) {
+        // The signature card is the outermost thing that can be waiting for an
+        // answer, and its answer is the one verb it has.
+        if self.sigpad.is_some() {
+            self.adopt_signature();
+            return;
+        }
         if self.saveas.is_some() {
             self.commit_save_as();
+            return;
+        }
+        // A form field is the innermost thing that can be waiting for an
+        // answer, and it lives in view mode where none of the rest of this
+        // function applies (§6 M8).
+        if self.field_entry.is_some() {
+            self.close_field(true);
+            return;
+        }
+        // The page number is the other view-mode field, and Enter means the
+        // same thing in it: land the number. The widget's own Enter goes
+        // through `draw_page_field`; this is the path a rebound key and a
+        // `DLV_DEBUG_CMDS` `confirm` take, and both have to end in the jump.
+        if self.page_field.is_some() {
+            self.page_jump = self.close_page_field(true);
             return;
         }
         let Some(bounds) = self.edit_bounds() else {
@@ -2195,6 +2491,17 @@ impl App {
                 anim.height as f32,
             ));
         }
+        // **A page is measured in points**, and that is the space its marks
+        // and its crop are stored in (§6 M7): a PDF has no pixels of its own,
+        // so the only resolution-independent thing to put an arrow on is the
+        // page itself. The raster on screen is a rendering of it at whatever
+        // density the zoom asked for, and the two are related by nothing the
+        // annotation layer has to know about — `Mapping` fits the same aspect
+        // either way.
+        if let Some(view) = self.vector.as_ref().filter(|v| v.path == *path) {
+            let (w, h) = view.info.page_size(view.page);
+            return Some(dlv_doc::edit::Rect::from_size(w, h));
+        }
         // A video frame carries no EXIF, so its display grid and its source
         // grid are the same one (M4's handoff note) — the crop rectangle *is*
         // the source rectangle, which is why the export needs no conversion.
@@ -2213,6 +2520,7 @@ impl App {
             Some(Doc::Still(_)) => Some(DocKind::Still),
             Some(Doc::Animated(_)) => Some(DocKind::AnimatedStill),
             Some(Doc::Temporal(info)) => Some(info.kind),
+            Some(Doc::Vector(info)) => Some(info.kind),
             _ => None,
         }
     }
@@ -2263,6 +2571,26 @@ impl App {
         }
     }
 
+    /// Tell the edit session which page it is looking at.
+    ///
+    /// Restated every frame, for the reason [`Self::sync_edit_clock`] is: a
+    /// page turn is allowed in edit mode and means exactly one thing — which
+    /// marks are on screen — so no path through a turn may leave the overlay
+    /// drawing the page before it.
+    fn sync_edit_page(&mut self) {
+        let page = self
+            .vector
+            .as_ref()
+            .filter(|v| self.edit.as_ref().is_some_and(|s| s.path == v.path))
+            .map(|v| v.page);
+        if let Some(state) = &mut self.edit {
+            state.set_page(page);
+            // A mark on the page you just turned away from cannot still be
+            // wearing handles.
+            state.prune_selection();
+        }
+    }
+
     /// Where the picture is on screen this frame, and which part of it is
     /// showing — see `edit/mod.rs`. `None` when there is nothing to map onto.
     /// The crop the *preview* is showing through, which is the document's crop
@@ -2288,6 +2616,31 @@ impl App {
             return None;
         }
         state.doc.crop
+    }
+
+    /// The same crop, in the units the *texture* is measured in.
+    ///
+    /// Everything with pixels of its own stores its crop in those pixels and
+    /// this is the identity. A **page** stores it in points (`edit_bounds`),
+    /// and the raster on screen is the page at 96 dpi — so the one place the
+    /// two units meet is here, on the way to `draw_item`'s UV window and to
+    /// the gesture layer's content size. `Mapping` is untouched by it: it works
+    /// in the annotation's own space, which is the point of having one.
+    fn preview_crop_px(&self) -> Option<dlv_doc::edit::Rect> {
+        let crop = self.preview_crop()?;
+        let Some(view) = &self.vector else {
+            return Some(crop);
+        };
+        let (pw, ph) = view.info.page_size(view.page);
+        let (nw, nh) = view.nominal();
+        let kx = nw as f32 / pw.max(1.0);
+        let ky = nh as f32 / ph.max(1.0);
+        Some(dlv_doc::edit::Rect {
+            x0: crop.x0 * kx,
+            y0: crop.y0 * ky,
+            x1: crop.x1 * kx,
+            y1: crop.y1 * ky,
+        })
     }
 
     /// Is the picture on screen the **edited** one?
@@ -2434,13 +2787,58 @@ impl App {
     }
 
     fn mapping(&self, area: egui::Rect, now: Instant) -> Option<Mapping> {
-        let bounds = self.edit_bounds()?;
+        Some(self.mapping_of(self.edit_bounds()?, area, now))
+    }
+
+    /// The quad a picture of `bounds` occupies on screen, under the view
+    /// transform and whatever slide is running.
+    ///
+    /// Split out of [`App::mapping`] for the one caller that has no edit
+    /// session to ask for the bounds: a form field is answered in **view
+    /// mode**, before there is a session and often without ever opening one
+    /// (`App::field_mapping`).
+    fn mapping_of(&self, bounds: dlv_doc::edit::Rect, area: egui::Rect, now: Instant) -> Mapping {
         let content = self.preview_crop().unwrap_or(bounds);
         let offset = egui::vec2(
             self.gestures.handoff_offset(now),
             self.gestures.dismiss_offset(now) + self.gestures.page_offset(now),
         );
-        Some(Mapping::new(area, content, self.gestures.view(), offset))
+        Mapping::new(area, content, self.gestures.view(), offset)
+    }
+
+    /// The page on screen, mapped from its own points — the space a form field
+    /// is measured in (`dlv_doc::form::Field::rect`).
+    fn field_mapping(&self, area: egui::Rect, now: Instant) -> Option<Mapping> {
+        let view = self.vector.as_ref()?;
+        let (w, h) = view.info.page_size(view.page);
+        Some(self.mapping_of(dlv_doc::edit::Rect::from_size(w, h), area, now))
+    }
+
+    /// One frame of a scripted `drag=` (§8), or `None` when no script is
+    /// playing one.
+    ///
+    /// Whoever asks for it **consumes** it, so exactly one caller may: the edit
+    /// layer takes it while edit mode or the export dialog is up, and `frame`
+    /// takes it in view mode and hands the same pointer to both view-mode
+    /// layers — the page number and the form (§6 M8). Two *callers* stepping
+    /// the same drag would each see half its phases; two *layers* reading one
+    /// stepped pointer is exactly what a real hand is, and which of them acts
+    /// on it is the same one-press-one-layer question a hand asks.
+    fn scripted_pointer(&mut self) -> Option<crate::edit::Pointer> {
+        let (pointer, more) = self.synth.as_mut()?.step();
+        if !more {
+            self.synth = None;
+            // **The hand does not leave the window when the drag ends**, and
+            // neither does this: a scripted drag leaves its pointer resting
+            // where it finished, so the control it landed on stays hovered
+            // long enough for the step's screenshot to catch what a hover
+            // looks like. Without it every scripted shot is of cold chrome,
+            // and a tooltip is a thing no script could ever photograph.
+            self.synth_rest = pointer.pos;
+        } else {
+            self.synth_rest = None;
+        }
+        Some(pointer)
     }
 
     /// The edit layer's share of the pointer. Returns true when it took the
@@ -2450,26 +2848,12 @@ impl App {
         // there, which is the whole point of preview mode showing them — so
         // the modal has to be able to take the pointer with edit mode off.
         // Everything past its branch is genuinely edit-only.
-        if !self.edit_mode && self.saveas.is_none() {
+        if !self.edit_mode && self.saveas.is_none() && self.sigpad.is_none() {
             return false;
         }
         // A scripted drag replaces the real pointer wholesale (§8).
-        let mut pointer = match &self.synth {
-            Some(_) => {
-                let mut done = false;
-                let p = match &mut self.synth {
-                    Some(s) => {
-                        let (p, more) = s.step();
-                        done = !more;
-                        p
-                    }
-                    None => crate::edit::Pointer::default(),
-                };
-                if done {
-                    self.synth = None;
-                }
-                p
-            }
+        let mut pointer = match self.scripted_pointer() {
+            Some(p) => p,
             None => crate::edit::Pointer {
                 pos: input.pointer.map(|p| area.center() + egui::vec2(p.x, p.y)),
                 down: input.pointer_down,
@@ -2485,6 +2869,9 @@ impl App {
         // control wears the toolbar's hover, press and cursor, through the
         // same tracker — a modal that only answers the keyboard is a modal
         // that catches the hand that reached for the mouse.
+        if self.sigpad.is_some() {
+            return self.signature_pad_pointer(area, &pointer);
+        }
         if self.saveas.is_some() {
             return self.save_as_pointer(area, &pointer, input.now);
         }
@@ -2598,6 +2985,10 @@ impl App {
                                         state.close_menus();
                                         state.shape_menu_open = true;
                                     }
+                                    ui::editbar::Hit::Tool(Tool::Signature) => {
+                                        state.close_menus();
+                                        state.signature_menu_open = true;
+                                    }
                                     ui::editbar::Hit::Save => {
                                         state.close_menus();
                                         state.save_menu_open = true;
@@ -2617,6 +3008,7 @@ impl App {
                             if matches!(
                                 over,
                                 Some(ui::editbar::Hit::Shape(_))
+                                    | Some(ui::editbar::Hit::Signature(_))
                                     | Some(ui::editbar::Hit::SaveAction(_))
                             ) {
                                 if let Some(row) = over {
@@ -2774,6 +3166,13 @@ impl App {
     fn editbar_action(&mut self, hit: ui::editbar::Hit, now: Instant) {
         use ui::editbar::{Action, Hit, SaveItem};
         match hit {
+            // The signature button is not "arm the signature tool", it is
+            // "sign this" — and with nothing adopted the honest answer to that
+            // is the card asking *with what*. The key, the menu row and this
+            // button therefore all end in `arm_signature`; a button that armed
+            // an empty hand while `n` opened the modal was two answers to one
+            // question.
+            Hit::Tool(Tool::Signature) => self.arm_signature(),
             Hit::Tool(tool) => self.set_tool(tool),
             // Picking a shape both arms it and makes it the one the slot wears
             // from now on.
@@ -2785,11 +3184,42 @@ impl App {
                     state.shape_menu_open = !open;
                 }
             }
+            Hit::SignatureMenu => {
+                if let Some(state) = &mut self.edit {
+                    let open = state.signature_menu_open;
+                    state.close_menus();
+                    state.signature_menu_open = !open;
+                }
+            }
+            // Picking a signature both arms the tool and makes that one the
+            // slot's — the shape slot's rule exactly.
+            Hit::Signature(row) => {
+                // The list stays up for a **removal** and closes for anything
+                // else: tidying is plural — the second name you spelled wrong
+                // is right under the first — and a dropdown that shut after
+                // every `×` would make you re-open it to finish the job.
+                let tidying = matches!(row, ui::editbar::SignatureRow::Remove(_));
+                if let Some(state) = &mut self.edit {
+                    if !tidying {
+                        state.close_menus();
+                    }
+                }
+                match row {
+                    ui::editbar::SignatureRow::Pick(i) => {
+                        if let Some(state) = &mut self.edit {
+                            state.signature = Some(i);
+                        }
+                        self.set_tool(Tool::Signature);
+                    }
+                    ui::editbar::SignatureRow::Remove(i) => self.forget_signature(i),
+                    ui::editbar::SignatureRow::Adopt => self.open_signature_pad(),
+                }
+            }
             // Picking a colour closes the menu: a dropdown that stays open
             // after it has been used is a dropdown you have to dismiss.
             Hit::Color(i) => {
                 if let Some(state) = &mut self.edit {
-                    state.color = i;
+                    state.set_color(i);
                     state.palette_open = false;
                 }
             }
@@ -2827,8 +3257,10 @@ impl App {
             // track for as long as it is held.
             Hit::Duration => {}
             // The export dialog's own rows are picked where they are hit
-            // (`edit_pointer`); this is only the toolbar's dispatcher.
-            Hit::ExportRow(_) => {}
+            // (`edit_pointer`), and the page number is scrubbed and typed into
+            // where *it* is (`page_pointer`); this is only the toolbar's
+            // dispatcher, and neither control is on the toolbar.
+            Hit::ExportRow(_) | Hit::Page => {}
             Hit::SaveAction(item) => {
                 if let Some(state) = &mut self.edit {
                     state.close_menus();
@@ -3058,21 +3490,28 @@ impl App {
         };
         let target = ui::saveas::hit(area, dialog, pos, now);
         let covers = ui::saveas::covers(area, dialog, pos, now);
-        let sliding = dialog.sliding;
+        let (sliding, sliding_dpi) = (dialog.sliding, dialog.sliding_dpi);
 
         // A live slider drag owns the pointer wherever it has wandered to, so
         // running off the end of the track does not drop the knob.
-        if sliding {
-            if let Some(track) = ui::saveas::layout(area, dialog, now).quality {
+        if sliding || sliding_dpi {
+            let layout = ui::saveas::layout(area, dialog, now);
+            let track = if sliding { layout.quality } else { layout.resolution };
+            if let Some(track) = track {
                 let t = ui::saveas::track_t(track, pos.x);
                 if let Some(d) = &mut self.saveas {
-                    d.set_knob(t);
-                    d.sliding = pointer.down;
+                    if sliding {
+                        d.set_knob(t);
+                        d.sliding = pointer.down;
+                    } else {
+                        d.set_dpi_t(t);
+                        d.sliding_dpi = pointer.down;
+                    }
                 }
             }
             self.cursor = Some(egui::CursorIcon::Grabbing);
             self.bar_hot = Some(ui::editbar::Hit::ExportRow(ui::saveas::hover_id(
-                Target::Quality(0.0),
+                if sliding { Target::Quality(0.0) } else { Target::Resolution(0.0) },
             )));
             return true;
         }
@@ -3081,7 +3520,7 @@ impl App {
         if covers {
             self.cursor = Some(match target {
                 Some(Target::Name) => egui::CursorIcon::Text,
-                Some(Target::Quality(_)) => egui::CursorIcon::Grab,
+                Some(Target::Quality(_) | Target::Resolution(_)) => egui::CursorIcon::Grab,
                 Some(_) => egui::CursorIcon::PointingHand,
                 None => egui::CursorIcon::Default,
             });
@@ -3126,6 +3565,22 @@ impl App {
                     if let Some(d) = &mut self.saveas {
                         d.set_knob(t);
                         d.sliding = true;
+                    }
+                }
+                Some(Target::Resolution(t)) => {
+                    if let Some(d) = &mut self.saveas {
+                        d.set_dpi_t(t);
+                        d.sliding_dpi = true;
+                    }
+                }
+                Some(Target::Pages(all)) => {
+                    if let Some(d) = &mut self.saveas {
+                        d.pages_all = all;
+                    }
+                }
+                Some(Target::Flatten(on)) => {
+                    if let Some(d) = &mut self.saveas {
+                        d.flatten = on;
                     }
                 }
                 // Buttons commit on release, not on press — the press above
@@ -3184,9 +3639,21 @@ impl App {
                 has_audio,
             ),
             DocKind::AnimatedStill => SaveAs::animation(dlv_doc::AnimFormat::same_as(&path)),
+            // A PDF saves as a PDF, and the card is a name and a Save (§6 M7).
+            DocKind::Pdf => SaveAs::document(
+                self.vector.as_ref().map(|v| v.page_count()).unwrap_or(1),
+                self.vector.as_ref().map(|v| v.page).unwrap_or(0),
+                self.vector.as_ref().is_some_and(|v| v.info.has_form()),
+            ),
             _ => SaveAs::still(dlv_doc::save::Format::same_as(&path)),
         };
-        d.copy_block = self.copy_block();
+        // The stream-copy note is a **clip's**: it explains why "trim only"
+        // cannot be used, and "trim only" is a row only a clip's format picker
+        // has. Anything else was printing a warning about a choice that was
+        // not on the card.
+        d.copy_block = matches!(kind, DocKind::Video | DocKind::Audio)
+            .then(|| self.copy_block())
+            .flatten();
         // Blocked on the row the source would have opened on: step off it, or
         // the dialog opens on something Enter cannot do.
         if !d.row_enabled(d.row()) {
@@ -3195,7 +3662,7 @@ impl App {
         if image_tab {
             d = d.on_image_tab();
         }
-        let name = self.versioned_name(d.ext());
+        let name = self.save_as_name(d.ext(), d.page_span());
         d.suggest_name(&name);
         // Open on the name, caret before the extension. It is the field most
         // people came here to change, and the one that cannot be reached
@@ -3205,6 +3672,311 @@ impl App {
         // you press `S` is a card you wait for. Only *changes* animate.
         d.settle_anim();
         self.saveas = Some(d);
+    }
+
+    // ── Signatures (§6 M9) ─────────────────────────────────────────────────
+
+    /// The adopted signatures, read from disk the first time anybody asks.
+    fn adopted(&mut self) -> &[dlv_doc::Signature] {
+        self.signatures
+            .get_or_insert_with(dlv_doc::signature::load_all)
+    }
+
+    /// `n`, and the signature slot: arm the tool with the signature in hand —
+    /// or, with none adopted, ask which signature that would be.
+    ///
+    /// A tool whose mark has not been chosen yet is not a tool, it is a
+    /// question, and the honest thing to do with a question is ask it.
+    fn arm_signature(&mut self) {
+        if self.adopted().is_empty() {
+            self.open_signature_pad();
+            return;
+        }
+        self.set_tool(Tool::Signature);
+    }
+
+    /// Forget the adopted signature at `i`: off the list, and its file off the
+    /// disk (§6 M9's review pass).
+    ///
+    /// **Where the selection lands is the whole of the design.** Removing the
+    /// one in hand leaves the hand empty, and an empty hand has to be filled
+    /// with something honest: the *next* one along, or — if that was the last
+    /// signature there was — nothing at all, which is the state `n` and the
+    /// toolbar button both answer by asking which signature you mean. The tool
+    /// goes back to select in that case, because a signature tool with no
+    /// signature is a crosshair that would draw nothing.
+    fn forget_signature(&mut self, i: usize) {
+        let Some(sig) = self.adopted().get(i).cloned() else {
+            return;
+        };
+        // The disk first, then the list — `adopt_signature`'s order, for
+        // `adopt_signature`'s reason: the two must not be able to disagree,
+        // and the moment to say so is the moment it happened.
+        if let Err(e) = dlv_doc::signature::forget(&sig) {
+            self.toasts
+                .notify(format!("Could not remove the signature: {e}"), true);
+            return;
+        }
+        if let Some(list) = &mut self.signatures {
+            if i < list.len() {
+                list.remove(i);
+            }
+        }
+        let list = self.adopted().to_vec();
+        let empty = list.is_empty();
+        if let Some(state) = &mut self.edit {
+            // Not `set_signatures`, which lands on the newest: a removal should
+            // move the selection as little as it can. The one after the hole,
+            // held to the list — and off the end of it, the one before.
+            let was = state.signature;
+            state.signatures = list;
+            state.signature = match was {
+                _ if empty => None,
+                Some(sel) if sel > i => Some(sel - 1),
+                Some(sel) if sel == i => Some(sel.min(state.signatures.len() - 1)),
+                other => other.or(Some(state.signatures.len() - 1)),
+            };
+            if empty && state.tool == Tool::Signature {
+                state.tool = Tool::Pan;
+            }
+        }
+        self.toasts
+            .notify(format!("Removed {}", sig.label), false);
+    }
+
+    /// Open the modal. It is reachable from the dropdown's last row, from `n`
+    /// with nothing adopted, and from the right-click menu.
+    fn open_signature_pad(&mut self) {
+        // A signature is placed on a document, so opening the card is also a
+        // request to edit — the same rule reaching for a tool follows.
+        if !self.edit_mode {
+            self.toggle_edit();
+            if !self.edit_mode {
+                return;
+            }
+        }
+        if let Some(state) = &mut self.edit {
+            state.close_menus();
+            annotate::commit_text(state);
+            state.close_duration_field(true);
+        }
+        self.sigpad = Some(ui::signature::Pad::new());
+    }
+
+    /// Adopt what is on the card: write it to the data directory, put it at the
+    /// end of the list, select it, and arm the tool with it.
+    fn adopt_signature(&mut self) {
+        let Some(pad) = &self.sigpad else { return };
+        let sig = match pad.signature() {
+            Ok(sig) => sig,
+            Err(e) => {
+                if let Some(pad) = &mut self.sigpad {
+                    pad.error = Some(e);
+                }
+                return;
+            }
+        };
+        // Written first, then remembered: a signature the app has and the disk
+        // does not is one that disappears at the next launch, and saying so at
+        // the moment of adoption is the only moment anybody could act on it.
+        let mut adopted = sig.clone();
+        match dlv_doc::signature::adopt(&sig) {
+            Ok(path) => adopted.path = Some(path),
+            Err(e) => {
+                self.toasts
+                    .notify(format!("Could not keep the signature: {e}"), true);
+                return;
+            }
+        }
+        let label = adopted.label.clone();
+        self.signatures.get_or_insert_with(Vec::new).push(adopted);
+        let list = self.adopted().to_vec();
+        if let Some(state) = &mut self.edit {
+            state.set_signatures(list);
+        }
+        self.sigpad = None;
+        self.set_tool(Tool::Signature);
+        self.toasts
+            .notify(format!("Adopted {label} — drag on the page to sign"), false);
+    }
+
+    /// The pointer, while the card is up. Modal, like Save-as: clicks land on
+    /// it and on nothing else.
+    fn signature_pad_pointer(&mut self, area: egui::Rect, pointer: &crate::edit::Pointer) -> bool {
+        use ui::signature::Target;
+
+        let Some(pos) = pointer.pos else { return true };
+        let Some(pad) = &self.sigpad else { return false };
+        let target = ui::signature::hit(area, pad, pos);
+        let covers = ui::signature::covers(area, pad, pos);
+        let canvas = ui::signature::layout(area, pad).canvas;
+
+        // A stroke in progress owns the pointer until it is let go, even if it
+        // wanders off the canvas — a pen that stops writing at the edge of the
+        // paper is a pen that loses the tail of every signature.
+        if self.sigpad.as_ref().is_some_and(|p| p.drawing) {
+            if let (Some(canvas), Some(pad)) = (canvas, &mut self.sigpad) {
+                let at = dlv_doc::edit::Point::new(pos.x - canvas.left(), pos.y - canvas.top());
+                pad.draw_to(at);
+                if pointer.released || !pointer.down {
+                    pad.release();
+                }
+            }
+            self.cursor = Some(egui::CursorIcon::Crosshair);
+            return true;
+        }
+
+        self.bar_hot = target.map(|t| ui::editbar::Hit::ExportRow(ui::signature::hover_id(t)));
+        self.cursor = Some(match target {
+            Some(Target::Canvas) => egui::CursorIcon::Crosshair,
+            Some(Target::Name) => egui::CursorIcon::Text,
+            Some(_) => egui::CursorIcon::PointingHand,
+            None => egui::CursorIcon::Default,
+        });
+
+        if pointer.pressed {
+            match target {
+                Some(Target::Canvas) => {
+                    if let (Some(canvas), Some(pad)) = (canvas, &mut self.sigpad) {
+                        pad.press(dlv_doc::edit::Point::new(
+                            pos.x - canvas.left(),
+                            pos.y - canvas.top(),
+                        ));
+                    }
+                }
+                Some(t) => {
+                    self.bar_press =
+                        Some((ui::editbar::Hit::ExportRow(ui::signature::hover_id(t)), Instant::now(), false));
+                }
+                // A click outside the card closes it — the same thing clicking
+                // off any modal does, and nothing is lost that was not going to
+                // be thrown away by Cancel anyway.
+                None if !covers => self.sigpad = None,
+                None => {}
+            }
+        }
+        if pointer.released {
+            if let Some((pressed, _, _)) = self.bar_press.take() {
+                let same = target
+                    .map(|t| ui::editbar::Hit::ExportRow(ui::signature::hover_id(t)) == pressed);
+                if same == Some(true) {
+                    match target {
+                        Some(Target::Tab(mode)) => {
+                            if let Some(pad) = &mut self.sigpad {
+                                pad.set_mode(mode);
+                            }
+                        }
+                        Some(Target::Clear) => {
+                            if let Some(pad) = &mut self.sigpad {
+                                pad.clear();
+                            }
+                        }
+                        Some(Target::Adopt) => self.adopt_signature(),
+                        Some(Target::Cancel) | Some(Target::Close) => self.sigpad = None,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// The card's own keyboard, while it is up. Three keys and no more: Enter
+    /// adopts, Esc closes, and `0` clears the canvas — the same key that
+    /// resets every other card in the app, meaning the same thing one level in.
+    ///
+    /// `←`/`→` walk the tabs, but only on the drawn side: on the typed one the
+    /// horizontal arrows belong to the caret, and a tab pair that stole them
+    /// would make a name impossible to correct in the middle.
+    fn route_signature_pad(&mut self, ctx: &egui::Context) {
+        use egui::Key;
+        use ui::signature::Mode;
+
+        let (enter, esc, reset, left, right) = ctx.input(|i| {
+            (
+                i.key_pressed(Key::Enter),
+                i.key_pressed(Key::Escape),
+                i.key_pressed(Key::Num0),
+                i.key_pressed(Key::ArrowLeft),
+                i.key_pressed(Key::ArrowRight),
+            )
+        });
+        let typing = self.sigpad.as_ref().is_some_and(|p| p.claims_keyboard());
+        if esc {
+            self.sigpad = None;
+            return;
+        }
+        if enter {
+            self.adopt_signature();
+            return;
+        }
+        let Some(pad) = &mut self.sigpad else { return };
+        if !typing {
+            if reset {
+                pad.clear();
+            }
+            if right {
+                pad.set_mode(Mode::Type);
+            } else if left {
+                pad.set_mode(Mode::Draw);
+            }
+        }
+    }
+
+    /// Draw the card, and put the real text widget into the hole the painter
+    /// left for it — the same division of labour the Save-as card uses.
+    fn draw_signature_pad(&mut self, ui: &mut egui::Ui, painter: &egui::Painter, area: egui::Rect) {
+        let Some(pad) = &mut self.sigpad else { return };
+        let layout = ui::signature::draw(painter, area, pad, &self.hovers);
+        let Some(field) = layout.name else { return };
+        let response = ui.put(
+            field.shrink2(egui::vec2(11.0, 0.0)),
+            egui::TextEdit::singleline(&mut pad.name)
+                .font(egui::FontId::proportional(13.0))
+                .vertical_align(egui::Align::Center)
+                .margin(egui::Margin::ZERO)
+                .frame(egui::Frame::NONE)
+                .hint_text("Your name")
+                .desired_width(f32::INFINITY),
+        );
+        if response.changed() {
+            pad.error = None;
+        }
+        // The typed tab has exactly one thing to type into, so the field never
+        // gives the focus up while it is showing.
+        if !response.has_focus() {
+            response.request_focus();
+        }
+        if pad.field_fresh && response.has_focus() {
+            pad.field_fresh = false;
+        }
+    }
+
+    /// The name the Save-as card should be showing, for the save it currently
+    /// describes.
+    ///
+    /// A **set** of pages shows its first member — `doc-p1-v1.png` — rather
+    /// than the single file's name: the field has to say what is about to be
+    /// written, and `-pNN` is most of what is surprising about it. The rest of
+    /// the set follows from the stem, which is what `save_pages` takes back out
+    /// of whatever is typed there.
+    fn save_as_name(&self, ext: &str, pages: usize) -> String {
+        if pages <= 1 {
+            return self.versioned_name(ext);
+        }
+        let path = self.path();
+        match &self.saver {
+            Some(saver) => saver.peek_page_set(&path, ext, pages),
+            None => {
+                let dir = path.parent().unwrap_or_else(|| Path::new("."));
+                let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("untitled");
+                dlv_doc::naming::next_versioned_set(dir, stem, ext, pages, &[])
+            }
+        }
+        .first()
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
     }
 
     /// The file name `s` would write for the current file with extension
@@ -3228,7 +4000,7 @@ impl App {
             d.reset();
         }
         let Some(d) = &self.saveas else { return };
-        let suggestion = self.versioned_name(d.ext());
+        let suggestion = self.save_as_name(d.ext(), d.page_span());
         if let Some(d) = &mut self.saveas {
             d.suggest_name(&suggestion);
         }
@@ -3240,7 +4012,7 @@ impl App {
     /// `r` (restore) a round trip rather than a one-way door.
     fn save_as_reset_name(&mut self) {
         let Some(d) = &self.saveas else { return };
-        let suggestion = self.versioned_name(d.ext());
+        let suggestion = self.save_as_name(d.ext(), d.page_span());
         if let Some(d) = &mut self.saveas {
             d.reset_name(&suggestion);
         }
@@ -3252,8 +4024,12 @@ impl App {
     fn tick_save_as(&mut self) {
         let Some(d) = &self.saveas else { return };
         let want = d.ext();
-        let suggestion = self.versioned_name(want);
-        let block = self.copy_block();
+        let span = d.page_span();
+        let suggestion = self.save_as_name(want, span);
+        // Only a clip's picker has the row this note is about (`open_save_as`).
+        let block = matches!(self.edit_kind(), Some(DocKind::Video | DocKind::Audio))
+            .then(|| self.copy_block())
+            .flatten();
         let dir = self.path().parent().map(|p| p.to_path_buf());
         let Some(d) = &mut self.saveas else { return };
         d.copy_block = block;
@@ -3309,6 +4085,8 @@ impl App {
                 crf,
                 audio_q,
             } => self.save_clip(dest, container, mode, mute, crf, audio_q),
+            What::Document { flatten } => self.save_document_with(dest, flatten),
+            What::Pages { format, all, dpi } => self.save_pages(format, all, dpi, dest),
         }
     }
 
@@ -3338,6 +4116,10 @@ impl App {
                     crf,
                     audio_q,
                 );
+                return;
+            }
+            Some(SaveRoute::Document) => {
+                self.save_document(dest);
                 return;
             }
             Some(SaveRoute::Still) => {}
@@ -3370,6 +4152,99 @@ impl App {
         if let Some(state) = &mut self.edit {
             state.saved = true;
         }
+    }
+
+    /// `s` / `Ctrl`+`s` / the dialog, for a PDF (§6 M7).
+    ///
+    /// The only save that hands the worker a **path** rather than pixels: a
+    /// page has no decoded form the app is holding, and pdfium's document
+    /// handles cannot cross a thread (`dlv_doc::vector::pdf`), so the file is
+    /// re-opened on the worker and edited there. The format never varies —
+    /// a PDF saves as a PDF — so unlike every other route this one takes no
+    /// format at all.
+    fn save_document(&mut self, dest: Dest) {
+        self.save_document_with(dest, false)
+    }
+
+    /// The same, with the Save-as card's own answer about the form fields.
+    fn save_document_with(&mut self, dest: Dest, flatten: bool) {
+        let Some(state) = &self.edit else { return };
+        let path = state.path.clone();
+        let edit = state.doc.clone();
+        self.ensure_saver();
+        let Some(saver) = &mut self.saver else { return };
+        let (dest, overwrite) = resolve(saver, &path, dest, "pdf");
+        let name = dest
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        saver.submit(crate::export::Job::Pdf(crate::export::PdfJob {
+            dest,
+            src: path,
+            edit,
+            overwrite,
+            options: dlv_doc::pdfsave::Options { flatten },
+        }));
+        self.saving_toast(format!("Saving {name}…"));
+        if let Some(state) = &mut self.edit {
+            state.saved = true;
+        }
+    }
+
+    /// A PDF's pages, as pictures (§6 M9's Image tab, and `Alt`+`s`).
+    ///
+    /// The rasterizing happens on the save worker, through the **same** edited
+    /// document a save would write — the marks, the redactions, the fills and
+    /// the crop all land first and the page is photographed afterwards, so what
+    /// comes out is the page rather than the file it was made from.
+    fn save_pages(&mut self, format: dlv_doc::save::Format, all: bool, dpi: u32, dest: Dest) {
+        let path = self.path();
+        let count = self.vector.as_ref().map(|v| v.page_count()).unwrap_or(1);
+        let page = self.vector.as_ref().map(|v| v.page).unwrap_or(0);
+        let edit = self
+            .edit
+            .as_ref()
+            .filter(|s| s.path == path)
+            .map(|s| s.doc.clone())
+            .unwrap_or_default();
+        let pages: Vec<usize> = match all {
+            true => (0..count.max(1)).collect(),
+            false => vec![page],
+        };
+        self.ensure_saver();
+        let Some(saver) = &mut self.saver else { return };
+        // **One page is a picture and is named like one**; every page is a
+        // *set*, and a set is `stem-pNN` before the `-vN` with one version
+        // across the batch (`naming::next_versioned_set`). A name typed into
+        // the card names the single file directly, and lends the set its stem.
+        let dests = if pages.len() > 1 {
+            let base = match &dest {
+                Dest::Exact(named) => named.clone(),
+                _ => path.clone(),
+            };
+            saver.reserve_page_set(&base, format.ext(), pages.len())
+        } else {
+            vec![resolve(saver, &path, dest, format.ext()).0]
+        };
+        let what = match dests.len() {
+            1 => dests
+                .first()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            n => format!("{n} pages"),
+        };
+        saver.submit(crate::export::Job::PdfImages(Box::new(
+            crate::export::PdfImagesJob {
+                src: path,
+                pages,
+                dests,
+                format,
+                dpi,
+                edit,
+            },
+        )));
+        self.saving_toast(format!("Saving {what} at {dpi} dpi…"));
     }
 
     /// `s` / `S` / the export dialog, for an animated still (§6 M6). The
@@ -3485,7 +4360,16 @@ impl App {
             Some(DocKind::Audio) => self
                 .toasts
                 .notify("A sound file has no frame to save".to_string(), false),
-            Some(DocKind::Pdf) | Some(DocKind::Svg) | None => {}
+            // A page *is* a picture, and `Alt`+`s` writes the one on screen
+            // with the image tab's own defaults (§6 M9): png, 300 dpi, the
+            // marks and the crop baked in.
+            Some(DocKind::Pdf) => self.save_pages(
+                dlv_doc::save::Format::Png,
+                false,
+                dlv_doc::pdfsave::DPI_DEFAULT,
+                Dest::Versioned,
+            ),
+            Some(DocKind::Svg) | None => {}
         }
     }
 
@@ -3746,6 +4630,13 @@ impl App {
                 state.saved = true;
             }
             if dest == self.path() {
+                // A document's pages are **textures**, and the reload is about
+                // to build a second set of them: the old ones go now, through
+                // the one function that unregisters them, or the frames until
+                // the new page lands are drawn from ids that no longer exist.
+                // The page number is kept and handed to the new view.
+                self.restore_page = self.vector.as_ref().map(|v| v.page);
+                self.close_vector();
                 self.library.request(&dest);
                 self.image = None;
                 self.swapped_at = None;
@@ -4037,12 +4928,28 @@ impl App {
                     } else {
                         rows.push(Row::Cmd(cmd, label));
                     }
+                    // The signature slot's list is signatures, and the last row
+                    // of it is always the way to make another — the menu offers
+                    // the same thing in the same place, right under the tool it
+                    // belongs to.
+                    if tool == Tool::Signature {
+                        rows.push(Row::Cmd(
+                            Command::AdoptSignature,
+                            ui::editbar::ADOPT_ROW.to_string(),
+                        ));
+                    }
                 }
                 rows.push(Row::Separator);
-                if state.grade_open {
-                    rows.push(Row::Active(Command::GradePanel, "Grade panel".into()));
-                } else {
-                    rows.push(Row::Cmd(Command::GradePanel, "Grade panel".into()));
+                // The same rule the toolbar follows: a document has no grade,
+                // so the menu does not offer one either. Two surfaces
+                // disagreeing about which controls exist is worse than either
+                // answer.
+                if state.media.has_grade() {
+                    if state.grade_open {
+                        rows.push(Row::Active(Command::GradePanel, "Grade panel".into()));
+                    } else {
+                        rows.push(Row::Cmd(Command::GradePanel, "Grade panel".into()));
+                    }
                 }
                 if !state.selected.is_empty() {
                     let label = match state.selected.len() {
@@ -4182,6 +5089,13 @@ impl App {
             return;
         }
         if self.rename.take().is_some() {
+            return;
+        }
+        // A combo's list is a menu by another name, and Esc puts a menu away
+        // without choosing anything from it. (Its sibling, the field editor,
+        // is not a rung: it takes the keyboard whole while it is open and
+        // answers Esc itself — `draw_field_editor`.)
+        if self.field_choices.take().is_some() {
             return;
         }
         // A question that is waiting for an answer outranks everything: Esc
@@ -4448,7 +5362,7 @@ impl App {
         // An applied crop *is* the content as far as fit, zoom and the pan
         // clamp are concerned — which is the whole reason the crop preview
         // needs no special case in the gesture layer.
-        let content = match self.preview_crop() {
+        let content = match self.preview_crop_px() {
             Some(crop) => Vec2::new(crop.width(), crop.height()),
             None => content,
         };
@@ -4650,12 +5564,31 @@ impl App {
         if self.rename.is_some() {
             return out;
         }
+        // …and while the page number is open for typing, for the same reason
+        // the duration number takes the keyboard whole: it is a field of
+        // *digits*, and `1`/`2` are zoom levels.
+        if self.page_field.is_some() {
+            return out;
+        }
+        // A form field takes it whole for the same reason and one more: a
+        // document's questions are answered in *words*, so `q` has to type a q
+        // rather than quit the viewer over an unfinished form (§6 M8).
+        if self.field_entry.is_some() {
+            return out;
+        }
         // Save-as has a name field in it, so it takes the keyboard whole for
         // the same reason — and reading its own keys is also what lets one set
         // of arrows mean four different things depending on where the focus
         // is, without four commands fighting over them in the keymap.
         if self.saveas.is_some() {
             self.route_save_as(ctx);
+            return out;
+        }
+        // The signature card, which has a field of *words* in it on one tab and
+        // a canvas on the other — and is modal either way, so it reads its own
+        // three keys and lets nothing through (§6 M9).
+        if self.sigpad.is_some() {
+            self.route_signature_pad(ctx);
             return out;
         }
         // Same for the strip's own fields — the text annotation, and the
@@ -4871,6 +5804,7 @@ impl App {
             // A hover fading out after the pointer has left produces no input
             // events of its own; without this the trail freezes half-lit.
             || self.hovers.animating()
+            || self.field_hovers.animating()
             // The blank state's buttons keep their own, for the same reason.
             || self.blank_hovers.animating()
             // …and the menu's rows have fades of their own, on their own
@@ -4905,6 +5839,7 @@ impl App {
         // into or out of the mode that can forget to say it.
         self.gestures.set_swipe_navigates(!self.edit_mode);
         self.sync_edit_clock();
+        self.sync_edit_page();
         self.upload_neighbours(ui.ctx(), &input);
         // Both are answered by whatever claims the pointer below; anything they
         // are still holding from last frame is stale.
@@ -4954,6 +5889,7 @@ impl App {
         let modal_up = self.help.open
             || self.rename.is_some()
             || self.saveas.is_some()
+            || self.sigpad.is_some()
             || self.nav_confirm.is_some();
         if !modal_up && input.secondary_pressed {
             if let Some(pos) = input.pointer.map(|p| area.center() + egui::vec2(p.x, p.y)) {
@@ -4975,13 +5911,26 @@ impl App {
         }
         let modal = self.help.open || self.swallow_press || self.menu.is_some();
 
+        // One step of a scripted drag (§8), taken once and shared by the two
+        // view-mode layers below — see `scripted_pointer` for why it is stepped
+        // here rather than by each of them.
+        let scripted = (!modal && !self.edit_mode && self.saveas.is_none() && self.sigpad.is_none())
+            .then(|| self.scripted_pointer())
+            .flatten();
+        // The page number claims its own press before anything else can read
+        // it as a swipe (§6 M7) — a drag on it turns pages and nothing else.
+        let paging = !modal && self.page_pointer(area, &input, scripted);
+        // Then the document's own form fields (§6 M8). A press on one is *not*
+        // claimed — see `form_pointer`: a drag is a pan wherever it starts, and
+        // what makes a click a fill is that it did not travel.
+        let filling = !modal && !paging && self.form_pointer(area, &input, scripted);
         // A press on a scrubber claims the pointer for the whole drag: a seek
         // is never also a swipe.
-        let scrubbing = !modal && self.media_pointer(area, &input);
+        let scrubbing = !modal && !paging && !filling && self.media_pointer(area, &input);
         // The edit layer gets first refusal on the pointer: a drag with a tool
         // in hand is an annotation, not a pan (`edit/mod.rs`). The `Pan` tool
         // is what hands it back.
-        let claimed = !modal && self.edit_pointer(area, &input);
+        let claimed = paging || filling || (!modal && self.edit_pointer(area, &input));
         // The toolbar press is over once the button is up — including the case
         // where the click that ended it also left edit mode, and `edit_pointer`
         // will not run again to notice.
@@ -5004,7 +5953,10 @@ impl App {
                 match event {
                     GestureEvent::Navigate(offset) => self.navigate(offset, input.now, true),
                     GestureEvent::Dismiss => self.quit = true,
-                    GestureEvent::PageStep(delta) => self.page_step(delta, &input),
+                    // The one page turn that slides: the hand was already
+                    // carrying the page across the window, and the transition
+                    // is the rest of that motion.
+                    GestureEvent::PageStep(delta) => self.page_step(delta, &input, true),
                     // A click on a video is its play/pause control (§delightstack
                     // Video: the whole surface toggles). A drag never gets here —
                     // Tap fires only for a press that stayed a click, and a
@@ -5070,16 +6022,35 @@ impl App {
             _ if self.gestures.is_zoomed() => egui::CursorIcon::Grab,
             _ => egui::CursorIcon::Default,
         });
+        if std::env::var_os("DLV_DEBUG_FIELDS").is_some() {
+            // The cursor is chrome a screenshot cannot photograph — the shot is
+            // read back from the surface texture and the compositor draws the
+            // pointer somewhere else entirely — so the only honest way to check
+            // what a handle promises is to log what the frame asked for.
+            log::info!("cursor: {cursor:?} pointer={pointer_pos:?}");
+        }
         ui.ctx().set_cursor_icon(cursor);
         // The hover and press fades, advanced once a frame off what the pointer
         // is over and what it is holding down.
-        let hot = self.bar_hot;
+        // The page number is chrome too, and shares the one hover tracker so
+        // it and a toolbar button can never be warm at the same time.
+        let hot = self
+            .bar_hot
+            .or_else(|| self.page_hot.then_some(ui::editbar::Hit::Page));
         let pressed = self
             .bar_press
             .filter(|_| input.pointer_down)
             .map(|(hit, _, _)| hit)
             .filter(|hit| Some(*hit) == hot);
         self.hovers.tick(hot, pressed, input.now);
+        // The form's fields have a tracker of their own: they are keyed by
+        // where they are on the page rather than by which control they are, so
+        // they cannot share the chrome's.
+        self.field_hovers.tick(
+            self.field_hot,
+            self.field_press.as_ref().map(|p| p.which),
+            input.now,
+        );
 
         commands.extend(self.route_keys(ui.ctx()));
         let scripted = self.debug.as_mut().and_then(|d| d.due(input.now));
@@ -5089,10 +6060,20 @@ impl App {
                 // the confirm commits it — the text tool's answer to
                 // `rename=`'s problem (§8).
                 if *cmd == Command::Confirm {
-                    if let (Some(text), Some(entry)) =
-                        (arg, self.edit.as_mut().and_then(|s| s.text.as_mut()))
-                    {
-                        entry.text = text.clone();
+                    if let Some(text) = arg {
+                        // Whichever field is open — the annotation's, or a form
+                        // field's in view mode (§6 M8). They are never both.
+                        if let Some(pad) = &mut self.sigpad {
+                            pad.name = text.clone();
+                        } else if let Some(entry) =
+                            self.edit.as_mut().and_then(|s| s.text.as_mut())
+                        {
+                            entry.text = text.clone();
+                        } else if let Some(entry) = &mut self.field_entry {
+                            entry.text = text.clone();
+                        } else if let Some(field) = &mut self.page_field {
+                            field.text = text.clone();
+                        }
                     }
                 }
                 commands.push((*cmd, false, Mods::NONE));
@@ -5105,6 +6086,19 @@ impl App {
                 });
             }
             Some(Step::Dismiss(drop)) => self.gestures.hold_dismiss(*drop),
+            Some(Step::PageDrag(offset)) => self.gestures.hold_page_handoff(*offset),
+            Some(Step::PageDrop(offset)) => {
+                self.gestures.hold_page_handoff(*offset);
+                // The release, and then the app's own answer to it — the same
+                // two lines the gesture loop runs, because a page turn that a
+                // script started has to travel exactly as far as one a hand
+                // started.
+                for event in self.gestures.drop_page_handoff(&input) {
+                    if let gesture::GestureEvent::PageStep(delta) = event {
+                        self.page_step(delta, &input, true);
+                    }
+                }
+            }
             Some(Step::Menu(at)) => self.menu = Some(self.context_menu(*at)),
             // Exactly what `GestureEvent::Tap` does above, which is the point:
             // a script that reproduced the flash some other way would not be
@@ -5115,10 +6109,27 @@ impl App {
             }
             Some(Step::Tap) => {}
             Some(Step::Type(text)) => {
-                if let Some(entry) = self.edit.as_mut().and_then(|s| s.text.as_mut()) {
+                if let Some(pad) = &mut self.sigpad {
+                    // The signature card's name field is the third thing that
+                    // can be open and half-typed, and it is worth
+                    // photographing for the same reason: the preview under it
+                    // changes as the letters land.
+                    pad.name = text.clone();
+                } else if let Some(entry) = self.edit.as_mut().and_then(|s| s.text.as_mut()) {
                     entry.text = text.clone();
+                } else if let Some(entry) = &mut self.field_entry {
+                    // A form field's editor is the other thing that can be open
+                    // and being typed into (§6 M8), and it has the same reason
+                    // to be photographable half-typed: the plate and the accent
+                    // border are a look a script has to be able to catch.
+                    entry.text = text.clone();
+                } else if let Some(field) = &mut self.page_field {
+                    // And the page number's field is the fourth: it wears the
+                    // same plate and border, and a script has to be able to
+                    // photograph a page number mid-typing as well as land it.
+                    field.text = text.clone();
                 } else {
-                    log::warn!("DLV_DEBUG_CMDS: type= with no annotation field open");
+                    log::warn!("DLV_DEBUG_CMDS: type= with no field open");
                 }
             }
             None => {}
@@ -5202,11 +6213,11 @@ impl App {
 
         self.ensure_edit_session();
         // The text tool draws bold, which means a face egui does not ship
-        // (`annotate::install_bold_font`). Loading it is a font-database walk,
+        // (`annotate::install_fonts`). Loading it is a font-database walk,
         // so it happens the first time edit mode is actually open rather than
         // on the cold-start path §4.1 measures.
         if self.edit_mode {
-            annotate::install_bold_font(ui.ctx());
+            annotate::install_fonts(ui.ctx());
         }
         self.tick_media(ui.ctx(), input.now);
         self.tick_vector(&input);
@@ -5270,6 +6281,407 @@ impl App {
     /// the Video's slider subtree in exactly the same way), and the claim is
     /// what the return value reports — while it holds, the gesture layer must
     /// not see the pointer at all.
+    /// Which page of the open document is showing, and how many there are.
+    /// `None` when there is no document — or when it is one page, which has no
+    /// page control and never had a page caption either.
+    fn pages(&self) -> Option<(usize, usize)> {
+        let view = self.vector.as_ref()?;
+        let count = view.page_count();
+        (count > 1).then_some((view.page, count))
+    }
+
+    /// Close the page field, jumping to what was typed if it is a page. Garbage
+    /// — and Esc — put the page you were on back, which is the rule the
+    /// duration number set: half a number is worth nothing, and a field that
+    /// guesses turns to a page nobody asked for.
+    fn close_page_field(&mut self, keep: bool) -> Option<usize> {
+        let field = self.page_field.take()?;
+        let count = self.vector.as_ref()?.page_count();
+        if !keep {
+            return None;
+        }
+        ui::pagejump::parse(&field.text, count).filter(|to| *to != field.was)
+    }
+
+    /// The page number's share of the pointer (§6 M7). Returns true when it
+    /// took the drag, so nothing below it also gets one.
+    ///
+    /// One press means two things, told apart by whether it **moves** — the
+    /// shape the editbar's duration number and the toolbar's press-versus-hold
+    /// both use, with distance standing in for time. A press that travels is a
+    /// scrub; one that does not is a click, and a click on a number means "let
+    /// me type one".
+    fn page_pointer(
+        &mut self,
+        area: egui::Rect,
+        input: &gesture::Input,
+        scripted: Option<crate::edit::Pointer>,
+    ) -> bool {
+        self.page_hot = false;
+        let Some((page, count)) = self.pages() else {
+            self.page_scrub = None;
+            self.page_field = None;
+            return false;
+        };
+        let pointer = scripted.unwrap_or(crate::edit::Pointer {
+            pos: input
+                .pointer
+                .map(|p| area.center() + egui::vec2(p.x, p.y))
+                .or(self.synth_rest),
+            down: input.pointer_down,
+            pressed: input.pointer_pressed,
+            released: input.pointer_released,
+            double: input.pointer_double,
+            shift: input.shift,
+        });
+        let control = self
+            .gfx
+            .as_ref()
+            .map(|g| g.egui_ctx.layer_painter(egui::LayerId::background()))
+            .and_then(|painter| ui::pagejump::layout(&painter, area, page, count));
+        if std::env::var_os("DLV_DEBUG_FIELDS").is_some() {
+            // The page number is a target a script has to be able to aim at,
+            // and the window it sits in is whatever size the compositor felt
+            // like: the same reason §8's form fields log their rectangles.
+            // …and the offset the pair of pages is drawn at, because a page
+            // turn is over in a quarter of a second and the thing worth
+            // checking about it — that it carries on from where the hand let
+            // go rather than starting again from the edge — is a *number* long
+            // before it is a picture a shot could catch.
+            log::info!(
+                "page control: area={area:?} rect={control:?} pointer={:?} offset={:.1}",
+                pointer.pos,
+                self.gestures.page_offset(input.now)
+            );
+        }
+        let Some(pos) = pointer.pos else {
+            return false;
+        };
+        let over = control.is_some_and(|r| r.contains(pos));
+        self.page_hot = over || self.page_scrub.is_some();
+        if over || self.page_scrub.is_some() {
+            self.cursor = Some(match self.page_field.is_some() {
+                true => egui::CursorIcon::Text,
+                // The double arrow that says "drag me sideways" — the cursor a
+                // scrubbable number is recognized by.
+                false => egui::CursorIcon::ResizeHorizontal,
+            });
+        }
+        // A press anywhere else lands what is in the field, the same way
+        // clicking off the annotation field does.
+        if pointer.pressed && !over && self.page_field.is_some() {
+            if let Some(to) = self.close_page_field(true) {
+                self.jump_to_page(to, input);
+            }
+        }
+        if pointer.pressed && over && self.page_field.is_none() {
+            self.page_scrub = Some(PageScrub {
+                from_x: pos.x,
+                from_page: page,
+                moved: false,
+            });
+        }
+        if let Some(scrub) = &mut self.page_scrub {
+            if pointer.down {
+                let dx = pos.x - scrub.from_x;
+                if dx.abs() >= ui::pagejump::SCRUB_THRESHOLD {
+                    scrub.moved = true;
+                }
+                if scrub.moved {
+                    // Computed from where the press went down, so a scrub out
+                    // and back lands on the page it started on.
+                    let to = ui::pagejump::scrubbed(scrub.from_page, dx, count);
+                    self.jump_to_page(to, input);
+                }
+            }
+            if pointer.released {
+                if let Some(scrub) = self.page_scrub.take() {
+                    if !scrub.moved && over {
+                        self.page_field = Some(PageField {
+                            text: (page + 1).to_string(),
+                            fresh: true,
+                            was: page,
+                        });
+                    }
+                }
+            }
+            return true;
+        }
+        over
+    }
+
+    /// Turn to `page`, however far away it is — the scrub and the typed number
+    /// both go through the page machinery rather than around it, so a jump
+    /// still renders before it switches and is still never blank.
+    ///
+    /// It does **not** slide. A number that was named is a place, not a
+    /// journey; and a scrub names sixty of them in a second, each of which
+    /// would otherwise start a 240 ms transition the next one interrupts.
+    fn jump_to_page(&mut self, page: usize, input: &gesture::Input) {
+        let Some(view) = &self.vector else { return };
+        let delta = page as i32 - view.page as i32;
+        if delta != 0 {
+            self.page_step(delta, input, false);
+        }
+    }
+
+    /// The form's share of the pointer (§6 M8) — hover, click and the combo
+    /// list.
+    ///
+    /// **It does not claim the press**, and that is the design. A drag on a
+    /// page is a pan wherever it starts, so the gesture machine goes on reading
+    /// every press this one also sees; what tells a fill from a pan is how far
+    /// the pointer had travelled by the time the button came up, against
+    /// [`gesture::DRAG_THRESHOLD`] — the machine's own commit distance, so the
+    /// two can never disagree about which gesture happened. The only presses it
+    /// does take are the ones on an open combo list, which is a thing on top of
+    /// the page rather than part of it.
+    ///
+    /// Returns true when it swallowed the press.
+    fn form_pointer(
+        &mut self,
+        area: egui::Rect,
+        input: &gesture::Input,
+        scripted: Option<crate::edit::Pointer>,
+    ) -> bool {
+        self.field_hot = None;
+        if self.edit_mode || self.vector.is_none() {
+            // Edit mode is for marking a document *up*; a form is answered
+            // where it is read. Leaving the fields alone there also means the
+            // annotation layer's press is never two presses. Whatever was being
+            // typed is **landed** on the way out, the same as clicking away
+            // from it: leaving one surface for another is not a way of saying
+            // "forget that", which is what Esc is for.
+            self.field_press = None;
+            self.close_field(true);
+            self.field_choices = None;
+            return false;
+        }
+        // **A page turn lands whatever is open.** The editor sits over a box on
+        // one page, and the page under it has gone; the answer typed into it is
+        // still an answer, so it is committed rather than thrown away. Restated
+        // every frame from the view, the rule `EditState::page` follows.
+        let on_page = self.vector.as_ref().map(|v| v.page);
+        if self.field_entry.as_ref().is_some_and(|e| Some(e.page) != on_page) {
+            self.close_field(true);
+        }
+        if self.field_choices.as_ref().is_some_and(|c| Some(c.page) != on_page) {
+            self.field_choices = None;
+        }
+        let pointer = scripted.unwrap_or(crate::edit::Pointer {
+            pos: input
+                .pointer
+                .map(|p| area.center() + egui::vec2(p.x, p.y))
+                .or(self.synth_rest),
+            down: input.pointer_down,
+            pressed: input.pointer_pressed,
+            released: input.pointer_released,
+            double: input.pointer_double,
+            shift: input.shift,
+        });
+        let Some(pos) = pointer.pos else { return false };
+        let Some(mapping) = self.field_mapping(area, input.now) else {
+            return false;
+        };
+        let (page, spots) = {
+            let Some(view) = &self.vector else { return false };
+            (
+                view.page,
+                ui::formfill::spots(&mapping, view.info.fields_on(view.page)),
+            )
+        };
+
+        // ── The open list is on top of everything, including the page ───────
+        if self.field_choices.is_some() {
+            let Some(painter) = self
+                .gfx
+                .as_ref()
+                .map(|g| g.egui_ctx.layer_painter(egui::LayerId::background()))
+            else {
+                return false;
+            };
+            let Some(menu) = &mut self.field_choices else {
+                return false;
+            };
+            let layout = ui::formfill::choice_layout(&painter, area, menu);
+            menu.hot = ui::formfill::choice_hit(&layout, pos);
+            if menu.hot.is_some() {
+                self.cursor = Some(egui::CursorIcon::PointingHand);
+            }
+            if pointer.pressed {
+                menu.pressed = menu.hot;
+            }
+            if pointer.released {
+                let (chosen, on) = (menu.pressed, menu.hot);
+                let (page, index) = (menu.page, menu.index);
+                self.field_choices = None;
+                if let (Some(a), Some(b)) = (chosen, on) {
+                    if a == b {
+                        self.answer(page, index, dlv_doc::edit::FillValue::Choice(a));
+                    }
+                }
+                return true;
+            }
+            // A press anywhere else puts the list away without choosing, which
+            // is what clicking off a drop-down means everywhere.
+            if pointer.pressed && menu.hot.is_none() {
+                self.field_choices = None;
+            }
+            return true;
+        }
+
+        // ── The page's own fields ───────────────────────────────────────────
+        // Where the fields landed, on demand (§8). A scripted `drag=` is aimed
+        // in egui's own space, which is neither the window's logical size nor
+        // the framebuffer's, so the only honest way to click a field from a
+        // script is to read its rectangle out of a live session first. Every
+        // milestone since M5 has rediscovered this; now it is a switch.
+        if std::env::var_os("DLV_DEBUG_FIELDS").is_some() {
+            log::info!("form fields: area={area:?} pointer={pos:?} {spots:?}");
+        }
+        let over = ui::formfill::hit(&spots, pos);
+        self.field_hot = over;
+        if let Some(spot) = over.and_then(|i| spots.get(i)) {
+            self.cursor = Some(match spot.kind.is_toggle() {
+                // A box you press wears the hand; a line you type into wears
+                // the caret. The cursor is the only thing that says a field is
+                // there before you click it.
+                true => egui::CursorIcon::PointingHand,
+                false => egui::CursorIcon::Text,
+            });
+        }
+        if pointer.pressed {
+            // A press away from the open editor lands what is in it, the same
+            // way clicking off the page number and the annotation field do.
+            let elsewhere = self.field_entry.as_ref().is_some_and(|e| {
+                Some(e.index) != over.and_then(|i| spots.get(i)).map(|s| s.index)
+            });
+            if elsewhere {
+                self.close_field(true);
+            }
+            self.field_press = over.map(|which| FieldPress { which, from: pos });
+        }
+        if pointer.released {
+            if let Some(press) = self.field_press.take() {
+                let moved = (pos - press.from).length() >= gesture::DRAG_THRESHOLD;
+                if !moved && Some(press.which) == over {
+                    if let Some(spot) = spots.get(press.which).copied() {
+                        self.open_field(page, spot);
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Answer the field that was just clicked — by opening an editor over it,
+    /// by turning it over, or by offering the author's list.
+    fn open_field(&mut self, page: usize, spot: ui::formfill::Spot) {
+        use dlv_doc::edit::FillValue;
+        use dlv_doc::form::FieldKind;
+        let Some(field) = self
+            .vector
+            .as_ref()
+            .and_then(|v| v.info.fields_on(page).find(|f| f.index == spot.index))
+            .cloned()
+        else {
+            return;
+        };
+        let field = &field;
+        match field.kind {
+            FieldKind::Text => {
+                // Primed with whatever the field holds — the document's own
+                // answer if it has one, and the unsaved one over the top of it
+                // if somebody has already typed here.
+                let text = match self.edit.as_ref().and_then(|s| s.doc.fill_for(page, field.index)) {
+                    Some(FillValue::Text(t)) => t.clone(),
+                    _ => field.value.clone(),
+                };
+                self.field_choices = None;
+                self.field_entry = Some(FieldEntry {
+                    page,
+                    index: field.index,
+                    text,
+                    fresh: true,
+                });
+            }
+            FieldKind::Checkbox => {
+                let on = self.field_state(page, field);
+                self.answer(page, field.index, FillValue::Toggle(!on));
+            }
+            // **A radio button is only ever pressed**, never un-pressed: a
+            // group with nothing chosen is a state a form can hold and nobody
+            // means to reach by clicking the answer they just gave.
+            FieldKind::Radio => self.answer(page, field.index, FillValue::Toggle(true)),
+            FieldKind::Combo => {
+                self.close_field(true);
+                let current = self
+                    .edit
+                    .as_ref()
+                    .and_then(|s| s.doc.fill_for(page, field.index))
+                    .and_then(|v| match v {
+                        FillValue::Choice(i) => Some(*i),
+                        _ => None,
+                    })
+                    .or_else(|| field.options.iter().position(|o| *o == field.value));
+                self.field_choices = Some(ui::formfill::Choices {
+                    page,
+                    index: field.index,
+                    options: field.options.clone(),
+                    current,
+                    anchor: spot.rect,
+                    hot: None,
+                    pressed: None,
+                });
+            }
+            FieldKind::List | FieldKind::Other => {}
+        }
+    }
+
+    /// Is this button on right now — the unsaved answer if there is one, and
+    /// the file's own state otherwise.
+    fn field_state(&self, page: usize, field: &dlv_doc::form::Field) -> bool {
+        match self.edit.as_ref().and_then(|s| s.doc.fill_for(page, field.index)) {
+            Some(dlv_doc::edit::FillValue::Toggle(on)) => *on,
+            _ => field.checked,
+        }
+    }
+
+    /// Record an answer, opening a save session for the file if there is not
+    /// one — a fill is an edit like any other (§6 M8), so it goes on the undo
+    /// stack, it makes the document dirty, and `s` writes it.
+    fn answer(&mut self, page: usize, index: usize, value: dlv_doc::edit::FillValue) {
+        self.ensure_save_session();
+        let Some(state) = &mut self.edit else { return };
+        // Answering the same field the same way twice is not an edit, and must
+        // not cost an undo step that puts nothing back — the rule retyping an
+        // annotation already follows.
+        if state.doc.fill_for(page, index) == Some(&value) {
+            return;
+        }
+        state.checkpoint();
+        state.doc.set_fill(page, index, value);
+    }
+
+    /// Close the field editor, landing what was typed when `keep` — which is
+    /// Enter and a click away, exactly as the annotation field has it. Esc is
+    /// the one that throws it away, because a form field already holds an
+    /// answer and half of a new one is worse than the old one.
+    fn close_field(&mut self, keep: bool) {
+        let Some(entry) = self.field_entry.take() else {
+            return;
+        };
+        if !keep {
+            return;
+        }
+        self.answer(
+            entry.page,
+            entry.index,
+            dlv_doc::edit::FillValue::Text(entry.text),
+        );
+    }
+
     fn media_pointer(&mut self, area: egui::Rect, input: &gesture::Input) -> bool {
         if !self.has_transport() {
             self.scrub = None;
@@ -5533,6 +6945,33 @@ impl App {
             }
         }
 
+        // **The pages either side, on the vertical axis — the swipe's whole
+        // point.** The horizontal drag has always shown two files moving as
+        // one strip; a page turn showed one page moving and a void behind it,
+        // which is why it read as a lesser gesture than the swipe it is
+        // spelled with. The neighbours ride the same offset one viewport away,
+        // in the *same* view transform as the page in hand, so the pair is one
+        // sheet of paper being pulled past the window rather than two pictures
+        // that happen to be animating.
+        //
+        // One rule covers both halves of the gesture: the page before is a
+        // viewport above and the page after is a viewport below, whether the
+        // offset comes from a live drag or from the slide that a committed one
+        // hands over to (during which the page has already changed, so the
+        // page you came from *is* the neighbour on the side you came from).
+        let page_y = self.gestures.page_offset(now);
+        if page_y != 0.0 && self.vector.is_some() {
+            let h = area.height();
+            for (tex, y) in [
+                (self.page_above.as_ref(), page_y - h),
+                (self.page_below.as_ref(), page_y + h),
+            ] {
+                if let Some(tex) = tex {
+                    draw_item(painter, area, tex, view, x, y, 1.0, None);
+                }
+            }
+        }
+
         let fade = match (self.swapped_at, self.placeholder.is_some()) {
             (Some(_), false) => 1.0,
             (Some(at), true) => {
@@ -5557,7 +6996,7 @@ impl App {
         // copy when the grade is live (`tick_grade`), through the crop when
         // one is applied. Both are `None` at the identity, and then this is
         // M1's draw exactly (§4.5's "free when untouched").
-        let crop = self.preview_crop();
+        let crop = self.preview_crop_px();
         let main = match self.baked_still() {
             // Preview mode's exact answer, when it is ready. Everything else
             // falls back to the live preview, which is also what edit mode
@@ -5634,6 +7073,32 @@ impl App {
                 if self.edit_mode {
                     crop::draw(painter, state, &mapping);
                 }
+            }
+        }
+
+        // The form's unsaved answers, over the page and under the chrome —
+        // §6 M8. The page's own raster already carries every answer that has
+        // been *saved*, so this only ever draws what nobody has written to the
+        // file yet, and only in view mode, where a form is read and answered.
+        if !self.edit_mode {
+            if let (Some(mapping), Some(view)) = (self.field_mapping(area, now), &self.vector) {
+                let placed = ui::formfill::place(&mapping, view.info.fields_on(view.page));
+                let (hot, warmth) = match self.field_hot {
+                    Some(i) => (Some(i), self.field_hovers.hover(i)),
+                    None => (None, 0.0),
+                };
+                let open = self.field_entry.as_ref().and_then(|entry| {
+                    placed.iter().position(|p| p.field.index == entry.index)
+                });
+                ui::formfill::draw(
+                    painter,
+                    &placed,
+                    self.edit.as_ref().map(|s| &s.doc),
+                    mapping.scale(),
+                    hot,
+                    warmth,
+                    open,
+                );
             }
         }
 
@@ -5798,7 +7263,6 @@ impl App {
                 .desired_width(f32::INFINITY),
         );
         if field.fresh {
-            field.fresh = false;
             response.request_focus();
             // Opened with the whole number selected, so the first digit typed
             // replaces it — which is what "click the number and type 12"
@@ -5823,6 +7287,152 @@ impl App {
         // Focus lost some other way — a click elsewhere is handled by the
         // pointer layer, which commits; anything else keeps the keys landing
         // here rather than in a keymap that has already stood down.
+        if response.lost_focus() {
+            response.request_focus();
+        }
+    }
+
+    /// The page number, being typed into.
+    ///
+    /// The third field of this shape in the app — the strip paints the plate
+    /// and the accent border (`ui::pagejump::draw`) and this puts the digits
+    /// and the caret inside it. Enter jumps, **Esc puts the page back**: like
+    /// the duration number and unlike the text annotation, half a page number
+    /// is worth nothing and the page you were on is still there to return to.
+    fn draw_page_field(&mut self, ui: &mut egui::Ui, area: egui::Rect) {
+        let Some((page, count)) = self.pages() else {
+            self.page_field = None;
+            return;
+        };
+        if self.page_field.is_none() {
+            return;
+        }
+        let rect = {
+            let painter = ui.painter().clone();
+            match ui::pagejump::layout(&painter, area, page, count) {
+                Some(r) => r,
+                None => return,
+            }
+        };
+        let typed = {
+            let Some(field) = &mut self.page_field else {
+                return;
+            };
+            ui::pagejump::field(ui, rect, &mut field.text, &mut field.fresh)
+        };
+        match typed {
+            ui::pagejump::Typed::Open => {}
+            ui::pagejump::Typed::Cancel => {
+                self.close_page_field(false);
+            }
+            // **The number has to leave the widget.** Closing the field parses
+            // it and hands back the page it means, and dropping that answer on
+            // the floor is exactly what made a typed page do nothing at all
+            // while a drag on the same control worked. The jump itself needs
+            // the frame's `Input`, which a `Ui` does not carry, so it is
+            // remembered here and made by `tick_vector` on the next frame.
+            ui::pagejump::Typed::Commit => self.page_jump = self.close_page_field(true),
+        }
+    }
+
+    /// A form field, being typed into (§6 M8).
+    ///
+    /// The **fifth** `TextEdit` in the app and the fourth to wear the clothes
+    /// the text annotation cut: a dark plate and an accent border, painted here
+    /// so that the widget puts only the letters and the caret inside them. It
+    /// sits exactly over the field's own box, at the size the answer will be
+    /// written at, so what is typed is already the shape of what is saved.
+    ///
+    /// **Enter commits, Esc cancels** — the page number's rule rather than the
+    /// annotation's, because a form field already holds an answer and half of a
+    /// new one is worse than the old one. A **multi-line** field takes the
+    /// newline instead, so the key that lands it is `Ctrl`+`Enter`; clicking
+    /// away commits either kind.
+    fn draw_field_editor(&mut self, ui: &mut egui::Ui, area: egui::Rect, now: Instant) {
+        if self.field_entry.is_none() {
+            return;
+        }
+        let Some(mapping) = self.field_mapping(area, now) else {
+            self.field_entry = None;
+            return;
+        };
+        // Read out of the document first, so the borrow is over before the
+        // field itself is borrowed mutably below.
+        let Some((rect, size, multiline)) = self.field_entry.as_ref().and_then(|entry| {
+            let field = self
+                .vector
+                .as_ref()?
+                .info
+                .fields_on(entry.page)
+                .find(|f| f.index == entry.index)?;
+            Some((
+                mapping.rect_to_screen(field.rect),
+                ui::formfill::type_size(field, mapping.scale()),
+                field.multiline,
+            ))
+        }) else {
+            // The page turned under an open editor, or the document was
+            // reloaded: there is nothing to land it in.
+            self.field_entry = None;
+            return;
+        };
+        let painter = ui.painter().clone();
+        painter.rect_filled(rect, egui::CornerRadius::same(3), ui::FIELD_PLATE);
+        painter.rect_stroke(
+            rect,
+            egui::CornerRadius::same(3),
+            egui::Stroke::new(1.5, ui::ACCENT),
+            egui::StrokeKind::Middle,
+        );
+        let Some(entry) = &mut self.field_entry else {
+            return;
+        };
+        let inner = rect.shrink(3.0);
+        let response = match multiline {
+            true => ui.put(
+                inner,
+                egui::TextEdit::multiline(&mut entry.text)
+                    .font(egui::FontId::proportional(size))
+                    .margin(egui::Margin::ZERO)
+                    .frame(egui::Frame::NONE)
+                    .desired_width(f32::INFINITY),
+            ),
+            false => ui.put(
+                inner,
+                egui::TextEdit::singleline(&mut entry.text)
+                    .font(egui::FontId::proportional(size))
+                    .vertical_align(egui::Align::Center)
+                    .margin(egui::Margin::ZERO)
+                    .frame(egui::Frame::NONE)
+                    .desired_width(f32::INFINITY),
+            ),
+        };
+        if entry.fresh {
+            entry.fresh = false;
+            response.request_focus();
+            // Opened with the caret at the end of what is there, not with the
+            // whole of it selected: a form field is *corrected* as often as it
+            // is answered, and losing an address to the first keystroke is the
+            // one thing that would make this worse than a pen.
+            if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), response.id) {
+                let at = egui::text::CCursor::new(entry.text.chars().count());
+                state
+                    .cursor
+                    .set_char_range(Some(egui::text::CCursorRange::one(at)));
+                state.store(ui.ctx(), response.id);
+            }
+        }
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.close_field(false);
+            return;
+        }
+        let landed = ui.input(|i| {
+            i.key_pressed(egui::Key::Enter) && (!multiline || i.modifiers.command)
+        });
+        if landed {
+            self.close_field(true);
+            return;
+        }
         if response.lost_focus() {
             response.request_focus();
         }
@@ -6027,8 +7637,19 @@ impl App {
                 alpha,
             );
         }
-        if let Some(v) = &self.vector {
-            ui::info::draw_page_position(&painter, area, v.page, v.page_count());
+        // The page number, which is a **control** (§6 M7): drag it to turn
+        // pages, click it to type one. In view mode as much as in edit mode —
+        // turning pages is what you do to a document you are reading.
+        if let Some((page, count)) = self.pages() {
+            let warmth = self.hovers.hover(ui::editbar::Hit::Page);
+            let typing = self.page_field.is_some();
+            if let Some(rect) =
+                ui::pagejump::draw(&painter, area, page, count, warmth, typing)
+            {
+                if !typing {
+                    ui::pagejump::tooltip(&painter, rect, count, warmth);
+                }
+            }
         }
 
         // Edit-mode chrome, over the picture and its annotations but under the
@@ -6056,8 +7677,20 @@ impl App {
         };
         self.toasts.draw(&painter, area, now, lift);
 
+        self.draw_page_field(ui, area);
+        self.draw_field_editor(ui, area, now);
+        // The combo's list, over everything on the page: a drop-down that
+        // something else drew on top of would be a list you could not read.
+        if let Some(menu) = &self.field_choices {
+            ui::formfill::draw_choices(&painter, area, menu);
+        }
+
         if self.saveas.is_some() {
             self.draw_save_as(ui, &painter, area);
+        }
+
+        if self.sigpad.is_some() {
+            self.draw_signature_pad(ui, &painter, area);
         }
 
         if self.help.open {
@@ -6445,8 +8078,9 @@ mod tests {
         );
         assert_eq!(SaveRoute::of(Some(K::Video)), Some(SaveRoute::Clip));
         assert_eq!(SaveRoute::of(Some(K::Audio)), Some(SaveRoute::Clip));
-        // Documents have no save path, and neither does "nothing open".
-        assert_eq!(SaveRoute::of(Some(K::Pdf)), None);
+        // A PDF's marks go into the pages themselves (§6 M7); a drawing has no
+        // save path at all, and neither does "nothing open".
+        assert_eq!(SaveRoute::of(Some(K::Pdf)), Some(SaveRoute::Document));
         assert_eq!(SaveRoute::of(Some(K::Svg)), None);
         assert_eq!(SaveRoute::of(None), None);
         // The three animated-ish kinds are genuinely three different answers —

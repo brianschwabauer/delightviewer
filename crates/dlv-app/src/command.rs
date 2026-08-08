@@ -117,10 +117,12 @@ commands! {
     ToolPen,          "tool-pen",         "Pen tool",                  Edit;
     ToolText,         "tool-text",        "Text tool",                 Edit;
     ToolPixelate,     "tool-pixelate",    "Pixelate tool",             Edit;
+    ToolSignature,    "tool-signature",   "Signature tool",            Edit;
+    AdoptSignature,   "adopt-signature",  "Adopt a new signature…",    Edit;
     ToolCrop,         "tool-crop",        "Crop tool",                 Edit;
     GradePanel,       "grade-panel",      "Grade panel",               Edit;
-    GradePrev,        "grade-prev",       "Previous grade slider",     Edit;
-    GradeNext,        "grade-next",       "Next grade slider",         Edit;
+    GradePrev,        "grade-prev",       "Previous grade slider, or page", Edit;
+    GradeNext,        "grade-next",       "Next grade slider, or page",     Edit;
     GradeLess,        "grade-less",       "Decrease grade slider",     Edit;
     GradeMore,        "grade-more",       "Increase grade slider",     Edit;
     CropTop,          "crop-top",         "Crop: top edge (Alt grows)",    Edit;

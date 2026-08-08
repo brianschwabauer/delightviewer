@@ -2605,6 +2605,7 @@ dependencies = [
  "chrono",
  "console_error_panic_hook",
  "console_log",
+ "image",
  "itertools 0.14.0",
  "js-sys",
  "libloading",

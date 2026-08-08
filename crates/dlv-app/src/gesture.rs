@@ -617,6 +617,10 @@ pub struct Gestures {
     /// The handoff at the moment a swipe committed, waiting for the app to
     /// navigate so the slide can start from it.
     pending_slide_from: Option<f32>,
+    /// The same, on the vertical axis: the page offset a committed swipe let go
+    /// at, waiting for the page's raster so the turn can carry on from there
+    /// rather than starting the journey over.
+    pending_page_slide_from: Option<f32>,
     /// When the sub-fit spring-back is due. The Carousel springs only after
     /// the *last* wheel event's blend has finished — springing on every tick
     /// is what made zooming out feel like a fight.
@@ -663,6 +667,7 @@ impl Gestures {
             dismiss_settle: None,
             page_settle: None,
             pending_slide_from: None,
+            pending_page_slide_from: None,
             spring_at: None,
             last_viewport_height: 600.0,
             wheel_nav: 0.0,
@@ -745,6 +750,29 @@ impl Gestures {
         self.dismiss = drop;
     }
 
+    /// Hold the **page** handoff at a given offset, for the `DLV_DEBUG_CMDS`
+    /// `pagedrag=` step (§8). Its sibling's reason: what a page turn in flight
+    /// draws is two pages at once, and there is no keyboard spelling of a
+    /// half-finished swipe to photograph it with.
+    pub fn hold_page_handoff(&mut self, offset: f32) {
+        self.page_settle = None;
+        self.page_slide = None;
+        self.page_handoff = offset;
+    }
+
+    /// Let a held page handoff go, for the `DLV_DEBUG_CMDS` `pagedrop=` step
+    /// (§8) — the release itself, which decides between turning the page and
+    /// springing back, and which seeds whichever of the two happens **from the
+    /// offset the drag was let go at**. That continuity is the one thing a held
+    /// gesture cannot show.
+    pub fn drop_page_handoff(&mut self, input: &Input) -> Vec<GestureEvent> {
+        let mut events = Vec::new();
+        if self.page_handoff != 0.0 {
+            self.settle_page_handoff(input, &mut events);
+        }
+        events
+    }
+
     /// The vertical offset the item is drawn at: a live page handoff, or the
     /// tail of a committed page turn. Added to the dismiss drop by the caller —
     /// the two can never be non-zero at once (a drag is one or the other).
@@ -794,16 +822,38 @@ impl Gestures {
     /// at the bottom. A page turn that dropped you mid-page would be the one
     /// place this viewer made you hunt for the text.
     pub fn start_page_slide(&mut self, direction: i32, input: &Input, now: Instant) {
-        let fitted = fit_size(input.content, input.viewport);
-        self.page_handoff = 0.0;
-        self.page_drag = false;
-        self.last_viewport_height = input.viewport.y;
+        // Taken before `land_on_page`, which clears it along with everything
+        // else the finished gesture left behind.
+        let carried = self.pending_page_slide_from.take();
+        self.land_on_page(direction, input);
         self.page_slide = Some(Slide {
             direction: direction as f32,
-            from: direction as f32 * input.viewport.y,
+            // **A turn continues from where the swipe let go**, exactly as the
+            // horizontal sibling's slide does (`Gestures::begin`): the pages
+            // are already part-way across the window and the transition is the
+            // rest of that motion, not a second one starting from the edge.
+            // Anything that *names* a page has nothing carried and travels the
+            // full viewport.
+            from: direction as f32 * input.viewport.y + carried.unwrap_or(0.0),
             t0: now,
             duration: PAGE_SLIDE_DURATION,
         });
+    }
+
+    /// Arrive on the new page with **no transition at all** — what a key, a
+    /// typed page number and a drag on the page control all ask for.
+    ///
+    /// Everything [`Gestures::start_page_slide`] does except the travelling:
+    /// the reading position still lands on the edge the reader is arriving
+    /// from, because that is a fact about where you are, not about how you got
+    /// there.
+    pub fn land_on_page(&mut self, direction: i32, input: &Input) {
+        let fitted = fit_size(input.content, input.viewport);
+        self.page_handoff = 0.0;
+        self.page_drag = false;
+        self.page_settle = None;
+        self.pending_page_slide_from = None;
+        self.last_viewport_height = input.viewport.y;
         self.anim = None;
         // Forward → show the top of the new page (pan pushes the content down),
         // backward → its bottom. Only when there is more page than window: at
@@ -839,6 +889,7 @@ impl Gestures {
         self.page_handoff = 0.0;
         self.page_drag = false;
         self.page_slide = None;
+        self.pending_page_slide_from = None;
         self.handoff_settle = None;
         self.dismiss_settle = None;
         self.page_settle = None;
@@ -1184,8 +1235,8 @@ impl Gestures {
             }
             Phase::PinchZoom => {
                 if self.page_handoff != 0.0 {
+                    // `settle_page_handoff` springs the rest back itself.
                     self.settle_page_handoff(input, events);
-                    self.spring_handoff_back(input.now);
                 } else if self.handoff != 0.0 {
                     self.settle_handoff(input, events);
                 } else if self.view.scale <= 1.0 + FIT_EPSILON {
@@ -1248,6 +1299,9 @@ impl Gestures {
         let moved_far = self.page_handoff.abs() > input.viewport.y * HANDOFF_COMMIT_FRACTION;
         let moved_fast = input.velocity.y.abs() > HANDOFF_FLING_VELOCITY;
         if (moved_far || moved_fast) && self.page_handoff != 0.0 {
+            // The committed turn continues from where the drag let go — the
+            // horizontal twin's line, for the horizontal twin's reason.
+            self.pending_page_slide_from = Some(self.page_handoff);
             // Dragging the page down reveals the page above it.
             events.push(GestureEvent::PageStep(if self.page_handoff > 0.0 {
                 -1
@@ -1255,8 +1309,10 @@ impl Gestures {
                 1
             }));
         }
-        self.page_handoff = 0.0;
-        self.page_drag = false;
+        // …and an *uncommitted* one springs back from there rather than
+        // vanishing: zeroing the offset here is what made a dropped page snap
+        // to nothing before either animation could be seeded from it.
+        self.spring_handoff_back(input.now);
     }
 
     /// A released, uncommitted drag animates back into place — the Carousel's
@@ -1712,6 +1768,13 @@ mod tests {
         let mut i = input(t0 + Duration::from_millis(60));
         i.pointer_released = true;
         assert_eq!(g.update(&i), vec![GestureEvent::PageStep(1)]);
+        // The pages are still where the drag left them: the release seeds what
+        // happens next *from* the drop, and does not put them back first.
+        assert!((g.page_offset(i.now) + 300.0).abs() < 0.5, "{}", g.page_offset(i.now));
+        // The app answers the event by turning the page, which is what takes
+        // the finished gesture's offset off the table.
+        g.set_pages(Some((2, 3)));
+        g.land_on_page(1, &i);
         assert_eq!(g.page_offset(i.now), 0.0);
 
         // Downward is the previous page.
@@ -1726,6 +1789,107 @@ mod tests {
         let mut i = input(t0 + Duration::from_millis(160));
         i.pointer_released = true;
         assert_eq!(g.update(&i), vec![GestureEvent::PageStep(-1)]);
+    }
+
+    /// **A dropped page carries on from where it was dropped**, committed or
+    /// not — the horizontal edge handoff's rule, on the vertical axis.
+    ///
+    /// The bug this pins: the release zeroed the offset before either animation
+    /// could be seeded from it, so a page dragged half-way across the window
+    /// snapped back to nothing and then began its journey again from the edge.
+    #[test]
+    fn a_released_page_drag_carries_on_from_the_drop() {
+        let t0 = Instant::now();
+        let drag = -300.0;
+
+        // Committed: the turn starts from the drop and finishes at home.
+        let mut g = Gestures::new();
+        g.set_pages(Some((1, 3)));
+        let mut i = input(t0);
+        i.pointer_pressed = true;
+        i.pointer_down = true;
+        g.update(&i);
+        let mut i = input(t0 + Duration::from_millis(30));
+        i.pointer_down = true;
+        i.pointer_delta = Vec2::new(0.0, drag);
+        g.update(&i);
+        let held = g.page_offset(i.now);
+        assert!((held - drag).abs() < 0.5, "{held}");
+
+        let mut i = input(t0 + Duration::from_millis(60));
+        i.pointer_released = true;
+        assert_eq!(g.update(&i), vec![GestureEvent::PageStep(1)]);
+        // The app turns the page and starts the slide. The new page picks up
+        // exactly where the old one was let go — a viewport away *less* the
+        // distance the hand already covered — and never jumps back to the edge.
+        let at = i.now;
+        g.start_page_slide(1, &i, at);
+        let from = g.page_offset(at);
+        assert!(
+            (from - (i.viewport.y + drag)).abs() < 0.5,
+            "the slide restarted from the origin: {from}"
+        );
+        assert!(from < i.viewport.y - 100.0);
+        assert!(g.page_offset(at + PAGE_SLIDE_DURATION / 2).abs() < from.abs());
+        assert_eq!(g.page_offset(at + PAGE_SLIDE_DURATION), 0.0);
+
+        // …and the *next* turn, which nothing carried into, travels the whole
+        // viewport as it always did.
+        let later = at + PAGE_SLIDE_DURATION;
+        g.start_page_slide(1, &i, later);
+        assert_eq!(g.page_offset(later), i.viewport.y);
+
+        // Uncommitted: too short to turn a page, so it springs back — from the
+        // drop, over the settle's own 300 ms, rather than vanishing on release.
+        let mut g = Gestures::new();
+        g.set_pages(Some((1, 3)));
+        let mut i = input(t0);
+        i.pointer_pressed = true;
+        i.pointer_down = true;
+        g.update(&i);
+        let mut i = input(t0 + Duration::from_millis(30));
+        i.pointer_down = true;
+        i.pointer_delta = Vec2::new(0.0, -40.0);
+        g.update(&i);
+        let mut i = input(t0 + Duration::from_millis(600));
+        i.pointer_released = true;
+        assert_eq!(g.update(&i), vec![], "40 px is not a page turn");
+        assert!((g.page_offset(i.now) + 40.0).abs() < 0.5, "it snapped instead of springing");
+        assert!(g.page_offset(i.now + Duration::from_millis(150)).abs() < 40.0);
+        assert_eq!(g.page_offset(i.now + Duration::from_millis(400)), 0.0);
+    }
+
+    /// **A swipe travels; a key arrives.** The committed swipe hands over to a
+    /// slide that starts a viewport away and eases in, and everything else —
+    /// `↑`/`↓`, a typed page number, a drag on the page control — lands with
+    /// no transition at all, which is what `←`/`→` between files have always
+    /// done.
+    #[test]
+    fn only_a_swipe_slides_a_page_in() {
+        let t0 = Instant::now();
+        let i = input(t0);
+
+        let mut swiped = Gestures::new();
+        swiped.set_pages(Some((1, 3)));
+        swiped.start_page_slide(1, &i, t0);
+        assert!(swiped.is_animating(t0), "a committed swipe has a slide to run");
+        assert_eq!(swiped.page_offset(t0), i.viewport.y, "it starts a page away");
+        assert!(swiped.page_offset(t0 + PAGE_SLIDE_DURATION / 2) < i.viewport.y);
+        assert_eq!(swiped.page_offset(t0 + PAGE_SLIDE_DURATION), 0.0);
+
+        let mut keyed = Gestures::new();
+        keyed.set_pages(Some((1, 3)));
+        keyed.land_on_page(1, &i);
+        assert_eq!(keyed.page_offset(t0), 0.0, "a key has nowhere to travel from");
+        assert!(!keyed.is_animating(t0), "and nothing to animate");
+
+        // Either way the live handoff a drag left behind is cleared, so a page
+        // turn never inherits the offset of the gesture before it.
+        for g in [&mut swiped, &mut keyed] {
+            g.page_handoff = 40.0;
+            g.land_on_page(-1, &i);
+            assert_eq!(g.page_handoff, 0.0);
+        }
     }
 
     /// …but the quick-look dismiss is not lost: on the first page there is no

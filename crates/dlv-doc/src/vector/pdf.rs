@@ -19,15 +19,30 @@
 //!
 //! ## Threading
 //!
-//! pdfium's bindings are a process-global singleton (pdfium-render enforces
-//! this itself), and its handles are not thread-safe. The single [`Pdfium`]
-//! instance is therefore created on — and leaked to — the first thread that
-//! asks for one, and a [`PdfDoc`] must be opened and rendered on that same
-//! thread. In the app that thread is the vector worker; in the tests it is
-//! whichever thread the one PDF test runs on, which is why there is exactly
-//! one.
+//! pdfium's bindings are a process-global singleton — pdfium-render enforces
+//! that itself: a second `bind_to_library` on any thread fails with
+//! `AlreadyInitialized`. The single [`Pdfium`] instance is therefore global
+//! here too, created once and leaked, and handed to whichever thread asks.
+//!
+//! **pdfium itself is not thread-safe**, and pdfium-render's `thread_safe`
+//! feature does less about that than its name suggests: it adds `Send` and
+//! `Sync` to the handle types and serializes one internal cache, and nothing
+//! else. Two threads inside the library at once — the vector worker
+//! rasterizing a page while the save worker writes an edited copy
+//! (`crate::pdfsave`) — segfaults, reproducibly.
+//!
+//! So the serialization is **ours**: [`lock`] is a process-global mutex that
+//! every entry into pdfium in this crate takes for the whole of what it is
+//! doing — opening a document, rendering a page, saving one, and closing one.
+//! Two threads may hold documents; only one may be inside the library. What it
+//! costs is that a page render waits for a save to finish, which is single
+//! milliseconds and nobody can feel; what it buys is that the two workers
+//! cannot crash the process.
+//!
+//! A [`PdfDoc`] is still un-`Send` and stays on the thread that opened it: the
+//! mutex makes concurrent *calls* safe, not one handle used from two places.
 
-use std::cell::OnceCell;
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::path::{Path, PathBuf};
 
 use pdfium_render::prelude::{PdfDocument, PdfRenderConfig, Pdfium};
@@ -60,57 +75,90 @@ fn candidates() -> Vec<PathBuf> {
     out
 }
 
-/// The process's one pdfium instance, created on first use.
+/// The process's one pdfium instance, created on first use and shared by every
+/// thread that asks (see the module docs on why that is safe, and why it was
+/// once per-thread).
 ///
-/// `Box::leak` rather than a lazily-initialized global because `Pdfium` holds a
-/// raw font-provider pointer and so is neither `Send` nor `Sync`; leaking it
-/// gives the `'static` lifetime every [`PdfDocument`] needs without an unsafe
-/// `impl` or a self-referential struct.
-fn pdfium() -> Result<&'static Pdfium> {
-    thread_local! {
-        static INSTANCE: OnceCell<&'static Pdfium> = const { OnceCell::new() };
+/// `Box::leak` gives the `'static` lifetime every [`PdfDocument`] needs without
+/// a self-referential struct; the leak is one instance for the life of the
+/// process, which is what a singleton is.
+pub(crate) fn pdfium() -> Result<&'static Pdfium> {
+    static INSTANCE: OnceLock<&'static Pdfium> = OnceLock::new();
+    if let Some(p) = INSTANCE.get() {
+        return Ok(*p);
     }
-    INSTANCE.with(|cell| {
-        if let Some(p) = cell.get() {
-            return Ok(*p);
-        }
-        let mut last = None;
-        let bindings = candidates()
-            .into_iter()
-            .find_map(|path| match Pdfium::bind_to_library(&path) {
-                Ok(b) => {
-                    log::debug!("pdfium: loaded {}", path.display());
-                    Some(b)
-                }
-                Err(e) => {
-                    log::debug!("pdfium: {} — {e}", path.display());
-                    last = Some(e);
-                    None
-                }
-            })
-            .or_else(|| match Pdfium::bind_to_system_library() {
-                Ok(b) => {
-                    log::debug!("pdfium: loaded from the system library path");
-                    Some(b)
-                }
-                Err(e) => {
-                    last = Some(e);
-                    None
-                }
-            });
-        let Some(bindings) = bindings else {
-            log::warn!("pdfium: no usable libpdfium ({last:?})");
-            return Err(DocError::Decode(MISSING.into()));
-        };
-        let instance: &'static Pdfium = Box::leak(Box::new(Pdfium::new(bindings)));
-        let _ = cell.set(instance);
-        Ok(instance)
-    })
+    // **First use is serialized.** Two threads opening their first PDF at the
+    // same moment would otherwise both walk the candidate list, and the one
+    // that lost would be told `AlreadyInitialized` by every candidate on it —
+    // and would then report "PDF support needs libpdfium" about a library that
+    // had just loaded perfectly well on the other thread.
+    //
+    // A lock of its own rather than [`lock`], and the distinction matters: the
+    // library lock is held across whole operations, and `crate::form` calls
+    // this *inside* one of them. Binding is safe to serialize separately
+    // because nothing can be inside pdfium before it is bound — every path into
+    // the library in this crate comes through this function first.
+    static BINDING: Mutex<()> = Mutex::new(());
+    let _binding = BINDING.lock().unwrap_or_else(|e| e.into_inner());
+    // The winner set it while this thread was waiting, and the winner's
+    // instance is the process's instance.
+    if let Some(p) = INSTANCE.get() {
+        return Ok(*p);
+    }
+    let mut last = None;
+    let bindings = candidates()
+        .into_iter()
+        .find_map(|path| match Pdfium::bind_to_library(&path) {
+            Ok(b) => {
+                log::debug!("pdfium: loaded {}", path.display());
+                Some(b)
+            }
+            Err(e) => {
+                log::debug!("pdfium: {} — {e}", path.display());
+                last = Some(e);
+                None
+            }
+        })
+        .or_else(|| match Pdfium::bind_to_system_library() {
+            Ok(b) => {
+                log::debug!("pdfium: loaded from the system library path");
+                Some(b)
+            }
+            Err(e) => {
+                last = Some(e);
+                None
+            }
+        });
+    let Some(bindings) = bindings else {
+        log::warn!("pdfium: no usable libpdfium ({last:?})");
+        return Err(DocError::Decode(MISSING.into()));
+    };
+    // Whoever gets here is the process's instance: the bind above happened
+    // under `BINDING`, and every thread that took it after this one finds
+    // `INSTANCE` already set and never reaches this line.
+    let instance: &'static Pdfium = Box::leak(Box::new(Pdfium::new(bindings)));
+    Ok(*INSTANCE.get_or_init(|| instance))
+}
+
+/// Exclusive access to the library, for the whole of one operation.
+///
+/// Every path in this crate that calls into pdfium holds this while it does —
+/// see the module docs for why the crate's own `thread_safe` feature is not
+/// enough. A poisoned mutex is recovered rather than propagated: the lock
+/// guards a C library that has no state of *ours* to be left inconsistent, and
+/// refusing to open a PDF for the rest of the session because one save panicked
+/// would be the worse failure.
+pub(crate) fn lock() -> MutexGuard<'static, ()> {
+    static LIBRARY: Mutex<()> = Mutex::new(());
+    LIBRARY.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// An open PDF. Not `Send` — see the module docs.
 pub struct PdfDoc {
-    document: PdfDocument<'static>,
+    /// `Option` only so that [`Drop`] can close it **under the lock**: letting
+    /// a document close on one thread while another is rendering is the same
+    /// race every other call here is guarded against.
+    document: Option<PdfDocument<'static>>,
     /// Page sizes in points, read once at open: the app needs them to lay a
     /// page out before it has any pixels, and pdfium charges for each lookup.
     sizes: Vec<(f32, f32)>,
@@ -119,6 +167,7 @@ pub struct PdfDoc {
 impl PdfDoc {
     pub fn open(path: &Path) -> Result<PdfDoc> {
         let pdfium = pdfium()?;
+        let _guard = lock();
         let document = pdfium
             .load_pdf_from_file(path, None)
             .map_err(|e| DocError::Decode(format!("pdf: {e}")))?;
@@ -129,7 +178,17 @@ impl PdfDoc {
                 .map(|p| (p.width().value, p.height().value))
                 .collect()
         };
-        Ok(PdfDoc { document, sizes })
+        Ok(PdfDoc {
+            document: Some(document),
+            sizes,
+        })
+    }
+}
+
+impl Drop for PdfDoc {
+    fn drop(&mut self) {
+        let _guard = lock();
+        self.document.take();
     }
 }
 
@@ -142,11 +201,29 @@ impl VectorDoc for PdfDoc {
         self.sizes.get(page).copied()
     }
 
+    /// The form's fields, read once per open and carried across on the
+    /// [`crate::vector::VectorInfo`] (§6 M8).
+    ///
+    /// Read here rather than on demand because the form-fill environment
+    /// belongs to *this* document on *this* thread, and because the answer
+    /// cannot change while the file is open — a document's questions are its
+    /// author's, and only a save rewrites them.
+    fn fields(&self) -> Vec<crate::form::Field> {
+        let _guard = lock();
+        match &self.document {
+            Some(document) => crate::form::read(document),
+            None => Vec::new(),
+        }
+    }
+
     fn render(&self, page: usize, width: u32, height: u32) -> Result<PageImage> {
         let index = i32::try_from(page)
             .map_err(|_| DocError::Decode(format!("pdf: no page {page}")))?;
-        let page = self
-            .document
+        let _guard = lock();
+        let Some(document) = &self.document else {
+            return Err(DocError::Decode("pdf: document is closed".into()));
+        };
+        let page = document
             .pages()
             .get(index)
             .map_err(|e| DocError::Decode(format!("pdf: page {index}: {e}")))?;

@@ -249,6 +249,18 @@ impl VectorView {
         }
     }
 
+    /// Open on `page` rather than on the first one.
+    ///
+    /// For the one case where a document is re-read and the reader has not
+    /// gone anywhere: an **overwrite** rewrites the file under the view, and
+    /// coming back to page 1 of a document you were reading page 12 of is the
+    /// save throwing away your place. There is no texture for it yet, so the
+    /// page-shaped blank stands in for the moment it takes to rasterize —
+    /// which is exactly what a cold open does.
+    pub fn start_on(&mut self, page: usize) {
+        self.page = page.min(self.page_count().saturating_sub(1));
+    }
+
     pub fn page_count(&self) -> usize {
         self.info.page_count()
     }
@@ -267,6 +279,66 @@ impl VectorView {
             size: self.nominal(),
             orientation: Orientation::Normal,
         })
+    }
+
+    /// The texture for a page that is **not** the one on screen, if the cache
+    /// happens to hold it — what the swipe draws above and below the page it
+    /// is carrying, so the two move as one strip.
+    ///
+    /// It does not touch the LRU: a page nobody has turned to is not a page
+    /// that has been used, and letting a neighbour outrank the page you are
+    /// reading is how a cache of four starts evicting the wrong thing.
+    pub fn peek(&self, page: usize) -> Option<PageTexture> {
+        let entry = self.cache.entries.iter().find(|e| e.key.page == page)?;
+        Some(PageTexture {
+            id: entry.id,
+            size: nominal_size(self.info.page_size(page)),
+            orientation: Orientation::Normal,
+        })
+    }
+
+    /// The page **before** and the page **after** the one on screen, as far as
+    /// the document goes.
+    pub fn neighbours(&self) -> (Option<usize>, Option<usize>) {
+        let count = self.page_count();
+        (
+            self.page.checked_sub(1),
+            (self.page + 1 < count).then_some(self.page + 1),
+        )
+    }
+
+    /// A neighbouring page worth rendering while nothing else is, or `None`.
+    ///
+    /// **The swipe is why this exists.** A vertical drag shows two pages
+    /// sliding together, and a page with no texture cannot slide; asking for
+    /// it at the moment the finger goes down is asking for a rasterize inside
+    /// a gesture, which is exactly the stall the whole pipeline is arranged to
+    /// avoid. So the neighbours are drawn *before* they are wanted, on the
+    /// condition that costs nothing: only once the page on screen is showing
+    /// the raster it wants, with the debounce quiet and no render in flight.
+    /// A zoom therefore always wins the worker, and a document being read at
+    /// rest quietly acquires its two neighbours.
+    ///
+    /// Forward first: reading is forward, and the next page is the one the
+    /// hand is about to ask for.
+    pub fn prerender(&self, viewport: Vec2, scale: f32) -> Option<RenderKey> {
+        if self.pending.is_some() || self.dirty_since.is_some() || self.switching.is_some() {
+            return None;
+        }
+        // Only with the page on screen already right. Anything else means the
+        // reader's own page is the one that needs the worker.
+        if self.current != Some(self.wanted(viewport, scale, self.page)) {
+            return None;
+        }
+        let want = next_neighbour(self.page, self.page_count(), |p| self.cache.has(p))?;
+        Some(self.wanted(viewport, scale, want))
+    }
+
+    /// Note a render this view asked for outside [`VectorView::tick`] — the
+    /// neighbour prerender, whose answer has to be waited for like any other
+    /// so that two frames do not queue the same page twice.
+    pub fn requested(&mut self, key: RenderKey) {
+        self.pending = Some(key);
     }
 
     /// The raster size this page wants right now, given the viewport and zoom.
@@ -408,6 +480,20 @@ impl VectorView {
     }
 }
 
+/// Which neighbouring page to draw next, given which ones are already drawn.
+///
+/// Pulled out of [`VectorView::prerender`] so the *choice* can be tested
+/// without a GPU: the rest of that method is the conditions under which the
+/// worker is free, and this is the one decision it makes.
+///
+/// Forward first, and `None` once both neighbours exist — a page that has been
+/// rendered at any size is a page the swipe has something to draw.
+fn next_neighbour(page: usize, count: usize, cached: impl Fn(usize) -> bool) -> Option<usize> {
+    let after = (page + 1 < count).then_some(page + 1);
+    let before = page.checked_sub(1);
+    [after, before].into_iter().flatten().find(|p| !cached(*p))
+}
+
 /// What a page-navigation request turned into.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PageStep {
@@ -434,6 +520,7 @@ mod tests {
             VectorInfo {
                 kind: DocKind::Pdf,
                 pages: vec![(612.0, 792.0); pages],
+                fields: Vec::new(),
             },
         )
     }
@@ -526,6 +613,59 @@ mod tests {
         // A single-page document never pages at all.
         let mut one = letter(1);
         assert_eq!(one.step_page(1, VIEWPORT, 1.0), PageStep::None);
+    }
+
+    /// The neighbours are drawn **before** they are wanted, and only out of an
+    /// idle worker: a swipe carries two pages, and a page with no texture
+    /// cannot slide.
+    #[test]
+    fn the_pages_either_side_are_rendered_while_nothing_else_is() {
+        let mut v = letter(5);
+        v.page = 2;
+        assert_eq!(v.neighbours(), (Some(1), Some(3)));
+
+        // Nothing until the page on screen is showing what it wants: a zoom
+        // always gets the worker first.
+        assert_eq!(v.prerender(VIEWPORT, 1.0), None);
+        v.current = Some(v.wanted(VIEWPORT, 1.0, 2));
+        // Forward first — reading is forward.
+        let next = v.prerender(VIEWPORT, 1.0).expect("the page after");
+        assert_eq!(next.page, 3);
+        assert_eq!(next, v.wanted(VIEWPORT, 1.0, 3), "at the page's own size");
+        // …and it is not asked for twice while it is in flight.
+        v.requested(next);
+        assert_eq!(v.prerender(VIEWPORT, 1.0), None);
+        // Nor while a page turn is waiting for its own raster.
+        v.pending = None;
+        v.switching = Some((3, 1));
+        assert_eq!(v.prerender(VIEWPORT, 1.0), None);
+        v.switching = None;
+        // Nor while the debounce is still counting.
+        v.dirty_since = Some(Instant::now());
+        assert_eq!(v.prerender(VIEWPORT, 1.0), None);
+        v.dirty_since = None;
+
+        // With one drawn the other is next, and with both there is nothing
+        // left to do — the choice itself, without a GPU to hold a texture.
+        assert_eq!(next_neighbour(2, 5, |_| false), Some(3));
+        assert_eq!(next_neighbour(2, 5, |p| p == 3), Some(1));
+        assert_eq!(next_neighbour(2, 5, |p| p == 1 || p == 3), None);
+        // The ends of the document have one neighbour, not two.
+        assert_eq!(next_neighbour(0, 5, |_| false), Some(1));
+        assert_eq!(next_neighbour(0, 5, |p| p == 1), None);
+        assert_eq!(next_neighbour(4, 5, |_| false), Some(3));
+        assert_eq!(next_neighbour(0, 1, |_| false), None);
+
+        // A page that has never been rendered has no texture to peek at, and
+        // peeking does not count as a use — a neighbour must never outrank the
+        // page being read.
+        let clock = v.cache.clock;
+        assert!(v.peek(3).is_none());
+        assert_eq!(v.cache.clock, clock, "a peek counted as a use");
+        v.page = 0;
+        assert_eq!(v.neighbours(), (None, Some(1)));
+        v.page = 4;
+        assert_eq!(v.neighbours(), (Some(3), None));
     }
 
     /// The nominal size is what the view transform sees, and it is the same at

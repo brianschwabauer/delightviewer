@@ -113,6 +113,20 @@ const ROW_ICON: f32 = 14.0;
 const ROW_FONT: f32 = 11.5;
 /// Between a row's name and the shortcut on its right.
 const ROW_KEY_GAP: f32 = 22.0;
+/// The signature dropdown's rows: taller than a menu row, because each one
+/// carries a small picture of the signature rather than an icon of a tool.
+const SIG_ROW_H: f32 = 30.0;
+const SIG_PREVIEW_W: f32 = 62.0;
+/// The remove button at the right of an adopted signature's row, and the room
+/// the row keeps clear for it — a small `×`, the app's own way out of a thing,
+/// sized like a menu icon and given a pad's worth of air on either side so a
+/// long name never runs into it.
+const SIG_REMOVE: f32 = 13.0;
+const SIG_REMOVE_W: f32 = SIG_REMOVE + ROW_PAD * 2.0;
+/// The last row of the signature list, always — the way to make another one,
+/// and on a first run the only row there is.
+pub const ADOPT_ROW: &str = "Adopt a new signature…";
+
 /// The hover tooltip: what the strip stopped printing on every button.
 const TIP_FONT: f32 = 11.0;
 const TIP_KEY_FONT: f32 = 10.0;
@@ -210,6 +224,16 @@ impl SaveItem {
                 SaveItem::Discard,
                 SaveItem::Trash,
             ],
+            // A page is not a picture on the clipboard, and "this frame" of a
+            // document is a page — which is §6 M9's image tab, not this
+            // milestone's.
+            Media::Document => &[
+                SaveItem::Save,
+                SaveItem::SaveAs,
+                SaveItem::Overwrite,
+                SaveItem::Discard,
+                SaveItem::Trash,
+            ],
             // No picture in a sound file to take a frame out of.
             Media::Audio => &[
                 SaveItem::Save,
@@ -222,6 +246,19 @@ impl SaveItem {
     }
 }
 
+/// A row of the signature dropdown (§6 M9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SignatureRow {
+    /// One adopted signature, by its index in the session's list.
+    Pick(usize),
+    /// The `×` at the right of that same row: forget this signature, and take
+    /// its file with it. A list you can only ever add to is a list that fills
+    /// up with a name you spelled wrong once.
+    Remove(usize),
+    /// The last row, always: the way to make another one.
+    Adopt,
+}
+
 /// What a click on the strip meant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Hit {
@@ -230,6 +267,11 @@ pub enum Hit {
     ShapeMenu,
     /// A row of that list.
     Shape(Tool),
+    /// The signature slot's caret — open or close the list of adopted
+    /// signatures.
+    SignatureMenu,
+    /// A row of *that* list.
+    Signature(SignatureRow),
     /// One of the one-shot keys — in/out, cut — or the grade mode.
     Action(Action),
     /// The close button at the head of the strip — the way back to preview
@@ -258,6 +300,11 @@ pub enum Hit {
     /// rather than standing up a second `Hovers` that could disagree with this
     /// one about where the pointer is.
     ExportRow(usize),
+    /// The **page number** in the corner (`ui::pagejump`), which is not on the
+    /// strip either and borrows a variant for exactly the reason the dialog's
+    /// rows do: one hover tracker for all the chrome is what keeps two
+    /// controls from being warm at once.
+    Page,
 }
 
 /// The strip's geometry, computed once and used by both the painter and the
@@ -272,6 +319,11 @@ pub struct Layout {
     pub shape: Option<(usize, Rect)>,
     pub shape_menu: Vec<(Tool, Rect)>,
     pub shape_menu_rect: Option<Rect>,
+    /// Which of `tools` is the signature slot, and the caret's own target
+    /// inside it.
+    pub signature: Option<(usize, Rect)>,
+    pub signature_menu: Vec<(SignatureRow, Rect)>,
+    pub signature_menu_rect: Option<Rect>,
     /// The one visible swatch — the colour in hand, and the dropdown's button.
     pub palette: Option<Rect>,
     /// The dropdown's cells, empty unless it is open.
@@ -301,8 +353,10 @@ const PALETTE_W: f32 = PAD + SWATCH + 5.0 + CARET_W + PAD;
 fn mode_actions(media: Media) -> &'static [Action] {
     match media {
         // No picture to grade — an audio edit is its in and out and nothing
-        // else.
-        Media::Audio => &[],
+        // else — and nothing anybody wants graded on a page of type. The
+        // button is *absent* rather than greyed: a control that cannot do
+        // anything here is a control this document does not have.
+        _ if !media.has_grade() => &[],
         _ => &[Action::Grade],
     }
 }
@@ -311,7 +365,7 @@ fn mode_actions(media: Media) -> &'static [Action] {
 fn clip_actions(media: Media) -> &'static [Action] {
     match media {
         Media::Video | Media::Audio => &[Action::SetIn, Action::SetOut, Action::Cut],
-        Media::Still | Media::Animated => &[],
+        Media::Still | Media::Animated | Media::Document => &[],
     }
 }
 
@@ -401,8 +455,11 @@ pub fn layout(area: Rect, state: &EditState, painter: &Painter) -> Layout {
         n => n as f32 * slot + (n - 1) as f32 * GAP,
     };
     // The shape slot is wider than the rest of its group: it carries a caret.
-    let tools_w = row_w(tool_list.len(), SLOT_W)
-        + if shape_slot.is_some() { MENU_SLOT_W - SLOT_W } else { 0.0 };
+    // The shape slot and the signature slot are both wider than the rest of
+    // their group: each carries a caret.
+    let carets = usize::from(shape_slot.is_some())
+        + tool_list.iter().filter(|t| **t == Tool::Signature).count();
+    let tools_w = row_w(tool_list.len(), SLOT_W) + carets as f32 * (MENU_SLOT_W - SLOT_W);
     let modes_w = match (tools_w, modes.len()) {
         (_, 0) => tools_w,
         (0.0, n) => row_w(n, SLOT_W),
@@ -462,22 +519,25 @@ pub fn layout(area: Rect, state: &EditState, painter: &Painter) -> Layout {
     // ── Modes: the tools, then the grade ────────────────────────────────────
     let mut tools = Vec::with_capacity(tool_list.len());
     let mut shape = None;
+    let mut signature = None;
     let mut actions = Vec::with_capacity(modes.len() + clips.len());
     if modes_w > 0.0 {
         divider(&mut x);
         for (i, &tool) in tool_list.iter().enumerate() {
-            let w = if Some(i) == shape_slot { MENU_SLOT_W } else { SLOT_W };
+            let wears_caret = Some(i) == shape_slot || tool == Tool::Signature;
+            let w = if wears_caret { MENU_SLOT_W } else { SLOT_W };
             let r = slot(x, w);
-            if Some(i) == shape_slot {
+            if wears_caret {
                 // The caret owns the right end of the slot; the rest of it is
-                // the shape itself.
-                shape = Some((
-                    i,
-                    Rect::from_min_max(
-                        egui::pos2(r.right() - PAD - CARET_W, r.top()),
-                        r.right_bottom(),
-                    ),
-                ));
+                // the tool itself.
+                let caret = Rect::from_min_max(
+                    egui::pos2(r.right() - PAD - CARET_W, r.top()),
+                    r.right_bottom(),
+                );
+                match tool {
+                    Tool::Signature => signature = Some((i, caret)),
+                    _ => shape = Some((i, caret)),
+                }
             }
             tools.push((tool, r));
             x += w + GAP;
@@ -580,6 +640,58 @@ pub fn layout(area: Rect, state: &EditState, painter: &Painter) -> Layout {
         }
     }
 
+    // The `×` at the right end of an adopted signature's row: the full width
+    // the row keeps clear for it, so the target is a comfortable one rather
+    // than a 13 px glyph.
+    let remove_rect = |row: Rect| {
+        Rect::from_min_size(
+            egui::pos2(row.right() - SIG_REMOVE_W, row.top()),
+            Vec2::new(SIG_REMOVE_W, row.height()),
+        )
+    };
+    let mut signature_menu = Vec::new();
+    let mut signature_menu_rect = None;
+    if state.signature_menu_open {
+        if let Some((i, _)) = signature {
+            let n = state.signatures.len() + 1;
+            let mut width: f32 = SIG_PREVIEW_W
+                + ROW_PAD * 3.0
+                + SIG_REMOVE_W
+                + text_width(painter, ADOPT_ROW, ROW_FONT);
+            for sig in &state.signatures {
+                width = width.max(
+                    SIG_PREVIEW_W
+                        + ROW_PAD * 3.0
+                        + SIG_REMOVE_W
+                        + text_width(painter, &sig.label, ROW_FONT),
+                );
+            }
+            let height = SIG_ROW_H * n as f32 + MENU_PAD * 2.0;
+            let mut left = tools[i].1.center().x - width / 2.0;
+            left = left.clamp(
+                area.left() + MARGIN,
+                (area.right() - MARGIN - width).max(area.left() + MARGIN),
+            );
+            let plate = Rect::from_min_size(
+                egui::pos2(left, rect.bottom() + 6.0),
+                Vec2::new(width, height),
+            );
+            let row_at = |n: usize| {
+                Rect::from_min_size(
+                    egui::pos2(plate.left() + MENU_PAD, plate.top() + MENU_PAD + n as f32 * SIG_ROW_H),
+                    Vec2::new(plate.width() - MENU_PAD * 2.0, SIG_ROW_H),
+                )
+            };
+            for k in 0..state.signatures.len() {
+                let row = row_at(k);
+                signature_menu.push((SignatureRow::Pick(k), row));
+                signature_menu.push((SignatureRow::Remove(k), remove_rect(row)));
+            }
+            signature_menu.push((SignatureRow::Adopt, row_at(state.signatures.len())));
+            signature_menu_rect = Some(plate);
+        }
+    }
+
     let mut save_menu = Vec::new();
     let mut save_menu_rect = None;
     if state.save_menu_open {
@@ -600,6 +712,9 @@ pub fn layout(area: Rect, state: &EditState, painter: &Painter) -> Layout {
         shape,
         shape_menu,
         shape_menu_rect,
+        signature,
+        signature_menu,
+        signature_menu_rect,
         palette,
         menu,
         menu_rect,
@@ -642,6 +757,22 @@ pub fn hit(layout: &Layout, pos: Pos2) -> Option<Hit> {
     if layout.shape_menu_rect.is_some_and(|m| m.contains(pos)) {
         return Some(Hit::ShapeMenu);
     }
+    // The `×` before the row it sits on: it is *inside* that row, and a click
+    // that both removed a signature and selected it would be two answers to
+    // one press.
+    for (row, r) in &layout.signature_menu {
+        if matches!(row, SignatureRow::Remove(_)) && r.contains(pos) {
+            return Some(Hit::Signature(*row));
+        }
+    }
+    for (row, r) in &layout.signature_menu {
+        if r.contains(pos) {
+            return Some(Hit::Signature(*row));
+        }
+    }
+    if layout.signature_menu_rect.is_some_and(|m| m.contains(pos)) {
+        return Some(Hit::SignatureMenu);
+    }
     for (item, r) in &layout.save_menu {
         if r.contains(pos) {
             return Some(Hit::SaveAction(*item));
@@ -656,6 +787,11 @@ pub fn hit(layout: &Layout, pos: Pos2) -> Option<Hit> {
     if let Some((_, caret)) = layout.shape {
         if caret.contains(pos) {
             return Some(Hit::ShapeMenu);
+        }
+    }
+    if let Some((_, caret)) = layout.signature {
+        if caret.contains(pos) {
+            return Some(Hit::SignatureMenu);
         }
     }
     for (tool, r) in &layout.tools {
@@ -701,6 +837,7 @@ pub fn covers(layout: &Layout, pos: Pos2) -> bool {
     layout.rect.contains(pos)
         || layout.menu_rect.is_some_and(|m| m.contains(pos))
         || layout.shape_menu_rect.is_some_and(|m| m.contains(pos))
+        || layout.signature_menu_rect.is_some_and(|m| m.contains(pos))
         || layout.save_menu_rect.is_some_and(|m| m.contains(pos))
 }
 
@@ -746,6 +883,7 @@ pub fn draw(painter: &Painter, layout: &Layout, state: &EditState, hovers: &Hove
     // Tools: the picture and the key, boxed when active.
     for (i, (tool, r)) in layout.tools.iter().enumerate() {
         let is_shape = layout.shape.map(|(s, _)| s) == Some(i);
+        let is_sig = layout.signature.map(|(s, _)| s) == Some(i);
         let target = Hit::Tool(*tool);
         // The grade is a mode, and while it is on it is *the* mode: leaving the
         // hand lit beside it would be two boxes claiming the same thing.
@@ -754,22 +892,22 @@ pub fn draw(painter: &Painter, layout: &Layout, state: &EditState, hovers: &Hove
             painter,
             *r,
             active,
-            hovers.hover(target).max(if is_shape {
-                hovers.hover(Hit::ShapeMenu)
-            } else {
-                0.0
+            hovers.hover(target).max(match (is_shape, is_sig) {
+                (true, _) => hovers.hover(Hit::ShapeMenu),
+                (_, true) => hovers.hover(Hit::SignatureMenu),
+                _ => 0.0,
             }),
             hovers.press(target),
-            // The caret takes the right end of the shape slot, so its picture
-            // sits in what is left rather than in the middle of the whole slot.
-            if is_shape { CARET_W + 4.0 } else { 0.0 },
+            // The caret takes the right end of a menu slot, so its picture sits
+            // in what is left rather than in the middle of the whole slot.
+            if is_shape || is_sig { CARET_W + 4.0 } else { 0.0 },
             |p, at, ink| icon(p, *tool, at, ink),
         );
-        if is_shape {
+        if is_shape || is_sig {
             caret(
                 painter,
                 egui::pos2(face.right() - PAD - CARET_W / 2.0, face.center().y),
-                state.shape_menu_open,
+                if is_sig { state.signature_menu_open } else { state.shape_menu_open },
             );
         }
     }
@@ -920,7 +1058,10 @@ pub fn draw(painter: &Painter, layout: &Layout, state: &EditState, hovers: &Hove
     // stands down while the pointer is on a button. Not drawn at all while a
     // dropdown is open: the menu is already spelling out names and keys, in the
     // same place this would land.
-    let menu_open = state.palette_open || state.shape_menu_open || state.save_menu_open;
+    let menu_open = state.palette_open
+        || state.shape_menu_open
+        || state.signature_menu_open
+        || state.save_menu_open;
     let tip = match menu_open {
         true => None,
         false => hovers.hottest().and_then(|(hit, warmth)| {
@@ -1001,6 +1142,67 @@ pub fn draw(painter: &Painter, layout: &Layout, state: &EditState, hovers: &Hove
         }
     }
 
+    if let Some(plate_rect) = layout.signature_menu_rect {
+        card(painter, plate_rect);
+        for (row, r) in &layout.signature_menu {
+            let target = Hit::Signature(*row);
+            let (hover, press) = (hovers.hover(target), hovers.press(target));
+            let r = pressed_rect(*r, press);
+            match row {
+                SignatureRow::Pick(i) => {
+                    let Some(sig) = state.signatures.get(*i) else { continue };
+                    let active = state.signature == Some(*i);
+                    plate(painter, r, active, hover);
+                    let box_ = Rect::from_min_size(
+                        egui::pos2(r.left() + ROW_PAD, r.top() + 5.0),
+                        Vec2::new(SIG_PREVIEW_W, r.height() - 10.0),
+                    );
+                    super::signature::preview(painter, sig, box_, if active { ACCENT } else { TEXT });
+                    painter.text(
+                        egui::pos2(box_.right() + ROW_PAD, r.center().y),
+                        Align2::LEFT_CENTER,
+                        &sig.label,
+                        FontId::proportional(ROW_FONT),
+                        if active { ACCENT } else { mix(TEXT_DIM, TEXT, hover) },
+                    );
+                }
+                // The `×`, drawn over the row it belongs to and warming on its
+                // own: the row says "place this one" and this says "forget
+                // it", and the two must be able to look different under the
+                // same pointer.
+                SignatureRow::Remove(_) => {
+                    if hover > 0.0 {
+                        plate(painter, r, false, hover);
+                    }
+                    close_icon(
+                        painter,
+                        Rect::from_center_size(r.center(), Vec2::splat(SIG_REMOVE)),
+                        mix(TEXT_DIM, TEXT, hover),
+                    );
+                }
+                // The way to make another one, and — on a first run — the only
+                // row there is, which is what makes an empty list still a list
+                // rather than an empty plate nobody can act on.
+                SignatureRow::Adopt => {
+                    plate(painter, r, false, hover);
+                    let ink = mix(TEXT_DIM, TEXT, hover);
+                    let at = Rect::from_center_size(
+                        egui::pos2(r.left() + ROW_PAD + ROW_ICON / 2.0, r.center().y),
+                        Vec2::splat(ROW_ICON),
+                    );
+                    plus_icon(painter, at, ink);
+                    painter.text(
+                        egui::pos2(at.right() + ROW_PAD, r.center().y),
+                        Align2::LEFT_CENTER,
+                        ADOPT_ROW,
+                        FontId::proportional(ROW_FONT),
+                        ink,
+                    );
+                }
+            }
+        }
+    }
+
     if let Some(plate_rect) = layout.save_menu_rect {
         card(painter, plate_rect);
         for (item, r) in &layout.save_menu {
@@ -1036,8 +1238,18 @@ fn tip_for(hit: Hit, state: &EditState) -> Option<(String, &'static str)> {
         // an annotation back up (`edit::annotate::select`). The tooltip is
         // where anyone finds out the second half exists.
         Hit::Tool(Tool::Pan) => ("select / pan".to_string(), "v"),
+        // The signature slot says *which* signature it would place, since the
+        // picture on the button is a pen and not the name.
+        Hit::Tool(Tool::Signature) => (
+            match state.chosen_signature() {
+                Some(sig) => format!("sign · {}", sig.label),
+                None => "adopt a signature".to_string(),
+            },
+            "n",
+        ),
         Hit::Tool(tool) => (tool.label().to_string(), tool.key()),
         Hit::ShapeMenu => ("shapes".to_string(), "hold"),
+        Hit::SignatureMenu => ("signatures".to_string(), "hold"),
         // The one place these names and keys are written down, now that the
         // buttons no longer wear their letters.
         Hit::Action(Action::Grade) => ("grade".to_string(), "g"),
@@ -1068,7 +1280,14 @@ fn tip_for(hit: Hit, state: &EditState) -> Option<(String, &'static str)> {
         ),
         Hit::Save => ("save a new version".to_string(), "s"),
         Hit::SaveMenu => ("more actions".to_string(), "hold"),
-        Hit::Color(_) | Hit::Shape(_) | Hit::SaveAction(_) | Hit::ExportRow(_) => return None,
+        // The page number carries its own tooltip, above itself, because it
+        // is nowhere near this strip (`ui::pagejump::tooltip`).
+        Hit::Color(_)
+        | Hit::Shape(_)
+        | Hit::Signature(_)
+        | Hit::SaveAction(_)
+        | Hit::ExportRow(_)
+        | Hit::Page => return None,
     })
 }
 
@@ -1077,6 +1296,7 @@ fn anchor_of(layout: &Layout, hit: Hit) -> Option<Rect> {
     match hit {
         Hit::Tool(tool) => layout.tools.iter().find(|(t, _)| *t == tool).map(|(_, r)| *r),
         Hit::ShapeMenu => layout.shape.map(|(i, _)| layout.tools[i].1),
+        Hit::SignatureMenu => layout.signature.map(|(i, _)| layout.tools[i].1),
         Hit::Action(action) => layout
             .actions
             .iter()
@@ -1481,6 +1701,17 @@ pub fn icon(painter: &Painter, tool: Tool, r: Rect, ink: Color32) {
                 }
             }
         }
+        // A fountain pen, nib down and leaning the way a hand holds one, over
+        // the line it has just signed. A squiggle alone would be the pen tool's
+        // icon; the *line under it* is what says this is a signature.
+        Tool::Signature => {
+            let n = Nib::new(painter, r, 1.0, ink);
+            n.line((0.0, 0.98), (1.0, 0.98));
+            // The barrel, leaning up to the right…
+            n.poly(&[(0.28, 0.62), (0.72, 0.06), (0.92, 0.22), (0.48, 0.78)], false);
+            // …and the nib, solid, coming down to the paper.
+            n.poly(&[(0.28, 0.62), (0.48, 0.78), (0.22, 0.84)], true);
+        }
         // The photographer's two Ls.
         Tool::Crop => {
             let n = Nib::new(painter, r, 0.98, ink);
@@ -1521,6 +1752,13 @@ pub fn action_icon(painter: &Painter, action: Action, r: Rect, ink: Color32) {
             n.poly(&half, true);
         }
     }
+}
+
+/// A plus: the row that makes another one.
+fn plus_icon(painter: &Painter, r: Rect, ink: Color32) {
+    let n = Nib::new(painter, r, 0.82, ink);
+    n.line((0.5, 0.0), (0.5, 1.0));
+    n.line((0.0, 0.5), (1.0, 0.5));
 }
 
 /// The way out of edit mode: an X. Slightly smaller than the rest — two
@@ -1737,6 +1975,118 @@ mod tests {
         assert!((open.rect.width() - shut.rect.width()).abs() < 0.01);
     }
 
+    /// The signature slot: a menu slot like the shape one, whose list is the
+    /// adopted signatures with the way to make another at the end of it — and
+    /// which is still a list on a first run, when there is nothing in it but
+    /// that last row (§6 M9).
+    #[test]
+    fn the_signature_slot_lists_what_has_been_adopted() {
+        use dlv_doc::edit::Point;
+
+        let mut state = EditState::new(Path::new("/tmp/x.pdf"), Media::Document);
+        let shut = laid_out(&state);
+        let (i, caret) = shut.signature.expect("a signature slot");
+        assert_eq!(shut.tools[i].0, Tool::Signature);
+        assert_eq!(hit(&shut, caret.center()), Some(Hit::SignatureMenu));
+        assert_eq!(
+            hit(&shut, shut.tools[i].1.left_center() + Vec2::new(6.0, 0.0)),
+            Some(Hit::Tool(Tool::Signature))
+        );
+        assert!(shut.signature_menu.is_empty());
+
+        // Nothing adopted: the list is one row, and it is the way to adopt.
+        state.signature_menu_open = true;
+        let empty = laid_out(&state);
+        assert_eq!(
+            empty.signature_menu.iter().map(|(r, _)| *r).collect::<Vec<_>>(),
+            vec![SignatureRow::Adopt]
+        );
+
+        state.set_signatures(vec![
+            dlv_doc::Signature::drawn(
+                "7 Aug 2026",
+                &[vec![Point::new(0.0, 10.0), Point::new(20.0, 0.0)]],
+            )
+            .expect("drawn"),
+            dlv_doc::Signature::typed("Brian Schwabauer").expect("typed"),
+        ]);
+        // The newest adoption is the one in hand.
+        assert_eq!(state.signature, Some(1));
+        assert_eq!(
+            state.chosen_signature().map(|s| s.label.as_str()),
+            Some("Brian Schwabauer")
+        );
+        let open = laid_out(&state);
+        assert_eq!(
+            open.signature_menu.iter().map(|(r, _)| *r).collect::<Vec<_>>(),
+            vec![
+                SignatureRow::Pick(0),
+                SignatureRow::Remove(0),
+                SignatureRow::Pick(1),
+                SignatureRow::Remove(1),
+                SignatureRow::Adopt
+            ]
+        );
+        let plate = open.signature_menu_rect.expect("plate");
+        assert!(plate.top() >= open.rect.bottom(), "the list overlaps the strip");
+        for (row, r) in &open.signature_menu {
+            assert_eq!(hit(&open, r.center()), Some(Hit::Signature(*row)));
+            assert!(covers(&open, r.center()));
+        }
+        // The `×` lives at the right end of the row it removes, inside it —
+        // and takes that press, so removing one never also selects it.
+        for k in [0usize, 1] {
+            let row = row_rect_of(&open, SignatureRow::Pick(k));
+            let cross = row_rect_of(&open, SignatureRow::Remove(k));
+            assert!(row.contains(cross.center()), "{cross:?} is outside {row:?}");
+            assert!((row.right() - cross.right()).abs() < 0.01);
+            assert_eq!(
+                hit(&open, cross.center()),
+                Some(Hit::Signature(SignatureRow::Remove(k)))
+            );
+            // The name still has room beside it: the row keeps the `×`'s
+            // width clear rather than letting a long one run underneath.
+            assert!(hit(&open, row.left_center() + Vec2::new(6.0, 0.0))
+                == Some(Hit::Signature(SignatureRow::Pick(k))));
+        }
+        // The adopt row has no `×`: there is nothing there yet to remove.
+        let adopt = row_rect_of(&open, SignatureRow::Adopt);
+        assert_eq!(
+            hit(&open, adopt.right_center() - Vec2::new(6.0, 0.0)),
+            Some(Hit::Signature(SignatureRow::Adopt))
+        );
+        // Opening the list does not resize the strip under the pointer.
+        assert!((open.rect.width() - shut.rect.width()).abs() < 0.01);
+
+        // The tooltip on the slot says which signature it would place, and
+        // says "adopt one" when there is none.
+        let (name, key) = tip_for(Hit::Tool(Tool::Signature), &state).expect("a tooltip");
+        assert!(name.contains("Brian Schwabauer"), "{name}");
+        assert_eq!(key, "n");
+        let bare = EditState::new(Path::new("/tmp/x.pdf"), Media::Document);
+        let (name, _) = tip_for(Hit::Tool(Tool::Signature), &bare).expect("a tooltip");
+        assert!(name.contains("adopt"), "{name}");
+        // A menu row names itself, so it carries no tooltip.
+        assert!(tip_for(Hit::Signature(SignatureRow::Adopt), &state).is_none());
+
+        // …and the whole strip draws with the list open, previews and all.
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            let area = Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(1200.0, 700.0));
+            let layout = super::layout(area, &state, ui.painter());
+            draw(ui.painter(), &layout, &state, &Hovers::new());
+        });
+    }
+
+    fn row_rect_of(layout: &Layout, row: SignatureRow) -> Rect {
+        layout
+            .signature_menu
+            .iter()
+            .find(|(r, _)| *r == row)
+            .map(|(_, rect)| *rect)
+            .expect("a row")
+    }
+
     /// The save menu spells out its own shortcuts, and offers the clipboard
     /// only where there is a picture to put on it.
     #[test]
@@ -1806,7 +2156,7 @@ mod tests {
         for (media, tools, has_palette, actions) in [
             (
                 Media::Video,
-                5,
+                6,
                 true,
                 vec![Action::Grade, Action::SetIn, Action::SetOut, Action::Cut],
             ),
@@ -1816,7 +2166,7 @@ mod tests {
                 false,
                 vec![Action::SetIn, Action::SetOut, Action::Cut],
             ),
-            (Media::Still, 5, true, vec![Action::Grade]),
+            (Media::Still, 6, true, vec![Action::Grade]),
         ] {
             let state = EditState::new(Path::new("/tmp/x.mp4"), media);
             let layout = laid_out(&state);

@@ -516,7 +516,14 @@ fn spawn_vector_worker(
             path: &Path,
             kind: DocKind,
         ) -> Result<&'a dyn dlv_doc::VectorDoc, String> {
-            if !matches!(open, Some((p, _, _)) if p == path) {
+            // **An `Open` request always re-reads the file**, even the one
+            // already in hand. The worker keeps one document open so that
+            // paging through it costs nothing, and that cache is exactly wrong
+            // for the one thing that asks for a document by name a second
+            // time: an **overwrite** (§6 M7), which rewrites the bytes under
+            // the same path. Serving the copy in memory would draw the pages
+            // as they were before they were saved, forever.
+            {
                 let t = Instant::now();
                 let doc = vector::open(path, kind).map_err(|e| e.to_string())?;
                 log::info!(

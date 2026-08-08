@@ -127,23 +127,38 @@ pub enum Media {
     Animated,
     Video,
     Audio,
+    /// A PDF (§6 M7, grown in M9). Two tabs: the document as a document, and
+    /// its pages as pictures.
+    Document,
 }
 
 impl Media {
     /// Does this document have a second, *picture* answer? A clip and an
     /// animation do — the frame on screen. A photograph's frame is the file,
-    /// and a sound file has none at all.
+    /// and a sound file has none at all. A PDF's pages-as-pictures is M9's.
     pub fn has_tabs(self) -> bool {
-        matches!(self, Media::Video | Media::Animated)
+        matches!(self, Media::Video | Media::Animated | Media::Document)
     }
 
-    /// The label on the first tab. The second is always "Image".
+    /// The label on the second tab. A clip and an animation have exactly one
+    /// frame worth taking out of them; a document has as many pictures as it
+    /// has pages, and the plural is the only warning anybody needs that this
+    /// tab can write forty files.
+    pub fn image_tab(self) -> &'static str {
+        match self {
+            Media::Document => "Images",
+            _ => "Image",
+        }
+    }
+
+    /// The label on the first tab.
     pub fn primary_tab(self) -> &'static str {
         match self {
             Media::Animated => "Animation",
             Media::Audio => "Audio",
             Media::Video => "Video",
             Media::Still => "Image",
+            Media::Document => "PDF",
         }
     }
 }
@@ -160,7 +175,15 @@ pub enum Tab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stop {
     Tabs,
+    /// Which pages the image tab writes — all of them, or the one on screen.
+    Pages,
     Format,
+    /// Turn the document's form fields into ink (§6 M9). Only on a PDF, and
+    /// only on one that has fields to turn.
+    Flatten,
+    /// How many dots per inch a page is rasterized at. A raster of a vector
+    /// page has to say how big.
+    Resolution,
     Quality,
     Audio,
     Name,
@@ -173,7 +196,13 @@ pub enum Stop {
 pub enum Target {
     Close,
     Tab(Tab),
+    /// True for the segment that writes every page.
+    Pages(bool),
     Format(usize),
+    /// True for the segment that flattens.
+    Flatten(bool),
+    /// The resolution slider, with where along it the pointer is.
+    Resolution(f32),
     /// The slider, with where along it the pointer is: 0 at the left end, 1 at
     /// the right.
     Quality(f32),
@@ -191,7 +220,10 @@ impl Target {
         match self {
             Target::Close => None,
             Target::Tab(_) => Some(Stop::Tabs),
+            Target::Pages(_) => Some(Stop::Pages),
             Target::Format(_) => Some(Stop::Format),
+            Target::Flatten(_) => Some(Stop::Flatten),
+            Target::Resolution(_) => Some(Stop::Resolution),
             Target::Quality(_) => Some(Stop::Quality),
             Target::Audio(_) => Some(Stop::Audio),
             Target::Name => Some(Stop::Name),
@@ -211,6 +243,18 @@ pub enum What {
     /// The one frame on screen, as a picture — a clip's playhead or an
     /// animation's current loop position.
     Frame(Format),
+    /// A PDF, with its marks baked into the pages' own content (§6 M7).
+    Document {
+        /// Turn the form fields into page content on the way out (§6 M9).
+        flatten: bool,
+    },
+    /// A PDF's pages, as pictures (§6 M9).
+    Pages {
+        format: Format,
+        /// Every page, rather than the one on screen.
+        all: bool,
+        dpi: u32,
+    },
     /// A clip or a sound file.
     Clip {
         container: Container,
@@ -287,8 +331,10 @@ pub struct Knob {
     /// Nobody has crf numbers memorised; "this is the one we picked for you"
     /// is the fact the slider actually has to convey.
     pub default_t: f32,
-    /// Which slice of [`LADDER`] this scale spans.
-    pub scale: (usize, usize),
+    /// The words under the track, worst to best. Usually a slice of
+    /// [`LADDER`]; the resolution row's are the four dpi numbers, which are the
+    /// same control saying a different vocabulary.
+    pub words: &'static [&'static str],
 }
 
 impl Knob {
@@ -299,7 +345,7 @@ impl Knob {
         if (self.t - self.default_t).abs() < 0.02 {
             return "default";
         }
-        band(self.scale, self.t)
+        band(self.words, self.t)
     }
 
     /// The full right-hand label: the word, and the number behind it.
@@ -353,13 +399,17 @@ pub fn words(scale: (usize, usize)) -> &'static [&'static str] {
     &LADDER[scale.0..=scale.1]
 }
 
-/// Which word `t` falls on. The bands are even divisions of the slice, so
-/// where you are on the range you are being offered is legible at a glance.
-pub fn band(scale: (usize, usize), t: f32) -> &'static str {
-    let w = words(scale);
-    let i = ((t.clamp(0.0, 1.0) * w.len() as f32) as usize).min(w.len() - 1);
-    w[i]
+/// Which word `t` falls on. The bands are even divisions of the row, so where
+/// you are on the range you are being offered is legible at a glance.
+pub fn band(words: &'static [&'static str], t: f32) -> &'static str {
+    let i = ((t.clamp(0.0, 1.0) * words.len() as f32) as usize).min(words.len() - 1);
+    words[i]
 }
+
+/// The resolution row's own vocabulary: the four dpi numbers, which need no
+/// translating into words because everybody who has ever printed anything
+/// already knows what 300 means.
+pub const DPI_WORDS: [&str; 4] = ["72", "150", "300", "600"];
 
 /// The dialog's state. Absent when it is not up.
 pub struct SaveAs {
@@ -384,6 +434,22 @@ pub struct SaveAs {
     pub audio_q: [u8; 5],
     /// Drop the audio from a video save.
     pub mute: bool,
+    /// Turn the document's form fields into ink (§6 M9). **Off by default and
+    /// never remembered**: flattening is a one-way door, so it is a decision
+    /// about this write and nothing else.
+    pub flatten: bool,
+    /// Does the document have any fields to flatten? No fields, no row — an
+    /// absent control is a clearer statement than a disabled one.
+    pub has_form: bool,
+    /// Write every page rather than the one on screen.
+    pub pages_all: bool,
+    /// How many pages there are, and which one is showing — the image tab's
+    /// segments say both out loud, since "this page" means nothing without a
+    /// number on it.
+    pub page_count: usize,
+    pub page: usize,
+    /// Dots per inch, as an index into [`dlv_doc::pdfsave::DPI_LADDER`].
+    pub dpi_row: usize,
     /// Whether the source has any audio to drop. No sound, no row.
     pub has_audio: bool,
     /// The container the source already is — what [`COPY_ROW`] writes, since a
@@ -412,14 +478,21 @@ pub struct SaveAs {
     /// beginning for `R`, which cleared the stem so you could type a new one
     /// straight away.
     pub caret: usize,
-    /// A live drag on the quality slider.
+    /// A live drag on the quality slider, and on the resolution one. Two
+    /// flags because they are two tracks that can both be on the card at once,
+    /// and a single one could not say which knob the hand has hold of.
     pub sliding: bool,
+    pub sliding_dpi: bool,
     /// The format and tab the dialog opened on — where `0` puts it back.
     default_row: usize,
     default_tab: Tab,
     /// Animated band heights, so a row appearing or disappearing slides rather
     /// than teleports (`tick_anim`).
     pub audio_h: Tween,
+    pub pages_h: Tween,
+    pub format_h: Tween,
+    pub flatten_h: Tween,
+    pub resolution_h: Tween,
     pub quality_h: Tween,
     pub warn_h: Tween,
     /// The extension the name was last built for. The name follows the format
@@ -427,6 +500,10 @@ pub struct SaveAs {
     /// is also what a half-typed extension looks like, and rewriting on that
     /// would make an extension impossible to type.
     applied_ext: String,
+    /// How many files the name was last built for — the page row's half of
+    /// [`SaveAs::format_moved`], since going from one page to all of them
+    /// changes the name without changing the extension.
+    applied_pages: usize,
 }
 
 impl SaveAs {
@@ -443,6 +520,12 @@ impl SaveAs {
             vp9_crf: Container::Webm.default_crf(),
             audio_q: DEFAULT_AUDIO_Q,
             mute: false,
+            flatten: false,
+            has_form: false,
+            pages_all: false,
+            page_count: 1,
+            page: 0,
+            dpi_row: DPI_DEFAULT_ROW,
             has_audio: false,
             source_container,
             copy_block: None,
@@ -453,12 +536,18 @@ impl SaveAs {
             field_fresh: false,
             caret: 0,
             sliding: false,
+            sliding_dpi: false,
             default_row: 0,
             default_tab: Tab::Primary,
             audio_h: Tween::at(0.0),
+            pages_h: Tween::at(0.0),
+            format_h: Tween::at(0.0),
+            flatten_h: Tween::at(0.0),
+            resolution_h: Tween::at(0.0),
             quality_h: Tween::at(0.0),
             warn_h: Tween::at(0.0),
             applied_ext: String::new(),
+            applied_pages: 1,
         }
     }
 
@@ -474,6 +563,23 @@ impl SaveAs {
         if let Format::Avif { crf, .. } = suggested {
             d.crf = crf;
         }
+        d
+    }
+
+    /// A PDF's dialog (§6 M7, grown in M9): two tabs — the document as a
+    /// document, and its pages as pictures.
+    pub fn document(page_count: usize, page: usize, has_form: bool) -> SaveAs {
+        let mut d = SaveAs::base(Media::Document, Container::Mp4);
+        d.page_count = page_count.max(1);
+        d.page = page.min(d.page_count - 1);
+        d.has_form = has_form;
+        // Every page is what somebody who asked for "the pages as pictures"
+        // almost always meant; a single page is the special case, and it is one
+        // arrow key away.
+        d.pages_all = d.page_count > 1;
+        // The PDF tab has no format row to open on (`has_format_choice`), so
+        // the focus starts wherever the tab's own first row is.
+        d.settle_focus();
         d
     }
 
@@ -505,6 +611,7 @@ impl SaveAs {
             self.tab = Tab::Image;
             self.default_tab = Tab::Image;
             self.default_row = self.image_row;
+            self.settle_focus();
         }
         self
     }
@@ -521,6 +628,7 @@ impl SaveAs {
             (Media::Animated, _) => ANIM_KINDS,
             (Media::Video, _) => VIDEO_KINDS,
             (Media::Audio, _) => AUDIO_KINDS,
+            (Media::Document, _) => DOC_KINDS,
         }
     }
 
@@ -582,13 +690,94 @@ impl SaveAs {
         if self.has_audio_choice() {
             out.push(Stop::Audio);
         }
-        out.push(Stop::Format);
+        // *Which* pages comes before *what shape* for the same reason, and
+        // before the format because it decides how many files there will be.
+        if self.has_pages_choice() {
+            out.push(Stop::Pages);
+        }
+        if self.has_format_choice() {
+            out.push(Stop::Format);
+        }
+        if self.has_flatten_choice() {
+            out.push(Stop::Flatten);
+        }
+        if self.has_resolution() {
+            out.push(Stop::Resolution);
+        }
         if self.has_quality() {
             out.push(Stop::Quality);
         }
         out.push(Stop::Name);
         out.push(Stop::Save);
         out
+    }
+
+    /// Is there a page choice to make? Only on a document's image tab, and only
+    /// where there is more than one page — "all of the one page there is" is not
+    /// a question.
+    pub fn has_pages_choice(&self) -> bool {
+        self.media == Media::Document && self.tab == Tab::Image && self.page_count > 1
+    }
+
+    /// Is there a format to choose? Everywhere but the **PDF tab**, where the
+    /// answer has always been "pdf" and the row was a control with one
+    /// position: a setting that cannot be set is not a setting, it is a label
+    /// dressed as a question. Its pictures do have a format to pick, and the
+    /// image tab still asks.
+    pub fn has_format_choice(&self) -> bool {
+        !(self.media == Media::Document && self.tab == Tab::Primary)
+    }
+
+    /// Is there a form to flatten? Only on a PDF, only on the PDF tab, and only
+    /// where the document actually asks something.
+    pub fn has_flatten_choice(&self) -> bool {
+        self.media == Media::Document && self.tab == Tab::Primary && self.has_form
+    }
+
+    /// Does this save have to say how big a raster of a vector page is?
+    pub fn has_resolution(&self) -> bool {
+        self.media == Media::Document && self.tab == Tab::Image
+    }
+
+    /// How many files Save would write. Only the image tab splits a document
+    /// into pages — the PDF tab always writes the one file, however many
+    /// pages are in it, so the `-pNN` name never leaks onto it.
+    pub fn page_span(&self) -> usize {
+        match self.tab == Tab::Image && self.pages_all && self.page_count > 1 {
+            true => self.page_count,
+            false => 1,
+        }
+    }
+
+    pub fn dpi(&self) -> u32 {
+        dlv_doc::pdfsave::DPI_LADDER[self.dpi_row.min(dlv_doc::pdfsave::DPI_LADDER.len() - 1)]
+    }
+
+    /// The resolution row's knob — the quality slider's exact control, saying a
+    /// different vocabulary.
+    pub fn resolution_knob(&self) -> Option<Knob> {
+        if !self.has_resolution() {
+            return None;
+        }
+        let last = (DPI_WORDS.len() - 1) as f32;
+        Some(Knob {
+            t: self.dpi_row as f32 / last,
+            value: format!("{} dpi", self.dpi()),
+            default_t: DPI_DEFAULT_ROW as f32 / last,
+            words: &DPI_WORDS,
+        })
+    }
+
+    fn step_dpi(&mut self, delta: i32) {
+        let last = DPI_WORDS.len() as i32 - 1;
+        self.dpi_row = (self.dpi_row as i32 + delta).clamp(0, last) as usize;
+    }
+
+    /// Drop the resolution slider somewhere: it snaps to a rung, because there
+    /// are four resolutions and not a hundred.
+    pub fn set_dpi_t(&mut self, t: f32) {
+        let last = (DPI_WORDS.len() - 1) as f32;
+        self.dpi_row = (t.clamp(0.0, 1.0) * last).round() as usize;
     }
 
     // ── Moving about ───────────────────────────────────────────────────────
@@ -608,7 +797,13 @@ impl SaveAs {
     /// longer drawn is a focus nothing can move off.
     pub fn settle_focus(&mut self) {
         if !self.stops().contains(&self.focus) {
-            self.focus = Stop::Format;
+            // Format when there is one, and otherwise the first row there is —
+            // a focus parked on a row that is not drawn is a focus nothing can
+            // move off, and on the PDF tab Format is exactly such a row.
+            self.focus = match self.has_format_choice() {
+                true => Stop::Format,
+                false => self.stops().first().copied().unwrap_or(Stop::Save),
+            };
         }
     }
 
@@ -622,7 +817,10 @@ impl SaveAs {
             }),
             Stop::Format => self.step_format(delta),
             Stop::Quality => self.step_knob(delta),
+            Stop::Resolution => self.step_dpi(delta),
             Stop::Audio => self.mute = !self.mute,
+            Stop::Pages => self.pages_all = !self.pages_all,
+            Stop::Flatten => self.flatten = !self.flatten,
             Stop::Name | Stop::Save => {}
         }
     }
@@ -646,13 +844,19 @@ impl SaveAs {
     /// the format's own number happens to run — the dialog owns avif's
     /// inversion so nobody else has to remember it.
     pub fn knob(&self) -> Option<Knob> {
+        // A PDF save re-encodes nothing: the pages come out as they went in,
+        // with the marks added, so there is no quality to have an opinion on.
+        // Its *pictures* do have one, and they take the still list's knob.
+        if self.media == Media::Document && self.tab == Tab::Primary {
+            return None;
+        }
         if self.tab == Tab::Image || self.media == Media::Still {
             return match self.row() {
                 1 => Some(Knob {
                     t: (self.quality as f32 - 10.0) / 90.0,
                     value: format!("quality {}", self.quality),
                     default_t: (JPEG_DEFAULT_QUALITY as f32 - 10.0) / 90.0,
-                    scale: S_TO_HIGH,
+                    words: words(S_TO_HIGH),
                 }),
                 2 => Some(Knob {
                     t: (55.0 - self.crf as f32) / 45.0,
@@ -660,7 +864,7 @@ impl SaveAs {
                     default_t: (55.0 - AVIF_DEFAULT_CRF as f32) / 45.0,
                     // avif reaches past the common "high", and its worst
                     // offered end is still worth having.
-                    scale: S_HIGH,
+                    words: words(S_HIGH),
                 }),
                 _ => None,
             };
@@ -674,7 +878,7 @@ impl SaveAs {
                 t: (55.0 - self.crf as f32) / 45.0,
                 value: format!("crf {}", self.crf),
                 default_t: (55.0 - ANIM_AVIF_DEFAULT_CRF as f32) / 45.0,
-                scale: S_HIGH,
+                words: words(S_HIGH),
             });
         }
         // A clip's encoder has a crf too, and it is the one setting worth
@@ -694,9 +898,9 @@ impl SaveAs {
                 default_t: (range.2 as f32 - worst as f32) / span,
                 // Opus reaches furthest and its worst offered end is still a
                 // decent listen; AAC and MP3 sit one step lower on both ends.
-                scale: match self.audio_codec() {
-                    Some(AudioOnly::Opus) => S_HIGH,
-                    _ => S_WIDE,
+                words: match self.audio_codec() {
+                    Some(AudioOnly::Opus) => words(S_HIGH),
+                    _ => words(S_WIDE),
                 },
             });
         }
@@ -710,9 +914,9 @@ impl SaveAs {
             // its best end goes further than H.264's. Both containers' defaults
             // land on "high" — which is the whole point of giving them
             // different words.
-            scale: match self.container() {
-                Container::Webm => S_HIGH,
-                _ => S_WIDE,
+            words: match self.container() {
+                Container::Webm => words(S_HIGH),
+                _ => words(S_WIDE),
             },
         })
     }
@@ -918,9 +1122,19 @@ impl SaveAs {
     /// The job Save asks for.
     pub fn what(&self) -> What {
         if self.tab == Tab::Image {
-            return What::Frame(self.format());
+            return match self.media {
+                Media::Document => What::Pages {
+                    format: self.format(),
+                    all: self.page_span() > 1,
+                    dpi: self.dpi(),
+                },
+                _ => What::Frame(self.format()),
+            };
         }
         match self.media {
+            Media::Document => What::Document {
+                flatten: self.flatten,
+            },
             Media::Still => What::Still(self.format()),
             Media::Animated => match self.anim_format() {
                 Some(f) => What::Animation(f),
@@ -944,8 +1158,10 @@ impl SaveAs {
     pub fn ext(&self) -> &'static str {
         match self.what() {
             What::Still(f) | What::Frame(f) => f.ext(),
+            What::Pages { format, .. } => format.ext(),
             What::Animation(f) => f.ext(),
             What::Clip { container, .. } => container.ext(),
+            What::Document { .. } => "pdf",
         }
     }
 
@@ -957,10 +1173,21 @@ impl SaveAs {
                 self.source_container.ext()
             ));
         }
-        if self.tab == Tab::Image || self.media == Media::Still {
+        if self.tab == Tab::Image {
+            // The one thing a page-as-a-picture's format row has to say, since
+            // the number of files is the surprise: how many are coming.
+            return (self.page_span() > 1).then(|| format!("{} files", self.page_span()));
+        }
+        if self.media == Media::Still {
             return None;
         }
         match self.media {
+            // The PDF tab has no format row for a note to sit beside — "pdf"
+            // was never a choice, and the row went with it (`has_format_
+            // choice`). What flattening costs is said on the flatten row,
+            // which is the only thing on that tab there is anything to say
+            // about.
+            Media::Document => None,
             Media::Animated => match self.kinds().get(self.row()).copied() {
                 Some("avif") => Some("smallest · no alpha".to_string()),
                 Some("gif") => Some("256 colours".to_string()),
@@ -990,13 +1217,14 @@ impl SaveAs {
             self.name = versioned.to_string();
         }
         self.applied_ext = self.ext().to_string();
+        self.applied_pages = self.page_span();
         self.error = None;
     }
 
     /// Has the chosen format moved away from the one the name was built for?
     /// The app asks once a frame, and only then does the name follow.
     pub fn format_moved(&self) -> bool {
-        self.applied_ext != self.ext()
+        self.applied_ext != self.ext() || self.applied_pages != self.page_span()
     }
 
     /// `0` — everything back to what the dialog opened with, which is exactly
@@ -1019,9 +1247,13 @@ impl SaveAs {
         self.vp9_crf = Container::Webm.default_crf();
         self.audio_q = DEFAULT_AUDIO_Q;
         self.mute = false;
+        self.flatten = false;
+        self.pages_all = self.page_count > 1;
+        self.dpi_row = DPI_DEFAULT_ROW;
         self.name_edited = false;
         self.error = None;
         self.focus = Stop::Format;
+        self.settle_focus();
         // A format that is blocked now was not blocked when the dialog opened,
         // so the row it went back to may not be one Save can write.
         if !self.row_enabled(self.row()) {
@@ -1037,6 +1269,38 @@ impl SaveAs {
         self.audio_h.set(
             if self.has_audio_choice() {
                 LABEL_H + SEG_H + ROW_GAP
+            } else {
+                0.0
+            },
+            now,
+        );
+        self.pages_h.set(
+            if self.has_pages_choice() {
+                LABEL_H + SEG_H + ROW_GAP
+            } else {
+                0.0
+            },
+            now,
+        );
+        self.format_h.set(
+            if self.has_format_choice() {
+                LABEL_H + SEG_H + ROW_GAP
+            } else {
+                0.0
+            },
+            now,
+        );
+        self.flatten_h.set(
+            if self.has_flatten_choice() {
+                LABEL_H + SEG_H + ROW_GAP
+            } else {
+                0.0
+            },
+            now,
+        );
+        self.resolution_h.set(
+            if self.has_resolution() {
+                SLIDER_LEAD + LABEL_H + SLIDER_H + ROW_GAP
             } else {
                 0.0
             },
@@ -1060,14 +1324,32 @@ impl SaveAs {
     pub fn settle_anim(&mut self) {
         let t = Instant::now();
         self.tick_anim(t);
-        for tw in [&mut self.audio_h, &mut self.quality_h, &mut self.warn_h] {
+        for tw in [
+            &mut self.audio_h,
+            &mut self.pages_h,
+            &mut self.format_h,
+            &mut self.flatten_h,
+            &mut self.resolution_h,
+            &mut self.quality_h,
+            &mut self.warn_h,
+        ] {
             *tw = Tween::at(tw.to);
         }
     }
 
     /// Is anything still moving? The app keeps asking for frames while it is.
     pub fn animating(&self, now: Instant) -> bool {
-        !(self.audio_h.settled(now) && self.quality_h.settled(now) && self.warn_h.settled(now))
+        ![
+            &self.audio_h,
+            &self.pages_h,
+            &self.format_h,
+            &self.flatten_h,
+            &self.resolution_h,
+            &self.quality_h,
+            &self.warn_h,
+        ]
+        .iter()
+        .all(|tw| tw.settled(now))
     }
 
     /// Put the focus in the name field with the caret just before the dot —
@@ -1166,10 +1448,18 @@ impl SaveAs {
     }
 }
 
+/// Which rung of `dlv_doc::pdfsave::DPI_LADDER` the resolution row opens on:
+/// 300, which is what anybody means by "print it".
+const DPI_DEFAULT_ROW: usize = 2;
+
 /// The default quality of each audio row, in `AUDIO_KINDS` order.
 const DEFAULT_AUDIO_Q: [u8; 5] = [192, 2, 128, 0, 0];
 
 const STILL_KINDS: &[&str] = &["png", "jpeg", "avif"];
+/// A PDF saves as a PDF. One segment rather than none, so the row that says
+/// what is being written is there to read — the picker simply has nothing to
+/// pick between yet (§6 M9 adds the image tab).
+const DOC_KINDS: &[&str] = &["pdf"];
 const ANIM_KINDS: &[&str] = &["avif", "gif", "webp", "apng"];
 const VIDEO_KINDS: &[&str] = &["mp4", "webm", COPY_ROW];
 const AUDIO_KINDS: &[&str] = &["m4a", "mp3", "opus", "flac", "wav"];
@@ -1199,6 +1489,9 @@ pub fn split_name(name: &str) -> (&str, &str) {
 // `Hovers` tracker drives both.
 
 const AUDIO_ID: usize = 100;
+const PAGES_ID: usize = 102;
+const FLATTEN_ID: usize = 104;
+const RESOLUTION_ID: usize = 106;
 const TAB_ID: usize = 110;
 const CLOSE_ID: usize = 120;
 const SAVE_ID: usize = 121;
@@ -1211,6 +1504,11 @@ pub fn hover_id(target: Target) -> usize {
         Target::Format(i) => i,
         Target::Audio(false) => AUDIO_ID,
         Target::Audio(true) => AUDIO_ID + 1,
+        Target::Pages(false) => PAGES_ID,
+        Target::Pages(true) => PAGES_ID + 1,
+        Target::Flatten(false) => FLATTEN_ID,
+        Target::Flatten(true) => FLATTEN_ID + 1,
+        Target::Resolution(_) => RESOLUTION_ID,
         Target::Tab(Tab::Primary) => TAB_ID,
         Target::Tab(Tab::Image) => TAB_ID + 1,
         Target::Close => CLOSE_ID,
@@ -1272,7 +1570,11 @@ pub struct Layout {
     pub header_y: f32,
     pub tabs: Option<Seg>,
     pub audio: Option<Seg>,
-    pub format: Seg,
+    pub pages: Option<Seg>,
+    pub format: Option<Seg>,
+    pub flatten: Option<Seg>,
+    /// The resolution slider's track.
+    pub resolution: Option<Rect>,
     /// The slider's track — the full width it can be dragged along.
     pub quality: Option<Rect>,
     pub name: Rect,
@@ -1301,7 +1603,10 @@ pub fn layout(area: Rect, d: &SaveAs, now: Instant) -> Layout {
     // ones from their own contents.
     let tabs_h = if d.media.has_tabs() { TABS_H + ROW_GAP } else { 0.0 };
     let audio_h = d.audio_h.value(now);
-    let format_h = LABEL_H + SEG_H + ROW_GAP;
+    let pages_h = d.pages_h.value(now);
+    let format_h = d.format_h.value(now);
+    let flatten_h = d.flatten_h.value(now);
+    let resolution_h = d.resolution_h.value(now);
     let quality_h = d.quality_h.value(now);
     let name_h = LABEL_H + FIELD_H + ACTION_GAP;
     let warn_h = d.warn_h.value(now);
@@ -1310,7 +1615,10 @@ pub fn layout(area: Rect, d: &SaveAs, now: Instant) -> Layout {
         + HEADER_H
         + tabs_h
         + audio_h
+        + pages_h
         + format_h
+        + flatten_h
+        + resolution_h
         + quality_h
         + name_h
         + warn_h
@@ -1341,10 +1649,16 @@ pub fn layout(area: Rect, d: &SaveAs, now: Instant) -> Layout {
     let tabs = (tabs_h > 0.0).then(|| Seg::new(top_of(band(Stop::Tabs, tabs_h, &mut y), 0.0, TABS_H), 2));
     let audio_band = band(Stop::Audio, audio_h, &mut y);
     let audio = (audio_h > 0.0).then(|| Seg::new(top_of(audio_band, LABEL_H, SEG_H), 2));
-    let format = Seg::new(
-        top_of(band(Stop::Format, format_h, &mut y), LABEL_H, SEG_H),
-        d.kinds().len(),
-    );
+    let pages_band = band(Stop::Pages, pages_h, &mut y);
+    let pages = (pages_h > 0.0).then(|| Seg::new(top_of(pages_band, LABEL_H, SEG_H), 2));
+    let format_band = band(Stop::Format, format_h, &mut y);
+    let format =
+        (format_h > 0.0).then(|| Seg::new(top_of(format_band, LABEL_H, SEG_H), d.kinds().len()));
+    let flatten_band = band(Stop::Flatten, flatten_h, &mut y);
+    let flatten = (flatten_h > 0.0).then(|| Seg::new(top_of(flatten_band, LABEL_H, SEG_H), 2));
+    let resolution_band = band(Stop::Resolution, resolution_h, &mut y);
+    let resolution =
+        (resolution_h > 0.0).then(|| top_of(resolution_band, SLIDER_LEAD + LABEL_H, SLIDER_H));
     let quality_band = band(Stop::Quality, quality_h, &mut y);
     let quality = (quality_h > 0.0).then(|| top_of(quality_band, SLIDER_LEAD + LABEL_H, SLIDER_H));
     let name = top_of(band(Stop::Name, name_h, &mut y), LABEL_H, FIELD_H);
@@ -1365,7 +1679,10 @@ pub fn layout(area: Rect, d: &SaveAs, now: Instant) -> Layout {
         header_y,
         tabs,
         audio,
+        pages,
         format,
+        flatten,
+        resolution,
         quality,
         name,
         warn,
@@ -1403,8 +1720,33 @@ pub fn hit(area: Rect, d: &SaveAs, pos: egui::Pos2, now: Instant) -> Option<Targ
             }
         }
     }
-    if let Some(i) = l.format.hit(pos) {
-        return d.row_enabled(i).then_some(Target::Format(i));
+    if let Some(seg) = &l.pages {
+        if l.open(Stop::Pages, LABEL_H + SEG_H + ROW_GAP) {
+            if let Some(i) = seg.hit(pos) {
+                return Some(Target::Pages(i == 0));
+            }
+        }
+    }
+    if let Some(seg) = &l.format {
+        if l.open(Stop::Format, LABEL_H + SEG_H + ROW_GAP) {
+            if let Some(i) = seg.hit(pos) {
+                return d.row_enabled(i).then_some(Target::Format(i));
+            }
+        }
+    }
+    if let Some(seg) = &l.flatten {
+        if l.open(Stop::Flatten, LABEL_H + SEG_H + ROW_GAP) {
+            if let Some(i) = seg.hit(pos) {
+                return Some(Target::Flatten(i == 1));
+            }
+        }
+    }
+    if let Some(track) = l.resolution {
+        if l.open(Stop::Resolution, SLIDER_LEAD + LABEL_H + SLIDER_H + ROW_GAP)
+            && track.contains(pos)
+        {
+            return Some(Target::Resolution(track_t(track, pos.x)));
+        }
     }
     // Generous vertically: a 26 pt band is a comfortable grab for a line that
     // is 4 pt thick.
@@ -1462,7 +1804,7 @@ pub fn draw(painter: &Painter, area: Rect, d: &SaveAs, hovers: &Hovers, now: Ins
         draw_seg(
             painter,
             seg,
-            &[d.media.primary_tab(), "Image"],
+            &[d.media.primary_tab(), d.media.image_tab()],
             (d.tab == Tab::Image) as usize,
             d.focus == Stop::Tabs,
             &|i| hover_id(Target::Tab(if i == 0 { Tab::Primary } else { Tab::Image })),
@@ -1490,26 +1832,89 @@ pub fn draw(painter: &Painter, area: Rect, d: &SaveAs, hovers: &Hovers, now: Ins
         );
     }
 
-    draw_label(
-        painter,
-        l.format.strip,
-        "Format",
-        d.focus == Stop::Format,
-        d.copy_block
-            .map(|w| (w.to_string(), true))
-            .or_else(|| d.format_note().map(|n| (n, false))),
-    );
-    draw_seg(
-        painter,
-        &l.format,
-        d.kinds(),
-        d.row(),
-        d.focus == Stop::Format,
-        &|i| hover_id(Target::Format(i)),
-        &|i| d.row_enabled(i),
-        hovers,
-        FONT_SIZE,
-    );
+    if let (Some(seg), Some(band)) = (&l.pages, l.band(Stop::Pages)) {
+        let p = painter.with_clip_rect(band);
+        draw_label(&p, seg.strip, "Pages", d.focus == Stop::Pages, None);
+        let this = format!("Page {}", d.page + 1);
+        let all = format!("All {} pages", d.page_count);
+        draw_seg(
+            &p,
+            seg,
+            &[all.as_str(), this.as_str()],
+            usize::from(!d.pages_all),
+            d.focus == Stop::Pages,
+            &|i| hover_id(Target::Pages(i == 0)),
+            &|_| true,
+            hovers,
+            FONT_SIZE,
+        );
+    }
+
+    if let (Some(seg), Some(band)) = (&l.format, l.band(Stop::Format)) {
+        let p = painter.with_clip_rect(band);
+        draw_label(
+            &p,
+            seg.strip,
+            "Format",
+            d.focus == Stop::Format,
+            d.copy_block
+                .map(|w| (w.to_string(), true))
+                .or_else(|| d.format_note().map(|n| (n, false))),
+        );
+        draw_seg(
+            &p,
+            seg,
+            d.kinds(),
+            d.row(),
+            d.focus == Stop::Format,
+            &|i| hover_id(Target::Format(i)),
+            &|i| d.row_enabled(i),
+            hovers,
+            FONT_SIZE,
+        );
+    }
+
+    if let (Some(seg), Some(band)) = (&l.flatten, l.band(Stop::Flatten)) {
+        let p = painter.with_clip_rect(band);
+        draw_label(
+            &p,
+            seg.strip,
+            "Form fields",
+            d.focus == Stop::Flatten,
+            // What flattening *costs*, said where every other row says what its
+            // choice costs — because this one cannot be undone in the file it
+            // writes.
+            Some(match d.flatten {
+                true => ("no longer fillable".to_string(), true),
+                false => ("still fillable".to_string(), false),
+            }),
+        );
+        draw_seg(
+            &p,
+            seg,
+            &["Keep fillable", "Flatten"],
+            usize::from(d.flatten),
+            d.focus == Stop::Flatten,
+            &|i| hover_id(Target::Flatten(i == 1)),
+            &|_| true,
+            hovers,
+            FONT_SIZE,
+        );
+    }
+
+    if let (Some(track), Some(knob), Some(band)) =
+        (l.resolution, d.resolution_knob(), l.band(Stop::Resolution))
+    {
+        let p = painter.with_clip_rect(band);
+        draw_label(
+            &p,
+            track,
+            "Resolution",
+            d.focus == Stop::Resolution,
+            Some((knob.label(), false)),
+        );
+        draw_slider(&p, track, &knob, d.focus == Stop::Resolution, hovers);
+    }
 
     if let (Some(track), Some(knob), Some(band)) = (l.quality, d.knob(), l.band(Stop::Quality)) {
         let p = painter.with_clip_rect(band);
@@ -1680,14 +2085,21 @@ fn draw_seg(
 /// picked for me" — so the words go under the track and the default gets a
 /// tick of its own.
 fn draw_slider(painter: &Painter, track: Rect, knob: &Knob, focused: bool, hovers: &Hovers) {
-    let hover = hovers.hover(crate::ui::editbar::Hit::ExportRow(SLIDER_ID));
+    // The resolution row is the same control with a different vocabulary, and
+    // it is told apart by the words it is wearing rather than by a flag.
+    let id = if std::ptr::eq(knob.words, &DPI_WORDS[..]) {
+        RESOLUTION_ID
+    } else {
+        SLIDER_ID
+    };
+    let hover = hovers.hover(crate::ui::editbar::Hit::ExportRow(id));
     let (a, b) = (track.left() + KNOB_R, track.right() - KNOB_R);
     let at = |t: f32| a + (b - a) * t.clamp(0.0, 1.0);
     let y = track.top() + 9.0;
     let x = at(knob.t);
 
     // The band boundaries, as hairlines through the track.
-    let words = words(knob.scale);
+    let words = knob.words;
     let step = 1.0 / words.len() as f32;
     for i in 1..words.len() {
         let start = i as f32 * step;
@@ -1720,7 +2132,7 @@ fn draw_slider(painter: &Painter, track: Rect, knob: &Knob, focused: bool, hover
     // The words, one per band, under their own stretch of track.
     for (i, name) in words.iter().enumerate() {
         let (start, end) = (i as f32 * step, (i + 1) as f32 * step);
-        let here = *name == band(knob.scale, knob.t);
+        let here = *name == band(knob.words, knob.t);
         painter.text(
             egui::pos2((at(start) + at(end)) / 2.0, track.bottom() - 1.0),
             Align2::CENTER_BOTTOM,
@@ -2066,7 +2478,7 @@ mod tests {
         assert!(!d.row_enabled(2));
         assert_eq!(
             {
-                let at = lay(area(), &mut d).format.cells[2].center();
+                let at = lay(area(), &mut d).format.expect("a format row").cells[2].center();
                 hit2(area(), &mut d, at)
             },
             None
@@ -2307,9 +2719,10 @@ mod tests {
             hit2(area(), &mut d, tabs.cells[1].center()),
             Some(Target::Tab(Tab::Image))
         );
+        let format = l.format.as_ref().expect("a format row");
         for i in 0..3 {
             assert_eq!(
-                hit2(area(), &mut d, l.format.cells[i].center()),
+                hit2(area(), &mut d, format.cells[i].center()),
                 Some(Target::Format(i))
             );
         }
@@ -2388,7 +2801,7 @@ mod tests {
         assert!(clip.panel.height() > plain.panel.height());
         for l in [&plain, &with_knob, &clip] {
             assert!(l.panel.contains(l.close.center()));
-            assert!(l.panel.contains(l.format.strip.center()));
+            assert!(l.panel.contains(l.format.as_ref().expect("a format row").strip.center()));
             assert!(l.panel.contains(l.name.center()));
             assert!(l.panel.contains(l.save.center()));
             // One continuous band of padding round the button, on all four
@@ -2416,9 +2829,10 @@ mod tests {
         // A five-format list still divides its own strip.
         let mut audio = SaveAs::clip(Media::Audio, Container::Audio(AudioOnly::Wav), true);
         let l = lay(area(), &mut audio);
-        assert_eq!(l.format.cells.len(), 5);
-        for c in &l.format.cells {
-            assert!(l.format.strip.contains(c.center()));
+        let format = l.format.as_ref().expect("a format row");
+        assert_eq!(format.cells.len(), 5);
+        for c in &format.cells {
+            assert!(format.strip.contains(c.center()));
         }
     }
 
@@ -2453,12 +2867,12 @@ mod tests {
         let mp4_default = video().knob().expect("knob").default_t;
         assert!((v.knob().expect("knob").default_t - mp4_default).abs() > 0.01);
 
-        assert_eq!(band(S_WIDE, 0.0), "very low");
-        assert_eq!(band(S_WIDE, 1.0), "very high");
-        assert_eq!(band(S_HIGH, 0.0), "low");
-        assert_eq!(band(S_HIGH, 1.0), "max");
-        assert_eq!(band(S_TO_HIGH, 0.0), "min");
-        assert_eq!(band(S_TO_HIGH, 1.0), "high");
+        assert_eq!(band(words(S_WIDE), 0.0), "very low");
+        assert_eq!(band(words(S_WIDE), 1.0), "very high");
+        assert_eq!(band(words(S_HIGH), 0.0), "low");
+        assert_eq!(band(words(S_HIGH), 1.0), "max");
+        assert_eq!(band(words(S_TO_HIGH), 0.0), "min");
+        assert_eq!(band(words(S_TO_HIGH), 1.0), "high");
     }
 
     /// **The invariant the whole vocabulary rests on: every default reads
@@ -2504,22 +2918,173 @@ mod tests {
         for (d, name) in &cases {
             let k = d.knob().unwrap_or_else(|| panic!("{name} has no knob"));
             assert_eq!(
-                band(k.scale, k.default_t),
+                band(k.words, k.default_t),
                 "high",
                 "{name}'s default must read \"high\" like everything else"
             );
             assert_eq!(k.word(), "default", "{name} opens on its own default");
             // Every scale is a contiguous slice of the one ladder, five wide.
-            assert_eq!(words(k.scale).len(), 5, "{name}");
-            assert!(k.scale.1 < LADDER.len(), "{name}");
+            assert_eq!(k.words.len(), 5, "{name}");
+            assert!(
+                k.words.iter().all(|w| LADDER.contains(w)),
+                "{name}'s words are not on the one ladder"
+            );
         }
         // …and the slices differ, which is the point: a codec that can reach
         // past "high" says so, and one that cannot says that too.
-        let jpeg = cases[0].0.knob().expect("jpeg").scale;
-        let webm = cases[4].0.knob().expect("webm").scale;
+        let jpeg = cases[0].0.knob().expect("jpeg").words;
+        let webm = cases[4].0.knob().expect("webm").words;
         assert_eq!(band(jpeg, 1.0), "high", "jpeg cannot do better than high");
         assert_eq!(band(webm, 1.0), "max", "VP9 can");
         assert_ne!(jpeg, webm);
+    }
+
+    /// A PDF's card, which §6 M9 grew two tabs: the document as a document,
+    /// and its pages as pictures. Every row that comes and goes is asserted
+    /// present on the tab it belongs to and absent on the other.
+    #[test]
+    fn a_pdf_has_a_document_tab_and_a_pictures_tab() {
+        let mut d = SaveAs::document(3, 1, true);
+        assert!(d.media.has_tabs());
+        assert_eq!(d.media.primary_tab(), "PDF");
+        assert_eq!(d.media.image_tab(), "Images");
+
+        // ── The document tab ────────────────────────────────────────────────
+        assert_eq!(d.kinds(), DOC_KINDS);
+        assert_eq!(d.ext(), "pdf");
+        assert_eq!(d.what(), What::Document { flatten: false });
+        assert!(d.knob().is_none(), "a PDF save re-encodes nothing");
+        // **No format row.** "pdf" was the only thing on it, and a picker with
+        // one position is a label that has been dressed as a question.
+        assert!(!d.has_format_choice());
+        assert_eq!(
+            d.stops(),
+            vec![Stop::Tabs, Stop::Flatten, Stop::Name, Stop::Save]
+        );
+        // …so the card opens on a row it has, and the walk still reaches every
+        // one of them and comes back.
+        assert_eq!(d.focus, Stop::Tabs);
+        for expected in [Stop::Flatten, Stop::Name, Stop::Save, Stop::Tabs] {
+            d.step_focus(1);
+            assert_eq!(d.focus, expected);
+        }
+        d.flatten = true;
+        assert_eq!(d.what(), What::Document { flatten: true });
+        assert!(d.format_note().is_none(), "no format row, no note beside it");
+        // No form, no row: an absent control is a clearer statement than a
+        // disabled one.
+        let plain = SaveAs::document(3, 0, false);
+        assert!(!plain.stops().contains(&Stop::Flatten));
+
+        // ── The pictures tab ────────────────────────────────────────────────
+        d.set_tab(Tab::Image);
+        assert_eq!(d.kinds(), STILL_KINDS);
+        assert_eq!(d.ext(), "png");
+        assert_eq!(
+            d.stops(),
+            vec![
+                Stop::Tabs,
+                Stop::Pages,
+                Stop::Format,
+                Stop::Resolution,
+                Stop::Name,
+                Stop::Save
+            ],
+            "png has no quality row"
+        );
+        // Every page by default on a multi-page document, and the resolution
+        // opens on 300.
+        assert_eq!(
+            d.what(),
+            What::Pages {
+                format: Format::Png,
+                all: true,
+                dpi: 300
+            }
+        );
+        assert_eq!(d.page_span(), 3);
+        assert!(d.format_note().is_some_and(|n| n.contains("3 files")));
+        let knob = d.resolution_knob().expect("a resolution row");
+        assert_eq!(knob.word(), "default");
+        assert_eq!(knob.value, "300 dpi");
+        assert_eq!(knob.words, &DPI_WORDS);
+
+        // The ladder walks in whole rungs and stops at both ends.
+        d.focus = Stop::Resolution;
+        d.step_value(1);
+        assert_eq!(d.dpi(), 600);
+        d.step_value(1);
+        assert_eq!(d.dpi(), 600, "the ladder has four rungs");
+        d.step_value(-3);
+        assert_eq!(d.dpi(), 72);
+        d.step_value(-1);
+        assert_eq!(d.dpi(), 72);
+        // …and a pointer dropped anywhere on the track snaps to a rung.
+        d.set_dpi_t(0.6);
+        assert_eq!(d.dpi(), 300);
+        d.set_dpi_t(1.0);
+        assert_eq!(d.dpi(), 600);
+        d.set_dpi_t(0.0);
+        assert_eq!(d.dpi(), 72);
+
+        // The page pair, and the quality row that arrives with jpeg.
+        d.focus = Stop::Pages;
+        d.step_value(1);
+        assert_eq!(d.page_span(), 1);
+        assert!(matches!(d.what(), What::Pages { all: false, .. }));
+        d.set_row(1);
+        assert_eq!(d.ext(), "jpg");
+        assert!(d.stops().contains(&Stop::Quality), "jpeg has a quality row");
+
+        // A single-page document is never asked which pages, because "all of
+        // the one page there is" is not a question.
+        let mut one = SaveAs::document(1, 0, false);
+        one.set_tab(Tab::Image);
+        assert!(!one.stops().contains(&Stop::Pages));
+        assert_eq!(one.page_span(), 1);
+
+        // `0` puts every one of them back.
+        d.reset();
+        assert_eq!(d.tab, Tab::Primary);
+        assert!(!d.flatten && d.pages_all && d.dpi() == 300);
+
+        // Every control on both tabs is hit at its own centre, and the card
+        // fits inside the real window.
+        let mut d = SaveAs::document(3, 1, true);
+        for tab in [Tab::Primary, Tab::Image] {
+            d.set_tab(tab);
+            let now = ready(&mut d);
+            let l = layout(area(), &d, now);
+            assert!(l.panel.width() <= 875.0, "{tab:?}: the card is too wide");
+            assert_eq!(hit2(area(), &mut d, l.close.center()), Some(Target::Close));
+            assert_eq!(hit2(area(), &mut d, l.save.center()), Some(Target::Save));
+            assert_eq!(hit2(area(), &mut d, l.name.center()), Some(Target::Name));
+            let now = ready(&mut d);
+            let l = layout(area(), &d, now);
+            match tab {
+                Tab::Primary => {
+                    let seg = l.flatten.as_ref().expect("a flatten row");
+                    assert_eq!(
+                        hit2(area(), &mut d, seg.cells[1].center()),
+                        Some(Target::Flatten(true))
+                    );
+                    assert!(l.pages.is_none() && l.resolution.is_none());
+                }
+                Tab::Image => {
+                    let seg = l.pages.as_ref().expect("a pages row");
+                    assert_eq!(
+                        hit2(area(), &mut d, seg.cells[0].center()),
+                        Some(Target::Pages(true))
+                    );
+                    let track = l.resolution.expect("a resolution row");
+                    assert!(matches!(
+                        hit2(area(), &mut d, track.center()),
+                        Some(Target::Resolution(_))
+                    ));
+                    assert!(l.flatten.is_none());
+                }
+            }
+        }
     }
 
     /// The lossless pair have nothing to trade, so they get no row at all.

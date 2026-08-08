@@ -1,0 +1,108 @@
+%PDF-1.7
+%‚„œ”
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [7 0 R 8 0 R 9 0 R 10 0 R 13 0 R] /DA (/Helv 0 Tf 0 g) /DR << /Font << /Helv 4 0 R /ZaDb 5 0 R >> >> >> >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 6 0 R /Resources << /Font << /Helv 4 0 R /ZaDb 5 0 R >> >> /Annots [7 0 R 8 0 R 9 0 R 11 0 R 12 0 R 13 0 R] >>
+endobj
+4 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>
+endobj
+5 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /ZapfDingbats >>
+endobj
+6 0 obj
+<<  /Length 548 >>
+stream
+BT /Helv 22 Tf 1 0 0 1 60 780 Tm 0 g (FORM FIXTURE) Tj ET
+BT /Helv 12 Tf 1 0 0 1 60 706 Tm 0 g (Name:) Tj ET
+BT /Helv 12 Tf 1 0 0 1 60 662 Tm 0 g (Notes:) Tj ET
+BT /Helv 12 Tf 1 0 0 1 60 553 Tm 0 g (Agree:) Tj ET
+BT /Helv 12 Tf 1 0 0 1 60 503 Tm 0 g (Plan:) Tj ET
+BT /Helv 12 Tf 1 0 0 1 205 503 Tm 0 g (Basic) Tj ET
+BT /Helv 12 Tf 1 0 0 1 325 503 Tm 0 g (Pro) Tj ET
+BT /Helv 12 Tf 1 0 0 1 60 446 Tm 0 g (Colour:) Tj ET
+0.5 w 0.4 G
+180 698 320 26 re S
+180 600 320 80 re S
+180 546 18 18 re S
+180 496 18 18 re S
+300 496 18 18 re S
+180 438 160 22 re S
+
+endstream
+endobj
+7 0 obj
+<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /TU (Full name) /Ff 0 /V () /DA (/Helv 12 Tf 0 g) /F 4 /Rect [180 698 500 724] /P 3 0 R /MK << /BC [0.4] /BG [1] >> >>
+endobj
+8 0 obj
+<< /Type /Annot /Subtype /Widget /FT /Tx /T (notes) /Ff 4096 /V () /DA (/Helv 11 Tf 0 g) /F 4 /Rect [180 600 500 680] /P 3 0 R /MK << /BC [0.4] /BG [1] >> >>
+endobj
+9 0 obj
+<< /Type /Annot /Subtype /Widget /FT /Btn /T (agree) /V /Off /AS /Off /DA (/ZaDb 0 Tf 0 g) /F 4 /Rect [180 546 198 564] /P 3 0 R /MK << /BC [0.4] /BG [1] /CA (4) >> /AP << /N << /Yes 15 0 R /Off 14 0 R >> >> >>
+endobj
+10 0 obj
+<< /FT /Btn /T (plan) /Ff 32768 /V /Off /Kids [11 0 R 12 0 R] >>
+endobj
+11 0 obj
+<< /Type /Annot /Subtype /Widget /Parent 10 0 R /AS /Off /DA (/ZaDb 0 Tf 0 g) /F 4 /Rect [180 496 198 514] /P 3 0 R /MK << /BC [0.4] /BG [1] /CA (l) >> /AP << /N << /Basic 16 0 R /Off 14 0 R >> >> >>
+endobj
+12 0 obj
+<< /Type /Annot /Subtype /Widget /Parent 10 0 R /AS /Off /DA (/ZaDb 0 Tf 0 g) /F 4 /Rect [300 496 318 514] /P 3 0 R /MK << /BC [0.4] /BG [1] /CA (l) >> /AP << /N << /Pro 17 0 R /Off 14 0 R >> >> >>
+endobj
+13 0 obj
+<< /Type /Annot /Subtype /Widget /FT /Ch /T (colour) /Ff 131072 /Opt [(Red) (Green) (Blue)] /V () /DA (/Helv 11 Tf 0 g) /F 4 /Rect [180 438 340 460] /P 3 0 R /MK << /BC [0.4] /BG [1] >> >>
+endobj
+14 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 18 18] /Resources << /Font << /ZaDb 5 0 R >> >> /Length 0 >>
+stream
+
+endstream
+endobj
+15 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 18 18] /Resources << /Font << /ZaDb 5 0 R >> >> /Length 39 >>
+stream
+q 0 g BT /ZaDb 14 Tf 3 3 Td (4) Tj ET Q
+endstream
+endobj
+16 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 18 18] /Resources << /Font << /ZaDb 5 0 R >> >> /Length 39 >>
+stream
+q 0 g BT /ZaDb 14 Tf 4 4 Td (l) Tj ET Q
+endstream
+endobj
+17 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 18 18] /Resources << /Font << /ZaDb 5 0 R >> >> /Length 39 >>
+stream
+q 0 g BT /ZaDb 14 Tf 4 4 Td (l) Tj ET Q
+endstream
+endobj
+xref
+0 18
+0000000000 65535 f 
+0000000015 00000 n 
+0000000189 00000 n 
+0000000246 00000 n 
+0000000435 00000 n 
+0000000532 00000 n 
+0000000605 00000 n 
+0000001205 00000 n 
+0000001390 00000 n 
+0000001563 00000 n 
+0000001789 00000 n 
+0000001870 00000 n 
+0000002086 00000 n 
+0000002300 00000 n 
+0000002505 00000 n 
+0000002644 00000 n 
+0000002823 00000 n 
+0000003002 00000 n 
+trailer
+<< /Size 18 /Root 1 0 R >>
+startxref
+3181
+%%EOF

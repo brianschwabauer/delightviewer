@@ -326,7 +326,7 @@ fn flatten_on_white(baked: &Baked) -> Vec<u8> {
     rgb
 }
 
-fn temp_sibling(dest: &Path) -> PathBuf {
+pub(crate) fn temp_sibling(dest: &Path) -> PathBuf {
     let dir = dest.parent().unwrap_or_else(|| Path::new("."));
     let name = dest
         .file_name()
@@ -514,6 +514,33 @@ fn draw_op(pixmap: &mut tiny_skia::Pixmap, op: &AnnotOp) {
             }
         }
         AnnotOp::Pixelate { rect, block, angle } => pixelate(pixmap, *rect, *block, *angle),
+        // A signature is ink, and which ink depends on how it was adopted: a
+        // drawn one is re-stroked at this size (which is why it is stored as
+        // strokes at all — it is crisp on a 6000 px photograph and on a 200 px
+        // thumbnail alike), and a typed one goes through the same resvg path
+        // the text annotation does, mapped onto its own box.
+        AnnotOp::Signature {
+            rect,
+            angle,
+            ink,
+            color,
+        } => {
+            let nib = stroke(crate::signature::nib_width(*rect));
+            let ink_paint = paint(*color);
+            for line in ink.strokes_in(*rect, *angle) {
+                let mut pb = PathBuilder::new();
+                pb.move_to(line[0].x, line[0].y);
+                for p in &line[1..] {
+                    pb.line_to(p.x, p.y);
+                }
+                if let Some(path) = pb.finish() {
+                    pixmap.stroke_path(&path, &ink_paint, &nib, id, None);
+                }
+            }
+            if let crate::signature::Ink::Typed { text, .. } = ink {
+                crate::signature::render_typed(&mut pixmap.as_mut(), text, *rect, *angle, *color);
+            }
+        }
         AnnotOp::Text {
             at,
             text,
@@ -781,6 +808,75 @@ mod tests {
             .filter(|n| n != "old.png")
             .collect();
         assert!(strays.is_empty(), "left behind: {strays:?}");
+    }
+
+    /// A signature bakes onto a picture — both kinds — inside the box it was
+    /// placed in and nowhere else, which is what makes signing a scanned JPEG
+    /// the same act as signing a page (§6 M9).
+    #[test]
+    fn a_signature_bakes_into_the_box_it_was_placed_in() {
+        use crate::signature::Ink;
+
+        let rect = Rect { x0: 40.0, y0: 60.0, x1: 200.0, y1: 100.0 };
+        let bake_ink = |ink: Ink| {
+            let doc = EditDoc {
+                annots: vec![AnnotOp::Signature {
+                    rect,
+                    angle: 0.0,
+                    ink,
+                    color: PALETTE[6].1,
+                }
+                .into()],
+                ..Default::default()
+            };
+            bake(240, 160, &canvas(240, 160, 220), Orientation::Normal, &doc).unwrap()
+        };
+        // A drawn one: a caret and a bar, in the unit box.
+        let drawn = bake_ink(Ink::Drawn(vec![
+            vec![
+                Point::new(0.0, 1.0),
+                Point::new(0.5, 0.0),
+                Point::new(1.0, 1.0),
+            ],
+            vec![Point::new(0.0, 0.6), Point::new(1.0, 0.6)],
+        ]));
+        let typed = bake_ink(Ink::Typed {
+            text: "Brian".into(),
+            font: crate::signature::HAND_TAG.into(),
+        });
+
+        let inked = |b: &Baked, x0: u32, y0: u32, x1: u32, y1: u32| {
+            (y0..y1)
+                .flat_map(|y| (x0..x1).map(move |x| (x, y)))
+                .filter(|(x, y)| px(b, *x, *y)[0] < 120)
+                .count()
+        };
+        for (what, baked) in [("drawn", &drawn), ("typed", &typed)] {
+            assert_eq!(baked.width, 240);
+            // Ink inside the box…
+            assert!(
+                inked(baked, 40, 60, 200, 100) > 40,
+                "{what}: nothing was written"
+            );
+            // …and paper everywhere else. A signature that bled outside its own
+            // rectangle would be one the handles lie about.
+            assert_eq!(inked(baked, 0, 0, 240, 58), 0, "{what}: ink above the box");
+            assert_eq!(inked(baked, 0, 103, 240, 160), 0, "{what}: ink below");
+            assert_eq!(inked(baked, 0, 0, 37, 160), 0, "{what}: ink to the left");
+            assert_eq!(inked(baked, 203, 0, 240, 160), 0, "{what}: ink to the right");
+        }
+        // The drawn one's apex is the top of the caret, in the middle of the
+        // box's top edge — the unit box really is mapped onto the rectangle.
+        assert!(inked(&drawn, 110, 60, 130, 68) > 0, "the apex is not at the top");
+
+        // …and a signature with nothing in it is a slip of the hand, not an op.
+        assert!(AnnotOp::Signature {
+            rect,
+            angle: 0.0,
+            ink: Ink::Drawn(Vec::new()),
+            color: PALETTE[6].1,
+        }
+        .is_degenerate());
     }
 
     /// A turned rectangle lands where it is turned to, and not where it was

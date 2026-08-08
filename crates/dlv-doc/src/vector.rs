@@ -53,6 +53,13 @@ pub trait VectorDoc {
     /// only the app knows how large the page is being *drawn*. A document that
     /// knew about densities would have to know about viewports too.
     fn render(&self, page: usize, width: u32, height: u32) -> Result<PageImage>;
+
+    /// The document's own form fields, if it has any (§6 M8). A drawing has
+    /// none and never will, so the default is the honest answer for every back
+    /// end but pdfium's.
+    fn fields(&self) -> Vec<crate::form::Field> {
+        Vec::new()
+    }
 }
 
 /// §4.4's density ceiling. Four times the fitted size is already a 3500×2400
@@ -130,11 +137,26 @@ pub struct VectorInfo {
     pub kind: DocKind,
     /// Page sizes in points, in document order.
     pub pages: Vec<(f32, f32)>,
+    /// The document's form fields (§6 M8), in page then annotation order.
+    /// Empty for everything without an AcroForm, which is most documents and
+    /// every drawing.
+    pub fields: Vec<crate::form::Field>,
 }
 
 impl VectorInfo {
     pub fn page_count(&self) -> usize {
         self.pages.len()
+    }
+
+    /// The fields on `page`, in the order they are laid out in the file — the
+    /// order a keyboard walk through a form would take, if this ever grows one.
+    pub fn fields_on(&self, page: usize) -> impl Iterator<Item = &crate::form::Field> {
+        self.fields.iter().filter(move |f| f.page == page)
+    }
+
+    /// Does this document ask any questions the viewer can answer?
+    pub fn has_form(&self) -> bool {
+        self.fields.iter().any(|f| f.is_fillable())
     }
 
     /// The size of `page` in points, falling back to the first page so a
@@ -155,6 +177,7 @@ pub fn info(doc: &dyn VectorDoc, kind: DocKind) -> VectorInfo {
         pages: (0..doc.page_count())
             .map(|i| doc.page_size(i).unwrap_or((612.0, 792.0)))
             .collect(),
+        fields: doc.fields(),
     }
 }
 
@@ -298,6 +321,7 @@ mod tests {
         let info = VectorInfo {
             kind: DocKind::Pdf,
             pages: vec![(100.0, 200.0)],
+            fields: Vec::new(),
         };
         assert_eq!(info.page_count(), 1);
         assert_eq!(info.page_size(0), (100.0, 200.0));

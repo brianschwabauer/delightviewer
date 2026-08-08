@@ -26,11 +26,16 @@ use crate::{DocError, Result};
 /// Public because `save.rs` renders text annotations through resvg too (§4.5's
 /// bake), and a second font database in the same process would be a second
 /// tens-of-milliseconds walk for the same answer.
+///
+/// The **vendored handwriting face** (§6 M9's signatures) is loaded into it
+/// alongside the system's own, so a typed signature is set in a face that is in
+/// the file rather than in a face this particular machine happened to have.
 pub fn fonts() -> Arc<usvg::fontdb::Database> {
     static DB: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
     DB.get_or_init(|| {
         let mut db = usvg::fontdb::Database::new();
         db.load_system_fonts();
+        db.load_font_data(crate::signature::HAND_FONT.to_vec());
         Arc::new(db)
     })
     .clone()
