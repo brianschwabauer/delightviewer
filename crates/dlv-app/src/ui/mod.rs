@@ -12,6 +12,7 @@
 //! *under* rather than as boxes sitting on it.
 
 pub mod blank;
+pub mod chords;
 pub mod dismiss;
 pub mod editbar;
 pub mod formfill;

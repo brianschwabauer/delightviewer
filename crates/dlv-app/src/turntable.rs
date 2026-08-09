@@ -206,6 +206,9 @@ pub struct Plan {
     /// what was on screen, and an export that quietly finished the print would
     /// not be the shot anybody composed.
     pub reveal: Option<crate::mesh::Reveal>,
+    /// Solid, wireframe or both — copied from the view for the same reason the
+    /// section and the reveal are: what is exported is what was on screen.
+    pub wire: crate::mesh::Wire,
     pub size: (u32, u32),
     pub seconds: u32,
     pub format: TurnFormat,
@@ -340,6 +343,7 @@ pub fn run(
     renderer.upload(device, &plan.scene);
     let bounds = plan.scene.bounds().unwrap_or(([0.0; 3], [10.0; 3]));
     renderer.upload_section(device, bounds, plan.section);
+    renderer.set_wire(device, &plan.scene, plan.wire);
     let plane = plan.section.plane(bounds);
 
     let args = args(plan, &part);
@@ -463,6 +467,7 @@ mod tests {
             orbit: Orbit::default(),
             section: Section::default(),
             reveal: None,
+            wire: crate::mesh::Wire::default(),
             size: (640, 480),
             seconds,
             format,

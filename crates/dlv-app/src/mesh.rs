@@ -122,6 +122,24 @@ impl ModelView {
         self.section_label()
     }
 
+    /// `Space` on a model: solid → wireframe → both → solid. Returns what the
+    /// toast says, or `None` on a toolpath, which is already nothing but lines
+    /// and has no surface to take away.
+    pub fn cycle_wireframe(&mut self, device: &wgpu::Device) -> Option<String> {
+        if matches!(self.scene.as_ref(), Scene::Path(_)) {
+            return None;
+        }
+        let mode = self.renderer.wire().next();
+        self.renderer.set_wire(device, &self.scene, mode);
+        Some(mode.label().to_string())
+    }
+
+    /// How the model is being drawn — what the turntable's plan copies, so an
+    /// export is a picture of what is on screen.
+    pub fn wire(&self) -> Wire {
+        self.renderer.wire()
+    }
+
     /// `W` (2026-08-08, decided with Brian): **the same plane, in the same
     /// place, with the other half kept.**
     ///
@@ -694,6 +712,9 @@ struct Uniforms {
     section: [f32; 4],
     /// What the section's outline is drawn in.
     cut: [f32; 4],
+    /// The wireframe's colour and alpha, which change with the mode: ink over
+    /// the lit surface, light with the surface gone.
+    wire: [f32; 4],
 }
 
 impl Uniforms {
@@ -707,6 +728,7 @@ impl Uniforms {
             self.grid.as_slice(),
             self.section.as_slice(),
             self.cut.as_slice(),
+            self.wire.as_slice(),
         ] {
             for v in chunk {
                 out.extend_from_slice(&v.to_le_bytes());
@@ -725,6 +747,7 @@ struct Uniforms {
     grid: vec4<f32>,
     section: vec4<f32>,
     cut: vec4<f32>,
+    wire: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> u: Uniforms;
 
@@ -814,6 +837,34 @@ fn fs_cut(in: GridOut) -> @location(0) vec4<f32> {
     return vec4<f32>(encode(u.cut.rgb), u.cut.a * in.shade);
 }
 
+// The wireframe (Space, on a model). The plate's vertex shape with the world
+// position carried through, because a wireframe has to be cut by the section
+// plane exactly as the surface it describes is — an edge left hanging in the
+// open half of a cut would be describing geometry that is not being drawn.
+//
+// Its colour comes in as a uniform because it has to change with the mode:
+// over the lit surface the edges are *ink*, and with the surface gone they are
+// the only thing on screen and have to be light enough to read off the
+// background. Neutral either way — the one warm thing in the scene is the cut.
+struct WireOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) world: vec3<f32>,
+};
+
+@vertex
+fn vs_wire(@location(0) pos: vec3<f32>, @location(1) shade: f32) -> WireOut {
+    var out: WireOut;
+    out.clip = u.view_proj * vec4<f32>(pos, 1.0);
+    out.world = pos;
+    return out;
+}
+
+@fragment
+fn fs_wire(in: WireOut) -> @location(0) vec4<f32> {
+    if (sectioned(in.world)) { discard; }
+    return vec4<f32>(encode(u.wire.rgb), u.wire.a);
+}
+
 // A G-code toolpath (§6 M14): a line list carrying its own colour, which is
 // the layer ramp computed on the CPU. No shading at all — an extrusion has no
 // surface, and lighting a line would be inventing one.
@@ -872,6 +923,49 @@ pub struct ViewTex {
     pub height: u32,
 }
 
+/// **How the model is drawn** — `Space`'s three positions on a 3D file.
+///
+/// The middle one is the useful one and the reason there are three: a mesh's
+/// *shape* is in its surface and its *topology* is in its edges, and the only
+/// way to see how a part was built is to look at both at once. Wireframe alone
+/// is the x-ray — no surface, so nothing is hidden — which is the question
+/// "what is inside this" asked of a part you cannot cut open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Wire {
+    #[default]
+    Solid,
+    /// Edges only — the x-ray, and named for what is drawn rather than for the
+    /// mode, so the enum does not repeat its own name.
+    Edges,
+    Both,
+}
+
+impl Wire {
+    fn next(self) -> Wire {
+        match self {
+            Wire::Solid => Wire::Edges,
+            Wire::Edges => Wire::Both,
+            Wire::Both => Wire::Solid,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Wire::Solid => "Solid",
+            Wire::Edges => "Wireframe",
+            Wire::Both => "Solid + wireframe",
+        }
+    }
+
+    fn draws_surface(self) -> bool {
+        !matches!(self, Wire::Edges)
+    }
+
+    fn draws_edges(self) -> bool {
+        !matches!(self, Wire::Solid)
+    }
+}
+
 pub struct ModelRenderer {
     mesh_pipeline: wgpu::RenderPipeline,
     grid_pipeline: wgpu::RenderPipeline,
@@ -881,6 +975,8 @@ pub struct ModelRenderer {
     /// The section's outline, which is the same line list drawn over
     /// everything: an affordance you cannot see is not one.
     cut_pipeline: wgpu::RenderPipeline,
+    /// The mesh's own edges, as lines.
+    wire_pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     target: Option<Target>,
     /// The uploaded mesh: positions+normals interleaved, one vertex per
@@ -894,6 +990,11 @@ pub struct ModelRenderer {
     partial: wgpu::Buffer,
     grid: Option<(wgpu::Buffer, u32)>,
     section: Option<(wgpu::Buffer, u32)>,
+    /// The mesh's edges, **built the first time anybody asks for them**: a
+    /// deduplicated edge list is the size of the mesh again, and a session
+    /// that never presses Space must not pay for one.
+    wire: Option<(wgpu::Buffer, u32)>,
+    mode: Wire,
     /// What the target already holds, so a redraw that changed nothing costs
     /// nothing — the same bargain `video.rs` makes per decoded frame.
     drawn: Option<(Orbit, [u32; 4], u32, u32, RevealKey)>,
@@ -1161,6 +1262,26 @@ impl ModelRenderer {
                 bias: wgpu::DepthBiasState::default(),
             }),
         );
+        // **`LessEqual`, and no depth write.** The edges are the surface's own
+        // corners, so drawn against `Less` they lose the tie to the triangles
+        // they belong to and come out stitched — and a depth bias is a
+        // polygon's tool, which does nothing for a line. Letting them win ties
+        // puts them exactly on the surface, which is where they are.
+        let wire_pipeline = line_pipeline(
+            "dlv-wire",
+            "vs_wire",
+            "fs_wire",
+            16,
+            wgpu::VertexFormat::Float32,
+            Some(wgpu::BlendState::ALPHA_BLENDING),
+            Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+        );
         // One segment's worth of vertices, written afresh whenever the move in
         // flight changes. A buffer rather than a growing one: the partial move
         // is always exactly one line, and re-creating a 48-byte buffer every
@@ -1176,6 +1297,7 @@ impl ModelRenderer {
             grid_pipeline,
             path_pipeline,
             cut_pipeline,
+            wire_pipeline,
             layout,
             target: None,
             buffers: None,
@@ -1183,8 +1305,35 @@ impl ModelRenderer {
             partial,
             grid: None,
             section: None,
+            wire: None,
+            mode: Wire::Solid,
             drawn: None,
         }
+    }
+
+    /// Draw the mesh in `mode` from now on, building the edge list the first
+    /// time one is wanted.
+    ///
+    /// A toolpath has no surface and no edges — it *is* lines — so the mode is
+    /// stored and never used there, which is what lets the caller refuse the
+    /// key with a sentence rather than this function refusing it silently.
+    pub fn set_wire(&mut self, device: &wgpu::Device, scene: &Scene, mode: Wire) {
+        self.mode = mode;
+        if mode.draws_edges() && self.wire.is_none() {
+            if let Scene::Mesh(mesh) = scene {
+                let vertices = wire_vertices(mesh);
+                let count = (vertices.len() / 16) as u32;
+                self.wire = Some((
+                    buffer(device, "dlv-wire-vertices", &vertices, wgpu::BufferUsages::VERTEX),
+                    count,
+                ));
+            }
+        }
+        self.drawn = None;
+    }
+
+    pub fn wire(&self) -> Wire {
+        self.mode
     }
 
     /// Put a mesh on the GPU, and build the plate that goes under it.
@@ -1234,6 +1383,8 @@ impl ModelRenderer {
             plate.len() as u32,
         ));
         self.section = None;
+        // A new scene's edges are a new edge list, and it is built on demand.
+        self.wire = None;
         self.drawn = None;
     }
 
@@ -1493,6 +1644,13 @@ impl ModelRenderer {
             // element that is the *viewer's* rather than the file's, and
             // nothing else on screen could be mistaken for it.
             cut: [0.96, 0.62, 0.24, 0.85],
+            // Ink while there is a surface to draw it on, and the surface's own
+            // light grey once there is not — the same lines either way, read
+            // against whichever of the two grounds is behind them.
+            wire: match self.mode {
+                Wire::Edges => [0.72, 0.75, 0.84, 0.9],
+                _ => [0.05, 0.06, 0.09, 0.8],
+            },
         };
         let bytes = uniforms.bytes();
         let uniform_buffer = buffer(
@@ -1543,10 +1701,20 @@ impl ModelRenderer {
                 }),
                 ..Default::default()
             });
-            if let Some((vertices, count)) = &self.buffers {
+            if let Some((vertices, count)) = self.buffers.as_ref().filter(|_| self.mode.draws_surface())
+            {
                 pass.set_pipeline(&self.mesh_pipeline);
                 pass.set_bind_group(0, &bind_group, &[]);
                 pass.set_vertex_buffer(0, vertices.slice(..));
+                pass.draw(0..*count, 0..1);
+            }
+            // The edges go on straight after the surface and before the plate,
+            // so the plate's lines still fade *behind* the part rather than
+            // being drawn over its wireframe.
+            if let Some((wire, count)) = self.wire.as_ref().filter(|_| self.mode.draws_edges()) {
+                pass.set_pipeline(&self.wire_pipeline);
+                pass.set_bind_group(0, &bind_group, &[]);
+                pass.set_vertex_buffer(0, wire.slice(..));
                 pass.draw(0..*count, 0..1);
             }
             if let Some((path, count)) = &self.path {
@@ -1727,6 +1895,42 @@ fn crease_normals(mesh: &Mesh) -> Vec<u8> {
             };
             for v in p[corner].iter().chain(n.iter()) {
                 out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+    }
+    out
+}
+
+/// The mesh's edges as a line list, **deduplicated**.
+///
+/// The dedup is not an optimisation, it is what makes the picture right: every
+/// interior edge is shared by two triangles, so drawing them per triangle
+/// draws each one twice — which over a blended line is visibly darker than the
+/// silhouette edges that really are drawn once. It halves the buffer as well,
+/// and this is the one buffer in the file that is built lazily precisely
+/// because it is the size of the mesh all over again.
+///
+/// It reads the mesh's **deduplicated** indices rather than the corner-split
+/// vertices `crease_normals` produces, so an edge is one pair of vertex
+/// numbers and the `HashSet` can recognise it — which is the same reason the
+/// dedup exists in `model.rs` at all.
+fn wire_vertices(mesh: &Mesh) -> Vec<u8> {
+    let mut seen: std::collections::HashSet<(u32, u32)> =
+        std::collections::HashSet::with_capacity(mesh.indices.len());
+    let mut out: Vec<u8> = Vec::with_capacity(mesh.indices.len() * 32);
+    for tri in mesh.indices.chunks_exact(3) {
+        for (a, b) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+            if !seen.insert((a.min(b), a.max(b))) {
+                continue;
+            }
+            for i in [a, b] {
+                let p = mesh.positions.get(i as usize).copied().unwrap_or([0.0; 3]);
+                for v in p {
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+                // The shade slot the line layout carries. The wireframe's own
+                // colour is a uniform, so every vertex is simply "on".
+                out.extend_from_slice(&1.0f32.to_le_bytes());
             }
         }
     }
@@ -2073,6 +2277,33 @@ mod tests {
 
     fn cube_mesh() -> Scene {
         Scene::Mesh(model::parse_stl(&cube_stl(20.0, [0.0; 3])).expect("stl"))
+    }
+
+    /// **The wireframe is the mesh's edges, each of them once.** A cube's
+    /// twelve triangles have thirty-six corners between them and eighteen
+    /// distinct edges — twelve of the box, six diagonals across its faces —
+    /// and drawing the shared ones twice is what would make the interior read
+    /// darker than the silhouette.
+    #[test]
+    fn the_wireframe_draws_every_edge_exactly_once() {
+        let Scene::Mesh(mesh) = cube_mesh() else {
+            panic!("a mesh");
+        };
+        let bytes = wire_vertices(&mesh);
+        assert_eq!(bytes.len() % 16, 0, "the line layout is 16 bytes a vertex");
+        let vertices = bytes.len() / 16;
+        assert_eq!(vertices, 18 * 2, "18 edges, two vertices each");
+        // …and the mode cycles the three ways round, back to where it started.
+        let mut mode = Wire::default();
+        assert_eq!(mode, Wire::Solid);
+        assert!(mode.draws_surface() && !mode.draws_edges());
+        mode = mode.next();
+        assert_eq!(mode, Wire::Edges);
+        assert!(!mode.draws_surface() && mode.draws_edges());
+        mode = mode.next();
+        assert_eq!(mode, Wire::Both);
+        assert!(mode.draws_surface() && mode.draws_edges());
+        assert_eq!(mode.next(), Wire::Solid);
     }
 
     /// The fit frames the model: the whole bounding sphere is in front of the

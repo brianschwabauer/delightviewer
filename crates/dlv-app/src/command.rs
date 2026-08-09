@@ -72,6 +72,9 @@ commands! {
     ShuttleForward,   "shuttle-forward",  "Shuttle forward",           Transport;
     SkipBack,         "skip-back",        "Skip back 10 s, or 10 layers",  Transport;
     SkipForward,      "skip-forward",     "Skip forward 10 s, or 10 layers", Transport;
+    // Session state, like the mute beside it: it belongs to the sitting rather
+    // than to the file, so nothing is written and nothing is remembered.
+    ToggleLoop,       "toggle-loop",      "Loop what is playing",      Transport;
     PrevEdge,         "prev-edge",        "Previous edge",             Transport;
     NextEdge,         "next-edge",        "Next edge",                 Transport;
     StepBack,         "step-back",        "Step back a frame, or a command", Transport;
@@ -101,7 +104,12 @@ commands! {
     ZoomActual,       "zoom-actual",      "Zoom to 100%",              View;
     ZoomDouble,       "zoom-double",      "Zoom to 200%",              View;
     ToggleInfo,       "toggle-info",      "Info panel",                View;
-    CycleBackground,  "cycle-background", "Background behind alpha",   View;
+    // **Space, and the one rule that decides what it means**: it plays what
+    // plays, and changes how everything else is *shown* — the background
+    // behind a transparent picture, the wireframe on a model. One command
+    // rather than three, for `Escape`'s reason: which of them it is, is a
+    // question about what is on screen, and the router is where that is known.
+    CycleDisplay,     "cycle-display",    "Play, or change how it is shown", View;
     // §6 M14. One key for the whole control: it turns the plane on, then walks
     // it round the three axes, then puts it away — because "is it cut" and
     // "which way" are the same question asked one press apart.
@@ -168,6 +176,26 @@ commands! {
     // *format* in this dialog now, because that is what it always was.
     SaveAs,           "save-as",          "Save as…",                  Edit;
     SaveFrameAs,      "save-frame-as",    "Save this frame as…",       Edit;
+    // **The `s` chords** — one export each, at the format's own defaults, and
+    // the shifted second letter opens the settings for the same export (the
+    // lowercase-is-easy grammar, one level in). A format the file on screen
+    // cannot produce is not offered and does nothing: `Command::name` is the
+    // format, and `SaveAs::select` is the one place that knows whether this
+    // document can be written that way.
+    ExportPng,        "export-png",       "Export a PNG",              Edit;
+    ExportJpeg,       "export-jpeg",      "Export a JPEG",             Edit;
+    ExportAvif,       "export-avif",      "Export an AVIF",            Edit;
+    ExportGif,        "export-gif",       "Export a GIF",              Edit;
+    ExportMp4,        "export-mp4",       "Export an MP4",             Edit;
+    // One chord, two formats: the web's picture format and the web's video
+    // format are the same answer to "put this on a page", and which of the two
+    // is meant is a question about the file rather than about the key.
+    ExportWeb,        "export-web",       "Export WebP, or WebM",      Edit;
+    ExportPdf,        "export-pdf",       "Export a PDF",              Edit;
+    ExportSvg,        "export-svg",       "Export an SVG",             Edit;
+    ExportClipboard,  "export-clipboard", "Export to the clipboard",   Edit;
+    ExportRepeat,     "export-repeat",    "Repeat the last export",    Edit;
+    ExportReveal,     "export-reveal",    "Save, and show it in the file manager", Edit;
 
     // File operations (§5, §6 M1).
     OpenFile,         "open-file",        "Open a file…",              File;

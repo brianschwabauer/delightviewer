@@ -188,8 +188,8 @@ fn key_label(key: Key) -> &'static str {
 }
 
 /// The keys hard-reserved for transport in every context (§5): `j k l [ ]`.
-/// Their shifted forms go with them — `J`/`L` are the skip variants of the
-/// same ladder, so letting a pane steal `{` would be the same mistake as `[`.
+/// Their shifted forms go with them — `L` is the loop and `{`/`}` would be the
+/// same mistake as `[`/`]`.
 /// Non-`Global` bindings of these are rejected at registration, and so are
 /// user overrides that try it.
 pub const RESERVED_TRANSPORT_KEYS: &[Key] =
@@ -214,6 +214,49 @@ const TOOL_KEYS: &[(Key, Command)] = &[
     (Key::N, Command::ToolSignature),
     (Key::X, Command::ToolPixelate),
     (Key::C, Command::ToolCrop),
+];
+
+/// **The `s` chords** (§5), in the order the helper modal lists them.
+///
+/// `s` on its own is a prefix now rather than a save: the second letter says
+/// *what comes out*, and `s s` is the one that was always there. Everything in
+/// this list is a save of the file on screen — which is why the whole family
+/// hangs off the save key rather than off a menu — and a format the document
+/// cannot produce is simply not offered (`App::save_chords`).
+pub const SAVE_CHORDS: &[(Key, Command)] = &[
+    (Key::S, Command::Save),
+    (Key::P, Command::ExportPng),
+    (Key::J, Command::ExportJpeg),
+    (Key::A, Command::ExportAvif),
+    (Key::W, Command::ExportWeb),
+    (Key::G, Command::ExportGif),
+    (Key::M, Command::ExportMp4),
+    (Key::D, Command::ExportPdf),
+    (Key::V, Command::ExportSvg),
+    (Key::F, Command::SaveFrame),
+    (Key::Y, Command::ExportClipboard),
+    (Key::Period, Command::ExportRepeat),
+    (Key::O, Command::ExportReveal),
+];
+
+/// The shifted second letters: **the same save with its settings showing.**
+///
+/// The two saves that have a card of their own get the command that opens it;
+/// the eight formats keep their own command and the router reads the Shift, so
+/// `s J` is `s j` with the card open rather than a thirteenth thing to
+/// remember. The chords with no entry here — the clipboard, the repeat, the
+/// reveal — have no settings to show.
+const SAVE_CHORDS_SHIFTED: &[(Key, Command)] = &[
+    (Key::S, Command::SaveAs),
+    (Key::F, Command::SaveFrameAs),
+    (Key::P, Command::ExportPng),
+    (Key::J, Command::ExportJpeg),
+    (Key::A, Command::ExportAvif),
+    (Key::W, Command::ExportWeb),
+    (Key::G, Command::ExportGif),
+    (Key::M, Command::ExportMp4),
+    (Key::D, Command::ExportPdf),
+    (Key::V, Command::ExportSvg),
 ];
 
 #[derive(Debug, Clone, thiserror::Error, PartialEq)]
@@ -256,7 +299,13 @@ impl Keymap {
         cmd: Command,
     ) -> Result<(), KeymapError> {
         assert!(!seq.is_empty());
-        if context != Context::Global && seq.iter().any(|c| is_reserved(c.key)) {
+        // **The reservation is on the key you press**, which is the first
+        // chord of a sequence and only that one. A continuation is not a
+        // keystroke the transport can ever see: with `s` pending, `j` is
+        // looked up as `s j` and the Global `j` is never consulted — so
+        // refusing `s j` would protect the shuttle from a press that cannot
+        // reach it, at the cost of the one obvious letter for JPEG.
+        if context != Context::Global && seq.first().is_some_and(|c| is_reserved(c.key)) {
             return Err(KeymapError::ReservedKey(
                 seq.iter().map(|c| c.label()).collect::<Vec<_>>().join(" "),
             ));
@@ -368,14 +417,28 @@ impl Keymap {
         reg(Global, vec![Chord::plain(Key::K)], Command::PlayPause);
         reg(Global, vec![Chord::plain(Key::J)], Command::ShuttleReverse);
         reg(Global, vec![Chord::plain(Key::L)], Command::ShuttleForward);
-        // Shifted j/l skip ten seconds — delightvideo's `J`/`L` (§7.3 there).
-        reg(Global, vec![Chord::shift(Key::J)], Command::SkipBack);
-        reg(Global, vec![Chord::shift(Key::L)], Command::SkipForward);
+        // **`L` is the loop**, which is the one thing the ladder keys were
+        // missing and the only transport state with nowhere else to live: `m`
+        // is the mute, and this is the mute's twin — a switch that belongs to
+        // the sitting rather than to the file.
+        reg(Global, vec![Chord::shift(Key::L)], Command::ToggleLoop);
         reg(Global, vec![Chord::plain(Key::OpenBracket)], Command::PrevEdge);
         reg(Global, vec![Chord::plain(Key::CloseBracket)], Command::NextEdge);
-        reg(Global, vec![Chord::plain(Key::Space)], Command::PlayPause);
+        // **Space plays what plays and changes how everything else is shown**
+        // — one key whose meaning the router decides, the way `Esc` is layered
+        // (`App::execute`). `k` stays the play key that is only ever the play
+        // key, which is what makes the two readings safe to give one bar.
+        reg(Global, vec![Chord::plain(Key::Space)], Command::CycleDisplay);
         reg(Global, vec![Chord::plain(Key::Comma)], Command::StepBack);
         reg(Global, vec![Chord::plain(Key::Period)], Command::StepForward);
+        // **The skip is the step's bigger sibling**, and it says so by being
+        // the same key with Shift on it — the `d`/`D`, `r`/`R`, `w`/`W`
+        // grammar the rest of this table follows. It cost `J`/`L`, which were
+        // delightvideo's (§7.3 there) and were only ever "the shifted shuttle
+        // keys": a skip is not a rung of that ladder and never behaved like
+        // one. `,`/`.` are not reserved, so these are ordinary Global rows.
+        reg(Global, vec![Chord::shift(Key::Comma)], Command::SkipBack);
+        reg(Global, vec![Chord::shift(Key::Period)], Command::SkipForward);
         reg(Global, vec![Chord::plain(Key::M)], Command::Mute);
         reg(Global, vec![Chord::shift(Key::ArrowUp)], Command::VolumeUp);
         reg(Global, vec![Chord::shift(Key::ArrowDown)], Command::VolumeDown);
@@ -424,13 +487,6 @@ impl Keymap {
         reg(View, vec![Chord::plain(Key::Num1)], Command::ZoomActual);
         reg(View, vec![Chord::plain(Key::Num2)], Command::ZoomDouble);
         reg(View, vec![Chord::plain(Key::I)], Command::ToggleInfo);
-        // **`b` is the one tool key that does not open edit mode** (§6 M12).
-        // In view mode it cycles what goes behind a transparent picture —
-        // checker, white, black, the theme — which is the question you ask
-        // *about* an icon rather than a mark you make on one. The box tool
-        // keeps `b` in edit mode, where it has always been, and the shape slot
-        // is how you reach it from here.
-        reg(View, vec![Chord::plain(Key::B)], Command::CycleBackground);
         // **`w` is what was left, and it is where the left hand already is**
         // (§6 M14). Every other plain letter in View is spoken for — the seven
         // tools, the transport, the file operations, the saves — and the
@@ -442,7 +498,7 @@ impl Keymap {
         // **`W` is the same key with the other hand's finger on Shift** — the
         // shift of a key doing the same thing to the same object is this
         // keymap's own grammar (`y`/`Y` the picture and its path, `d`/`D` the
-        // trash and the deletion, `j`/`J` the step and the skip), and which
+        // trash and the deletion, `,`/`<` the step and the skip), and which
         // half of the cut you are looking at is the same object as the cut.
         reg(View, vec![Chord::shift(Key::W)], Command::FlipSection);
         reg(View, vec![Chord::plain(Key::Y)], Command::CopyImage);
@@ -488,9 +544,6 @@ impl Keymap {
         // Everything they shadow (`a`, `b`, `e`, `h`, `p`, `t`, `x`, `c`, `v`)
         // is unbound in view mode, so nothing is lost by it.
         for (key, cmd) in TOOL_KEYS {
-            if *key == Key::B {
-                continue; // the background cycle owns it in view mode (below)
-            }
             reg(View, vec![Chord::plain(*key)], *cmd);
         }
         // `n` reaches for the signature in hand; `N` makes another one — the
@@ -506,7 +559,6 @@ impl Keymap {
         // **lowercase is the easy path** (good defaults, a versioned name, no
         // questions) and **shift opens the settings** for the same save.
         // `Alt` swaps "the document" for "the frame I am looking at".
-        reg(View, vec![Chord::plain(Key::S)], Command::Save);
         reg(View, vec![Chord::shift(Key::S)], Command::SaveAs);
         reg(View, vec![Chord { mods: Mods { ctrl: false, shift: false, alt: true }, key: Key::S }], Command::SaveFrame);
         reg(View, vec![Chord { mods: Mods { ctrl: false, shift: true, alt: true }, key: Key::S }], Command::SaveFrameAs);
@@ -622,7 +674,6 @@ impl Keymap {
         reg(Edit, vec![Chord::plain(Key::O)], Command::SetOut);
         reg(Edit, vec![Chord::plain(Key::Semicolon)], Command::CutStart);
         reg(Edit, vec![Chord::plain(Key::Quote)], Command::CutEnd);
-        reg(Edit, vec![Chord::plain(Key::S)], Command::Save);
         reg(Edit, vec![Chord::shift(Key::S)], Command::SaveAs);
         reg(
             Edit,
@@ -639,6 +690,18 @@ impl Keymap {
             vec![Chord { mods: Mods { ctrl: true, shift: false, alt: false }, key: Key::S }],
             Command::SaveOverwrite,
         );
+
+        // The `s` family, in both contexts for the same reason the modifier
+        // saves above are: a save is what you do with the edits, and the edits
+        // are as visible in preview mode as in edit mode.
+        for context in [View, Edit] {
+            for (key, cmd) in SAVE_CHORDS {
+                reg(context, vec![Chord::plain(Key::S), Chord::plain(*key)], *cmd);
+            }
+            for (key, cmd) in SAVE_CHORDS_SHIFTED {
+                reg(context, vec![Chord::plain(Key::S), Chord::shift(*key)], *cmd);
+            }
+        }
 
         // ── Pdf, stacked on View (§5) ───────────────────────────────────────
         reg(Pdf, vec![Chord::plain(Key::ArrowUp)], Command::PageUp);
@@ -893,13 +956,15 @@ mod tests {
                 // Shifted forms go with them ({ } J K L).
                 let err = km.register(ctx, vec![Chord::shift(*key)], Command::Undo);
                 assert!(matches!(err, Err(KeymapError::ReservedKey(_))));
-                // …and so does a chord that merely *contains* one.
-                let err = km.register(
+                // …but a *continuation* is allowed, and has to be: with a
+                // prefix pending, the transport never sees the key at all —
+                // which is what lets `s j` be the JPEG chord.
+                km.register(
                     ctx,
                     vec![Chord::plain(Key::G), Chord::plain(*key)],
                     Command::Undo,
-                );
-                assert!(matches!(err, Err(KeymapError::ReservedKey(_))));
+                )
+                .expect("a continuation is not a transport press");
             }
             // Global is the one place they are allowed.
             km.register(Context::Global, vec![Chord::plain(*key)], Command::PlayPause)
@@ -1142,7 +1207,7 @@ mod tests {
         let km = Keymap::default_bindings();
         // The save family: lowercase is the easy path, shift opens the
         // settings for the same save, and Alt swaps the document for the frame.
-        assert_eq!(km.binding_label(Command::Save).as_deref(), Some("s"));
+        assert_eq!(km.binding_label(Command::Save).as_deref(), Some("s s"));
         assert_eq!(km.binding_label(Command::SaveAs).as_deref(), Some("S"));
         assert_eq!(km.binding_label(Command::SaveFrame).as_deref(), Some("Alt+s"));
         assert_eq!(
@@ -1202,38 +1267,14 @@ mod tests {
     /// A tool key works from view mode as well as from edit mode — that is
     /// what lets `a` be the way *into* edit mode rather than something you can
     /// only press once you are already there.
-    /// §6 M12's one exception, asserted as such: `b` is the background cycle
-    /// in view mode and the box tool in edit mode. It is the only tool letter
-    /// that does not open edit mode, and the two readings must not drift.
-    #[test]
-    fn b_is_the_background_in_view_and_the_box_in_edit() {
-        let km = Keymap::default_bindings();
-        assert_eq!(
-            km.lookup(&[Context::View, Context::Global], &[], Chord::plain(Key::B)),
-            Lookup::Match(Command::CycleBackground)
-        );
-        assert_eq!(
-            km.lookup(
-                &[Context::Edit, Context::View, Context::Global],
-                &[],
-                Chord::plain(Key::B)
-            ),
-            Lookup::Match(Command::ToolBox),
-            "edit mode is where the box has always lived"
-        );
-    }
-
+    /// **`b` is a tool letter again.** The background cycle it borrowed in §6
+    /// M12 moved to `Space` (which is where "how is this shown" now lives for
+    /// everything, models included), so the loop that registers the tools has
+    /// no exception in it any more and neither does this test.
     #[test]
     fn a_tool_key_is_bound_in_both_view_and_edit() {
         let km = Keymap::default_bindings();
         for (key, cmd) in TOOL_KEYS {
-            // `b` is the exception, and it is a deliberate one: in view mode it
-            // cycles the background behind a transparent picture (§6 M12), so
-            // the box tool is reachable from there through `Tab` and the shape
-            // slot rather than through its own letter.
-            if *key == Key::B {
-                continue;
-            }
             for ctxs in [
                 vec![Context::View, Context::Global],
                 vec![Context::Edit, Context::View, Context::Global],
@@ -1245,6 +1286,98 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// **The skip is the step's shift, and `L` is the loop.** The two facts
+    /// are one change: `L` could only become the loop once the skip had a
+    /// better home than "the shifted shuttle key", and `,`/`.` are where a
+    /// bigger version of the same motion belongs.
+    #[test]
+    fn the_skips_are_the_shifted_frame_steps_and_l_loops() {
+        let km = Keymap::default_bindings();
+        let g = [Context::Global];
+        assert_eq!(
+            km.lookup(&g, &[], Chord::shift(Key::Comma)),
+            Lookup::Match(Command::SkipBack)
+        );
+        assert_eq!(
+            km.lookup(&g, &[], Chord::shift(Key::Period)),
+            Lookup::Match(Command::SkipForward)
+        );
+        // …and the help teaches them as the symbols on the keys.
+        assert_eq!(km.binding_label(Command::SkipForward).as_deref(), Some(">"));
+        assert_eq!(
+            km.lookup(&g, &[], Chord::shift(Key::L)),
+            Lookup::Match(Command::ToggleLoop)
+        );
+        // The unshifted ladder is untouched by all of it.
+        assert_eq!(
+            km.lookup(&g, &[], Chord::plain(Key::L)),
+            Lookup::Match(Command::ShuttleForward)
+        );
+        assert_eq!(
+            km.lookup(&g, &[], Chord::plain(Key::Period)),
+            Lookup::Match(Command::StepForward)
+        );
+    }
+
+    /// `Space` is the one key with two readings and `k` is the one with none:
+    /// the router decides what Space means from what is on screen, which is
+    /// only safe because the play key that is *only* the play key still exists.
+    #[test]
+    fn space_asks_the_router_and_k_does_not() {
+        let km = Keymap::default_bindings();
+        let view = [Context::View, Context::Global];
+        assert_eq!(
+            km.lookup(&view, &[], Chord::plain(Key::Space)),
+            Lookup::Match(Command::CycleDisplay)
+        );
+        assert_eq!(
+            km.lookup(&view, &[], Chord::plain(Key::K)),
+            Lookup::Match(Command::PlayPause)
+        );
+    }
+
+    /// **`s` is a prefix.** Every chord in the family is reachable in both
+    /// contexts, the shifted second letter is the same save with its settings
+    /// showing, and `s` alone is no longer a save.
+    #[test]
+    fn the_save_chords_are_reachable_and_s_alone_is_only_a_prefix() {
+        let km = Keymap::default_bindings();
+        let s = Chord::plain(Key::S);
+        for ctxs in [
+            vec![Context::View, Context::Global],
+            vec![Context::Edit, Context::View, Context::Global],
+        ] {
+            assert_eq!(km.lookup(&ctxs, &[], s), Lookup::Prefix, "{ctxs:?}");
+            for (key, cmd) in SAVE_CHORDS {
+                assert_eq!(
+                    km.lookup(&ctxs, &[s], Chord::plain(*key)),
+                    Lookup::Match(*cmd),
+                    "s {key:?} in {ctxs:?}"
+                );
+            }
+            for (key, cmd) in SAVE_CHORDS_SHIFTED {
+                assert_eq!(
+                    km.lookup(&ctxs, &[s], Chord::shift(*key)),
+                    Lookup::Match(*cmd),
+                    "s shift+{key:?} in {ctxs:?}"
+                );
+            }
+            // A second letter nobody bound ends the sequence rather than
+            // arming it — which is what makes a mistyped chord harmless.
+            assert_eq!(km.lookup(&ctxs, &[s], Chord::plain(Key::Q)), Lookup::None);
+        }
+        // `s j` exists *because* a continuation is not a transport press: the
+        // shuttle key is still the shuttle key on its own.
+        assert_eq!(
+            km.lookup(&[Context::Global], &[], Chord::plain(Key::J)),
+            Lookup::Match(Command::ShuttleReverse)
+        );
+        // The modifier saves are exactly as they were.
+        assert_eq!(km.binding_label(Command::SaveAs).as_deref(), Some("S"));
+        assert_eq!(km.binding_label(Command::SaveFrame).as_deref(), Some("Alt+s"));
+        assert_eq!(km.binding_label(Command::ExportPng).as_deref(), Some("s p"));
     }
 
     /// The shifted keys the destructive/fresh variants live on, and the one

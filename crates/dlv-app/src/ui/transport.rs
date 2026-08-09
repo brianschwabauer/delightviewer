@@ -278,6 +278,21 @@ pub fn draw(
     // and it is the one the eye should be able to find: a boost is the app
     // adding something that is not in the file, so it says so in the accent
     // colour rather than in the dim one a quiet level gets.
+    // The loop is a *state* of the transport and not an event, so a toast is
+    // only half of saying so: the toast answers "did the key work" and this
+    // answers "is it still on", which is the question you have four minutes
+    // later. Same slot, same accent, same rule as the mute beside it.
+    if state.looping {
+        let w = crate::ui::text_width(painter, "loop", FONT_SIZE);
+        painter.text(
+            egui::pos2(right, mid),
+            Align2::RIGHT_CENTER,
+            "loop",
+            font.clone(),
+            a(ACCENT, 1.0),
+        );
+        right -= w + GAP;
+    }
     let boosted = state.volume > 1.001;
     if state.muted || state.volume < 0.999 || boosted {
         let label = if state.muted {
@@ -714,6 +729,7 @@ mod tests {
             rate: 1.0,
             muted: false,
             volume: 1.0,
+            looping: false,
         };
         let ctx = egui::Context::default();
         let _ = ctx.run_ui(Default::default(), |ui| {
@@ -754,6 +770,7 @@ mod tests {
             rate: 1.0,
             muted: false,
             volume: 1.0,
+            looping: false,
         };
         let ctx = egui::Context::default();
         let _ = ctx.run_ui(Default::default(), |ui| {
@@ -810,6 +827,7 @@ mod tests {
             rate: 1.0,
             muted: false,
             volume: 1.0,
+            looping: false,
         };
         assert!((progress(&s) - 0.5).abs() < 1e-6);
         s.duration_us = 0;

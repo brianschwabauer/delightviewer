@@ -28,8 +28,18 @@ pub const SHUTTLE_MAX: f64 = 128.0;
 /// Minimum time between ladder steps while the key is HELD, so a key-repeat
 /// sweeps the ladder instead of exploding to 128× (§7.3).
 pub const SHUTTLE_HOLD_STEP: Duration = Duration::from_millis(550);
-/// `J`/`L` skip.
+/// `<`/`>` skip.
 pub const SKIP_US: i64 = 10_000_000;
+/// How far before the end a loop asks for its seek back to the start.
+///
+/// About two frames at 25 fps: long enough that the request is in the
+/// controller's hands while the decoder is still running, short enough that
+/// what is lost off the end is a frame nobody was looking at.
+pub const LOOP_LEAD_US: i64 = 100_000;
+/// A wrap already asked for is not asked for again inside this. The position
+/// keeps reading "the end" until the seek lands, and a seek per frame while
+/// that happens would be a stampede for a decision already made.
+const WRAP_DEBOUNCE: Duration = Duration::from_millis(250);
 /// One `↑`/`↓` step.
 pub const VOLUME_STEP: f32 = 0.1;
 /// How far past the source's own level `↑` will go — 200%.
@@ -107,6 +117,10 @@ pub struct TransportState {
     pub rate: f64,
     pub muted: bool,
     pub volume: f32,
+    /// `L`. Not the controller's — the app sets it on the way to the strip,
+    /// for the same reason the loop itself is the app's: it belongs to the
+    /// sitting and both transports wear it.
+    pub looping: bool,
 }
 
 /// The file the controller currently has open.
@@ -146,6 +160,13 @@ pub struct Player {
     awaiting: bool,
     /// The playhead's smoothing, so the position bar glides (see [`Playhead`]).
     playhead: Playhead,
+    /// Was it playing last time the loop looked? The difference between "it
+    /// ran off the end" and "somebody parked it there", which is what keeps
+    /// `L` from restarting a clip that was deliberately left at its last
+    /// frame.
+    was_playing: bool,
+    /// When the last wrap was asked for — see [`WRAP_DEBOUNCE`].
+    wrapped_at: Option<Instant>,
 }
 
 /// The playhead, interpolated between the controller's updates.
@@ -253,6 +274,8 @@ impl Player {
             shown: None,
             awaiting: false,
             playhead: Playhead::new(now),
+            was_playing: false,
+            wrapped_at: None,
         }
     }
 
@@ -299,6 +322,8 @@ impl Player {
         // back to 1× and the viewer must not think it is still at 8×.
         self.off_ladder = true;
         self.playhead = Playhead::new(now);
+        self.was_playing = false;
+        self.wrapped_at = None;
         log::info!(
             "t+{:>6.1}ms  playback-source  {} ({:?}, {} µs)",
             crate::since_start_ms(),
@@ -334,6 +359,7 @@ impl Player {
             rate: self.pb.rate(),
             muted: self.muted,
             volume: self.volume,
+            looping: false,
         }
     }
 
@@ -456,6 +482,54 @@ impl Player {
             crate::since_start_ms(),
             self.pb.position_us()
         );
+    }
+
+    /// **The loop's wrap** (`L`), asked every frame while the loop is on.
+    ///
+    /// It is *anticipated*, not reacted to. The controller's own answer to
+    /// running out of file is to pause and clamp to the duration
+    /// (`dv-playback`'s `service_video`), so a loop built on noticing that is
+    /// a loop with the stop inside it: the audio ring drains, the decoder
+    /// retires its want, and the restart is a cold seek from a standstill —
+    /// audible as a gap and visible as a held frame. Asking for the seek a
+    /// couple of frames early ([`LOOP_LEAD_US`]) means the request is already
+    /// in flight while the pipeline is still running, and the join is the same
+    /// seek-while-playing that a `[` is.
+    ///
+    /// The second branch is the belt: a stall, or a shuttle rate that steps
+    /// clean over the lead, can put the end past us before this is asked. Then
+    /// the controller has already stopped and the wrap is a restart — but only
+    /// if it was *playing* last time we looked, because a clip parked on its
+    /// last frame by a `]` is a clip somebody put there on purpose.
+    pub fn wrap_if_ending(&mut self, now: Instant) -> bool {
+        let playing = self.pb.is_playing();
+        let was = std::mem::replace(&mut self.was_playing, playing);
+        let duration = self.pb.duration_us();
+        if self.active.is_none() || duration <= 0 {
+            return false;
+        }
+        if self
+            .wrapped_at
+            .is_some_and(|at| now.saturating_duration_since(at) < WRAP_DEBOUNCE)
+        {
+            return false;
+        }
+        if self.pb.position_us() < duration - LOOP_LEAD_US {
+            return false;
+        }
+        if playing && self.pb.rate() > 0.0 {
+            self.wrapped_at = Some(now);
+            self.seek_to(0);
+            return true;
+        }
+        if !playing && was {
+            self.wrapped_at = Some(now);
+            self.seek_to(0);
+            self.pb.play();
+            self.was_playing = true;
+            return true;
+        }
+        false
     }
 
     pub fn skip(&mut self, delta_us: i64, now: Instant) {

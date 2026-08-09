@@ -166,12 +166,18 @@ impl PrintTransport {
             // that does not exist.
             muted: false,
             volume: 1.0,
+            looping: false,
         }
     }
 
     /// Advance the clock. Returns true when the picture changed, which is what
     /// asks for the next frame.
-    pub fn tick(&mut self, now: Instant) -> bool {
+    ///
+    /// `looping` is `L`'s switch, handed in rather than stored: it belongs to
+    /// the session and this transport belongs to one open file, and a print
+    /// that remembered its own answer would go on looping after the key that
+    /// asked for it had been pressed again.
+    pub fn tick(&mut self, now: Instant, looping: bool) -> bool {
         let elapsed = now.saturating_duration_since(self.ticked_at);
         self.ticked_at = now;
         if !self.playing {
@@ -182,11 +188,21 @@ impl PrintTransport {
         self.position_us = (self.position_us + advance).clamp(0, self.duration_us);
         // Running off either end stops, rather than looping: a print finishes.
         // (A clip does the same, and for the same reason it is not a gif.)
+        //
+        // Unless `L` is on, in which case it wraps to the other end and keeps
+        // its rate: the print is being *watched*, and the last layer going
+        // down is exactly the moment you want to see the first one again. The
+        // wrap is the clock's alone — there is no decoder and no audio here,
+        // so a print's loop has no join to hide.
         if self.position_us == self.duration_us && advance > 0
             || self.position_us == 0 && advance < 0
         {
-            self.playing = false;
-            self.rate = 1.0;
+            if looping {
+                self.position_us = if advance > 0 { 0 } else { self.duration_us };
+            } else {
+                self.playing = false;
+                self.rate = 1.0;
+            }
         }
         self.activity_at = now;
         before != self.position_us
@@ -451,24 +467,44 @@ mod tests {
         t.play_pause(t0);
 
         // One second of wall clock is four seconds of print.
-        assert!(t.tick(t0 + Duration::from_secs(1)));
+        assert!(t.tick(t0 + Duration::from_secs(1), false));
         assert_eq!(t.position_us, 4_000_000);
         // `l` doubles it, on the ladder — and the strip says 2× because that is
         // twice as fast as this print plays.
         t.shuttle(1.0, false, t0);
         assert_eq!(t.state().rate, 2.0);
         // (the shuttle restarts the clock, so this is one more wall second)
-        t.tick(t0 + Duration::from_secs(1));
+        t.tick(t0 + Duration::from_secs(1), false);
         assert_eq!(t.position_us, 12_000_000);
 
         // Running off the end stops.
-        t.tick(t0 + Duration::from_secs(60));
+        t.tick(t0 + Duration::from_secs(60), false);
         assert_eq!(t.position_us, 60_000_000);
         assert!(!t.is_playing());
         assert_eq!(t.state().rate, 1.0);
         // …and play from a finished print starts it again.
         t.play_pause(t0);
         assert_eq!(t.position_us, 0);
+    }
+
+    /// **With `L` on, the end is the beginning.** The same run that stops
+    /// above wraps instead, keeps its rate, and goes on playing — which is the
+    /// whole of a print's loop, since there is nothing here but a clock.
+    #[test]
+    fn a_looping_print_wraps_at_the_last_layer_and_keeps_going() {
+        let t0 = Instant::now();
+        let mut t = PrintTransport::new(print(1.0), t0).expect("clock");
+        t.play_pause(t0);
+        t.tick(t0 + Duration::from_secs(60), true);
+        assert_eq!(t.position_us, 0, "it wrapped rather than stopping");
+        assert!(t.is_playing());
+        assert_eq!(t.state().rate, 1.0);
+        // …and running backwards off the front wraps the other way, because a
+        // loop reversed is still a loop.
+        t.shuttle(-1.0, false, t0);
+        t.tick(t0 + Duration::from_secs(60), true);
+        assert_eq!(t.position_us, t.duration_us);
+        assert!(t.is_playing());
     }
 
     /// **A pause puts the shuttle ladder back on the bottom rung** — Brian's

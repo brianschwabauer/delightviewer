@@ -166,6 +166,34 @@ pub fn pick_file(waker: crate::state::Waker) -> std::sync::mpsc::Receiver<Picked
     rx
 }
 
+/// `s o` — show a saved file where it lives, selected.
+///
+/// Two answers, in order of how much they say. `ShowItems` puts the file
+/// manager on the folder with *this file* picked out, which is what somebody
+/// who has just saved a `-v3` actually wants to see; a desktop with no such
+/// service gets the folder opened by whatever `xdg-open` is configured with,
+/// which is the same place without the pointing finger.
+///
+/// Blocking, like everything else here — the caller runs it on a thread.
+pub fn reveal(path: &Path) -> Result<(), String> {
+    require_path(path)?;
+    let first = match crate::dbus::show_in_file_manager(path) {
+        Ok(()) => return Ok(()),
+        Err(e) => e,
+    };
+    log::debug!("ShowItems unavailable ({first}); opening the folder instead");
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let status = Command::new("xdg-open")
+        .arg(dir)
+        .status()
+        .map_err(|e| format!("xdg-open: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("{first}; xdg-open exited with {status}"))
+    }
+}
+
 /// A trash that can be put back (§5 `d` + undo toast).
 #[derive(Debug, Clone)]
 pub struct Trashed {

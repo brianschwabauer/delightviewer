@@ -68,6 +68,68 @@ pub fn pick_file(title: &str, filter: &[&str]) -> Result<Option<PathBuf>, String
     bus.await_response(&handle)
 }
 
+/// Show `path` in the desktop's file manager, selected in its own folder.
+///
+/// `org.freedesktop.FileManager1.ShowItems` is the interface every file
+/// manager on this stack implements, and it *selects* the file rather than
+/// merely opening the directory — which is the difference between "there it
+/// is" and "somewhere in here". Unlike the portal above it is an ordinary
+/// method call with an ordinary reply, so it needs none of that machinery
+/// beyond the connection: no request object, no signal to wait for.
+///
+/// `Err` is a desktop with no such service, which is not an error worth
+/// putting in front of anybody — the caller falls back to opening the folder
+/// (`fileops::reveal`).
+pub fn show_in_file_manager(path: &std::path::Path) -> Result<(), String> {
+    let mut bus = Bus::connect()?;
+    // A method call the bus itself answers, unlike the dialog `connect` sets
+    // the timeout for: the only wait here is a file manager being started.
+    bus.sock
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .ok();
+    let mut body = Vec::new();
+    marshal_string_array(&mut body, &[file_uri(path)]);
+    // The startup id, which we do not have. An empty string is what every
+    // caller without one sends.
+    marshal_string(&mut body, "");
+    let serial = bus.send_call(
+        "org.freedesktop.FileManager1",
+        "/org/freedesktop/FileManager1",
+        "org.freedesktop.FileManager1",
+        "ShowItems",
+        Some("ass"),
+        &body,
+    )?;
+    loop {
+        let msg = bus.read_message()?;
+        if msg.reply_serial != Some(serial) {
+            continue;
+        }
+        return match msg.kind {
+            MSG_METHOD_RETURN => Ok(()),
+            _ => Err(format!("the file manager refused: {}", msg.error_text())),
+        };
+    }
+}
+
+/// `file://` URI for a path, percent-encoding everything that is not an
+/// unreserved character. The bytes go through as they are — a path is not
+/// text, and re-encoding one through a lossy conversion is how a file with a
+/// non-UTF-8 name stops being findable.
+fn file_uri(path: &std::path::Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let mut out = String::from("file://");
+    for b in path.as_os_str().as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+                out.push(*b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
 // ── The connection ─────────────────────────────────────────────────────────
 
 struct Bus {
@@ -425,6 +487,24 @@ fn marshal_string(out: &mut Vec<u8>, s: &str) {
     out.extend_from_slice(&(s.len() as u32).to_le_bytes());
     out.extend_from_slice(s.as_bytes());
     out.push(0);
+}
+
+/// `as` — an array of strings, at the top level of a body.
+///
+/// The length word counts the array's *contents* and nothing else, and the
+/// first element starts right after it: strings are 4-aligned and the length
+/// word leaves the buffer 4-aligned, so unlike the dictionary above there is
+/// no padding to back-patch around.
+fn marshal_string_array(out: &mut Vec<u8>, items: &[String]) {
+    pad_to(out, 4);
+    let len_at = out.len();
+    out.extend_from_slice(&0u32.to_le_bytes());
+    let start = out.len();
+    for item in items {
+        marshal_string(out, item);
+    }
+    let len = (out.len() - start) as u32;
+    out[len_at..len_at + 4].copy_from_slice(&len.to_le_bytes());
 }
 
 fn marshal_signature(out: &mut Vec<u8>, s: &str) {

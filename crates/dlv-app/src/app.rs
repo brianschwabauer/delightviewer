@@ -294,6 +294,11 @@ enum Step {
     /// one, so this is the only way a script can reach the one overlay whose
     /// entire content is decided by what else is on screen.
     Menu(egui::Pos2),
+    /// `chord` — arm the `s` prefix with its delay already served, so the
+    /// which-key card is up for the shot. The commands the card teaches all
+    /// have `Cmd` spellings; the *card* is reached only by a real half-pressed
+    /// key, which a script does not have.
+    Chord,
 }
 
 impl Step {
@@ -310,6 +315,7 @@ impl Step {
             Step::Section(..) => "section",
             Step::CutDrag(..) => "cutdrag",
             Step::Menu(..) => "menu",
+            Step::Chord => "chord",
         }
     }
 }
@@ -402,6 +408,10 @@ impl DebugScript {
             }
             if canonical == "tap" {
                 steps.push(Step::Tap);
+                continue;
+            }
+            if canonical == "chord" {
+                steps.push(Step::Chord);
                 continue;
             }
             if canonical == "type" {
@@ -911,6 +921,42 @@ fn resolve(saver: &mut Saver, source: &Path, dest: Dest, ext: &str) -> (PathBuf,
     }
 }
 
+/// The Save-as format name (or names) an `s` chord asks for.
+///
+/// `s w` is the only chord with two, and they are not alternatives so much as
+/// one idea with two spellings: **the web's format for this file**, which is
+/// WebP for a picture and WebM for a clip. The first one this document can
+/// actually produce wins (`App::export_name`).
+fn export_names(cmd: Command) -> &'static [&'static str] {
+    match cmd {
+        Command::ExportPng => &["png"],
+        Command::ExportJpeg => &["jpeg"],
+        Command::ExportAvif => &["avif"],
+        Command::ExportGif => &["gif"],
+        Command::ExportMp4 => &["mp4"],
+        Command::ExportWeb => &["webp", "webm"],
+        Command::ExportPdf => &["pdf"],
+        Command::ExportSvg => &["svg"],
+        _ => &[],
+    }
+}
+
+/// A chord that names a *format* — the eight that go through the Save-as
+/// card's own picker, and therefore the eight that can be inapplicable.
+fn is_export_format(cmd: Command) -> bool {
+    !export_names(cmd).is_empty()
+}
+
+/// Every `s` chord that writes something, which is the list the router opens a
+/// save session for and refuses on a blank window.
+fn is_export(cmd: Command) -> bool {
+    is_export_format(cmd)
+        || matches!(
+            cmd,
+            Command::ExportClipboard | Command::ExportRepeat | Command::ExportReveal
+        )
+}
+
 /// One frame's worth of the Save-as dialog's keyboard, read in a single
 /// `ctx.input` borrow so the router can hold `&mut self` while it acts on
 /// them.
@@ -1033,12 +1079,30 @@ pub struct App {
 
     gestures: Gestures,
     keymap: Keymap,
-    /// Chords typed so far in an unfinished sequence (`g` waiting for `g`).
+    /// Chords typed so far in an unfinished sequence (`s` waiting for its
+    /// second letter), and when the first of them was pressed — which is what
+    /// the helper modal's delay is measured from, so a fast `s s` never
+    /// flashes a card nobody was going to read.
     pending_chords: Vec<Chord>,
+    pending_chords_at: Option<Instant>,
     /// The modifiers on the keystroke being executed. delightvideo's
     /// `key_mods`, and for the same reason: the crop nudge is one command
     /// whose *step* is the modifier, so the router has to be able to see it.
     key_mods: Mods,
+
+    /// **Loop what is playing** (`L`). A switch that belongs to the sitting
+    /// rather than to the file, exactly like the mute: nothing is written and
+    /// nothing is remembered, and it applies to whichever transport is on
+    /// screen — a clip, an audio file, or a print's own clock.
+    looping: bool,
+    /// The format the last `s` chord exported, for `s .` to repeat. The
+    /// *chord*, not the settings, because the settings a chord uses are the
+    /// format's own defaults and are therefore already in it.
+    last_export: Option<Command>,
+    /// `s o`: show the next saved file in the file manager. A save is
+    /// asynchronous, so the request has to outlive the keystroke and is
+    /// answered in `finish_save`, where the path finally exists.
+    reveal_saved: bool,
 
     /// Is the info bar switched on? A *setting*, not a mode: it survives
     /// navigation and it survives a trip through edit mode, where it is hidden
@@ -1229,6 +1293,10 @@ impl App {
             gestures: Gestures::new(),
             keymap,
             pending_chords: Vec::new(),
+            pending_chords_at: None,
+            looping: false,
+            last_export: None,
+            reveal_saved: false,
             info_open: false,
             bg: Background::default(),
             transparency: None,
@@ -1893,31 +1961,35 @@ impl App {
         // Swallowed here as one rule rather than guarded call by call, so a
         // command added later cannot forget to ask.
         if !self.has_file()
-            && matches!(
-                cmd,
-                Command::CopyImage
-                    | Command::CopyPath
-                    | Command::Trash
-                    | Command::Delete
-                    | Command::Rename
-                    | Command::RenameFresh
-                    | Command::Save
-                    | Command::SaveAs
-                    | Command::SaveFrame
-                    | Command::SaveFrameAs
-                    | Command::SaveOverwrite
-                    | Command::ToggleEdit
-                    | Command::ToolPan
-                    | Command::ToolArrow
-                    | Command::ToolBox
-                    | Command::ToolEllipse
-                    | Command::ToolHighlight
-                    | Command::ToolPen
-                    | Command::ToolText
-                    | Command::ToolPixelate
-                    | Command::ToolCrop
-                    | Command::GradePanel
-            )
+            && (is_export(cmd)
+                || matches!(
+                    cmd,
+                    Command::CopyImage
+                        | Command::CopyPath
+                        | Command::Trash
+                        | Command::Delete
+                        | Command::Rename
+                        | Command::RenameFresh
+                        | Command::Save
+                        | Command::SaveAs
+                        | Command::SaveFrame
+                        | Command::SaveFrameAs
+                        | Command::SaveOverwrite
+                        | Command::ToggleEdit
+                        | Command::ToolPan
+                        | Command::ToolArrow
+                        | Command::ToolBox
+                        | Command::ToolEllipse
+                        | Command::ToolHighlight
+                        | Command::ToolPen
+                        | Command::ToolText
+                        | Command::ToolPixelate
+                        | Command::ToolCrop
+                        | Command::GradePanel
+                        // Space on a blank window: there is nothing to play
+                        // and nothing to show differently.
+                        | Command::CycleDisplay
+                ))
         {
             return;
         }
@@ -1929,14 +2001,16 @@ impl App {
         // clip remuxed to mp4. So a save opens a session first if there is not
         // one, and an empty session bakes the identity — the same pixels,
         // through the same pipeline, into whatever format was asked for.
-        if matches!(
-            cmd,
-            Command::Save
-                | Command::SaveOverwrite
-                | Command::SaveFrame
-                | Command::SaveAs
-                | Command::SaveFrameAs
-        ) {
+        if is_export(cmd)
+            || matches!(
+                cmd,
+                Command::Save
+                    | Command::SaveOverwrite
+                    | Command::SaveFrame
+                    | Command::SaveAs
+                    | Command::SaveFrameAs
+            )
+        {
             self.ensure_save_session();
         }
         match cmd {
@@ -2123,6 +2197,33 @@ impl App {
             Command::SaveFrame => self.save_frame(),
             Command::SaveAs => self.open_save_as(false),
             Command::SaveFrameAs => self.open_save_as(true),
+            // **The `s` chords.** The eight formats are one arm because they
+            // differ only in the name they hand `SaveAs::select` — which is
+            // also the one thing that knows whether this document can be
+            // written that way, so an inapplicable chord is refused in exactly
+            // one place. Shift on the second letter opens the card on that
+            // format instead of writing the file, which is `s`/`S` one level
+            // in.
+            Command::ExportPng
+            | Command::ExportJpeg
+            | Command::ExportAvif
+            | Command::ExportGif
+            | Command::ExportMp4
+            | Command::ExportWeb
+            | Command::ExportPdf
+            | Command::ExportSvg => self.export_format(cmd, mods.shift),
+            Command::ExportClipboard => self.export_clipboard(),
+            // Nothing exported yet this session is not an error: `s .` on a
+            // fresh window is `s s`, which is the save it would have repeated
+            // if the session had one.
+            Command::ExportRepeat => match self.last_export {
+                Some(cmd) => self.export_format(cmd, false),
+                None => self.save_edits(Dest::Versioned, None),
+            },
+            Command::ExportReveal => {
+                self.reveal_saved = true;
+                self.save_edits(Dest::Versioned, None);
+            }
 
             Command::ZoomIn
             | Command::ZoomOut
@@ -2147,22 +2248,7 @@ impl App {
             }
 
             Command::ToggleInfo => self.info_open = !self.info_open,
-            Command::CycleBackground => {
-                // A key that silently does nothing reads as broken, so an
-                // opaque picture is told what it would have changed and why it
-                // did not change anything.
-                if !self.content_is_transparent() {
-                    self.toasts
-                        .notify(
-                            "Nothing transparent here to put a background behind".to_string(),
-                            false,
-                        );
-                    return;
-                }
-                self.bg = self.bg.next();
-                self.toasts
-                    .notify(format!("Background: {}", self.bg.label()), false);
-            }
+            Command::CycleDisplay => self.cycle_display(input, held),
             // §6 M14's section plane. A model only — on anything else the key
             // says why, the same courtesy `b` pays an opaque picture.
             Command::SectionPlane | Command::FlipSection => {
@@ -2268,6 +2354,17 @@ impl App {
             | Command::StepBack
             | Command::StepForward
             | Command::Mute => self.transport(cmd, input.now, held),
+            // **The loop is the viewer's, not the controller's.** It is a
+            // session switch like the mute beside it — nothing is written and
+            // nothing is remembered — and it applies to whichever of the two
+            // transports is on screen, so it does not go through either.
+            Command::ToggleLoop => {
+                self.looping = !self.looping;
+                self.toasts.notify(
+                    if self.looping { "Loop on" } else { "Loop off" }.to_string(),
+                    false,
+                );
+            }
             Command::VolumeUp | Command::VolumeDown => {
                 self.volume_or_gain(cmd == Command::VolumeUp, input.now, held)
             }
@@ -2350,8 +2447,9 @@ impl App {
         // It runs before the render so the reveal this frame draws is the one
         // this frame's clock says — a tick after the pass would be a frame
         // behind for the whole of a playback.
+        let looping = self.looping;
         if let Some(print) = self.model.as_mut().and_then(|v| v.print.as_mut()) {
-            print.tick(input.now);
+            print.tick(input.now, looping);
         }
         // Physical pixels, not points: what is being rendered is the real
         // framebuffer, and 1× of the export ladder is what the screen has.
@@ -4401,13 +4499,44 @@ impl App {
     /// advanced one never disagree about the default: the source's own format,
     /// the versioned name, nothing muted.
     fn open_save_as(&mut self, image_tab: bool) {
+        let Some(mut d) = self.new_save_as() else { return };
+        // Blocked on the row the source would have opened on: step off it, or
+        // the dialog opens on something Enter cannot do.
+        if !d.row_enabled(d.row()) {
+            d.step_focus(1);
+        }
+        if image_tab {
+            d = d.on_image_tab();
+        }
+        let name = self.save_as_name(d.ext(), d.page_span());
+        d.suggest_name(&name);
+        // Open on the name, caret before the extension. It is the field most
+        // people came here to change, and the one that cannot be reached
+        // without either arrowing down to it or knowing about `r`.
+        d.focus_name();
+        // Opened at its final size: a card that assembles itself every time
+        // you press `S` is a card you wait for. Only *changes* animate.
+        d.settle_anim();
+        self.saveas = Some(d);
+    }
+
+    /// **The card this document would be saved through**, built and not shown.
+    ///
+    /// Shown, it is Save-as. Unshown, it is the answer to "what can this file
+    /// become": the `s` chords ask it which formats exist (`SaveAs::select`)
+    /// and then read the job description straight off it, so a chord and the
+    /// dialog cannot disagree about what `avif` means for an animation.
+    fn new_save_as(&self) -> Option<ui::saveas::SaveAs> {
         use ui::saveas::{Media, SaveAs};
 
         let path = self.path();
-        let Some(kind) = self.edit_kind() else { return };
-        if SaveRoute::of(Some(kind)).is_none() {
-            return;
-        }
+        // The **file on screen**, session or no session. Save-as is always
+        // opened on one (`ensure_save_session` runs first), but the chords ask
+        // this question to draw their card and to find out whether a format
+        // applies at all — and "what can this file become" is a question about
+        // the file, not about whether anybody has edited it yet.
+        let kind = self.edit_kind().or_else(|| self.view_kind())?;
+        SaveRoute::of(Some(kind))?;
         let has_audio = self.edit_clip().is_some_and(|(info, _)| info.has_audio);
         let mut d = match kind {
             DocKind::Video => SaveAs::clip(
@@ -4448,24 +4577,7 @@ impl App {
         d.copy_block = matches!(kind, DocKind::Video | DocKind::Audio)
             .then(|| self.copy_block())
             .flatten();
-        // Blocked on the row the source would have opened on: step off it, or
-        // the dialog opens on something Enter cannot do.
-        if !d.row_enabled(d.row()) {
-            d.step_focus(1);
-        }
-        if image_tab {
-            d = d.on_image_tab();
-        }
-        let name = self.save_as_name(d.ext(), d.page_span());
-        d.suggest_name(&name);
-        // Open on the name, caret before the extension. It is the field most
-        // people came here to change, and the one that cannot be reached
-        // without either arrowing down to it or knowing about `r`.
-        d.focus_name();
-        // Opened at its final size: a card that assembles itself every time
-        // you press `S` is a card you wait for. Only *changes* animate.
-        d.settle_anim();
-        self.saveas = Some(d);
+        Some(d)
     }
 
     // ── Signatures (§6 M9) ─────────────────────────────────────────────────
@@ -4864,8 +4976,6 @@ impl App {
 
     /// Enter, in the Save-as dialog: run the save it describes.
     fn commit_save_as(&mut self) {
-        use ui::saveas::What;
-
         let Some(d) = &self.saveas else { return };
         let name = match d.checked_name() {
             Ok(name) => name.to_string(),
@@ -4882,6 +4992,16 @@ impl App {
             None => Dest::Versioned,
         };
         self.saveas = None;
+        self.dispatch_save(what, dest);
+    }
+
+    /// Run the save a [`ui::saveas::What`] describes. Shared by the card's
+    /// Enter and by the `s` chords, which is what makes a chord's export and
+    /// the same format picked in the dialog the same code path rather than two
+    /// that agree today.
+    fn dispatch_save(&mut self, what: ui::saveas::What, dest: Dest) {
+        use ui::saveas::What;
+
         match what {
             What::Still(format) => self.save_edits(dest, Some(format)),
             What::Animation(format) => self.save_animation(dest, Some(format)),
@@ -4907,6 +5027,121 @@ impl App {
             What::Drawing => self.save_drawing(dest),
             What::Raster { format, scale } => self.save_drawing_image(format, scale, dest),
         }
+    }
+
+    /// One `s` chord: the export at the format's own defaults, or — with
+    /// Shift on the second letter — the Save-as card opened on that format.
+    ///
+    /// A format this document cannot produce does nothing at all, and does not
+    /// have to be listed here to be refused: `SaveAs::select` is what knows,
+    /// and it is the same answer the chord modal draws its rows from, so what
+    /// is offered and what works are one fact.
+    fn export_format(&mut self, cmd: Command, settings: bool) {
+        let Some(name) = self.export_name(cmd) else {
+            return;
+        };
+        // Remembered even when the card is what came up: `s .` repeats the
+        // *format*, and the settings the card was left on are the dialog's.
+        self.last_export = Some(cmd);
+        if settings {
+            self.open_save_as(false);
+            if let Some(d) = &mut self.saveas {
+                d.select(name);
+            }
+            return;
+        }
+        let Some(mut d) = self.new_save_as() else { return };
+        if !d.select(name) {
+            return;
+        }
+        // `Dest::Versioned`, which is the whole of "no questions": the name is
+        // the source's with the next free `-vN` on it and the extension the
+        // format brings, worked out by `resolve` inside each save.
+        self.dispatch_save(d.what(), Dest::Versioned);
+    }
+
+    /// The format name a chord means **for the file on screen**, or `None`
+    /// when this document cannot be written that way.
+    ///
+    /// `s w` is the pair that needs the list: the web's picture format and the
+    /// web's video format are one request, and which of the two is meant is a
+    /// question about the file. Everything else has a single answer and asks
+    /// the same question anyway.
+    fn export_name(&self, cmd: Command) -> Option<&'static str> {
+        export_names(cmd)
+            .iter()
+            .copied()
+            .find(|name| self.new_save_as().is_some_and(|mut d| d.select(name)))
+    }
+
+    /// **The chords this file actually has**, for the helper modal — which is
+    /// what makes it double as "what can this become?".
+    fn save_chords(&self) -> Vec<(egui::Key, Command)> {
+        crate::keymap::SAVE_CHORDS
+            .iter()
+            .copied()
+            .filter(|(_, cmd)| !is_export_format(*cmd) || self.export_name(*cmd).is_some())
+            .filter(|(_, cmd)| *cmd != Command::ExportRepeat || self.last_export.is_some())
+            .collect()
+    }
+
+    /// `s y` — the export, yanked instead of written.
+    ///
+    /// The clipboard is a **picture** destination: `wl-copy` serves one buffer
+    /// of one type, and `image/png` is the one every consumer on the desktop
+    /// accepts (`fileops::copy_image_png` says why). So this is the still
+    /// save's own bake, encoded in memory and piped rather than written —
+    /// the same pixels `s s` would have put in the file, edits included, which
+    /// is the whole difference between this and `y`.
+    ///
+    /// A clip, a document and a model have no single picture in them, so they
+    /// fall back to what `y` already answers with: the path, which is what the
+    /// application on the other end of the paste would have asked for anyway.
+    fn export_clipboard(&mut self) {
+        let path = self.path();
+        let Some(frame) = self.library.still(&path).cloned() else {
+            self.copy_image();
+            return;
+        };
+        let edit = self
+            .edit
+            .as_ref()
+            .map(|s| s.doc.clone())
+            .unwrap_or_default();
+        let baked = dlv_doc::save::bake(
+            frame.width,
+            frame.height,
+            &frame.rgba,
+            frame.orientation,
+            &edit,
+        )
+        .map_err(|e| e.to_string())
+        .and_then(|baked| {
+            dlv_doc::save::encode(&baked, dlv_doc::save::Format::Png).map_err(|e| e.to_string())
+        });
+        match baked {
+            Ok(png) => {
+                let result = fileops::copy_image_png(&png);
+                self.toasts
+                    .notify(result.message().to_string(), result.is_error());
+            }
+            Err(e) => self.toasts.notify(format!("Copy failed: {e}"), true),
+        }
+    }
+
+    /// `s o` — the file that was just written, shown where it lives.
+    ///
+    /// It runs on a thread for `pick_file`'s reason: everything in `dbus.rs`
+    /// blocks, and a file manager being *started* to answer this is a second
+    /// or two of somebody else's process. Nothing comes back — the toast for
+    /// the save itself has already been shown, and a second one saying a
+    /// window opened would be describing something the user can see.
+    fn reveal_file(&self, path: PathBuf) {
+        std::thread::spawn(move || {
+            if let Err(e) = crate::fileops::reveal(&path) {
+                log::warn!("reveal: {e}");
+            }
+        });
     }
 
     /// `s` (versioned) and `Ctrl`+`s` (overwrite in place). Which of the three
@@ -5364,6 +5599,7 @@ impl App {
             orbit: view.camera(),
             section: view.section,
             reveal: view.reveal(),
+            wire: view.wire(),
             size,
             seconds,
             format,
@@ -5636,6 +5872,7 @@ impl App {
         // session is still dirty, because the save that would have cleaned it
         // never happened.
         if matches!(done, crate::export::Done::Cancelled { .. }) {
+            self.reveal_saved = false;
             if let Some(state) = &mut self.edit {
                 state.saved = false;
             }
@@ -5645,11 +5882,19 @@ impl App {
             dest, overwrite, ..
         } = &done
         else {
+            // A save that did not happen has nothing to show anybody, and the
+            // request must not sit armed for the next one.
+            self.reveal_saved = false;
             if let Some(state) = &mut self.edit {
                 state.saved = false;
             }
             return;
         };
+        // `s o`: the file exists now, which is the first moment it could be
+        // pointed at.
+        if std::mem::take(&mut self.reveal_saved) {
+            self.reveal_file(dest.clone());
+        }
         if *overwrite {
             let dest = dest.clone();
             self.library.forget(&dest);
@@ -5710,7 +5955,7 @@ impl App {
         // `nav_confirm` at the same CONFIRM_LIFETIME the toast fades at), and
         // expiring unanswered is the Esc answer: stay, keep the edits.
         self.toasts.notify_confirm(
-            format!("Unsaved {summary} — press again to discard, s to save, Esc to stay"),
+            format!("Unsaved {summary} — press again to discard, s s to save, Esc to stay"),
             &[
                 ("Save", ui::toast::ToastAction::Save, false),
                 ("Discard", ui::toast::ToastAction::Discard, true),
@@ -5762,6 +6007,127 @@ impl App {
             i32::MAX => self.jump(false, now),
             other => self.navigate(other, now, false),
         }
+    }
+
+    /// The two columns the `s` card is showing — the *formats* this file can
+    /// become, then everything else a save can do — or `None` when it is not
+    /// up.
+    ///
+    /// `s` is the only prefix in the table, and this asks for it by name
+    /// rather than for "any pending sequence": a card that offered to explain
+    /// every chord would be a card built for chords that do not exist.
+    #[allow(clippy::type_complexity)] // two named groups, not a nest of meaning
+    fn chord_rows(&self, now: Instant) -> Option<(Vec<(String, String)>, Vec<(String, String)>)> {
+        if !self.has_file() {
+            return None;
+        }
+        let started = self.pending_chords_at?;
+        if now.saturating_duration_since(started) < ui::chords::DELAY {
+            return None;
+        }
+        if self.pending_chords != [Chord::plain(egui::Key::S)] {
+            return None;
+        }
+        let (formats, options): (Vec<_>, Vec<_>) = self
+            .save_chords()
+            .into_iter()
+            .partition(|(_, cmd)| is_export_format(*cmd));
+        let rows = |list: Vec<(egui::Key, Command)>| {
+            list.into_iter()
+                .map(|(key, cmd)| (Chord::plain(key).label(), self.chord_label(cmd)))
+                .collect::<Vec<_>>()
+        };
+        let (formats, options) = (rows(formats), rows(options));
+        (!formats.is_empty() || !options.is_empty()).then_some((formats, options))
+    }
+
+    /// What one chord is called on the card. A format says which format —
+    /// **as this file spells it**, so `s w` reads "webm" on a clip and "webp"
+    /// on a gif, lowercase like every other row — and everything else says
+    /// what it does, in the fewest words that are still a sentence about the
+    /// file rather than about the app.
+    fn chord_label(&self, cmd: Command) -> String {
+        if is_export_format(cmd) {
+            return self.export_name(cmd).unwrap_or_default().to_string();
+        }
+        match cmd {
+            Command::Save => "save a new version",
+            Command::SaveFrame => "this frame",
+            Command::ExportClipboard => "clipboard",
+            Command::ExportRepeat => "repeat the last one",
+            Command::ExportReveal => "save, then show it",
+            _ => "",
+        }
+        .to_string()
+    }
+
+    /// Forget the sequence in progress, and the clock the modal is drawn off.
+    fn clear_chords(&mut self) {
+        self.pending_chords.clear();
+        self.pending_chords_at = None;
+    }
+
+    /// **`Space`** — the second key in this application whose meaning is a
+    /// question about what is on screen (`escape` is the first).
+    ///
+    /// The rule is one sentence: **it plays what plays, and changes how
+    /// everything else is shown.** A clip, an audio file and a print have a
+    /// clock, so the bar is the play key; a picture and a model have none, and
+    /// the one thing about them that can be changed without editing them is
+    /// how they are *displayed* — what shows through a transparent picture,
+    /// and whether a model is showing its surface or its edges.
+    ///
+    /// A photograph has neither, and the key does nothing at all rather than
+    /// explaining itself. That is the opposite of what `b` used to do here,
+    /// and deliberately: `b` was pressed *to* cycle the background, so a
+    /// silent refusal read as broken — the space bar is pressed to see what
+    /// happens, and an application that answers "no" every time a thumb rests
+    /// on it is worse than one that stays quiet.
+    fn cycle_display(&mut self, input: &gesture::Input, held: bool) {
+        if self.is_playable() {
+            self.transport(Command::PlayPause, input.now, held);
+            return;
+        }
+        if let (Some(gfx), true) = (&self.gfx, self.model.is_some()) {
+            let device = gfx.device.clone();
+            if let Some(said) = self.model.as_mut().and_then(|v| v.cycle_wireframe(&device)) {
+                self.toasts.notify(said, false);
+            }
+            return;
+        }
+        if self.content_is_transparent() {
+            self.bg = self.bg.next();
+            self.toasts
+                .notify(format!("Background: {}", self.bg.label()), false);
+        }
+    }
+
+    /// Has `Space` got something to play?
+    ///
+    /// The **kind** rather than the controller, because a clip pressed on in
+    /// the first few hundred milliseconds after the window appears has no
+    /// controller yet — that is the whole reason `pending_transport` exists,
+    /// and a Space that cycled a background in that window would be the same
+    /// key doing two different things a heartbeat apart.
+    ///
+    /// An animation is on the list only while it is being annotated, which is
+    /// the only time it *has* a Space (§6 M6 gives it no transport at all, and
+    /// `transport` turns that press into the freeze that aims a mark). Outside
+    /// edit mode a gif falls through to the display reading, where a
+    /// transparent one has a background worth cycling.
+    /// A file that has not been classified yet counts as playable, which is
+    /// the same window `pending_transport` exists for: the most likely moment
+    /// to hit the space bar is the first few hundred milliseconds after the
+    /// window appears, and a bar that cycled a background then and played the
+    /// clip a heartbeat later would be one key doing two things. The display
+    /// reading has nothing to act on that early anyway — the transparency is
+    /// unknown and there is no model yet.
+    fn is_playable(&self) -> bool {
+        matches!(
+            self.view_kind(),
+            None | Some(DocKind::Video) | Some(DocKind::Audio)
+        ) || self.print_transport().is_some()
+            || (self.edit_mode && self.anim.is_some())
     }
 
     /// The transport keys (§5, §7.3's ladder). Nothing here has any effect
@@ -6736,9 +7102,10 @@ impl App {
             return out;
         }
         // The confirm questions do not take the keyboard at all any more: every
-        // answer is an ordinary command that routes through the keymap — `s`
-        // saves and goes on (via `finish_save`), a navigation key discards and
-        // goes (`guard_navigation`), `D` confirms the delete, `Esc` stays.
+        // answer is an ordinary command that routes through the keymap —
+        // `s s` saves and goes on (via `finish_save`), a navigation key
+        // discards and goes (`guard_navigation`), `D` confirms the delete,
+        // `Esc` stays.
         // What used to be a hand-rolled key sniffer here bypassed the keymap,
         // so a rebound `s` answered with the wrong key and the toast lied.
         //
@@ -6783,14 +7150,22 @@ impl App {
         for (chord, held) in presses {
             match self.keymap.lookup(&contexts, &self.pending_chords, chord) {
                 Lookup::Match(cmd) => {
-                    self.pending_chords.clear();
+                    self.clear_chords();
                     out.push((cmd, held, chord.mods));
                 }
-                Lookup::Prefix => self.pending_chords.push(chord),
+                Lookup::Prefix => {
+                    // The clock starts on the *first* chord of a sequence, so
+                    // the helper modal's delay is measured from when the hand
+                    // stopped rather than restarted by every letter typed.
+                    self.pending_chords_at.get_or_insert(Instant::now());
+                    self.pending_chords.push(chord);
+                }
                 Lookup::None => {
-                    // An unbound key ends any sequence in progress — `g x` must
-                    // not leave `g` armed for the next keystroke.
-                    self.pending_chords.clear();
+                    // An unbound key ends any sequence in progress — `s x` must
+                    // not leave `s` armed for the next keystroke. Esc is not a
+                    // special case here: it is bound, so it *matches*, and the
+                    // arm above clears the sequence before it runs.
+                    self.clear_chords();
                 }
             }
         }
@@ -6836,6 +7211,21 @@ impl App {
         self.pixels_per_point = full_output.pixels_per_point;
         let now = Instant::now();
         let animating = self.is_animating(now);
+        // **A loop has to be woken to notice it ran out of file.** The wrap is
+        // normally asked for while the clip is still playing, and a playing
+        // clip is already asking for frames — but if the end gets past that
+        // lead the controller has *stopped*, and a stopped clip asks for
+        // nothing at all. So while the loop is on and nothing is playing, the
+        // event loop takes a slow pulse: enough to catch the end, far short of
+        // a repaint policy. Answered here because the borrow below is of one
+        // field and this question is of the whole app.
+        let loop_pulse = self.looping
+            && self.has_transport()
+            && !self.player.as_ref().is_some_and(Player::is_playing);
+        let chord_deadline = self
+            .pending_chords_at
+            .map(|at| at + ui::chords::DELAY)
+            .filter(|at| *at > now);
         let shot = self.debug.as_mut().and_then(|d| d.take_shot_path(now));
         let debug_deadline = self.debug.as_ref().and_then(DebugScript::next_deadline);
         let Some(gfx) = &mut self.gfx else { return };
@@ -6884,6 +7274,16 @@ impl App {
                 .is_some_and(crate::playback::Player::awaiting_frame)
             {
                 let deadline = now + Duration::from_millis(4);
+                next = Some(next.map_or(deadline, |n| n.min(deadline)));
+            }
+            if loop_pulse {
+                let deadline = now + Duration::from_millis(120);
+                next = Some(next.map_or(deadline, |n| n.min(deadline)));
+            }
+            // The `s` card's delay is the one deadline nothing else can carry:
+            // the key that armed it was the last event, and if no frame is
+            // asked for the card never appears.
+            if let Some(deadline) = chord_deadline {
                 next = Some(next.map_or(deadline, |n| n.min(deadline)));
             }
             // A looping animation wakes up for its next frame and not before:
@@ -7018,6 +7418,22 @@ impl App {
         }
         if !input.pointer_down && !input.pointer_pressed {
             self.swallow_press = false;
+        }
+
+        // ── The `s` chord card ──────────────────────────────────────────────
+        //
+        // A click answers a pending chord the way an unbound key does:
+        // cancel. The card is not a modal — no scrim, the picture under it is
+        // still the picture — but the press that put it away is spent on the
+        // putting-away, not on whatever the card happened to be covering. A
+        // press *before* the card is up (inside the 175 ms) cancels too, and
+        // that one goes through: nothing was on screen to aim a dismissal at,
+        // so the click means what it always meant.
+        if input.pointer_pressed && !self.pending_chords.is_empty() {
+            if self.chord_rows(input.now).is_some() {
+                self.swallow_press = true;
+            }
+            self.clear_chords();
         }
 
         // ── The right-click menu ────────────────────────────────────────────
@@ -7319,6 +7735,10 @@ impl App {
                 }
             }
             Some(Step::Menu(at)) => self.menu = Some(self.context_menu(*at)),
+            Some(Step::Chord) => {
+                self.pending_chords = vec![Chord::plain(egui::Key::S)];
+                self.pending_chords_at = Some(Instant::now() - ui::chords::DELAY);
+            }
             // Exactly what `GestureEvent::Tap` does above, which is the point:
             // a script that reproduced the flash some other way would not be
             // testing the flash.
@@ -8143,6 +8563,11 @@ impl App {
             return;
         };
         player.set_gain(gain);
+        // `L`. Asked before the frame is taken, so the wrap is requested on the
+        // same frame the end is reached rather than one after it.
+        if self.looping {
+            player.wrap_if_ending(now);
+        }
         if let Some(frame) = player.frame(&gfx.device, &gfx.queue, &mut gfx.renderer, &grade) {
             self.image = Some(Texture {
                 _handle: None,
@@ -8435,8 +8860,10 @@ impl App {
             // a timeline you are cutting must not go away because you stopped
             // moving the mouse to think.
             let edit_mode = self.edit_mode;
+            let looping = self.looping;
             if let Some(player) = &mut self.player {
-                let state = player.state_at(now);
+                let mut state = player.state_at(now);
+                state.looping = looping;
                 let alpha = if edit_mode {
                     1.0
                 } else {
@@ -8471,13 +8898,16 @@ impl App {
                 overshoot: self.scrub_overshoot_at(now),
             };
             let edit_mode = self.edit_mode;
+            let looping = self.looping;
             if let Some(print) = self.model.as_ref().and_then(|v| v.print.as_ref()) {
                 let alpha = if edit_mode { 1.0 } else { print.strip_alpha(now) };
                 let layers = print.layer_fractions();
+                let mut state = print.state();
+                state.looping = looping;
                 self.transport_hits = ui::transport::draw(
                     painter,
                     area,
-                    &print.state(),
+                    &state,
                     alpha,
                     pointer,
                     grab,
@@ -9022,6 +9452,13 @@ impl App {
         };
         self.toasts.draw(&painter, area, now, lift);
 
+        // The `s` chord card, over the picture and under everything modal: it
+        // is a hint about a key that is half-pressed, and the moment anything
+        // takes the keyboard whole there is no half-pressed key to hint about.
+        if let Some((formats, options)) = self.chord_rows(now) {
+            ui::chords::draw(&painter, area, &formats, &options);
+        }
+
         self.draw_page_field(ui, area);
         self.draw_field_editor(ui, area, now);
         // The combo's list, over everything on the page: a drop-down that
@@ -9499,6 +9936,56 @@ mod tests {
                 .collect(),
             complete: true,
         })
+    }
+
+    /// **Every `s` chord is a save**, and the eight that name a format are
+    /// exactly the eight the Save-as card's own picker knows those names for.
+    /// The two lists are separate — one is a keymap, the other is a dialog —
+    /// and this is what stops them drifting apart in silence.
+    #[test]
+    fn every_save_chord_writes_something_and_the_formats_are_the_cards_own() {
+        for (_, cmd) in crate::keymap::SAVE_CHORDS {
+            assert!(
+                is_export(*cmd)
+                    || matches!(*cmd, Command::Save | Command::SaveFrame | Command::SaveAs),
+                "{} is bound to `s` and saves nothing",
+                cmd.name()
+            );
+        }
+        // A still offers png/jpeg/avif and nothing else, which is why `s g`
+        // and `s v` are not on a photograph's card (`export_name` is what
+        // asks, and this is the answer it gets).
+        let offered = |mut d: ui::saveas::SaveAs, cmd: Command| {
+            export_names(cmd).iter().any(|name| d.select(name))
+        };
+        let still = || ui::saveas::SaveAs::still(dlv_doc::save::Format::Png);
+        for cmd in [Command::ExportPng, Command::ExportJpeg, Command::ExportAvif] {
+            assert!(offered(still(), cmd), "a still should offer {}", cmd.name());
+        }
+        for cmd in [
+            Command::ExportGif,
+            Command::ExportMp4,
+            Command::ExportWeb,
+            Command::ExportPdf,
+            Command::ExportSvg,
+        ] {
+            assert!(
+                !offered(still(), cmd),
+                "a still cannot produce {}",
+                cmd.name()
+            );
+        }
+        // …and `s w` is one chord with two spellings: an animation answers it
+        // with WebP, a clip with WebM.
+        let mut anim = ui::saveas::SaveAs::animation(dlv_doc::AnimFormat::Gif);
+        assert!(anim.select("webp"));
+        let mut clip = ui::saveas::SaveAs::clip(
+            ui::saveas::Media::Video,
+            crate::videoexport::Container::Mp4,
+            true,
+        );
+        assert!(!clip.select("webp"), "a clip has no webp");
+        assert!(clip.select("webm"));
     }
 
     /// Where a save goes is the *key's* decision, made in one place: `s` never
