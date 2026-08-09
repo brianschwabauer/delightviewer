@@ -907,7 +907,27 @@ enum Dest {
 ///
 /// A versioned save *reserves* its name, so a second `s` pressed before the
 /// first finishes encoding lands on `-v2` rather than fighting for `-v1`.
-fn resolve(saver: &mut Saver, source: &Path, dest: Dest, ext: &str) -> (PathBuf, bool) {
+fn resolve(
+    saver: &mut Saver,
+    source: &Path,
+    dest: Dest,
+    ext: &str,
+    screenshot: Option<&(PathBuf, PathBuf)>,
+) -> (PathBuf, bool) {
+    // A stdin screenshot's *default* saves — `s`, `Ctrl`+`s`, the `s` chords —
+    // land in the screenshots folder under the temp file's own timestamped
+    // name, not beside a temp file that is deleted on quit. A Save-as that
+    // typed a path (`Dest::Exact`) said where it wants to go and is left
+    // alone. The extension follows the save (`s j` writes a `.jpg`).
+    let dest = match (screenshot, dest) {
+        (Some((tmp, to)), Dest::Versioned | Dest::Overwrite) if source == tmp => {
+            if let Some(dir) = to.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            Dest::Exact(to.with_extension(ext))
+        }
+        (_, dest) => dest,
+    };
     match dest {
         Dest::Versioned => (saver.reserve_ext(source, ext), false),
         Dest::Overwrite => (source.to_path_buf(), true),
@@ -973,6 +993,19 @@ struct SaveAsKeys {
     reset: bool,
 }
 
+/// What the command line asked the session to start as (`--edit`, `--info`,
+/// `--autoplay`, and a stdin screenshot's two paths). Parsed in `main`,
+/// applied here — the flags that need a document wait for the first one.
+#[derive(Debug, Default)]
+pub struct LaunchOptions {
+    pub edit: bool,
+    pub info: bool,
+    pub autoplay: bool,
+    /// `delightviewer -`: (the temp file being viewed, the screenshots-folder
+    /// path its default save goes to instead).
+    pub screenshot: Option<(PathBuf, PathBuf)>,
+}
+
 pub struct App {
     siblings: Siblings,
     library: Library,
@@ -1017,6 +1050,23 @@ pub struct App {
     /// re-entering shows the same edits; dropped when the file changes.
     edit: Option<EditState>,
     edit_mode: bool,
+    /// `--edit` / `--autoplay`, waiting for the first document to land — a
+    /// mode cannot be entered and a clip cannot play before there is a
+    /// document to enter it for. Consumed together on the first install, and
+    /// dropped by a navigation: the flags describe the *launch* file.
+    launch_edit: bool,
+    launch_autoplay: bool,
+    /// A video installed its metadata but its first frame has not come out of
+    /// the player yet. `swapped_at` — the placeholder's crossfade — waits for
+    /// that frame: starting it at install faded the placeholder into the
+    /// *file name* for the gap between the two, a flash of text standing in
+    /// for a picture that was about to arrive.
+    video_swap_pending: bool,
+    /// A stdin screenshot session (`delightviewer -`): the temp file that was
+    /// actually opened, and the path its *default* save is redirected to —
+    /// the screenshots folder, under the timestamped name the temp file
+    /// already wears. `Some` is also what arms Enter as copy-and-quit.
+    screenshot: Option<(PathBuf, PathBuf)>,
     /// The graded copy of the picture, when the grade is not the identity.
     /// `_handle: None` — `GradePreview` owns its lifetime, exactly as
     /// `rerender::PageCache` owns a page's.
@@ -1238,7 +1288,7 @@ pub struct App {
 impl App {
     /// `path` is `None` for a bare `delightviewer` — a window with no file in
     /// it, which is the blank state rather than an error (§the empty state).
-    pub fn new(path: Option<PathBuf>, library: Library) -> App {
+    pub fn new(path: Option<PathBuf>, library: Library, launch: LaunchOptions) -> App {
         let siblings = match &path {
             Some(p) => Siblings::for_file(p),
             None => Siblings::empty(),
@@ -1269,6 +1319,10 @@ impl App {
             model: None,
             edit: None,
             edit_mode: false,
+            launch_edit: launch.edit,
+            launch_autoplay: launch.autoplay,
+            video_swap_pending: false,
+            screenshot: launch.screenshot,
             graded: None,
             grade_preview: None,
             saver: None,
@@ -1297,7 +1351,7 @@ impl App {
             looping: false,
             last_export: None,
             reveal_saved: false,
-            info_open: false,
+            info_open: launch.info,
             bg: Background::default(),
             transparency: None,
             pointer_pos: None,
@@ -1502,6 +1556,7 @@ impl App {
         let Some((path, doc)) = self.pending_doc.take() else {
             return;
         };
+        let temporal = matches!(doc, Doc::Temporal(_));
         match doc {
             Doc::Still(f) => {
                 // A promoted neighbour is already these exact pixels on the
@@ -1532,7 +1587,19 @@ impl App {
                     Some(info.kind),
                     (info.width > 0).then_some((info.width, info.height)),
                 ));
+                let video = info.kind == DocKind::Video;
                 self.open_temporal(&path, &info);
+                // A clip's real frame is its first *video* frame, which the
+                // player delivers on a later tick — the crossfade starts when
+                // it lands (`tick_media`), not now, or the placeholder fades
+                // out against nothing and the file name flashes through the
+                // gap. Audio has no frame coming: its swap is the waveform
+                // view, ready the moment the doc is, so it falls through.
+                if video {
+                    self.video_swap_pending = true;
+                    self.apply_launch(true);
+                    return;
+                }
             }
             Doc::Model(scene) => {
                 // A mesh reports its stats and a toolpath its layers (§6 M14).
@@ -1577,6 +1644,7 @@ impl App {
                 ));
                 // The pixels arrive from `tick_model` on this same frame; the
                 // crossfade starts when they do, not now.
+                self.apply_launch(false);
                 return;
             }
             Doc::Vector(info) => {
@@ -1604,11 +1672,13 @@ impl App {
                 self.vector = Some(view);
                 // The pages themselves arrive as rasters; the crossfade starts
                 // when the first one does, not now.
+                self.apply_launch(false);
                 return;
             }
         }
         self.swapped_at = Some(Instant::now());
         log::info!("t+{:>6.1}ms  real-frame-swapped", crate::since_start_ms());
+        self.apply_launch(temporal);
     }
 
     /// Turn finished rasters into page textures (§4.4's atomic swap: the new
@@ -1637,6 +1707,27 @@ impl App {
         if first {
             self.swapped_at = Some(Instant::now());
             log::info!("t+{:>6.1}ms  real-frame-swapped", crate::since_start_ms());
+        }
+    }
+
+    /// Apply `--edit` / `--autoplay` to the first document that lands — the
+    /// flags cannot act sooner, because a mode needs a document to enter it
+    /// for. Consumed together whatever the document turned out to be: a
+    /// launch flag spent on a picture is simply spent, which is what keeps
+    /// `--autoplay` a fact about the *launch* and not about every video the
+    /// arrow keys later reach.
+    fn apply_launch(&mut self, temporal: bool) {
+        let (edit, autoplay) = (self.launch_edit, self.launch_autoplay);
+        if !edit && !autoplay {
+            return;
+        }
+        self.launch_edit = false;
+        self.launch_autoplay = false;
+        if edit && !self.edit_mode {
+            self.toggle_edit();
+        }
+        if autoplay && temporal {
+            self.transport(Command::PlayPause, Instant::now(), false);
         }
     }
 
@@ -1676,6 +1767,10 @@ impl App {
     /// navigation switches instantly, exactly like the Carousel's arrow keys,
     /// so a held key flips through files as fast as they decode.
     fn navigate(&mut self, offset: i32, now: Instant, animate: bool) {
+        // The launch flags describe the launch file; a launch file that never
+        // decoded must not hand its `--edit` to whatever is navigated to.
+        self.launch_edit = false;
+        self.launch_autoplay = false;
         if self.siblings.len() <= 1 {
             return;
         }
@@ -1767,6 +1862,7 @@ impl App {
         self.placeholder = None;
         self.error = None;
         self.swapped_at = None;
+        self.video_swap_pending = false;
         self.meta = None;
         self.anim = None;
         self.pending_doc = None;
@@ -2282,6 +2378,7 @@ impl App {
             Command::Fullscreen => self.toggle_fullscreen(),
 
             Command::CopyImage => self.copy_image(),
+            Command::CopyQuit => self.copy_quit(),
             Command::OpenFile => self.open_picker(),
             Command::CopyPath => self.copy_path(),
             // `d` means the trash and nothing else. It used to double as the
@@ -3152,7 +3249,12 @@ impl App {
                 .first()
                 .copied()
                 .unwrap_or(Tool::Pan);
+            return;
         }
+        // Nothing was waiting for an answer. In a screenshot session Enter
+        // still means accept — even from edit mode, satty's own grammar —
+        // and `copy_quit` is inert everywhere else.
+        self.copy_quit();
     }
 
     /// The picture's full extent in display-oriented source pixels — the
@@ -4987,8 +5089,17 @@ impl App {
             }
         };
         let what = d.what();
-        let dest = match self.path().parent() {
-            Some(dir) => Dest::Exact(dir.join(&name)),
+        // A stdin screenshot's Save-as writes where its defaults write — the
+        // screenshots folder — not beside a temp file deleted on quit.
+        let dir = match &self.screenshot {
+            Some((tmp, to)) if *tmp == self.path() => to.parent().map(Path::to_path_buf),
+            _ => self.path().parent().map(Path::to_path_buf),
+        };
+        let dest = match dir {
+            Some(dir) => {
+                let _ = std::fs::create_dir_all(&dir);
+                Dest::Exact(dir.join(&name))
+            }
             None => Dest::Versioned,
         };
         self.saveas = None;
@@ -5203,7 +5314,7 @@ impl App {
         let format = format.unwrap_or_else(|| dlv_doc::save::Format::same_as(&path));
         self.ensure_saver();
         let Some(saver) = &mut self.saver else { return };
-        let (dest, overwrite) = resolve(saver, &path, dest, format.ext());
+        let (dest, overwrite) = resolve(saver, &path, dest, format.ext(), self.screenshot.as_ref());
         let name = dest
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -5242,7 +5353,7 @@ impl App {
         let edit = state.doc.clone();
         self.ensure_saver();
         let Some(saver) = &mut self.saver else { return };
-        let (dest, overwrite) = resolve(saver, &path, dest, "pdf");
+        let (dest, overwrite) = resolve(saver, &path, dest, "pdf", self.screenshot.as_ref());
         let name = dest
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -5273,7 +5384,7 @@ impl App {
         let edit = state.doc.clone();
         self.ensure_saver();
         let Some(saver) = &mut self.saver else { return };
-        let (dest, overwrite) = resolve(saver, &path, dest, "svg");
+        let (dest, overwrite) = resolve(saver, &path, dest, "svg", self.screenshot.as_ref());
         let name = dest
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -5302,7 +5413,7 @@ impl App {
             .unwrap_or_default();
         self.ensure_saver();
         let Some(saver) = &mut self.saver else { return };
-        let (dest, _) = resolve(saver, &path, dest, format.ext());
+        let (dest, _) = resolve(saver, &path, dest, format.ext(), self.screenshot.as_ref());
         let name = dest
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -5352,7 +5463,7 @@ impl App {
             };
             saver.reserve_page_set(&base, format.ext(), pages.len())
         } else {
-            vec![resolve(saver, &path, dest, format.ext()).0]
+            vec![resolve(saver, &path, dest, format.ext(), self.screenshot.as_ref()).0]
         };
         let what = match dests.len() {
             1 => dests
@@ -5399,7 +5510,7 @@ impl App {
         }
         self.ensure_saver();
         let Some(saver) = &mut self.saver else { return };
-        let (dest, overwrite) = resolve(saver, &path, dest, format.ext());
+        let (dest, overwrite) = resolve(saver, &path, dest, format.ext(), self.screenshot.as_ref());
         let name = dest
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -5453,7 +5564,7 @@ impl App {
         });
         self.ensure_saver();
         let Some(saver) = &mut self.saver else { return };
-        let (dest, overwrite) = resolve(saver, &path, dest, format.ext());
+        let (dest, overwrite) = resolve(saver, &path, dest, format.ext(), self.screenshot.as_ref());
         let name = dest
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -5538,7 +5649,7 @@ impl App {
         };
         self.ensure_saver();
         let Some(saver) = &mut self.saver else { return };
-        let (dest, overwrite) = resolve(saver, &path, dest, format.ext());
+        let (dest, overwrite) = resolve(saver, &path, dest, format.ext(), self.screenshot.as_ref());
         let name = dest
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -5615,7 +5726,7 @@ impl App {
         };
         self.ensure_saver();
         let Some(saver) = &mut self.saver else { return };
-        let (dest, _) = resolve(saver, &path, dest, format.ext());
+        let (dest, _) = resolve(saver, &path, dest, format.ext(), self.screenshot.as_ref());
         let name = dest
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -5666,7 +5777,7 @@ impl App {
         // A frame is never an overwrite of the clip it came out of: the two
         // are different kinds of file, and `-vN` beside it is the only answer
         // that is not a lie about what was replaced.
-        let (dest, _) = resolve(saver, &src, dest, format.ext());
+        let (dest, _) = resolve(saver, &src, dest, format.ext(), self.screenshot.as_ref());
         let name = dest
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -5744,7 +5855,7 @@ impl App {
         let has_video = info.has_video && !matches!(container, Container::Audio(_));
         self.ensure_saver();
         let Some(saver) = &mut self.saver else { return };
-        let (dest, overwrite) = resolve(saver, &path, dest, container.ext());
+        let (dest, overwrite) = resolve(saver, &path, dest, container.ext(), self.screenshot.as_ref());
         let name = dest
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -6723,6 +6834,48 @@ impl App {
                 self.toasts
                     .notify(result.message().to_string(), result.is_error());
             }
+            Err(e) => self.toasts.notify(format!("Copy failed: {e}"), true),
+        }
+    }
+
+    /// Enter in a stdin screenshot session: the edited picture onto the
+    /// clipboard, then quit — annotate, Enter, paste. Inert outside that
+    /// session, and inert until the picture has decoded. `spawn_wl_copy`
+    /// waits for wl-copy's foreground fork to exit, so the clipboard is
+    /// serving the data before the window closes.
+    fn copy_quit(&mut self) {
+        if self.screenshot.is_none() {
+            return;
+        }
+        let path = self.path();
+        let Some(frame) = self.library.still(&path).cloned() else {
+            return;
+        };
+        let edit = self
+            .edit
+            .as_ref()
+            .map(|s| s.doc.clone())
+            .unwrap_or_default();
+        let result = dlv_doc::save::bake(
+            frame.width,
+            frame.height,
+            &frame.rgba,
+            frame.orientation,
+            &edit,
+        )
+        .map_err(|e| e.to_string())
+        .and_then(|baked| {
+            fileops::encode_png(
+                baked.width,
+                baked.height,
+                &baked.rgba,
+                dlv_doc::Orientation::Normal,
+            )
+        })
+        .map(|png| fileops::copy_image_png(&png));
+        match result {
+            Ok(r) if !r.is_error() => self.quit = true,
+            Ok(r) => self.toasts.notify(r.message().to_string(), true),
             Err(e) => self.toasts.notify(format!("Copy failed: {e}"), true),
         }
     }
@@ -8631,6 +8784,13 @@ impl App {
                 // container is M5's problem, not the viewer's.
                 orientation: Orientation::Normal,
             });
+            // The frame the install deferred to (§4.1): now there are real
+            // pixels for the placeholder to crossfade into.
+            if self.video_swap_pending {
+                self.video_swap_pending = false;
+                self.swapped_at = Some(now);
+                log::info!("t+{:>6.1}ms  real-frame-swapped", crate::since_start_ms());
+            }
         }
     }
 
@@ -10052,15 +10212,15 @@ mod tests {
         let source = dir.path().join("shot.png");
         let mut saver = Saver::new(std::sync::Arc::new(|| {}));
 
-        let (dest, overwrite) = resolve(&mut saver, &source, Dest::Versioned, "png");
+        let (dest, overwrite) = resolve(&mut saver, &source, Dest::Versioned, "png", None);
         assert_eq!(dest, dir.path().join("shot-v1.png"));
         assert!(!overwrite);
         // …and it reserved that name, so the next one is not also `-v1`.
-        let (dest, _) = resolve(&mut saver, &source, Dest::Versioned, "png");
+        let (dest, _) = resolve(&mut saver, &source, Dest::Versioned, "png", None);
         assert_eq!(dest, dir.path().join("shot-v2.png"));
 
         assert_eq!(
-            resolve(&mut saver, &source, Dest::Overwrite, "png"),
+            resolve(&mut saver, &source, Dest::Overwrite, "png", None),
             (source.clone(), true)
         );
         // A typed name beside the file is a new file…
@@ -10069,15 +10229,59 @@ mod tests {
                 &mut saver,
                 &source,
                 Dest::Exact(dir.path().join("for-the-blog.avif")),
-                "avif"
+                "avif",
+                None
             ),
             (dir.path().join("for-the-blog.avif"), false)
         );
         // …and the source's own name is how Save-as spells "overwrite", now
         // that `S` opens the dialog instead of replacing the file outright.
         assert_eq!(
-            resolve(&mut saver, &source, Dest::Exact(source.clone()), "png"),
+            resolve(&mut saver, &source, Dest::Exact(source.clone()), "png", None),
             (source, true)
+        );
+    }
+
+    /// A stdin screenshot's default saves are redirected to the screenshots
+    /// folder under the temp file's own name — `s` and `Ctrl`+`s` alike, with
+    /// the export's extension honoured. A typed destination is left alone,
+    /// and a file that is not the screenshot is not redirected at all.
+    #[test]
+    fn a_screenshot_session_redirects_the_default_saves() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let shots = tempfile::tempdir().expect("tempdir");
+        let source = tmp.path().join("screenshot-2026-08-09_10-00-00.png");
+        let to = shots.path().join("screenshot-2026-08-09_10-00-00.png");
+        let session = (source.clone(), to.clone());
+        let mut saver = Saver::new(std::sync::Arc::new(|| {}));
+
+        assert_eq!(
+            resolve(&mut saver, &source, Dest::Versioned, "png", Some(&session)),
+            (to.clone(), false)
+        );
+        assert_eq!(
+            resolve(&mut saver, &source, Dest::Overwrite, "png", Some(&session)),
+            (to.clone(), false)
+        );
+        assert_eq!(
+            resolve(&mut saver, &source, Dest::Versioned, "avif", Some(&session)),
+            (to.with_extension("avif"), false)
+        );
+        let typed = shots.path().join("named.png");
+        assert_eq!(
+            resolve(
+                &mut saver,
+                &source,
+                Dest::Exact(typed.clone()),
+                "png",
+                Some(&session)
+            ),
+            (typed, false)
+        );
+        let other = tmp.path().join("other.png");
+        assert_eq!(
+            resolve(&mut saver, &other, Dest::Overwrite, "png", Some(&session)),
+            (other.clone(), true)
         );
     }
 

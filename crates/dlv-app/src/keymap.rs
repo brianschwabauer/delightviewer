@@ -503,6 +503,7 @@ impl Keymap {
         reg(View, vec![Chord::shift(Key::W)], Command::FlipSection);
         reg(View, vec![Chord::plain(Key::Y)], Command::CopyImage);
         reg(View, vec![Chord::shift(Key::Y)], Command::CopyPath);
+        reg(View, vec![Chord::plain(Key::Enter)], Command::CopyQuit);
         // `o` opens **another file** — the desktop's own chooser, so a viewer
         // that was launched on one picture is not stuck with the folder it
         // arrived in. It is bound in View only: `o` in edit mode is the out
@@ -536,6 +537,10 @@ impl Keymap {
         // `Ctrl+r` is registered first so the help sheet teaches it.
         reg(Global, vec![Chord { mods: Mods { ctrl: true, shift: false, alt: false }, key: Key::R }], Command::Redo);
         reg(Global, vec![Chord { mods: Mods { ctrl: true, shift: false, alt: false }, key: Key::Z }], Command::Undo);
+        // Global rather than View so it also fires from edit mode mid-
+        // annotation — the satty `Ctrl`+`c`: copy the result, close, paste.
+        // Inert outside a stdin screenshot session, like Enter.
+        reg(Global, vec![Chord { mods: Mods { ctrl: true, shift: false, alt: false }, key: Key::C }], Command::CopyQuit);
         reg(Global, vec![Chord { mods: Mods { ctrl: true, shift: true, alt: false }, key: Key::Z }], Command::Redo);
         reg(Global, vec![Chord { mods: Mods { ctrl: true, shift: false, alt: false }, key: Key::Y }], Command::Redo);
 

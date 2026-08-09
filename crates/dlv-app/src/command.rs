@@ -200,6 +200,11 @@ commands! {
     // File operations (§5, §6 M1).
     OpenFile,         "open-file",        "Open a file…",              File;
     CopyImage,        "copy-image",       "Copy image to clipboard",   File;
+    // Enter, and only in a stdin screenshot session (§the screenshot pipe):
+    // the satty muscle memory — accept what is on screen, edits baked in, put
+    // it on the clipboard and get out of the way. Anywhere else it is inert,
+    // because a viewer that quits on Enter is a viewer that eats a stray key.
+    CopyQuit,         "copy-quit",        "Copy the result and quit (screenshot)", File;
     CopyPath,         "copy-path",        "Copy file path",            File;
     Trash,            "trash",            "Move to trash",             File;
     Delete,           "delete",           "Delete permanently",        File;

@@ -56,8 +56,18 @@ delightviewer — view any media file
 
 usage:
   delightviewer <file>
+  delightviewer -          read an image from stdin (a screenshot pipe):
+                           nothing is saved unless you save; s s / Ctrl+s
+                           write to the screenshots folder, and Enter or
+                           Ctrl+c put the result on the clipboard and quit
   delightviewer            open with nothing in it — press o for a file
   delightviewer --help | --version
+
+options:
+  --edit        open in edit mode, ready to annotate
+  --info        open with the info bar showing
+  --autoplay    start playback on launch when the file is a video or audio
+                (navigating to another file never autoplays)
 
 keys:
   ?             show the full keymap
@@ -93,15 +103,25 @@ fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
     // Argv by hand (§4.1): a clap parse is measurable next to a 250 ms budget,
-    // and there is at most one argument.
-    let path = match parse_args() {
-        Ok(Args::Open(p)) => Some(p),
+    // and there is at most one argument plus a few boolean flags.
+    let (source, launch) = match parse_args() {
+        Ok(Args::Run(source, launch)) => (source, launch),
+        Ok(Args::Done) => return,
+        Err(code) => std::process::exit(code),
+    };
+    let (path, screenshot, temp_dir) = match source {
+        Source::Open(p) => (Some(p), None, None),
         // A bare `delightviewer` opens a window with nothing in it rather than
         // printing usage and leaving. Usage is what `--help` is for; a viewer
         // that can open a file from inside itself has somewhere to put you.
-        Ok(Args::Blank) => None,
-        Ok(Args::Done) => return,
-        Err(code) => std::process::exit(code),
+        Source::Blank => (None, None, None),
+        Source::Stdin => match stdin_screenshot() {
+            Ok(s) => (Some(s.temp.clone()), Some((s.temp, s.dest)), Some(s.dir)),
+            Err(e) => {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+        },
     };
 
     // Workers first, window second — the decode is already running while wgpu
@@ -119,19 +139,47 @@ fn main() {
     library.set_waker(std::sync::Arc::new(move || {
         let _ = proxy.send_event(Wake);
     }));
-    let mut app = app::App::new(path, library);
-    if let Err(e) = event_loop.run_app(&mut app) {
+    let options = app::LaunchOptions {
+        edit: launch.edit,
+        info: launch.info,
+        autoplay: launch.autoplay,
+        screenshot,
+    };
+    let mut app = app::App::new(path, library, options);
+    let result = event_loop.run_app(&mut app);
+    // The stdin picture lived in a private directory of its own; whatever was
+    // worth keeping was saved or copied out of it by now.
+    if let Some(dir) = temp_dir {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    if let Err(e) = result {
         eprintln!("error: {e}");
         std::process::exit(1);
     }
 }
 
+/// The launch-mode flags, applied once the first document lands.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Launch {
+    edit: bool,
+    info: bool,
+    autoplay: bool,
+}
+
+/// Where the picture comes from.
+#[derive(Debug, PartialEq, Eq)]
+enum Source {
+    Open(PathBuf),
+    /// `-`: image bytes on stdin — the screenshot pipe.
+    Stdin,
+    /// No file named: a window with nothing in it.
+    Blank,
+}
+
 /// What the command line asked for.
 #[derive(Debug, PartialEq, Eq)]
 enum Args {
-    Open(PathBuf),
-    /// No file named: a window with nothing in it.
-    Blank,
+    Run(Source, Launch),
     /// Already printed something and there is nothing left to do.
     Done,
 }
@@ -139,6 +187,8 @@ enum Args {
 /// `Err(exit_code)` on a usage error; everything else is an [`Args`].
 fn parse_args() -> Result<Args, i32> {
     let mut file: Option<PathBuf> = None;
+    let mut stdin = false;
+    let mut launch = Launch::default();
     for arg in std::env::args_os().skip(1) {
         match arg.to_str() {
             Some("-h") | Some("--help") => {
@@ -149,28 +199,130 @@ fn parse_args() -> Result<Args, i32> {
                 println!("delightviewer {}", env!("CARGO_PKG_VERSION"));
                 return Ok(Args::Done);
             }
+            Some("--edit") => launch.edit = true,
+            Some("--info") => launch.info = true,
+            Some("--autoplay") => launch.autoplay = true,
+            Some("-") if file.is_none() && !stdin => stdin = true,
             Some(s) if s.starts_with('-') && s.len() > 1 => {
                 eprintln!("error: unknown option {s}\n\n{HELP}");
                 return Err(2);
             }
-            _ if file.is_none() => file = Some(PathBuf::from(arg)),
+            _ if file.is_none() && !stdin => file = Some(PathBuf::from(arg)),
             _ => {
                 eprintln!("error: delightviewer opens one file at a time\n\n{HELP}");
                 return Err(2);
             }
         }
     }
+    if stdin {
+        return Ok(Args::Run(Source::Stdin, launch));
+    }
     match file {
         // Canonicalized once, here, so that every later comparison — decode
         // results against the displayed file, the sibling list against its
         // members — is comparing the same spelling of the same path.
-        Some(p) if p.exists() => Ok(Args::Open(p.canonicalize().unwrap_or(p))),
+        Some(p) if p.exists() => Ok(Args::Run(
+            Source::Open(p.canonicalize().unwrap_or(p)),
+            launch,
+        )),
         // A **named** file that is not there is still an error: the caller
         // said which file they wanted and it is not the blank state they get.
         Some(p) => {
             eprintln!("error: {} does not exist", p.display());
             Err(1)
         }
-        None => Ok(Args::Blank),
+        None => Ok(Args::Run(Source::Blank, launch)),
+    }
+}
+
+/// A stdin picture, parked on disk where the decode pipeline can reach it.
+struct StdinScreenshot {
+    /// The private directory holding `temp`, removed on exit.
+    dir: PathBuf,
+    /// The file actually opened.
+    temp: PathBuf,
+    /// Where a default save puts it instead: the screenshots folder, same name.
+    dest: PathBuf,
+}
+
+/// Read the whole of stdin into a temp file of its own.
+///
+/// A file rather than an in-memory decode because everything downstream —
+/// the worker pipeline, the sibling scan, the file watcher — speaks paths,
+/// and one write to a runtime directory is not measurable next to a decode.
+/// A directory *per process* so the sibling scan sees exactly one file: a
+/// screenshot session has no neighbours to swipe to.
+fn stdin_screenshot() -> Result<StdinScreenshot, String> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::io::stdin()
+        .lock()
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("reading stdin: {e}"))?;
+    if bytes.is_empty() {
+        return Err("stdin was empty".to_string());
+    }
+    let name = format!("screenshot-{}.{}", timestamp(), sniff_ext(&bytes));
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let dir = base.join(format!("delightviewer-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let temp = dir.join(&name);
+    std::fs::write(&temp, &bytes).map_err(|e| format!("{}: {e}", temp.display()))?;
+    Ok(StdinScreenshot {
+        dir,
+        temp,
+        dest: screenshots_dir().join(name),
+    })
+}
+
+/// Where a screenshot's default save lands: the desktop's own screenshot
+/// folder when the session says where that is, `~/Pictures/Screenshots`
+/// otherwise. Created on first save, not here — a session that only copies
+/// to the clipboard leaves no trace.
+fn screenshots_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("SYSTEM_SCREENSHOT_DIR") {
+        return PathBuf::from(dir);
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    home.join("Pictures").join("Screenshots")
+}
+
+/// Local wall-clock, `YYYY-MM-DD_HH-MM-SS` — the name satty's pipeline used,
+/// kept. Local time is date(1)'s whole job, and hand-rolling a timezone
+/// database is not this program's; the epoch-seconds fallback only exists so
+/// a machine with no `date` still gets a unique, sortable name.
+fn timestamp() -> String {
+    if let Ok(out) = std::process::Command::new("date")
+        .arg("+%Y-%m-%d_%H-%M-%S")
+        .output()
+    {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !s.is_empty() {
+                return s;
+            }
+        }
+    }
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format!("{secs}")
+}
+
+/// The extension the bytes say they are. Only the formats a screenshot or a
+/// clipboard pipe plausibly carries; anything unrecognized is called `png`
+/// and the decoder itself has the last word.
+fn sniff_ext(bytes: &[u8]) -> &'static str {
+    match bytes {
+        [0x89, b'P', b'N', b'G', ..] => "png",
+        [0xFF, 0xD8, 0xFF, ..] => "jpg",
+        [b'G', b'I', b'F', b'8', ..] => "gif",
+        [b'B', b'M', ..] => "bmp",
+        b if b.len() >= 12 && &b[0..4] == b"RIFF" && &b[8..12] == b"WEBP" => "webp",
+        b if b.len() >= 12 && &b[4..8] == b"ftyp" => "avif",
+        _ => "png",
     }
 }
