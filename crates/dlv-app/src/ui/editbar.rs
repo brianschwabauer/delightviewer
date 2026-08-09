@@ -226,11 +226,22 @@ impl SaveItem {
             ],
             // A page is not a picture on the clipboard, and "this frame" of a
             // document is a page — which is §6 M9's image tab, not this
-            // milestone's.
-            Media::Document => &[
+            // milestone's. A drawing is the same shape of answer: it saves as
+            // itself, and its picture lives on the Save-as image tab (§6 M12).
+            Media::Document | Media::Drawing => &[
                 SaveItem::Save,
                 SaveItem::SaveAs,
                 SaveItem::Overwrite,
+                SaveItem::Discard,
+                SaveItem::Trash,
+            ],
+            // A model's save *is* a picture of the view, so `Save` already
+            // means "this frame" — the same reason a photograph has no
+            // separate frame row. No overwrite either: the file is a mesh and
+            // the save is a png, so there is nothing for one to replace.
+            Media::Model => &[
+                SaveItem::Save,
+                SaveItem::SaveAs,
                 SaveItem::Discard,
                 SaveItem::Trash,
             ],
@@ -365,7 +376,7 @@ fn mode_actions(media: Media) -> &'static [Action] {
 fn clip_actions(media: Media) -> &'static [Action] {
     match media {
         Media::Video | Media::Audio => &[Action::SetIn, Action::SetOut, Action::Cut],
-        Media::Still | Media::Animated | Media::Document => &[],
+        Media::Still | Media::Animated | Media::Document | Media::Model | Media::Drawing => &[],
     }
 }
 

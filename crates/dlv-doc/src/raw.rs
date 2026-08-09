@@ -1,0 +1,927 @@
+//! Camera RAW previews (§6 M10) — **the embedded JPEG, and deliberately
+//! nothing else.**
+//!
+//! A quick look at a RAW file is a quick look at the picture the camera
+//! already made: every one of these formats carries a full-size JPEG rendered
+//! by the camera's own processing, and that is what every quick-look on every
+//! platform shows. Demosaicing the sensor data is declined (§6 M10) — it is a
+//! different program, and one that would need a colour pipeline, a white
+//! balance and half a second per file to disagree with the camera about what
+//! the picture looks like.
+//!
+//! **Hand-rolled, no libraw** (§6 M10), because what is actually needed is a
+//! TIFF directory walk, a box walk and one fixed header — three small parsers
+//! against three stable layouts, where the dependency is a C library with a
+//! demosaicer attached.
+//!
+//! Three shapes of file, and the whole module is those three:
+//!
+//! - **TIFF-based** — dng, cr2, nef, arw, orf, rw2, pef, srw. Walk the IFD
+//!   chain *and* every SubIFD, and take the **largest** embedded JPEG of the
+//!   ones offered, whether it is pointed at by `JPEGInterchangeFormat` (the
+//!   thumbnail tag, which the big preview usually also uses) or by a
+//!   single-strip `StripOffsets` on a JPEG-compressed sub-image.
+//! - **ISO-BMFF** — cr3, whose preview sits in a `PRVW` box inside a top-level
+//!   `uuid` box, with a smaller `THMB` in the `moov`.
+//! - **A fixed header** — raf, which states the JPEG's offset and length at
+//!   bytes 84 and 88.
+//!
+//! Every offset the file states is checked against the file's own length and
+//! the bytes at it are checked for a JPEG's `FF D8 FF` before anything is
+//! decoded — a RAW is a container full of offsets, and one that is not a
+//! preview must fail as "no preview here" rather than as a decode error over
+//! whatever it did point at.
+
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
+
+use crate::still::Orientation;
+use crate::{DocError, Result};
+
+/// The extensions the viewer treats as camera RAW (§6 M10).
+///
+/// Shared with [`crate::siblings`], which indexes a directory by extension, and
+/// with [`crate::classify`], which uses it as the tiebreak for the TIFF-based
+/// families: `II*\0` is a TIFF and a NEF and an ARW alike, and only the name
+/// separates them. It is the `.svgz` precedent — magic first, and the extension
+/// where the bytes genuinely cannot say.
+pub const RAW_EXTENSIONS: &[&str] = &[
+    "dng", "cr2", "cr3", "nef", "arw", "raf", "orf", "rw2", "pef", "srw",
+];
+
+/// Is `path` named as one of [`RAW_EXTENSIONS`]?
+pub fn is_raw_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .is_some_and(|e| RAW_EXTENSIONS.contains(&e.as_str()))
+}
+
+/// A RAW's embedded preview: the JPEG exactly as it sits in the file, plus
+/// whatever the *container* said about which way up it is.
+pub struct Preview {
+    /// The JPEG bytes, unmodified. Decoding is the caller's (`still.rs`).
+    pub jpeg: Vec<u8>,
+    /// The orientation the container declares (TIFF tag 0x0112 in IFD0).
+    /// `None` for the containers that do not carry one where this module can
+    /// reach it — cr3 and raf.
+    pub container_orientation: Option<Orientation>,
+}
+
+/// The byte count, not the bytes. A failed assertion over a preview should
+/// print a line, and `Vec<u8>`'s own `Debug` would print two hundred thousand
+/// numbers.
+impl std::fmt::Debug for Preview {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Preview")
+            .field("jpeg", &format_args!("{} bytes", self.jpeg.len()))
+            .field("container_orientation", &self.container_orientation)
+            .finish()
+    }
+}
+
+impl Preview {
+    /// Which way up the preview goes — **exactly one answer, deliberately.**
+    ///
+    /// This is the classic double-apply: a RAW says its orientation in IFD0,
+    /// the embedded JPEG usually carries an EXIF block saying the *same*
+    /// thing, and a viewer that honours both turns the picture twice. The
+    /// pixels the camera wrote into the preview are almost always in sensor
+    /// order — unturned — so one rotation is what is wanted and the only
+    /// question is which tag to take it from.
+    ///
+    /// **The preview's own EXIF wins when it has one**, because it is the tag
+    /// attached to these actual pixels; the container's is the fallback for a
+    /// preview stored bare. The one case this gets wrong is a camera that
+    /// stores an already-turned preview with no EXIF of its own, in a
+    /// container claiming a rotation — and no format in the list is known to
+    /// do that.
+    pub fn orientation(&self) -> Orientation {
+        exif_orientation(&self.jpeg)
+            .or(self.container_orientation)
+            .unwrap_or_default()
+    }
+}
+
+/// The embedded preview of the RAW at `path`.
+///
+/// [`DocError::Refused`] when the file parses but holds no preview — that is a
+/// fact about the file worth saying in words, not a decode failure.
+pub fn preview(path: &Path) -> Result<Preview> {
+    let mut file = File::open(path)?;
+    let len = file.metadata()?.len();
+    let head = read_at(&mut file, 0, 128.min(len as usize))?;
+
+    let found = if head.starts_with(RAF_MAGIC) {
+        raf_preview(&mut file, &head, len)?
+    } else if is_bmff(&head) {
+        bmff_preview(&mut file, len)?
+    } else if byte_order(&head).is_some() {
+        return tiff_preview(&mut file, &head, len, path);
+    } else {
+        None
+    };
+
+    match found {
+        Some(jpeg) => Ok(Preview {
+            jpeg,
+            container_orientation: None,
+        }),
+        None => Err(no_preview(path)),
+    }
+}
+
+/// The error a RAW without a preview gets. Its own sentence, because "cannot
+/// open" would be a lie — the file opened, was understood, and had nothing in
+/// it to show.
+fn no_preview(path: &Path) -> DocError {
+    DocError::Refused(format!(
+        "{}: a camera RAW with no embedded preview — delightviewer shows the \
+         camera's own preview and does not develop the sensor data",
+        path.display()
+    ))
+}
+
+// ── TIFF-based: dng, cr2, nef, arw, orf, rw2, pef, srw ──────────────────────
+
+/// TIFF tags this module reads. Everything else in an IFD is skipped.
+mod tag {
+    pub const COMPRESSION: u16 = 0x0103;
+    pub const STRIP_OFFSETS: u16 = 0x0111;
+    pub const ORIENTATION: u16 = 0x0112;
+    pub const STRIP_BYTE_COUNTS: u16 = 0x0117;
+    pub const JPEG_OFFSET: u16 = 0x0201;
+    pub const JPEG_LENGTH: u16 = 0x0202;
+    pub const SUB_IFDS: u16 = 0x014A;
+}
+
+/// JPEG-compressed, in the two spellings TIFF has for it: 6 is the original
+/// (deprecated) JPEG compression and 7 the "new-style" one every RAW uses.
+const JPEG_COMPRESSIONS: [u64; 2] = [6, 7];
+
+/// How many directories the walk will visit before giving up. A RAW has a
+/// handful; a file with more than this is either damaged or hostile, and
+/// either way the answer is "no preview" rather than a walk that never ends.
+const MAX_IFDS: usize = 64;
+/// How deep SubIFDs may nest. Two is the deepest any of these formats goes.
+const MAX_IFD_DEPTH: u32 = 4;
+
+/// The byte order a TIFF-shaped header declares — `true` for little-endian.
+///
+/// The magic number after it is *not* checked against 42: the RAW families
+/// each put their own there (Olympus writes `RO`/`RS`, Panasonic writes 85),
+/// and the thing that makes the rest of the parse safe is bounds-checking
+/// every offset, not recognising the number.
+fn byte_order(head: &[u8]) -> Option<bool> {
+    match head.get(..2)? {
+        b"II" => Some(true),
+        b"MM" => Some(false),
+        _ => None,
+    }
+}
+
+fn tiff_preview(file: &mut File, head: &[u8], len: u64, path: &Path) -> Result<Preview> {
+    let Some(le) = byte_order(head) else {
+        return Err(no_preview(path));
+    };
+    let Some(first) = head.get(4..8).map(|b| u32_at(b, le) as u64) else {
+        return Err(no_preview(path));
+    };
+
+    // Breadth-first over the IFD chain and its SubIFDs, largest JPEG wins.
+    let mut queue: Vec<(u64, u32)> = vec![(first, 0)];
+    let mut seen: Vec<u64> = Vec::new();
+    let mut best: Option<(u64, u64)> = None;
+    let mut orientation = None;
+
+    while let Some((offset, depth)) = queue.pop() {
+        if seen.len() >= MAX_IFDS || seen.contains(&offset) || offset + 2 > len {
+            continue;
+        }
+        seen.push(offset);
+        let Some(entries) = read_ifd(file, offset, le, len)? else {
+            continue;
+        };
+
+        // IFD0's orientation is the document's. A SubIFD's belongs to that
+        // sub-image and is not what the file as a whole is claiming.
+        if offset == first {
+            orientation = entries
+                .iter()
+                .find(|e| e.tag == tag::ORIENTATION)
+                .and_then(|e| e.values(file, le, len).ok()?.first().copied())
+                .map(|v| Orientation::from_exif(v as u16));
+        }
+
+        for entry in &entries {
+            match entry.tag {
+                tag::SUB_IFDS if depth < MAX_IFD_DEPTH => {
+                    for sub in entry.values(file, le, len)? {
+                        queue.push((sub, depth + 1));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(next) = ifd_next(file, offset, entries.len(), le, len)? {
+            if next != 0 {
+                queue.push((next, depth));
+            }
+        }
+
+        if let Some(span) = jpeg_span(file, &entries, le, len)? {
+            if best.is_none_or(|(_, best_len)| span.1 > best_len) {
+                best = Some(span);
+            }
+        }
+    }
+
+    let Some((offset, span)) = best else {
+        return Err(no_preview(path));
+    };
+    Ok(Preview {
+        jpeg: read_at(file, offset, span as usize)?,
+        container_orientation: orientation,
+    })
+}
+
+/// The JPEG this directory points at, if it points at one, as
+/// `(offset, length)`. Two spellings, checked in the order they are trusted.
+fn jpeg_span(
+    file: &mut File,
+    entries: &[Entry],
+    le: bool,
+    len: u64,
+) -> Result<Option<(u64, u64)>> {
+    let get = |t: u16| entries.iter().find(|e| e.tag == t);
+
+    // 1. `JPEGInterchangeFormat` — nominally the thumbnail pointer, and in
+    //    every TIFF-based RAW also how the full-size preview is pointed at.
+    if let (Some(o), Some(l)) = (get(tag::JPEG_OFFSET), get(tag::JPEG_LENGTH)) {
+        let offset = o.values(file, le, len)?.first().copied();
+        let span = l.values(file, le, len)?.first().copied();
+        if let (Some(offset), Some(span)) = (offset, span) {
+            if is_jpeg_at(file, offset, span, len)? {
+                return Ok(Some((offset, span)));
+            }
+        }
+    }
+
+    // 2. A JPEG-compressed sub-image stored as strips. **One** strip only: a
+    //    multi-strip JPEG is a tiled sensor image, not a preview, and
+    //    stitching one is the demosaic this module declines to be.
+    let jpeg_compressed = get(tag::COMPRESSION)
+        .map(|e| e.values(file, le, len))
+        .transpose()?
+        .and_then(|v| v.first().copied())
+        .is_some_and(|c| JPEG_COMPRESSIONS.contains(&c));
+    if jpeg_compressed {
+        if let (Some(o), Some(l)) = (get(tag::STRIP_OFFSETS), get(tag::STRIP_BYTE_COUNTS)) {
+            let offsets = o.values(file, le, len)?;
+            let spans = l.values(file, le, len)?;
+            if offsets.len() == 1 && spans.len() == 1 {
+                let (offset, span) = (offsets[0], spans[0]);
+                if is_jpeg_at(file, offset, span, len)? {
+                    return Ok(Some((offset, span)));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// One 12-byte IFD entry, with its value bytes still where the file put them.
+struct Entry {
+    tag: u16,
+    kind: u16,
+    count: u32,
+    /// The entry's own four value bytes — the value itself when it fits, and
+    /// the offset it lives at when it does not.
+    inline: [u8; 4],
+}
+
+impl Entry {
+    /// This entry's numbers, as `u64` whatever width they were written at.
+    /// Only the integer types are read; a RATIONAL or a float here would be a
+    /// tag this module does not ask for.
+    fn values(&self, file: &mut File, le: bool, len: u64) -> Result<Vec<u64>> {
+        let width = match self.kind {
+            1 | 2 | 6 | 7 => 1usize,
+            3 | 8 => 2,
+            4 | 9 => 4,
+            16 | 17 => 8,
+            _ => return Ok(Vec::new()),
+        };
+        // A directory of a few dozen strip offsets is a real thing; a claimed
+        // count of four billion is not, and reading it would be the parse
+        // trusting the file about how much memory to spend.
+        let count = (self.count as usize).min(1024);
+        let total = width * count;
+        let bytes = if total <= 4 {
+            self.inline.to_vec()
+        } else {
+            let at = u32_at(&self.inline, le) as u64;
+            if at + total as u64 > len {
+                return Ok(Vec::new());
+            }
+            read_at(file, at, total)?
+        };
+        Ok(bytes
+            .chunks_exact(width)
+            .take(count)
+            .map(|c| uint_at(c, le))
+            .collect())
+    }
+}
+
+/// Read the directory at `offset`: its entry count, then that many entries.
+/// `None` when it does not fit inside the file, which is what a bad offset
+/// looks like from here.
+fn read_ifd(file: &mut File, offset: u64, le: bool, len: u64) -> Result<Option<Vec<Entry>>> {
+    let count = u16_at(&read_at(file, offset, 2)?, le) as usize;
+    let span = count * 12;
+    if count == 0 || offset + 2 + span as u64 > len {
+        return Ok(None);
+    }
+    let bytes = read_at(file, offset + 2, span)?;
+    Ok(Some(
+        bytes
+            .chunks_exact(12)
+            .map(|e| Entry {
+                tag: u16_at(&e[0..2], le),
+                kind: u16_at(&e[2..4], le),
+                count: u32_at(&e[4..8], le),
+                inline: [e[8], e[9], e[10], e[11]],
+            })
+            .collect(),
+    ))
+}
+
+/// The `next IFD` pointer that follows a directory's entries.
+fn ifd_next(file: &mut File, offset: u64, entries: usize, le: bool, len: u64) -> Result<Option<u64>> {
+    let at = offset + 2 + entries as u64 * 12;
+    if at + 4 > len {
+        return Ok(None);
+    }
+    Ok(Some(u32_at(&read_at(file, at, 4)?, le) as u64))
+}
+
+// ── ISO-BMFF: cr3 ───────────────────────────────────────────────────────────
+
+/// The two boxes a CR3 keeps a picture in — the big preview and the thumbnail.
+/// In both, the JPEG begins at byte 24 of the box, after a header of fixed
+/// fields (dimensions and a length) that differ between them but occupy the
+/// same room.
+const PREVIEW_BOXES: [&[u8; 4]; 2] = [b"PRVW", b"THMB"];
+/// Where each of them states the JPEG's length, as a big-endian `u32`.
+const PREVIEW_LENGTH_AT: [u64; 2] = [20, 16];
+/// The JPEG's own offset inside either box.
+const PREVIEW_JPEG_AT: u64 = 24;
+/// Boxes worth descending into. `uuid` is the one that matters — CR3 hangs its
+/// preview off a top-level one — and `moov` carries the thumbnail's.
+const CONTAINER_BOXES: [&[u8; 4]; 2] = [b"moov", b"uuid"];
+/// How deep the box walk goes. The preview is two levels down.
+const MAX_BOX_DEPTH: u32 = 4;
+/// How many boxes the walk will look at in total, so a file claiming a
+/// thousand of them cannot make this run forever.
+const MAX_BOXES: usize = 512;
+
+fn is_bmff(head: &[u8]) -> bool {
+    head.len() >= 8 && &head[4..8] == b"ftyp"
+}
+
+/// The largest JPEG in any `PRVW`/`THMB` box in the file.
+fn bmff_preview(file: &mut File, len: u64) -> Result<Option<Vec<u8>>> {
+    let mut best: Option<(u64, u64)> = None;
+    let mut budget = MAX_BOXES;
+    walk_boxes(file, 0, len, 0, len, &mut budget, &mut best)?;
+    match best {
+        Some((offset, span)) => Ok(Some(read_at(file, offset, span as usize)?)),
+        None => Ok(None),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_boxes(
+    file: &mut File,
+    start: u64,
+    end: u64,
+    depth: u32,
+    len: u64,
+    budget: &mut usize,
+    best: &mut Option<(u64, u64)>,
+) -> Result<()> {
+    let mut at = start;
+    while at + 8 <= end && *budget > 0 {
+        *budget -= 1;
+        let header = read_at(file, at, 8)?;
+        let declared = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as u64;
+        let kind: [u8; 4] = [header[4], header[5], header[6], header[7]];
+        // 0 means "to the end of the file", 1 means a 64-bit size follows.
+        let (size, body) = match declared {
+            0 => (end - at, 8u64),
+            1 if at + 16 <= end => {
+                let ext = read_at(file, at + 8, 8)?;
+                let mut wide = [0u8; 8];
+                wide.copy_from_slice(&ext);
+                (u64::from_be_bytes(wide), 16u64)
+            }
+            1 => return Ok(()),
+            n => (n, 8u64),
+        };
+        if size < body || at + size > end {
+            return Ok(());
+        }
+
+        if let Some(slot) = PREVIEW_BOXES.iter().position(|b| b.as_slice() == kind) {
+            if let Some(span) = preview_box(file, at, size, PREVIEW_LENGTH_AT[slot], len)? {
+                if best.is_none_or(|(_, best_len)| span.1 > best_len) {
+                    *best = Some(span);
+                }
+            }
+        } else if depth < MAX_BOX_DEPTH && CONTAINER_BOXES.iter().any(|b| b.as_slice() == kind) {
+            // A `uuid` box names itself with 16 bytes before its content.
+            let skip = if &kind == b"uuid" { 16 } else { 0 };
+            let inner = at + body + skip;
+            if inner < at + size {
+                walk_boxes(file, inner, at + size, depth + 1, len, budget, best)?;
+            }
+        }
+        at += size;
+    }
+    Ok(())
+}
+
+/// The JPEG inside a `PRVW`/`THMB` box, as `(offset, length)`.
+///
+/// The box states its own length for the picture and that is the number used —
+/// but only once the bytes at 24 have been checked for a JPEG and the length
+/// has been checked against the box. Where the stated length does not survive
+/// that, the rest of the box is taken and trimmed back to the JPEG's own
+/// end-of-image marker, which is the same picture read a slower way.
+fn preview_box(
+    file: &mut File,
+    at: u64,
+    size: u64,
+    length_at: u64,
+    len: u64,
+) -> Result<Option<(u64, u64)>> {
+    if size <= PREVIEW_JPEG_AT + 3 {
+        return Ok(None);
+    }
+    let offset = at + PREVIEW_JPEG_AT;
+    let room = size - PREVIEW_JPEG_AT;
+    if !is_jpeg_at(file, offset, room, len)? {
+        return Ok(None);
+    }
+    let stated = u32::from_be_bytes(
+        read_at(file, at + length_at, 4)?
+            .try_into()
+            .unwrap_or([0; 4]),
+    ) as u64;
+    if stated >= 4 && stated <= room {
+        return Ok(Some((offset, stated)));
+    }
+    let bytes = read_at(file, offset, room as usize)?;
+    let end = bytes
+        .windows(2)
+        .rposition(|w| w == [0xff, 0xd9])
+        .map(|i| i as u64 + 2)
+        .unwrap_or(room);
+    Ok(Some((offset, end)))
+}
+
+// ── A fixed header: raf ─────────────────────────────────────────────────────
+
+/// Fujifilm's own name for the format, at byte zero.
+const RAF_MAGIC: &[u8] = b"FUJIFILMCCD-RAW";
+/// Where the header states the JPEG's offset and length, both big-endian
+/// `u32`s. The 84 bytes before them are the version, the camera id and the
+/// camera's name.
+const RAF_JPEG_OFFSET_AT: usize = 84;
+const RAF_JPEG_LENGTH_AT: usize = 88;
+
+fn raf_preview(file: &mut File, head: &[u8], len: u64) -> Result<Option<Vec<u8>>> {
+    let Some(bytes) = head.get(RAF_JPEG_OFFSET_AT..RAF_JPEG_LENGTH_AT + 4) else {
+        return Ok(None);
+    };
+    let offset = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as u64;
+    let span = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as u64;
+    if !is_jpeg_at(file, offset, span, len)? {
+        return Ok(None);
+    }
+    Ok(Some(read_at(file, offset, span as usize)?))
+}
+
+// ── Shared plumbing ─────────────────────────────────────────────────────────
+
+/// Is there a JPEG of `span` bytes at `offset`, inside a file of `len`?
+///
+/// Both halves matter. The bounds check is what makes every offset in this
+/// module safe to act on; the `FF D8 FF` is what stops a tag that points at
+/// sensor data from being handed to a decoder as if it were a picture.
+fn is_jpeg_at(file: &mut File, offset: u64, span: u64, len: u64) -> Result<bool> {
+    if span < 4 || offset + span > len {
+        return Ok(false);
+    }
+    Ok(read_at(file, offset, 3)? == [0xff, 0xd8, 0xff])
+}
+
+fn read_at(file: &mut File, offset: u64, span: usize) -> Result<Vec<u8>> {
+    file.seek(SeekFrom::Start(offset))?;
+    let mut buf = vec![0u8; span];
+    file.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+fn u16_at(bytes: &[u8], le: bool) -> u16 {
+    let pair = [bytes[0], bytes[1]];
+    if le {
+        u16::from_le_bytes(pair)
+    } else {
+        u16::from_be_bytes(pair)
+    }
+}
+
+fn u32_at(bytes: &[u8], le: bool) -> u32 {
+    let quad = [bytes[0], bytes[1], bytes[2], bytes[3]];
+    if le {
+        u32::from_le_bytes(quad)
+    } else {
+        u32::from_be_bytes(quad)
+    }
+}
+
+/// A 1-, 2-, 4- or 8-byte unsigned integer, whichever the caller sliced.
+fn uint_at(bytes: &[u8], le: bool) -> u64 {
+    let mut wide = [0u8; 8];
+    if le {
+        wide[..bytes.len()].copy_from_slice(bytes);
+        u64::from_le_bytes(wide)
+    } else {
+        wide[8 - bytes.len()..].copy_from_slice(bytes);
+        u64::from_be_bytes(wide)
+    }
+}
+
+/// The EXIF orientation of a JPEG held in memory. `None` — the common case for
+/// a bare preview — is not an error.
+fn exif_orientation(jpeg: &[u8]) -> Option<Orientation> {
+    let mut cursor = std::io::Cursor::new(jpeg);
+    let exif = exif::Reader::new().read_from_container(&mut cursor).ok()?;
+    let field = exif.get_field(exif::Tag::Orientation, exif::In::PRIMARY)?;
+    Some(Orientation::from_exif(field.value.get_uint(0)? as u16))
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// A real JPEG of `w × h`, so what comes out of the parser is a thing the
+    /// decoder can actually open.
+    pub(crate) fn jpeg(w: u32, h: u32) -> Vec<u8> {
+        let img = image::RgbImage::from_fn(w, h, |x, y| {
+            image::Rgb([(x * 3) as u8, (y * 5) as u8, 120])
+        });
+        let mut out = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut out, image::ImageFormat::Jpeg)
+            .expect("encode jpeg");
+        out.into_inner()
+    }
+
+    /// The same, wearing an EXIF orientation tag of its own.
+    pub(crate) fn jpeg_with_orientation(w: u32, h: u32, value: u16) -> Vec<u8> {
+        let mut jpeg = jpeg(w, h);
+        let mut tiff: Vec<u8> = Vec::new();
+        tiff.extend_from_slice(b"II\x2a\x00");
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+        tiff.extend_from_slice(&1u16.to_le_bytes());
+        tiff.extend_from_slice(&0x0112u16.to_le_bytes());
+        tiff.extend_from_slice(&3u16.to_le_bytes());
+        tiff.extend_from_slice(&1u32.to_le_bytes());
+        tiff.extend_from_slice(&(value as u32).to_le_bytes());
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+
+        let mut app1: Vec<u8> = vec![0xff, 0xe1];
+        app1.extend_from_slice(&((tiff.len() + 8) as u16).to_be_bytes());
+        app1.extend_from_slice(b"Exif\0\0");
+        app1.extend_from_slice(&tiff);
+        jpeg.splice(2..2, app1);
+        jpeg
+    }
+
+    /// One IFD entry, little-endian, with a value that fits inline.
+    fn entry(tag: u16, kind: u16, count: u32, value: u32) -> Vec<u8> {
+        let mut e = Vec::with_capacity(12);
+        e.extend_from_slice(&tag.to_le_bytes());
+        e.extend_from_slice(&kind.to_le_bytes());
+        e.extend_from_slice(&count.to_le_bytes());
+        e.extend_from_slice(&value.to_le_bytes());
+        e
+    }
+
+    /// A TIFF directory: entry count, entries, next-IFD pointer.
+    fn ifd(entries: &[Vec<u8>], next: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        for e in entries {
+            out.extend_from_slice(e);
+        }
+        out.extend_from_slice(&next.to_le_bytes());
+        out
+    }
+
+    /// The shape every TIFF-based RAW in these tests has: a little-endian
+    /// header, IFD0 carrying an orientation and a SubIFD pointer, a SubIFD
+    /// pointing at the big preview, and IFD1 carrying a small thumbnail.
+    ///
+    /// Written by the test, so nothing about it is a surprise (§8, the
+    /// `q-form.pdf` rule) — and so the "largest wins" rule is exercised
+    /// against a file where the largest picture is deliberately *not* the
+    /// first one the walk reaches.
+    pub(crate) fn tiff_raw(orientation: u16, big: &[u8], small: &[u8]) -> Vec<u8> {
+        // Layout: header(8) IFD0 SubIFD IFD1 | small | big
+        let ifd0_at = 8usize;
+        let ifd0 = ifd(
+            &[
+                entry(tag::ORIENTATION, 3, 1, orientation as u32),
+                entry(tag::SUB_IFDS, 4, 1, 0), // patched below
+            ],
+            0,
+        );
+        let sub_at = ifd0_at + ifd0.len();
+        let sub = ifd(
+            &[
+                entry(tag::COMPRESSION, 3, 1, 7),
+                entry(tag::STRIP_OFFSETS, 4, 1, 0),
+                entry(tag::STRIP_BYTE_COUNTS, 4, 1, big.len() as u32),
+            ],
+            0,
+        );
+        let ifd1_at = sub_at + sub.len();
+        let ifd1 = ifd(
+            &[
+                entry(tag::JPEG_OFFSET, 4, 1, 0),
+                entry(tag::JPEG_LENGTH, 4, 1, small.len() as u32),
+            ],
+            0,
+        );
+        let small_at = ifd1_at + ifd1.len();
+        let big_at = small_at + small.len();
+
+        let mut out = Vec::new();
+        out.extend_from_slice(b"II\x2a\x00");
+        out.extend_from_slice(&(ifd0_at as u32).to_le_bytes());
+        out.extend_from_slice(&ifd0);
+        out.extend_from_slice(&sub);
+        out.extend_from_slice(&ifd1);
+        out.extend_from_slice(small);
+        out.extend_from_slice(big);
+
+        // IFD0's chain runs to IFD1, IFD0's SubIFD points at the sub, and both
+        // pictures' offsets are now known.
+        let patch = |out: &mut Vec<u8>, at: usize, v: u32| {
+            out[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        patch(&mut out, ifd0_at + 2 + 12 + 8, sub_at as u32); // SubIFDs value
+        patch(&mut out, ifd0_at + 2 + 24, ifd1_at as u32); // IFD0 → IFD1
+        patch(&mut out, sub_at + 2 + 12 + 8, big_at as u32); // StripOffsets
+        patch(&mut out, ifd1_at + 2 + 8, small_at as u32); // JPEGInterchangeFormat
+        out
+    }
+
+    /// A CR3-shaped file: an `ftyp` with the `crx ` brand, a `moov` holding a
+    /// `THMB`, and a top-level `uuid` holding the big `PRVW`.
+    pub(crate) fn cr3(big: &[u8], small: &[u8]) -> Vec<u8> {
+        fn boxed(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+            let mut out = ((payload.len() + 8) as u32).to_be_bytes().to_vec();
+            out.extend_from_slice(kind);
+            out.extend_from_slice(payload);
+            out
+        }
+        // A PRVW's picture starts at byte 24 of the box: 8 of header, then 12
+        // of fields, then the stated length at 20.
+        fn preview_payload(jpeg: &[u8], length_at: u64) -> Vec<u8> {
+            let mut p = vec![0u8; 16];
+            let at = length_at as usize - 8;
+            p[at..at + 4].copy_from_slice(&(jpeg.len() as u32).to_be_bytes());
+            p.extend_from_slice(jpeg);
+            p
+        }
+
+        let mut out = Vec::new();
+        let mut ftyp = b"crx ".to_vec();
+        ftyp.extend_from_slice(&0u32.to_be_bytes());
+        ftyp.extend_from_slice(b"crx isom");
+        out.extend_from_slice(&boxed(b"ftyp", &ftyp));
+
+        let mut moov_uuid = vec![0xaa; 16];
+        moov_uuid.extend_from_slice(&boxed(b"THMB", &preview_payload(small, 16)));
+        let moov = boxed(b"uuid", &moov_uuid);
+        out.extend_from_slice(&boxed(b"moov", &moov));
+
+        let mut top_uuid = vec![0xbb; 16];
+        top_uuid.extend_from_slice(&boxed(b"PRVW", &preview_payload(big, 20)));
+        out.extend_from_slice(&boxed(b"uuid", &top_uuid));
+        out
+    }
+
+    /// A RAF-shaped file: the magic, 84 bytes of camera identity, then the
+    /// offset and length of a plain JPEG.
+    pub(crate) fn raf(jpeg: &[u8]) -> Vec<u8> {
+        let mut out = RAF_MAGIC.to_vec();
+        out.resize(RAF_JPEG_OFFSET_AT, 0);
+        let at = 128u32;
+        out.extend_from_slice(&at.to_be_bytes());
+        out.extend_from_slice(&(jpeg.len() as u32).to_be_bytes());
+        out.resize(at as usize, 0);
+        out.extend_from_slice(jpeg);
+        out
+    }
+
+    fn written(name: &str, bytes: &[u8]) -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).expect("write");
+        (dir, path)
+    }
+
+    #[test]
+    fn the_extension_list_is_the_ten_raw_families() {
+        assert!(is_raw_extension(Path::new("IMG_0001.CR2")));
+        assert!(is_raw_extension(Path::new("a.dng")));
+        assert!(!is_raw_extension(Path::new("a.tif")));
+        assert!(!is_raw_extension(Path::new("noext")));
+    }
+
+    /// The whole TIFF walk in one file: the SubIFD's strip preview is bigger
+    /// than IFD1's `JPEGInterchangeFormat` thumbnail, so "largest wins" has to
+    /// reach through a SubIFD to find it.
+    #[test]
+    fn a_tiff_raw_gives_up_its_largest_embedded_jpeg() {
+        let big = jpeg(120, 80);
+        let small = jpeg(16, 12);
+        assert!(big.len() > small.len());
+        let (_dir, path) = written("shot.nef", &tiff_raw(1, &big, &small));
+
+        let found = preview(&path).expect("preview");
+        assert_eq!(found.jpeg, big, "the SubIFD's strip preview is the big one");
+        let decoded = image::load_from_memory(&found.jpeg).expect("decode");
+        assert_eq!((decoded.width(), decoded.height()), (120, 80));
+    }
+
+    /// The container's orientation is used when the preview has none of its
+    /// own — and it is used exactly once, which is the whole point.
+    #[test]
+    fn the_container_orientation_is_the_fallback() {
+        let (_dir, path) = written("turned.dng", &tiff_raw(6, &jpeg(40, 30), &jpeg(8, 6)));
+        let found = preview(&path).expect("preview");
+        assert_eq!(found.container_orientation, Some(Orientation::Rotate90));
+        assert_eq!(found.orientation(), Orientation::Rotate90);
+    }
+
+    /// …and the preview's own EXIF wins over it, which is what stops the two
+    /// tags from being applied one after the other.
+    #[test]
+    fn the_previews_own_exif_beats_the_containers() {
+        let big = jpeg_with_orientation(40, 30, 1);
+        let (_dir, path) = written("turned.arw", &tiff_raw(6, &big, &jpeg(8, 6)));
+        let found = preview(&path).expect("preview");
+        assert_eq!(
+            found.container_orientation,
+            Some(Orientation::Rotate90),
+            "the container still says what it says"
+        );
+        assert_eq!(
+            found.orientation(),
+            Orientation::Normal,
+            "the preview is already upright and says so"
+        );
+
+        // The other way round: both agree, and one rotation is applied.
+        let big = jpeg_with_orientation(40, 30, 8);
+        let (_dir, path) = written("turned2.arw", &tiff_raw(8, &big, &jpeg(8, 6)));
+        assert_eq!(preview(&path).expect("preview").orientation(), Orientation::Rotate270);
+    }
+
+    #[test]
+    fn a_cr3s_prvw_box_is_found_two_levels_down() {
+        let big = jpeg(100, 66);
+        let small = jpeg(16, 12);
+        let (_dir, path) = written("shot.cr3", &cr3(&big, &small));
+        let found = preview(&path).expect("preview");
+        assert_eq!(found.jpeg, big);
+        assert_eq!(found.container_orientation, None);
+    }
+
+    #[test]
+    fn a_rafs_header_states_where_its_jpeg_is() {
+        let picture = jpeg(90, 60);
+        let (_dir, path) = written("shot.raf", &raf(&picture));
+        assert_eq!(preview(&path).expect("preview").jpeg, picture);
+    }
+
+    /// A RAW with nothing in it to show says so in a sentence, rather than
+    /// failing as a decode of whatever the offsets happened to point at.
+    #[test]
+    fn a_raw_without_a_preview_is_refused_by_name() {
+        // IFD0 alone, with an orientation and no picture anywhere.
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"II\x2a\x00");
+        bytes.extend_from_slice(&8u32.to_le_bytes());
+        bytes.extend_from_slice(&ifd(&[entry(tag::ORIENTATION, 3, 1, 1)], 0));
+        let (_dir, path) = written("bare.dng", &bytes);
+
+        let err = preview(&path).expect_err("no preview");
+        assert!(matches!(err, DocError::Refused(_)), "{err:?}");
+        assert!(err.to_string().contains("no embedded preview"), "{err}");
+    }
+
+    /// Every offset in a RAW is a number the file chose, and a wrong one must
+    /// be "no preview" rather than a panic or a decode of the wrong bytes.
+    #[test]
+    fn offsets_that_point_outside_the_file_are_refused() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"II\x2a\x00");
+        bytes.extend_from_slice(&8u32.to_le_bytes());
+        bytes.extend_from_slice(&ifd(
+            &[
+                entry(tag::JPEG_OFFSET, 4, 1, 0xffff_0000),
+                entry(tag::JPEG_LENGTH, 4, 1, 4096),
+            ],
+            0,
+        ));
+        let (_dir, path) = written("bad.dng", &bytes);
+        assert!(matches!(
+            preview(&path).expect_err("refused"),
+            DocError::Refused(_)
+        ));
+
+        // An offset that *is* inside the file but does not point at a JPEG is
+        // the same answer, for the same reason.
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"II\x2a\x00");
+        bytes.extend_from_slice(&8u32.to_le_bytes());
+        bytes.extend_from_slice(&ifd(
+            &[
+                entry(tag::JPEG_OFFSET, 4, 1, 4),
+                entry(tag::JPEG_LENGTH, 4, 1, 16),
+            ],
+            0,
+        ));
+        bytes.resize(64, 0x5a);
+        let (_dir, path) = written("notjpeg.dng", &bytes);
+        assert!(matches!(
+            preview(&path).expect_err("refused"),
+            DocError::Refused(_)
+        ));
+    }
+
+    /// A directory that points at itself must end the walk rather than run it
+    /// forever.
+    #[test]
+    fn an_ifd_chain_that_loops_terminates() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"II\x2a\x00");
+        bytes.extend_from_slice(&8u32.to_le_bytes());
+        // Next-IFD points back at this one; SubIFDs points at it too.
+        bytes.extend_from_slice(&ifd(&[entry(tag::SUB_IFDS, 4, 1, 8)], 8));
+        let (_dir, path) = written("loop.dng", &bytes);
+        assert!(preview(&path).is_err());
+    }
+
+    /// Big-endian TIFFs exist (`MM`), and the walk must read one the same way.
+    #[test]
+    fn a_big_endian_directory_reads_the_same() {
+        let picture = jpeg(48, 32);
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"MM\x00\x2a");
+        bytes.extend_from_slice(&8u32.to_be_bytes());
+        // Two entries — the picture's pointer and its length — so IFD0 is
+        // 2 + 24 + 4 bytes and the picture starts at 38.
+        const PICTURE_AT: u32 = 38;
+        let mut ifd0 = Vec::new();
+        ifd0.extend_from_slice(&2u16.to_be_bytes());
+        for (tag, value) in [
+            (tag::JPEG_OFFSET, PICTURE_AT),
+            (tag::JPEG_LENGTH, picture.len() as u32),
+        ] {
+            ifd0.extend_from_slice(&tag.to_be_bytes());
+            ifd0.extend_from_slice(&4u16.to_be_bytes());
+            ifd0.extend_from_slice(&1u32.to_be_bytes());
+            ifd0.extend_from_slice(&value.to_be_bytes());
+        }
+        ifd0.extend_from_slice(&0u32.to_be_bytes());
+        bytes.extend_from_slice(&ifd0);
+        assert_eq!(
+            bytes.len() as u32,
+            PICTURE_AT,
+            "the picture starts where IFD0 said it did"
+        );
+        bytes.extend_from_slice(&picture);
+
+        let (_dir, path) = written("shot.pef", &bytes);
+        assert_eq!(preview(&path).expect("preview").jpeg, picture);
+    }
+}

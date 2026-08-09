@@ -114,6 +114,7 @@ fn bold_sans_id() -> Option<usvg::fontdb::ID> {
 /// A parsed SVG.
 pub struct SvgDoc {
     tree: usvg::Tree,
+    view_box: crate::edit::Rect,
 }
 
 impl SvgDoc {
@@ -126,7 +127,55 @@ impl SvgDoc {
         options.fontdb = fonts();
         let tree = usvg::Tree::from_data(&data, &options)
             .map_err(|e| DocError::Decode(format!("svg: {e}")))?;
-        Ok(SvgDoc { tree })
+        // **The user space, read out of the source text** (§6 M12). usvg
+        // resolves the viewBox away — its tree is in the *rendered* size's
+        // coordinates — and an annotation has to be stored in the space the
+        // author is writing in, which is the box. A compressed or unreadable
+        // file falls back to the rendered size, which is what a file with no
+        // box has anyway.
+        let size = tree.size();
+        let view_box = std::str::from_utf8(&data)
+            .ok()
+            .and_then(|text| crate::svgsave::root(text).ok())
+            .map(|root| root.view_box)
+            .unwrap_or_else(|| crate::edit::Rect::from_size(size.width(), size.height()));
+        Ok(SvgDoc { tree, view_box })
+    }
+
+    /// The same, from text the app composed rather than from a file (§6 M13).
+    ///
+    /// The specimen sheet is an SVG **nobody wrote to disk**: a font has no
+    /// picture of its own, so one is made, and it is made in the one document
+    /// language this crate already renders. It takes its font database as an
+    /// argument for the same reason — the sheet must draw the face it is a
+    /// specimen *of*, which is a private database of one file, not the shared
+    /// system one every other drawing resolves against.
+    pub fn from_text(text: &str, fonts: Arc<usvg::fontdb::Database>) -> Result<SvgDoc> {
+        let options = usvg::Options {
+            fontdb: fonts,
+            ..Default::default()
+        };
+        let tree = usvg::Tree::from_str(text, &options)
+            .map_err(|e| DocError::Decode(format!("svg: {e}")))?;
+        let size = tree.size();
+        let view_box = crate::svgsave::root(text)
+            .map(|root| root.view_box)
+            .unwrap_or_else(|_| crate::edit::Rect::from_size(size.width(), size.height()));
+        Ok(SvgDoc { tree, view_box })
+    }
+
+    /// The drawing's own coordinate space — its `viewBox`, or the box its
+    /// width and height imply. Every annotation on an SVG is measured in it
+    /// (§6 M12), which is what lets a mark go into the file with no transform.
+    pub fn view_box(&self) -> crate::edit::Rect {
+        self.view_box
+    }
+
+    /// Draw the tree into a pixmap under an arbitrary transform — what the
+    /// Image-tab export needs, since a crop is a translation before the scale
+    /// and [`VectorDoc::render`]'s fit knows only about whole pages.
+    pub fn render_into(&self, pixmap: &mut tiny_skia::PixmapMut, transform: tiny_skia::Transform) {
+        resvg::render(&self.tree, transform, pixmap);
     }
 }
 
@@ -143,6 +192,10 @@ impl VectorDoc for SvgDoc {
         Some((size.width(), size.height()))
     }
 
+    fn view_box(&self) -> Option<crate::edit::Rect> {
+        Some(self.view_box)
+    }
+
     fn render(&self, page: usize, width: u32, height: u32) -> Result<PageImage> {
         if page != 0 {
             return Err(DocError::Decode("svg: an SVG has one page".into()));
@@ -150,10 +203,16 @@ impl VectorDoc for SvgDoc {
         let (width, height) = (width.max(1), height.max(1));
         let mut pixmap = tiny_skia::Pixmap::new(width, height)
             .ok_or_else(|| DocError::Decode(format!("svg: cannot allocate {width}x{height}")))?;
-        // A page is opaque (see the `vector` module docs): white first, art on
-        // top. This also means the buffer needs no un-premultiplying, because
-        // every pixel ends up with alpha 255 and premultiplied == straight.
-        pixmap.fill(tiny_skia::Color::WHITE);
+        // **A drawing keeps its transparency** (§6 M12). A PDF page is paper
+        // and is composited onto white; an SVG is very often an *icon*, whose
+        // clear background is the whole point of it, and painting one onto
+        // white would mean the viewer could never show what the file actually
+        // is. What goes behind it is the app's to decide and to cycle with
+        // `b` — never the document's, and never the exported file's.
+        //
+        // The buffer stays premultiplied, which is what the page texture path
+        // (`rerender.rs` → `egui_wgpu`) wants; only the raster *export* has to
+        // demultiply, and `svgsave::export_image` is the one place that does.
         let size = self.tree.size();
         let scale = (width as f32 / size.width()).min(height as f32 / size.height());
         resvg::render(

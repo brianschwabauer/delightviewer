@@ -521,6 +521,7 @@ mod tests {
                 kind: DocKind::Pdf,
                 pages: vec![(612.0, 792.0); pages],
                 fields: Vec::new(),
+                view_box: None,
             },
         )
     }

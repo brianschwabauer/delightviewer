@@ -46,6 +46,156 @@ pub struct Meta {
     /// Selected EXIF fields, in the order they should be shown. Empty when the
     /// file carries none, which is most files.
     pub exif: Vec<Row>,
+    /// True when [`Meta::dimensions`] is the size of an **embedded preview**
+    /// rather than of the picture the file is nominally of — a camera RAW
+    /// (§6 M10).
+    ///
+    /// It has to be said, because the number is otherwise a lie of exactly the
+    /// kind a photographer would act on: a 45-megapixel RAW whose preview is
+    /// 1620 × 1080 would report a small picture, and the honest answer is not
+    /// a different number but a different label.
+    pub preview_dimensions: bool,
+    /// What a 3D model turned out to be (§6 M11) — filled in by the app, which
+    /// is the only place that has the parsed mesh.
+    ///
+    /// It rides beside `dimensions` rather than inside it because a model's
+    /// size is **three** numbers in millimetres and every other file's is two
+    /// in pixels, and a field that meant either would be a field nothing could
+    /// format without asking what it was first.
+    pub model: Option<ModelFacts>,
+    /// What a G-code toolpath turned out to be (§6 M14) — filled in by the app
+    /// beside `model`, and for the same reason: the file is already parsed.
+    ///
+    /// A print's facts are a different set from a mesh's, which is why it is a
+    /// second field rather than more `Option`s inside [`ModelFacts`]: a
+    /// toolpath has no triangles and is never watertight, and a mesh has no
+    /// layers and no print time.
+    pub gcode: Option<GcodeSummary>,
+    /// What a font file says about itself (§6 M13) — read here, not passed in
+    /// like the model's facts, because a typeface's facts are **file**
+    /// knowledge exactly as its size and dates are: nothing has to be decoded,
+    /// drawn or opened first, so the panel should not have to be handed them.
+    pub font: Option<crate::vector::font::FontFacts>,
+}
+
+/// The mesh facts the `i` bar reports (§6 M11), in the units it prints them in.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ModelFacts {
+    pub size_mm: (f32, f32, f32),
+    pub triangles: usize,
+    pub watertight: bool,
+    /// `None` unless the mesh is watertight — an open shell has no inside, and
+    /// a number for one would be a number someone might buy filament by.
+    pub volume_cm3: Option<f64>,
+    /// Grams of PLA at [`crate::model::PLA_DENSITY`], solid. `None` with the
+    /// volume.
+    pub pla_grams: Option<f64>,
+    /// Grams of PETG, the other filament anyone prints in.
+    pub petg_grams: Option<f64>,
+    /// Did the file *say* what unit it was in (3MF), or is millimetre the
+    /// printing convention standing in for silence (STL/OBJ/PLY)?
+    pub unit_assumed: bool,
+}
+
+/// The toolpath facts the `i` bar reports (§6 M14): what the *file* measures,
+/// and what the slicer said about it in its comments.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GcodeSummary {
+    pub size_mm: (f32, f32, f32),
+    pub layers: usize,
+    /// The layer height, declared by the slicer or measured off the moves.
+    pub layer_height_mm: Option<f32>,
+    /// The moves that actually put filament down — a print's "triangle count".
+    pub extrusions: usize,
+    pub facts: crate::gcode::GcodeFacts,
+}
+
+impl GcodeSummary {
+    /// The bar's dimension field, the mesh's rule exactly.
+    pub fn size_field(&self) -> String {
+        let (x, y, z) = self.size_mm;
+        format!("{} × {} × {} mm", round_mm(x), round_mm(y), round_mm(z))
+    }
+
+    /// "148 layers · 0.20 mm" — the two numbers a print is discussed by, in one
+    /// field because neither means much without the other.
+    pub fn layer_field(&self) -> String {
+        match self.layer_height_mm {
+            Some(h) => format!("{} layers · {h:.2} mm", grouped(self.layers)),
+            None => format!("{} layers", grouped(self.layers)),
+        }
+    }
+
+    /// What the slicer claimed the print costs — filament, then time, and only
+    /// what the file actually said.
+    pub fn estimate_field(&self) -> Option<String> {
+        let filament = self.facts.filament_field();
+        match (filament, self.facts.print_time.clone()) {
+            (Some(f), Some(t)) => Some(format!("{f} · {t}")),
+            (Some(f), None) => Some(f),
+            (None, Some(t)) => Some(t),
+            (None, None) => None,
+        }
+    }
+}
+
+impl ModelFacts {
+    /// The bar's dimension field: three numbers and the unit, once.
+    pub fn size_field(&self) -> String {
+        let (x, y, z) = self.size_mm;
+        format!(
+            "{} × {} × {} mm",
+            round_mm(x),
+            round_mm(y),
+            round_mm(z)
+        )
+    }
+
+    /// "12 triangles" / "12 480 triangles" — a count with a thin space every
+    /// three digits, because a six-digit run is unreadable at 13.5 px.
+    pub fn triangle_field(&self) -> String {
+        format!("{} triangles", grouped(self.triangles))
+    }
+
+    /// "watertight" or "not watertight" — the one fact a print depends on, and
+    /// the reason it is a word rather than a number.
+    pub fn watertight_field(&self) -> &'static str {
+        if self.watertight {
+            "watertight"
+        } else {
+            "not watertight"
+        }
+    }
+
+    /// "8.0 cm³ · 9.9 g PLA", or nothing when there is no inside to measure.
+    pub fn volume_field(&self) -> Option<String> {
+        let volume = self.volume_cm3?;
+        let grams = self.pla_grams?;
+        Some(format!("{volume:.1} cm³ · {grams:.1} g PLA"))
+    }
+}
+
+/// One decimal below 100 mm, none above — the same rule `human_size` uses, and
+/// the precision a printed part is actually discussed at.
+fn round_mm(v: f32) -> String {
+    if v.abs() < 100.0 {
+        format!("{v:.1}")
+    } else {
+        format!("{v:.0}")
+    }
+}
+
+/// Digits in groups of three, separated by a thin space (U+2009).
+fn grouped(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push('\u{2009}');
+        }
+        out.push(c);
+    }
+    out
 }
 
 impl Meta {
@@ -54,28 +204,156 @@ impl Meta {
     /// omits that row.
     pub fn read(path: &Path, kind: Option<DocKind>, dimensions: Option<(u32, u32)>) -> Meta {
         let stat = std::fs::metadata(path).ok();
+        // **One head, read once, sniffed once.** The format label used to come
+        // from its own 512-byte look at the file while `classify` had already
+        // decided from 64 KiB, and the two could disagree — see [`head_of`].
+        // Reading it here also collapses what were three separate opens of the
+        // same file into one.
+        let head = head_of(path);
+        let family = sniff(&head, path);
         Meta {
             path: path.to_path_buf(),
             file_name: path
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default(),
-            format: describe_format(path, kind),
+            format: describe_format(path, &head, family, kind),
             size_bytes: stat.as_ref().map(|m| m.len()).unwrap_or(0),
             dimensions,
             modified: stat.as_ref().and_then(|m| m.modified().ok()),
             created: stat.as_ref().and_then(|m| m.created().ok()),
             exif: read_exif_summary(path),
+            preview_dimensions: family == Family::Raw,
+            model: None,
+            gcode: None,
+            font: (family == Family::Font)
+                .then(|| crate::vector::font::facts(path).ok())
+                .flatten(),
         }
+    }
+
+    /// Attach the mesh facts (§6 M11). The app calls this because the app is
+    /// where the parsed mesh lives — re-parsing a model to open the info bar
+    /// would be a second answer to a question already answered.
+    pub fn with_model(mut self, stats: crate::model::Stats) -> Meta {
+        self.model = Some(ModelFacts {
+            size_mm: (stats.size_mm[0], stats.size_mm[1], stats.size_mm[2]),
+            triangles: stats.triangles,
+            watertight: stats.watertight,
+            volume_cm3: stats.volume_mm3.map(|v| v / 1000.0),
+            pla_grams: stats.weight_g(crate::model::PLA_DENSITY),
+            petg_grams: stats.weight_g(crate::model::PETG_DENSITY),
+            unit_assumed: stats.units == crate::model::Units::AssumedMm,
+        });
+        self
+    }
+
+    /// Attach the toolpath facts (§6 M14), beside [`Meta::with_model`] and for
+    /// its reason.
+    pub fn with_gcode(mut self, path: &crate::gcode::Toolpath) -> Meta {
+        let (lo, hi) = path.bounds().unwrap_or(([0.0; 3], [0.0; 3]));
+        self.gcode = Some(GcodeSummary {
+            size_mm: (hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]),
+            layers: path.layer_count(),
+            layer_height_mm: path.layer_height_mm(),
+            extrusions: path.extrusions.len(),
+            facts: path.facts.clone(),
+        });
+        self
     }
 
     /// The panel's rows, already formatted. Empty values are dropped rather
     /// than shown blank.
     pub fn rows(&self) -> Vec<Row> {
         let mut rows: Vec<Row> = Vec::new();
-        rows.push(("Format".into(), self.format.clone()));
+        // The panel has room for the long form the bar does not: an `.ai` is an
+        // **Adobe Illustrator** drawing, and it is a PDF underneath, which is
+        // the one thing somebody wondering why it opened at all wants told.
+        let format = if self.format == "Illustrator" {
+            "Adobe Illustrator (PDF)".to_string()
+        } else {
+            self.format.clone()
+        };
+        rows.push(("Format".into(), format));
         if let Some((w, h)) = self.dimensions {
-            rows.push(("Dimensions".into(), format!("{w} × {h}")));
+            let label = if self.preview_dimensions {
+                "Embedded preview"
+            } else {
+                "Dimensions"
+            };
+            rows.push((label.into(), format!("{w} × {h}")));
+        }
+        if let Some(m) = &self.model {
+            let label = if m.unit_assumed {
+                "Dimensions (mm assumed)"
+            } else {
+                "Dimensions"
+            };
+            rows.push((label.into(), m.size_field()));
+            rows.push(("Triangles".into(), grouped(m.triangles)));
+            rows.push(("Watertight".into(), m.watertight_field().into()));
+            // Deliberately silent where there is no volume: §6 M11 claims one
+            // only for a closed surface, and a row saying "unknown" would be
+            // the same sentence "not watertight" already said one line up.
+            if let (Some(v), Some(pla), Some(petg)) = (m.volume_cm3, m.pla_grams, m.petg_grams) {
+                rows.push(("Volume".into(), format!("{v:.2} cm³")));
+                rows.push((
+                    "Filament".into(),
+                    format!("{pla:.1} g PLA · {petg:.1} g PETG"),
+                ));
+            }
+        }
+        // A print's facts (§6 M14), in the order somebody asks them: how big is
+        // it, how many layers, how fine, how much of it is there — and then
+        // what the slicer said it will cost. The quoted rows are absent where
+        // the file did not say, because a viewer's own estimate of somebody
+        // else's print time is not a fact about the file.
+        if let Some(g) = &self.gcode {
+            rows.push(("Dimensions".into(), g.size_field()));
+            rows.push(("Layers".into(), grouped(g.layers)));
+            if let Some(h) = g.layer_height_mm {
+                let label = match g.facts.layer_height_mm {
+                    Some(_) => "Layer height",
+                    // Said out loud: the number came off the moves rather than
+                    // out of the slicer's own header.
+                    None => "Layer height (measured)",
+                };
+                rows.push((label.into(), format!("{h:.2} mm")));
+            }
+            rows.push(("Extrusions".into(), grouped(g.extrusions)));
+            if let Some(f) = g.facts.filament_field() {
+                rows.push(("Filament".into(), f));
+            }
+            if let Some(t) = &g.facts.print_time {
+                rows.push(("Estimated time".into(), t.clone()));
+            }
+            if let Some(s) = &g.facts.slicer {
+                rows.push(("Sliced by".into(), s.clone()));
+            }
+        }
+        // A typeface's facts, in the order somebody asks them (§6 M13): what
+        // is it called, which cut is this, how much of it is there, and how
+        // finely is it drawn. **Faces is unconditional here** where the bar
+        // shows it only for a collection: the panel is the place a question
+        // gets an answer even when the answer is "one".
+        if let Some(f) = &self.font {
+            rows.push(("Family".into(), f.family.clone()));
+            if !f.style.is_empty() {
+                rows.push(("Style".into(), f.style.clone()));
+            }
+            rows.push(("Glyphs".into(), grouped(f.glyphs as usize)));
+            rows.push(("Units per em".into(), f.units_per_em.to_string()));
+            rows.push(("Faces".into(), f.faces.to_string()));
+            // What the sheet's waterfall walks, where there is one — and the
+            // older sentence where there is an axis this application does not
+            // instance. Both are true statements about what is on the page.
+            match (f.weight_field(), f.variable) {
+                (Some(axis), _) => rows.push(("Variable".into(), axis)),
+                (None, true) => {
+                    rows.push(("Variable".into(), "default instance shown".into()))
+                }
+                (None, false) => {}
+            }
         }
         rows.push(("Size".into(), human_size(self.size_bytes)));
         if let Some(t) = self.modified {
@@ -141,8 +419,13 @@ pub fn human_size(bytes: u64) -> String {
     }
 }
 
-fn describe_format(path: &Path, kind: Option<DocKind>) -> String {
-    let family = sniff_path(path);
+/// The format name for the bar and the panel's first row.
+///
+/// **The family is handed in rather than sniffed again.** It is
+/// [`Meta::read`]'s, which is [`sniff`] over the same bytes `classify` reads,
+/// which is what makes the label agree with the decision that opened the file
+/// (see [`head_of`]).
+fn describe_format(path: &Path, head: &[u8], family: Family, kind: Option<DocKind>) -> String {
     let base = match family {
         Family::Png => "PNG",
         Family::Jpeg => "JPEG",
@@ -151,8 +434,40 @@ fn describe_format(path: &Path, kind: Option<DocKind>) -> String {
         Family::Avif => "AVIF / HEIF",
         Family::Bmp => "BMP",
         Family::Tiff => "TIFF",
+        Family::Jxl => "JPEG XL",
+        Family::Exr => "OpenEXR",
+        Family::Hdr => "Radiance HDR",
+        // A RAW is named by its own extension, which is the only thing that
+        // distinguishes a NEF from an ARW anyway — "RAW" alone would be
+        // throwing away the one word the photographer already knows.
+        Family::Raw => return raw_format(path),
+        // **A modern `.ai` is a PDF and is not called one** (§6 M10 opened the
+        // door; this names what came through it). The bytes say `%PDF` and the
+        // PDF back end is what draws it, but the person looking at the file
+        // calls it an Illustrator drawing, and the first slot on the bar is the
+        // one word that says what kind of thing this is. "Illustrator" rather
+        // than "Adobe Illustrator": the bar has four facts on one line and the
+        // long form is the panel's job (`rows`).
+        Family::Pdf if has_extension(path, "ai") => "Illustrator",
         Family::Pdf => "PDF",
         Family::Svg => "SVG",
+        // A mesh is named by its spelling for the same reason a RAW is: "3D
+        // model" is a category, and STL / OBJ / PLY / 3MF is what the person
+        // who exported it calls the file.
+        Family::Model => match crate::model::sniff(head, path) {
+            Some(crate::model::ModelFormat::Stl) => "STL",
+            Some(crate::model::ModelFormat::Obj) => "OBJ",
+            Some(crate::model::ModelFormat::Ply) => "PLY",
+            Some(crate::model::ModelFormat::ThreeMf) => "3MF",
+            None => "3D model",
+        },
+        // Not "3D model": a toolpath is a print rather than a shape, and the
+        // word every slicer, printer and forum post uses for it is G-code.
+        Family::Gcode => "G-code",
+        // A font is named by the flavour its own first four bytes declare
+        // (§6 M13) — "OpenType" is what the file *is*, where the extension is
+        // only what somebody called it.
+        Family::Font => return crate::vector::font::flavour(head).to_string(),
         Family::Unknown => "",
     };
     // A recognized container plus "animated" is the whole story for a still;
@@ -182,16 +497,47 @@ fn describe_format(path: &Path, kind: Option<DocKind>) -> String {
     }
 }
 
+/// "CR3 RAW", "DNG RAW" — the extension the camera writes, which is the name
+/// its owner calls the file by. A RAW with no extension at all is just "RAW".
+fn raw_format(path: &Path) -> String {
+    match path.extension().and_then(|e| e.to_str()) {
+        Some(e) if !e.is_empty() => format!("{} RAW", e.to_uppercase()),
+        _ => "RAW".to_string(),
+    }
+}
+
 /// The container family of a file on disk. `classify::sniff` works on bytes;
 /// this is the "and read them for me" convenience the info panel wants.
 pub fn sniff_path(path: &Path) -> Family {
-    use std::io::Read;
-    let Ok(mut f) = std::fs::File::open(path) else {
-        return Family::Unknown;
-    };
-    let mut buf = [0u8; 512];
-    let n = f.read(&mut buf).unwrap_or(0);
-    sniff(&buf[..n], path)
+    sniff(&head_of(path), path)
+}
+
+/// The leading bytes of a file, for the sniffers that want to look twice —
+/// [`sniff_path`] to decide the family, and the font flavour to decide which
+/// of the three spellings it is (§6 M13).
+///
+/// **It is `classify`'s own head, and that is the whole of the fix.** This used
+/// to read 512 bytes of its own while [`crate::classify::classify`] read 64 KiB,
+/// which is a second opinion pretending to be the same one — and on a real
+/// sliced `.gcode` the two genuinely disagreed. `gcode::sniff` wants a command
+/// line inside the first 400 lines, and a slicer writes a comment header far
+/// longer than 512 bytes (Orca and Bambu write a base64 thumbnail into it), so
+/// the file classified as a toolpath and the info bar sniffed nothing, fell
+/// through to ffmpeg, and printed **"unknown"** on a file the app had already
+/// identified. One head means the label cannot be a different answer from the
+/// decision that opened the file. An unreadable file is empty, which every
+/// sniffer here already treats as "no idea".
+fn head_of(path: &Path) -> Vec<u8> {
+    crate::classify::head(path)
+}
+
+/// Does the name end in this extension, case-insensitively? The one question
+/// the `.ai` label asks — the bytes are a PDF's and the name is the only place
+/// the other fact lives.
+fn has_extension(path: &Path, want: &str) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case(want))
 }
 
 /// The EXIF fields worth a line in a quick-look panel: what took the picture,
@@ -460,6 +806,48 @@ mod tests {
         assert!(!rows.iter().any(|(k, _)| k == "Pixels"));
     }
 
+    /// M10's formats name themselves in the panel, and a RAW's dimension row
+    /// says what the number is a number *of*.
+    #[test]
+    fn the_m10_formats_are_named_and_a_raws_size_is_labelled() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (name, bytes, want) in [
+            ("a.jxl", vec![0xff, 0x0a, 0x00, 0x00], "JPEG XL"),
+            ("a.exr", vec![0x76, 0x2f, 0x31, 0x01], "OpenEXR"),
+            ("a.hdr", b"#?RADIANCE\n".to_vec(), "Radiance HDR"),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, &bytes).expect("write");
+            assert_eq!(Meta::read(&path, Some(DocKind::Still), None).format, want);
+        }
+
+        let path = dir.path().join("shot.CR3");
+        std::fs::write(
+            &path,
+            crate::raw::tests::cr3(&crate::raw::tests::jpeg(64, 48), &[]),
+        )
+        .expect("write");
+        let meta = Meta::read(&path, Some(DocKind::Still), Some((1620, 1080)));
+        assert_eq!(meta.format, "CR3 RAW");
+        assert!(meta.preview_dimensions);
+        assert!(
+            meta.rows()
+                .iter()
+                .any(|(k, v)| k == "Embedded preview" && v == "1620 × 1080"),
+            "{:?}",
+            meta.rows()
+        );
+
+        // Everything else keeps the plain label.
+        let path = dir.path().join("swatch.png");
+        image::RgbaImage::from_pixel(4, 2, image::Rgba([1, 2, 3, 255]))
+            .save(&path)
+            .expect("write png");
+        let meta = Meta::read(&path, Some(DocKind::Still), Some((4, 2)));
+        assert!(!meta.preview_dimensions);
+        assert!(meta.rows().iter().any(|(k, _)| k == "Dimensions"));
+    }
+
     #[test]
     fn an_animated_container_says_so() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -467,5 +855,108 @@ mod tests {
         std::fs::write(&path, b"GIF89a\0\0\0\0").expect("write");
         let meta = Meta::read(&path, Some(DocKind::AnimatedStill), None);
         assert_eq!(meta.format, "GIF (animated)");
+    }
+
+    /// §6 M11: the mesh facts, in the words the bar and the panel print them
+    /// in — and the silence where there is no volume to quote.
+    #[test]
+    fn a_models_facts_read_as_millimetres_and_grams() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
+        let cube = dir.join("y-cube-20mm.stl");
+        let mesh = crate::model::load(&cube).expect("stl");
+        let meta = Meta::read(&cube, Some(DocKind::Model), None).with_model(mesh.stats());
+        assert_eq!(meta.format, "STL");
+        let facts = meta.model.expect("facts");
+        assert_eq!(facts.size_field(), "20.0 × 20.0 × 20.0 mm");
+        assert_eq!(facts.triangle_field(), "12 triangles");
+        assert_eq!(facts.watertight_field(), "watertight");
+        assert_eq!(facts.volume_field().as_deref(), Some("8.0 cm³ · 9.9 g PLA"));
+        assert!(facts.unit_assumed, "an STL does not say what unit it is in");
+        let rows = meta.rows();
+        assert!(rows.iter().any(|(k, v)| k == "Dimensions (mm assumed)" && v.contains("20.0")));
+        assert!(rows.iter().any(|(k, v)| k == "Triangles" && v == "12"));
+        assert!(rows.iter().any(|(k, v)| k == "Watertight" && v == "watertight"));
+        assert!(rows.iter().any(|(k, v)| k == "Volume" && v == "8.00 cm³"));
+        assert!(rows
+            .iter()
+            .any(|(k, v)| k == "Filament" && v == "9.9 g PLA · 10.2 g PETG"));
+
+        // A 3MF *says* what unit it is in, so the label drops the caveat.
+        let plate = dir.join("zb-plate.3mf");
+        let mesh = crate::model::load(&plate).expect("3mf");
+        let meta = Meta::read(&plate, Some(DocKind::Model), None).with_model(mesh.stats());
+        assert_eq!(meta.format, "3MF");
+        assert!(!meta.model.expect("facts").unit_assumed);
+        assert!(meta.rows().iter().any(|(k, _)| k == "Dimensions"));
+
+        // An open shell has no inside, so there is no volume row and no
+        // filament row — and nothing saying "unknown" either.
+        let quad = crate::model::parse_stl(&crate::model::tests::binary_stl(&[
+            [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0]],
+        ]))
+        .expect("stl");
+        let mut meta = Meta::default();
+        meta = meta.with_model(quad.stats());
+        let facts = meta.model.expect("facts");
+        assert_eq!(facts.watertight_field(), "not watertight");
+        assert!(facts.volume_field().is_none());
+        let rows = meta.rows();
+        assert!(!rows.iter().any(|(k, _)| k == "Volume" || k == "Filament"));
+
+        // The grouping, which is the only thing the count's formatting does.
+        assert_eq!(grouped(999), "999");
+        assert_eq!(grouped(1234), "1\u{2009}234");
+        assert_eq!(grouped(1234567), "1\u{2009}234\u{2009}567");
+    }
+
+    /// **The label is the classification's, not a second sniff's.**
+    ///
+    /// A file from a real slicer used to print "unknown" in the bar's first
+    /// slot: `classify` opened it as a toolpath from 64 KiB and the info bar
+    /// looked at 512 bytes, found no command line under the header, and fell
+    /// through to ffmpeg. Both fixtures are checked, because the short-header
+    /// one always worked and would not have caught the bug.
+    #[test]
+    fn a_toolpath_says_g_code_however_long_its_slicers_header_is() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
+        for name in ["zc-print-24l.gcode", "zd-orca-3l.gcode"] {
+            let path = dir.join(name);
+            let meta = Meta::read(&path, Some(DocKind::Model), None);
+            assert_eq!(meta.format, "G-code", "{name}");
+            assert_eq!(meta.rows()[0], ("Format".to_string(), "G-code".to_string()));
+        }
+        // The extension is half of the answer and the content is the other
+        // half — `.gco` and `.g` are toolpaths, and a `.gcode` of prose is not.
+        let head = b"; a header\n; and another\nG1 X1 Y1 E1\n";
+        for name in ["print.gcode", "print.gco", "print.g", "PRINT.GCODE"] {
+            assert_eq!(sniff(head, Path::new(name)), Family::Gcode, "{name}");
+        }
+        assert_eq!(
+            sniff(b"Groceries: milk\nGo to the shop\n", Path::new("list.gcode")),
+            Family::Unknown
+        );
+    }
+
+    /// §6 M10 opened `.ai` through the PDF path; this is what the bar calls it.
+    /// The bytes are a PDF's — `w-art-1p.ai` is byte-for-byte a copy of
+    /// `r-xobject-1p.pdf` — so the name is the only place the other fact lives.
+    #[test]
+    fn an_illustrator_file_is_called_one() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
+        let ai = Meta::read(&dir.join("w-art-1p.ai"), Some(DocKind::Pdf), None);
+        assert_eq!(ai.format, "Illustrator");
+        // The panel has room for the long form, and for the one thing somebody
+        // wondering why it opened at all wants told.
+        assert_eq!(
+            ai.rows()[0],
+            ("Format".to_string(), "Adobe Illustrator (PDF)".to_string())
+        );
+        // A PDF is still a PDF, under any of its own names.
+        let pdf = Meta::read(&dir.join("n-doc-3p.pdf"), Some(DocKind::Pdf), None);
+        assert_eq!(pdf.format, "PDF");
+        assert_eq!(pdf.rows()[0], ("Format".to_string(), "PDF".to_string()));
+        // Case is not a fact about a file name.
+        assert!(has_extension(Path::new("art.AI"), "ai"));
+        assert!(!has_extension(Path::new("art.aim"), "ai"));
     }
 }

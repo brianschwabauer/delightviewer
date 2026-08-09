@@ -111,6 +111,20 @@ pub fn overshoot_for(overflow_px: f32) -> f32 {
     MAX_OVERSHOOT * (overflow_px / 100.0).tanh()
 }
 
+/// The same band, measured from a track and a pointer — the one form both
+/// strips (a clip's and a print's) ask for, so the two cannot stretch
+/// differently.
+pub fn overshoot_past(bar: Rect, x: f32) -> f32 {
+    let overflow = if x < bar.left() {
+        x - bar.left()
+    } else if x > bar.right() {
+        x - bar.right()
+    } else {
+        0.0
+    };
+    overshoot_for(overflow)
+}
+
 /// Slack left at each end of the track so the rubber band has somewhere to
 /// stretch into — [`MAX_OVERSHOOT`] would otherwise push the handle over the
 /// timecode beside it.
@@ -144,6 +158,9 @@ pub struct Marks<'a> {
 /// than as a thicker bit of track, and short enough to sit under the handle.
 const BAND_H: f32 = 14.0;
 const CUT_COLOR: Color32 = Color32::from_rgb(146, 52, 52);
+
+/// The closest two layer ticks may be drawn, in pixels (see the draw).
+const LAYER_TICK_MIN: f32 = 3.0;
 
 /// The annotation lane: where the stretches that carry a mark are drawn, and
 /// how they are told apart from everything else on the bar.
@@ -182,6 +199,7 @@ pub struct Hits {
 /// white-on-dark controls, and the position bar is its Range — two rounded
 /// track segments with a notch either side of a pill handle that grows under
 /// the pointer and grows a halo while scrubbing.
+#[allow(clippy::too_many_arguments)]
 pub fn draw(
     painter: &Painter,
     area: Rect,
@@ -190,6 +208,7 @@ pub fn draw(
     pointer: Option<egui::Pos2>,
     grab: Grab,
     marks: Option<Marks>,
+    layers: &[f32],
 ) -> Option<Hits> {
     let scrubbing = grab.scrubbing;
     if alpha <= 0.01 {
@@ -362,6 +381,35 @@ pub fn draw(
             a(Color32::from_rgb(255, 255, 255), 0.26),
         );
     }
+    // ── The layer boundaries (the review's third item) ─────────────────────
+    //
+    // **A print's timeline says where the layers are**, which is the one thing
+    // a bar of seconds cannot: the number a person watching a print is looking
+    // for is "which layer", and every boundary on the track is a place they
+    // might want to stop. Drawn as hairlines across the *band* — the lane the
+    // trim and the cuts use on a clip, which a print has neither of — so
+    // nothing here has to move for them.
+    //
+    // **Thinned to one tick every `LAYER_TICK_MIN` pixels.** A 300-layer print
+    // on a 600 px track would otherwise be a solid grey bar, which says nothing
+    // at all; at three pixels apart they read as a scale, and past that the
+    // honest picture is fewer of them rather than a fill pretending to be many.
+    if !layers.is_empty() {
+        let (top, bottom) = (mid - BAND_H / 2.0, mid + BAND_H / 2.0);
+        let mut last = f32::NEG_INFINITY;
+        for f in layers {
+            let x = bar.left() + bar.width() * f.clamp(0.0, 1.0);
+            if x - last < LAYER_TICK_MIN {
+                continue;
+            }
+            last = x;
+            painter.line_segment(
+                [egui::pos2(x, top), egui::pos2(x, bottom)],
+                egui::Stroke::new(1.0, a(Color32::WHITE, 0.24)),
+            );
+        }
+    }
+
     // ── The edits, over the track (§6 M5's strip, folded in here) ──────────
     //
     // Over, not under: the played segment is near-white and 5 px thick, and a
@@ -523,6 +571,34 @@ pub fn draw(
     Some(hits)
 }
 
+/// **"Layer 7 / 24"**, over the strip on a print (the review's third item).
+///
+/// It sits above the bar rather than in it, in the slot the hover timecode
+/// uses, because the strip's own two label positions are the print's minutes
+/// and there is nowhere on that line for a third number that is not a time. It
+/// is centred over the track, so the eye finds it in the same place whatever
+/// the window is doing.
+pub fn layer_caption(painter: &Painter, area: Rect, alpha: f32, layer: usize, count: usize) {
+    if count == 0 {
+        return;
+    }
+    let strip = rect(area);
+    let label = format!("Layer {layer} / {count}");
+    let ink = Color32::from_rgba_unmultiplied(
+        TEXT_DIM.r(),
+        TEXT_DIM.g(),
+        TEXT_DIM.b(),
+        (alpha.clamp(0.0, 1.0) * 255.0) as u8,
+    );
+    painter.text(
+        egui::pos2(strip.center().x, strip.top() - 9.0),
+        Align2::CENTER_CENTER,
+        &label,
+        FontId::proportional(FONT_SIZE - 1.0),
+        ink,
+    );
+}
+
 /// How far through the file the playhead is, 0..=1.
 pub fn progress(state: &TransportState) -> f32 {
     if state.duration_us <= 0 {
@@ -655,6 +731,7 @@ mod tests {
                         pending_cut: Some(7_000_000),
                         editing,
                     }),
+                    &[],
                 );
                 let hits = hits.expect("the strip lays out at 875 px");
                 // The lane lives inside the strip whichever mode drew it.
@@ -662,6 +739,66 @@ mod tests {
                 assert!(strip.contains_rect(hits.bar));
             }
         });
+    }
+
+    /// **A print's strip** (the review's third item): the same instrument with
+    /// the layer boundaries in the lane a clip keeps for its trim, and the
+    /// layer number over it. The thinning is what makes a 300-layer print a
+    /// scale rather than a grey bar.
+    #[test]
+    fn a_prints_strip_draws_its_layers_and_thins_them_when_there_are_too_many() {
+        let state = TransportState {
+            position_us: 30_000_000,
+            duration_us: 143_000_000,
+            playing: true,
+            rate: 1.0,
+            muted: false,
+            volume: 1.0,
+        };
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            let area = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(875.0, 600.0));
+            for count in [1usize, 24, 300, 5000] {
+                let layers: Vec<f32> = (0..count).map(|i| i as f32 / count as f32).collect();
+                let hits = draw(ui.painter(), area, &state, 1.0, None, Grab::default(), None, &layers)
+                    .expect("the strip lays out at 875 px");
+                assert!(rect(area).contains_rect(hits.bar));
+                // No two ticks may land closer than the minimum, whatever the
+                // print's layer count.
+                let mut last = f32::NEG_INFINITY;
+                let mut drawn = 0;
+                for f in &layers {
+                    let x = hits.bar.left() + hits.bar.width() * f;
+                    if x - last >= LAYER_TICK_MIN {
+                        last = x;
+                        drawn += 1;
+                    }
+                }
+                assert!(drawn >= 1, "{count} layers drew nothing");
+                assert!(
+                    drawn as f32 <= hits.bar.width() / LAYER_TICK_MIN + 1.0,
+                    "{count} layers drew {drawn} ticks"
+                );
+            }
+            // The caption sits above the strip, which is where the hover
+            // timecode lives — the strip's own line has no room for a third
+            // number that is not a time.
+            layer_caption(ui.painter(), area, 1.0, 7, 24);
+            layer_caption(ui.painter(), area, 1.0, 1, 0);
+        });
+    }
+
+    /// The rubber band is one function, so a clip's strip and a print's cannot
+    /// stretch differently.
+    #[test]
+    fn the_band_is_measured_from_the_track_and_the_pointer() {
+        let bar = Rect::from_min_max(egui::pos2(100.0, 0.0), egui::pos2(500.0, 4.0));
+        assert_eq!(overshoot_past(bar, 300.0), 0.0, "inside the track");
+        assert_eq!(overshoot_past(bar, 100.0), 0.0);
+        assert!(overshoot_past(bar, 540.0) > 0.0);
+        assert!(overshoot_past(bar, 60.0) < 0.0);
+        assert_eq!(overshoot_past(bar, 540.0), overshoot_for(40.0));
+        assert!(overshoot_past(bar, 100_000.0) <= MAX_OVERSHOOT);
     }
 
     #[test]

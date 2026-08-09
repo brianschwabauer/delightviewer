@@ -381,6 +381,24 @@ mod tests {
         }
     }
 
+    /// M10's animated JPEG XL, which goes down the same ffmpeg path the gif
+    /// and the apng take — `libjxl_anim` is in this build and the `jpegxl_anim`
+    /// demuxer hands the frames over one at a time like any other sequence.
+    /// The fixture is `f-anim-10f.gif` re-encoded by `cjxl`, so the frame count
+    /// and the picture are the gif's and the only new thing is the container.
+    #[test]
+    fn an_animated_jxl_decodes_all_its_frames() {
+        let anim = decode_animation(&fixture("x-anim-10f.jxl")).expect("animated jxl");
+        assert_eq!(anim.frames.len(), 10);
+        assert!(anim.complete);
+        assert_eq!((anim.width, anim.height), (160, 120));
+        assert_ne!(anim.frames[0].rgba, anim.frames[5].rgba, "it is walking");
+        for f in &anim.frames {
+            assert_eq!(f.rgba.len(), (anim.width * anim.height * 4) as usize);
+            assert!(f.delay_us > 0);
+        }
+    }
+
     /// M6's transparent pair (§6 M6): both decode with their alpha intact,
     /// which is what makes them usable as the bake's transparency fixtures.
     #[test]

@@ -125,15 +125,37 @@ impl Orientation {
 pub fn decode_still(path: &Path) -> Result<Still> {
     let head = read_head(path)?;
     let family = sniff(&head, path);
-    let orientation = read_orientation(path).unwrap_or_default();
 
-    let (width, height, rgba) = match family {
+    // A RAW is the one family whose orientation does not come from the file
+    // the viewer was handed: the pixels are the *preview's*, so the tag that
+    // governs them is the preview's own (`raw::Preview::orientation`, which is
+    // where the double-apply this could have been is settled).
+    let (width, height, rgba, orientation) = match family {
         Family::Png | Family::Jpeg | Family::Webp | Family::Gif | Family::Bmp | Family::Tiff => {
-            decode_with_image_crate(path)?
+            with(decode_with_image_crate(path)?, read_orientation(path))
         }
-        Family::Avif => decode_with_ffmpeg(path)?,
+        // Everything ffmpeg decodes for us: avif/heif through dav1d, and
+        // M10's three additions — jxl through libjxl, exr and hdr through
+        // ffmpeg's own decoders. One frame, swscaled to RGBA.
+        Family::Avif | Family::Jxl | Family::Exr | Family::Hdr => {
+            with(decode_with_ffmpeg(path)?, read_orientation(path))
+        }
+        Family::Raw => {
+            let preview = crate::raw::preview(path)?;
+            let orientation = preview.orientation();
+            let img = image::load_from_memory(&preview.jpeg)?.to_rgba8();
+            let (w, h) = (img.width(), img.height());
+            (w, h, img.into_raw(), orientation)
+        }
         Family::Pdf => return Err(DocError::NotYetImplemented("PDF")),
         Family::Svg => return Err(DocError::NotYetImplemented("SVG")),
+        // A mesh has no pixels to decode — it is drawn, not decoded (§6 M11),
+        // and neither has the toolpath a slicer wrote from one (§6 M14).
+        Family::Model => return Err(DocError::NotYetImplemented("3D model")),
+        Family::Gcode => return Err(DocError::NotYetImplemented("G-code")),
+        // Neither has a font: it is *set* (§6 M13), on a specimen sheet the
+        // vector layer composes.
+        Family::Font => return Err(DocError::NotYetImplemented("font")),
         Family::Unknown => {
             return Err(DocError::Unsupported(path.display().to_string()));
         }
@@ -145,6 +167,15 @@ pub fn decode_still(path: &Path) -> Result<Still> {
         rgba,
         orientation,
     })
+}
+
+/// Glue a decoder's `(w, h, rgba)` to the orientation the container declared.
+fn with(
+    decoded: (u32, u32, Vec<u8>),
+    orientation: Option<Orientation>,
+) -> (u32, u32, Vec<u8>, Orientation) {
+    let (w, h, rgba) = decoded;
+    (w, h, rgba, orientation.unwrap_or_default())
 }
 
 /// EXIF orientation, if the file carries one. Absence is the overwhelmingly
@@ -359,6 +390,75 @@ mod tests {
         // Straight after the SOI marker.
         jpeg.splice(2..2, app1);
         jpeg
+    }
+
+    /// M10's three ffmpeg stills, against the real generated fixtures rather
+    /// than against the assumption that the decoders are there (§6 M10, §7
+    /// risk 7 — a build's codec list is a fact about the machine).
+    ///
+    /// The two float formats are the point: `exr` and `hdr` carry more range
+    /// than a screen has, and what lands here is whatever swscale makes of
+    /// that. It is not a tone map and §6 says so — a proper one is a Future
+    /// idea — so what is asserted is that the picture arrives, is the right
+    /// size, and is not one flat colour.
+    #[test]
+    fn the_m10_still_fixtures_decode_through_ffmpeg() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
+        for name in ["t-still.jxl", "u-still.exr", "v-still.hdr"] {
+            let still = decode_still(&dir.join(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!((still.width, still.height), (160, 120), "{name}");
+            assert_eq!(still.rgba.len(), 160 * 120 * 4, "{name}");
+            assert_eq!(still.orientation, Orientation::Normal, "{name}");
+            // `testsrc2` is a colour bar pattern; a decode that came back as
+            // one flat value would pass every check above.
+            let distinct = still
+                .rgba
+                .chunks_exact(4)
+                .map(|p| (p[0], p[1], p[2]))
+                .collect::<std::collections::HashSet<_>>();
+            assert!(distinct.len() > 8, "{name}: {} colours", distinct.len());
+        }
+    }
+
+    /// A camera RAW decodes to its **embedded preview**, at the preview's own
+    /// size and the preview's own orientation — the whole of §6 M10's RAW
+    /// promise, through the same `decode_still` every other still uses.
+    #[test]
+    fn a_raw_decodes_to_its_embedded_preview() {
+        use crate::raw::tests as raw;
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // The container says a quarter turn and the preview says nothing, so
+        // the container's tag is what the picture wears — once.
+        let path = dir.path().join("shot.nef");
+        std::fs::write(
+            &path,
+            raw::tiff_raw(6, &raw::jpeg(120, 80), &raw::jpeg(16, 12)),
+        )
+        .expect("write");
+        let still = decode_still(&path).expect("decode");
+        assert_eq!((still.width, still.height), (120, 80), "the big preview");
+        assert_eq!(still.orientation, Orientation::Rotate90);
+        assert_eq!(still.rgba.len(), 120 * 80 * 4);
+
+        // The same file with a preview that carries its own upright tag: the
+        // container's rotation is *not* applied on top of it.
+        let path = dir.path().join("shot2.nef");
+        std::fs::write(
+            &path,
+            raw::tiff_raw(6, &raw::jpeg_with_orientation(120, 80, 1), &raw::jpeg(16, 12)),
+        )
+        .expect("write");
+        assert_eq!(decode_still(&path).expect("decode").orientation, Orientation::Normal);
+
+        // And a RAW with nothing in it to show says so, rather than failing as
+        // a decode of the sensor data.
+        let path = dir.path().join("bare.dng");
+        std::fs::write(&path, b"II\x2a\x00\x08\x00\x00\x00\x00\x00\x00\x00\x00\x00").expect("write");
+        let Err(err) = decode_still(&path) else {
+            panic!("a RAW with no preview must be refused");
+        };
+        assert!(err.to_string().contains("no embedded preview"), "{err}");
     }
 
     #[test]

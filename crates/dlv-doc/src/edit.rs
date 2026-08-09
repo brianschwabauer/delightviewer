@@ -448,6 +448,59 @@ impl AnnotOp {
         }
     }
 
+    /// Scale the whole annotation about the origin by `k` — geometry, stroke
+    /// width and type size alike.
+    ///
+    /// **This exists for one caller and it is worth naming.** Every other save
+    /// in the app bakes at the source's own resolution, so an annotation drawn
+    /// in source pixels is already the right size. A 3D model has no source
+    /// pixels (§6 M11): its picture is a frame the GPU renders at whatever
+    /// resolution the export asked for, and the marks were drawn on the view at
+    /// window resolution. Scaling them is what makes a 4× export the same
+    /// picture rather than the same picture with hairline arrows on it.
+    pub fn scale(&mut self, k: f32) {
+        fn point(p: &mut Point, k: f32) {
+            p.x *= k;
+            p.y *= k;
+        }
+        fn rect(r: &mut Rect, k: f32) {
+            r.x0 *= k;
+            r.x1 *= k;
+            r.y0 *= k;
+            r.y1 *= k;
+        }
+        match self {
+            AnnotOp::Arrow { from, to, style } => {
+                point(from, k);
+                point(to, k);
+                style.width *= k;
+            }
+            AnnotOp::Rect { rect: r, style, .. } | AnnotOp::Ellipse { rect: r, style, .. } => {
+                rect(r, k);
+                style.width *= k;
+            }
+            AnnotOp::Highlight { rect: r, .. } | AnnotOp::Signature { rect: r, .. } => rect(r, k),
+            AnnotOp::Pixelate { rect: r, block, .. } => {
+                rect(r, k);
+                // The mosaic's cell grows with the picture: a 4× export whose
+                // blocks stayed 12 px would be a redaction four times finer
+                // than the one that was previewed, which is the direction that
+                // leaks.
+                *block *= k;
+            }
+            AnnotOp::Freehand { points, style } => {
+                for p in points {
+                    point(p, k);
+                }
+                style.width *= k;
+            }
+            AnnotOp::Text { at, size, .. } => {
+                point(at, k);
+                *size *= k;
+            }
+        }
+    }
+
     /// Is this op too small to be anything but a slip of the hand? A click
     /// that was meant as a click should not leave a one-pixel box behind.
     pub fn is_degenerate(&self) -> bool {
@@ -858,6 +911,22 @@ impl EditDoc {
             .map(|f| &f.value)
     }
 
+    /// The same document with every annotation scaled about the origin by `k`
+    /// — see [`AnnotOp::scale`] for the one caller and its reason.
+    pub fn scaled(&self, k: f32) -> EditDoc {
+        let mut out = self.clone();
+        for annot in &mut out.annots {
+            annot.op.scale(k);
+        }
+        if let Some(crop) = &mut out.crop {
+            crop.x0 *= k;
+            crop.x1 *= k;
+            crop.y0 *= k;
+            crop.y1 *= k;
+        }
+        out
+    }
+
     /// The gain as a linear multiplier — what a mixer wants, and what ffmpeg's
     /// `volume` filter takes when it is not given a `dB` suffix.
     pub fn gain_factor(&self) -> f32 {
@@ -1028,6 +1097,112 @@ impl History {
 
 #[cfg(test)]
 mod tests {
+    /// §6 M11: a model's picture is *made* at export resolution, so the marks
+    /// have to grow with it. Everything an op is made of scales — geometry,
+    /// stroke width, type size and the mosaic's own cell — or a 4× export is
+    /// the same picture with hairlines on it.
+    #[test]
+    fn scaling_a_document_grows_every_part_of_every_mark() {
+        let mut doc = EditDoc {
+            crop: Some(Rect::from_size(100.0, 50.0)),
+            ..EditDoc::default()
+        };
+        let style = Style {
+            color: PALETTE[0].1,
+            width: 4.0,
+        };
+        doc.annots.push(Annot::always(AnnotOp::Arrow {
+            from: Point { x: 10.0, y: 20.0 },
+            to: Point { x: 30.0, y: 40.0 },
+            style,
+        }));
+        doc.annots.push(Annot::always(AnnotOp::Rect {
+            rect: Rect {
+                x0: 1.0,
+                y0: 2.0,
+                x1: 3.0,
+                y1: 4.0,
+            },
+            style,
+            angle: 0.4,
+        }));
+        doc.annots.push(Annot::always(AnnotOp::Freehand {
+            points: vec![Point { x: 5.0, y: 6.0 }, Point { x: 7.0, y: 8.0 }],
+            style,
+        }));
+        doc.annots.push(Annot::always(AnnotOp::Text {
+            at: Point { x: 9.0, y: 11.0 },
+            text: "hi".into(),
+            color: PALETTE[0].1,
+            size: 18.0,
+        }));
+        doc.annots.push(Annot::always(AnnotOp::Pixelate {
+            rect: Rect {
+                x0: 0.0,
+                y0: 0.0,
+                x1: 10.0,
+                y1: 10.0,
+            },
+            block: 12.0,
+            angle: 0.0,
+        }));
+
+        let big = doc.scaled(2.0);
+        match (&doc.annots[0].op, &big.annots[0].op) {
+            (
+                AnnotOp::Arrow { from, to, style },
+                AnnotOp::Arrow {
+                    from: f2,
+                    to: t2,
+                    style: s2,
+                },
+            ) => {
+                assert_eq!((f2.x, f2.y), (from.x * 2.0, from.y * 2.0));
+                assert_eq!((t2.x, t2.y), (to.x * 2.0, to.y * 2.0));
+                assert_eq!(s2.width, style.width * 2.0);
+                assert_eq!(s2.color, style.color, "colour is not a length");
+            }
+            other => panic!("{other:?}"),
+        }
+        match &big.annots[1].op {
+            AnnotOp::Rect { rect, style, angle } => {
+                assert_eq!((rect.x0, rect.y0, rect.x1, rect.y1), (2.0, 4.0, 6.0, 8.0));
+                assert_eq!(style.width, 8.0);
+                assert_eq!(*angle, 0.4, "an angle is not a length either");
+            }
+            other => panic!("{other:?}"),
+        }
+        match &big.annots[2].op {
+            AnnotOp::Freehand { points, style } => {
+                assert_eq!((points[0].x, points[0].y), (10.0, 12.0));
+                assert_eq!((points[1].x, points[1].y), (14.0, 16.0));
+                assert_eq!(style.width, 8.0);
+            }
+            other => panic!("{other:?}"),
+        }
+        match &big.annots[3].op {
+            AnnotOp::Text { at, size, text, .. } => {
+                assert_eq!((at.x, at.y), (18.0, 22.0));
+                assert_eq!(*size, 36.0);
+                assert_eq!(text, "hi");
+            }
+            other => panic!("{other:?}"),
+        }
+        match &big.annots[4].op {
+            // The mosaic's cell grows too: a redaction four times finer than
+            // the one that was previewed is the direction that leaks.
+            AnnotOp::Pixelate { rect, block, .. } => {
+                assert_eq!((rect.x1, rect.y1), (20.0, 20.0));
+                assert_eq!(*block, 24.0);
+            }
+            other => panic!("{other:?}"),
+        }
+        let crop = big.crop.expect("a crop");
+        assert_eq!((crop.width(), crop.height()), (200.0, 100.0));
+        // …and scaling by one is the identity, which is what a 1× export is.
+        assert_eq!(doc.scaled(1.0), doc);
+    }
+
     use super::*;
 
     fn style() -> Style {

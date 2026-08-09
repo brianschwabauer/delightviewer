@@ -1265,6 +1265,18 @@ mod tests {
         // Formats the viewer reads but cannot write fall back to PNG.
         assert_eq!(Format::same_as(Path::new("a.webp")), Format::Png);
         assert_eq!(Format::same_as(Path::new("noext")), Format::Png);
+
+        // §6 M10 settled this for the formats it added: they are **view-only
+        // additions, no new encoders**, and `s` on one of them writes a png —
+        // the lossless answer, and the one every one of these files can be
+        // turned into without asking a question. Save-as still offers jpeg and
+        // avif, because that is a question somebody asked for.
+        for name in [
+            "a.jxl", "a.exr", "a.hdr", "shot.dng", "shot.CR2", "shot.cr3", "shot.nef", "shot.arw",
+            "shot.raf", "shot.orf", "shot.rw2", "shot.pef", "shot.srw",
+        ] {
+            assert_eq!(Format::same_as(Path::new(name)), Format::Png, "{name}");
+        }
     }
 
     #[test]

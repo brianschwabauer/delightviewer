@@ -569,6 +569,11 @@ pub struct Input {
     /// the app acts on arrives through this struct, and a second channel for
     /// one button would be one more thing to keep in step.
     pub secondary_pressed: bool,
+    /// Is the **middle** button down? Nothing in the gesture machine reads it
+    /// either — it belongs to the orbit camera (§6 M11), where middle-drag
+    /// pans the model — and it rides here for `secondary_pressed`'s reason: one
+    /// struct carries every pointer fact the frame acted on.
+    pub middle_down: bool,
     pub pointer_delta: Vec2,
     /// Points per millisecond, from egui's pointer velocity.
     pub velocity: Vec2,
@@ -1647,6 +1652,7 @@ mod tests {
             pointer_double: false,
             shift: false,
             secondary_pressed: false,
+            middle_down: false,
             pointer_delta: Vec2::ZERO,
             velocity: Vec2::ZERO,
             ctrl: false,

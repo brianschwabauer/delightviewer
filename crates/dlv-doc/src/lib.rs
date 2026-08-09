@@ -30,6 +30,25 @@
 //! the viewer draws, and `pdfsave::Frame` is the only place that meets
 //! pdfium's y-up page space.
 //!
+//! M12 added [`svgsave`]: an [`edit::EditDoc`] spliced into an SVG's **own
+//! text** as one `<g id="delightviewer-annotations">` before the closing tag,
+//! with a crop as a rewritten `viewBox`. It is the only save in the crate that
+//! writes *source* rather than pixels or objects, which is why it is a text
+//! edit rather than a re-serialization: the file that comes out is the file
+//! that went in, plus one group.
+//!
+//! M11 added [`model`]: the 3D-printing set — STL, OBJ, PLY and 3MF — parsed
+//! into one indexed mesh in millimetres, with the stats the `i` bar reports
+//! (dimensions, triangle count, watertight, volume, filament weight). Nothing
+//! about it touches the GPU: the app draws the mesh, and every rule about what
+//! a mesh *is* is unit-tested headless like the rest of the crate.
+//!
+//! M14 added [`gcode`] beside it: the sliced form of the same object, parsed
+//! into the extrusions a printer will lay down and the layers they sit on.
+//! [`model::Scene`] is the type the two meet in, because everything after the
+//! parse — the camera, the offscreen render, edit mode, the export — treats a
+//! toolpath exactly as it treats a mesh.
+//!
 //! M5 added [`trim`]: the interval arithmetic behind a video edit — kept
 //! segments from a trim and a set of middle cuts, and the keyframe chooser a
 //! stream-copy save snaps them to. Same rule as the rest of the crate: it is
@@ -40,14 +59,18 @@ pub mod animsave;
 pub mod classify;
 pub mod edit;
 pub mod form;
+pub mod gcode;
 pub mod grade;
 pub mod meta;
+pub mod model;
 pub mod naming;
 pub mod pdfsave;
+pub mod raw;
 pub mod save;
 pub mod signature;
 pub mod siblings;
 pub mod still;
+pub mod svgsave;
 pub mod trim;
 pub mod vector;
 pub mod yazi_cache;
@@ -58,6 +81,8 @@ pub use classify::{classify, DocKind};
 pub use edit::{AnnotOp, EditDoc, History, Style};
 pub use grade::GradeParams;
 pub use meta::Meta;
+pub use gcode::Toolpath;
+pub use model::{Mesh, ModelFormat, Scene};
 pub use signature::Signature;
 pub use siblings::Siblings;
 pub use still::{decode_still, Orientation, Still};
@@ -77,6 +102,17 @@ pub enum DocError {
     /// (M0 ships stills only — §6).
     #[error("{0} is not supported yet")]
     NotYetImplemented(&'static str),
+
+    /// Understood, and deliberately not opened — a PostScript-era `.ai`, a
+    /// camera RAW carrying no preview (§6 M10).
+    ///
+    /// Distinct from [`DocError::Unsupported`] because the two say different
+    /// things: that one prints a path and means "no idea what this is", and
+    /// this one carries a **sentence** and means "here is exactly what this is
+    /// and why it stays shut". A refusal a person can act on is worth a
+    /// variant.
+    #[error("{0}")]
+    Refused(String),
 
     /// The file claimed a still-image format but decoding it failed.
     #[error("decode failed: {0}")]

@@ -424,6 +424,27 @@ impl Keymap {
         reg(View, vec![Chord::plain(Key::Num1)], Command::ZoomActual);
         reg(View, vec![Chord::plain(Key::Num2)], Command::ZoomDouble);
         reg(View, vec![Chord::plain(Key::I)], Command::ToggleInfo);
+        // **`b` is the one tool key that does not open edit mode** (§6 M12).
+        // In view mode it cycles what goes behind a transparent picture —
+        // checker, white, black, the theme — which is the question you ask
+        // *about* an icon rather than a mark you make on one. The box tool
+        // keeps `b` in edit mode, where it has always been, and the shape slot
+        // is how you reach it from here.
+        reg(View, vec![Chord::plain(Key::B)], Command::CycleBackground);
+        // **`w` is what was left, and it is where the left hand already is**
+        // (§6 M14). Every other plain letter in View is spoken for — the seven
+        // tools, the transport, the file operations, the saves — and the
+        // section plane is the one control you reach for *while orbiting*, with
+        // the right hand on the mouse and the left on the keys. `w` is under
+        // that hand, and the plane slides with `Ctrl` and the same drag, so the
+        // gesture never has to change hands.
+        reg(View, vec![Chord::plain(Key::W)], Command::SectionPlane);
+        // **`W` is the same key with the other hand's finger on Shift** — the
+        // shift of a key doing the same thing to the same object is this
+        // keymap's own grammar (`y`/`Y` the picture and its path, `d`/`D` the
+        // trash and the deletion, `j`/`J` the step and the skip), and which
+        // half of the cut you are looking at is the same object as the cut.
+        reg(View, vec![Chord::shift(Key::W)], Command::FlipSection);
         reg(View, vec![Chord::plain(Key::Y)], Command::CopyImage);
         reg(View, vec![Chord::shift(Key::Y)], Command::CopyPath);
         // `o` opens **another file** — the desktop's own chooser, so a viewer
@@ -467,6 +488,9 @@ impl Keymap {
         // Everything they shadow (`a`, `b`, `e`, `h`, `p`, `t`, `x`, `c`, `v`)
         // is unbound in view mode, so nothing is lost by it.
         for (key, cmd) in TOOL_KEYS {
+            if *key == Key::B {
+                continue; // the background cycle owns it in view mode (below)
+            }
             reg(View, vec![Chord::plain(*key)], *cmd);
         }
         // `n` reaches for the signature in hand; `N` makes another one — the
@@ -951,6 +975,27 @@ mod tests {
         }
     }
 
+    /// **`w` cuts and `W` turns the cut around** (2026-08-08) — the shift of a
+    /// key doing the same thing to the same object, and both of them View-only
+    /// so `w` in edit mode is still whatever edit mode says it is.
+    #[test]
+    fn the_section_keys_are_a_letter_and_its_shift() {
+        let km = Keymap::default_bindings();
+        let view = [Context::View, Context::Global];
+        assert_eq!(
+            km.lookup(&view, &[], Chord::plain(Key::W)),
+            Lookup::Match(Command::SectionPlane)
+        );
+        assert_eq!(
+            km.lookup(&view, &[], Chord::shift(Key::W)),
+            Lookup::Match(Command::FlipSection)
+        );
+        // …and the help sheet is where a key nobody has heard of is learned,
+        // so both rows have to be on it.
+        assert_eq!(km.binding_label(Command::SectionPlane).as_deref(), Some("w"));
+        assert_eq!(km.binding_label(Command::FlipSection).as_deref(), Some("W"));
+    }
+
     /// Up and down are the volume, plainly — the axis left/right does not use.
     /// The shifted forms stay bound globally for the contexts where the plain
     /// arrows already mean something (a PDF's pages, the grade panel's rows),
@@ -1157,10 +1202,38 @@ mod tests {
     /// A tool key works from view mode as well as from edit mode — that is
     /// what lets `a` be the way *into* edit mode rather than something you can
     /// only press once you are already there.
+    /// §6 M12's one exception, asserted as such: `b` is the background cycle
+    /// in view mode and the box tool in edit mode. It is the only tool letter
+    /// that does not open edit mode, and the two readings must not drift.
+    #[test]
+    fn b_is_the_background_in_view_and_the_box_in_edit() {
+        let km = Keymap::default_bindings();
+        assert_eq!(
+            km.lookup(&[Context::View, Context::Global], &[], Chord::plain(Key::B)),
+            Lookup::Match(Command::CycleBackground)
+        );
+        assert_eq!(
+            km.lookup(
+                &[Context::Edit, Context::View, Context::Global],
+                &[],
+                Chord::plain(Key::B)
+            ),
+            Lookup::Match(Command::ToolBox),
+            "edit mode is where the box has always lived"
+        );
+    }
+
     #[test]
     fn a_tool_key_is_bound_in_both_view_and_edit() {
         let km = Keymap::default_bindings();
         for (key, cmd) in TOOL_KEYS {
+            // `b` is the exception, and it is a deliberate one: in view mode it
+            // cycles the background behind a transparent picture (§6 M12), so
+            // the box tool is reachable from there through `Tab` and the shape
+            // slot rather than through its own letter.
+            if *key == Key::B {
+                continue;
+            }
             for ctxs in [
                 vec![Context::View, Context::Global],
                 vec![Context::Edit, Context::View, Context::Global],

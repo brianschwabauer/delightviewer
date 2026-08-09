@@ -30,6 +30,12 @@ pub enum DocKind {
     Audio,
     Pdf,
     Svg,
+    /// A 3D model — STL, OBJ, PLY or 3MF (§6 M11). Geometry only; the app
+    /// orbits it and shades it in the shader.
+    Model,
+    /// A typeface — ttf, otf or ttc (§6 M13). Shown as a **specimen sheet**,
+    /// which is a vector document like a PDF or a drawing, and view-only.
+    Font,
 }
 
 /// The container a file's magic says it is. `still.rs` routes on this to pick
@@ -44,8 +50,33 @@ pub enum Family {
     Avif,
     Bmp,
     Tiff,
+    /// JPEG XL, in either of its two spellings — a bare codestream or the
+    /// ISO-BMFF container (§6 M10).
+    Jxl,
+    /// OpenEXR (§6 M10).
+    Exr,
+    /// Radiance RGBE, the `.hdr` of a light probe (§6 M10).
+    Hdr,
+    /// A camera RAW, of which the viewer shows the **embedded preview** and
+    /// nothing else (§6 M10, [`crate::raw`]).
+    Raw,
     Pdf,
     Svg,
+    /// A mesh (§6 M11). Which of the four spellings it is comes from
+    /// [`crate::model::sniff`], which is also where the routing rule is
+    /// written down — two of them announce themselves and two are decided by
+    /// their extension, and that is deliberate.
+    Model,
+    /// A sliced print (§6 M14): the G-code a printer is handed, drawn as the
+    /// lines it will extrude. Its own family rather than a spelling of
+    /// [`Family::Model`], because everything that matches on a family — the
+    /// format the `i` bar prints, the decoder that opens it — has a different
+    /// answer for it.
+    Gcode,
+    /// A font file (§6 M13), in one of the three spellings
+    /// [`crate::vector::font`] knows: TrueType, OpenType, or a collection of
+    /// either.
+    Font,
     /// Not a container we recognize from magic; ask ffmpeg.
     Unknown,
 }
@@ -84,8 +115,36 @@ pub fn classify(path: &Path) -> Result<DocKind> {
         } else {
             DocKind::Still
         }),
-        Family::Jpeg | Family::Bmp | Family::Tiff => Ok(DocKind::Still),
-        Family::Unknown => classify_av(path),
+        // A jxl says nothing about animation in its first bytes; ffmpeg's two
+        // demuxers do (see `jxl_is_animated`).
+        Family::Jxl => Ok(if jxl_is_animated(path) {
+            DocKind::AnimatedStill
+        } else {
+            DocKind::Still
+        }),
+        Family::Jpeg | Family::Bmp | Family::Tiff | Family::Exr | Family::Hdr | Family::Raw => {
+            Ok(DocKind::Still)
+        }
+        // A toolpath is a model as far as the app is concerned (§6 M14): the
+        // same orbit camera, the same edit mode, the same picture export. What
+        // it is *made of* is `model::Scene`'s question, not this one's.
+        Family::Model | Family::Gcode => Ok(DocKind::Model),
+        Family::Font => Ok(DocKind::Font),
+        Family::Unknown => {
+            // A PostScript-era `.ai` is the one file this milestone opens the
+            // door for and then turns away, so it is turned away by name
+            // (§6 M10): a modern `.ai` *is* a PDF and was decided three
+            // matches ago, and what is left is a language that would need
+            // Ghostscript — which §6 declines for EPS in the same breath.
+            if is_postscript(&head) {
+                return Err(DocError::Refused(format!(
+                    "{}: PostScript, not PDF — a modern .ai file is a PDF and opens, \
+                     but this one predates that and delightviewer has no interpreter for it",
+                    path.display()
+                )));
+            }
+            classify_av(path)
+        }
     }
 }
 
@@ -100,6 +159,18 @@ fn classify_av(path: &Path) -> Result<DocKind> {
     } else {
         Err(DocError::Unsupported(path.display().to_string()))
     }
+}
+
+/// The same head [`classify`] decides from, for a caller that only wants to
+/// know the family and has nothing to do about a file it cannot read (the info
+/// panel — see `meta::head_of`).
+///
+/// It exists so there is exactly **one** answer to "how much of this file does
+/// a sniff get to see": a second, shorter head somewhere else is a second
+/// opinion that will eventually differ from this one, and on a real sliced
+/// `.gcode` it did.
+pub fn head(path: &Path) -> Vec<u8> {
+    read_head(path).unwrap_or_default()
 }
 
 /// Read up to [`HEAD_LEN`] bytes. A short file is fine — every sniffer below
@@ -139,16 +210,127 @@ pub fn sniff(head: &[u8], path: &Path) -> Family {
     if head.starts_with(b"BM") {
         return Family::Bmp;
     }
+    if head.starts_with(JXL_CODESTREAM) || head.starts_with(JXL_CONTAINER) {
+        return Family::Jxl;
+    }
+    if head.starts_with(EXR_MAGIC) {
+        return Family::Exr;
+    }
+    if is_radiance(head) {
+        return Family::Hdr;
+    }
+    // Before Tiff, because every TIFF-based RAW is also a TIFF and the RAW
+    // answer is the more specific one.
+    if is_raw(head, path) {
+        return Family::Raw;
+    }
     if head.starts_with(b"II\x2a\x00") || head.starts_with(b"MM\x00\x2a") {
         return Family::Tiff;
     }
     if is_image_bmff(head) {
         return Family::Avif;
     }
+    // A font announces itself in four bytes, so it is decided with the other
+    // magics and never by its extension (§6 M13). A `.ttc` collection is one
+    // of the three; woff/woff2 are deliberately not, being web-delivery
+    // wrappers that are rarely sat on disk.
+    if crate::vector::font::is_font(head) {
+        return Family::Font;
+    }
     if is_svg(head, path) {
         return Family::Svg;
     }
+    // Last of the positive answers, and the only one that is allowed to be
+    // decided by a name alone (`model::sniff` says why): every format with real
+    // magic has already had its turn, so a `.stl` full of PNG bytes is a PNG
+    // and a `.obj` is a mesh because nothing else claimed it.
+    if crate::model::sniff(head, path).is_some() {
+        return Family::Model;
+    }
+    // Last of all, and the only family whose name is checked *and* whose
+    // content is (§6 M14, `gcode::sniff`): `.g` is three characters of nothing
+    // in particular, so a toolpath has to also contain a G-code command near
+    // the top before the extension is believed.
+    if crate::gcode::sniff(head, path) {
+        return Family::Gcode;
+    }
     Family::Unknown
+}
+
+/// A bare JPEG XL codestream. Two bytes is short for a magic number, but it is
+/// the one the format defines and it is not a prefix anything else here uses.
+const JXL_CODESTREAM: &[u8] = &[0xff, 0x0a];
+/// The ISO-BMFF spelling: a 12-byte `JXL ` signature box, which is the whole
+/// of the file's first box and therefore a full-length magic number.
+const JXL_CONTAINER: &[u8] = &[0, 0, 0, 0x0c, b'J', b'X', b'L', b' ', 0x0d, 0x0a, 0x87, 0x0a];
+/// OpenEXR: `v/1` and a version byte.
+const EXR_MAGIC: &[u8] = &[0x76, 0x2f, 0x31, 0x01];
+
+/// Radiance RGBE. The format's own header line is `#?RADIANCE`, but the
+/// original tools wrote `#?RGBE` and files from them are still about — both
+/// are the same bytes after the line, and ffmpeg's decoder takes either.
+fn is_radiance(head: &[u8]) -> bool {
+    head.starts_with(b"#?RADIANCE") || head.starts_with(b"#?RGBE")
+}
+
+/// PostScript, in either of the two ways a file announces it. This is only
+/// ever asked *after* every other magic has missed, so `%!PS` here means a
+/// file that is genuinely PostScript and not, say, a PDF that mentions it.
+fn is_postscript(head: &[u8]) -> bool {
+    head.starts_with(b"%!PS") || head.starts_with(b"\x04%!")
+}
+
+/// Is this a camera RAW?
+///
+/// Five of the families name themselves in their first bytes and are decided
+/// from them alone. The rest are TIFF — a NEF, an ARW, a PEF and a plain
+/// scanner TIFF have byte-for-byte identical headers — and for those the
+/// **extension** is the tiebreak, which is the `.svgz` precedent two functions
+/// down: magic first, and the name only where the bytes genuinely cannot say.
+fn is_raw(head: &[u8], path: &Path) -> bool {
+    // Fujifilm names the format outright.
+    if head.starts_with(b"FUJIFILMCCD-RAW") {
+        return true;
+    }
+    // Olympus (`IIRO`/`IIRS`/`MMOR`) and Panasonic (`II` + 85) put their own
+    // number where TIFF's 42 goes.
+    if head.starts_with(b"IIRO") || head.starts_with(b"IIRS") || head.starts_with(b"MMOR") {
+        return true;
+    }
+    if head.starts_with(b"II\x55\x00") {
+        return true;
+    }
+    // Canon CR2 is a TIFF with `CR` and a version at byte 8.
+    if head.len() >= 10 && head.starts_with(b"II\x2a\x00") && &head[8..10] == b"CR" {
+        return true;
+    }
+    // Canon CR3 is ISO-BMFF with its own brand.
+    if bmff_brands(head).is_some_and(|mut b| b.any(|brand| brand == b"crx ")) {
+        return true;
+    }
+    (head.starts_with(b"II\x2a\x00") || head.starts_with(b"MM\x00\x2a"))
+        && crate::raw::is_raw_extension(path)
+}
+
+/// Animated JPEG XL.
+///
+/// Nothing in the first bytes answers this: the animation flag lives inside
+/// the codestream's bit-packed image metadata, behind two variable-length
+/// fields, and a hand-rolled bit reader for one boolean would be a worse bet
+/// than the demuxer already in the build. ffmpeg has **two** of them for this
+/// format — `jpegxl_pipe` for a single image and `jpegxl_anim` for a sequence
+/// — so which one claims the file is the answer, at the cost of a probe and no
+/// decode at all. A file ffmpeg will not open is a still as far as this is
+/// concerned; the decode is where that gets reported.
+fn jxl_is_animated(path: &Path) -> bool {
+    use dv_media::ffmpeg;
+    if ffmpeg::init().is_err() {
+        return false;
+    }
+    let Ok(input) = ffmpeg::format::input(&path) else {
+        return false;
+    };
+    input.format().name().contains("anim")
 }
 
 /// SVG is XML, so there is no magic number — look for the root element in the
@@ -374,6 +556,28 @@ mod tests {
             // M6's transparent pair, for the bake's alpha round trips.
             ("p-anim-alpha-6f.png", DocKind::AnimatedStill),
             ("p-anim-alpha-6f.gif", DocKind::AnimatedStill),
+            // M10's format free wins. The `.ai` is a renamed copy of a
+            // one-page PDF, which is what a modern `.ai` *is*; the two jxls
+            // are the whole reason `jxl_is_animated` exists, since their first
+            // bytes are indistinguishable.
+            ("t-still.jxl", DocKind::Still),
+            ("x-anim-10f.jxl", DocKind::AnimatedStill),
+            ("u-still.exr", DocKind::Still),
+            ("v-still.hdr", DocKind::Still),
+            ("w-art-1p.ai", DocKind::Pdf),
+            // M11's meshes. Two of them are decided by magic (`ply`, the
+            // 3MF's zip plus its part name) and two by their extension alone,
+            // which is `model::sniff`'s recorded rule.
+            ("y-cube-20mm.stl", DocKind::Model),
+            ("z-tetra.obj", DocKind::Model),
+            ("za-pyramid.ply", DocKind::Model),
+            ("zb-plate.3mf", DocKind::Model),
+            // M14's sliced print, which is a Model to the app and a `Gcode` to
+            // the sniff — the one family decided by its name *and* its content.
+            ("zc-print-24l.gcode", DocKind::Model),
+            // …and the same thing behind a real slicer's header, which is what
+            // the review pass's "unknown" bug was made of.
+            ("zd-orca-3l.gcode", DocKind::Model),
         ] {
             let path = dir.join(name);
             assert_eq!(
@@ -382,6 +586,152 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    /// **How long a head is, is a decision, and there is one of it.**
+    ///
+    /// This is the review pass's "unknown on a real gcode file" bug, pinned
+    /// from the inside: a slicer writes kilobytes of comments before its first
+    /// command, so a 512-byte look at `zd-orca-3l.gcode` genuinely cannot tell
+    /// it is a toolpath, and `meta` used to take exactly that look while
+    /// `classify` took a 64 KiB one. The two halves of this test are the two
+    /// answers — and the second one is now the *only* head anybody reads
+    /// (`classify::head`, `meta::head_of`).
+    #[test]
+    fn a_short_head_cannot_see_a_slicers_first_command_and_a_long_one_can() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
+        let path = dir.join("zd-orca-3l.gcode");
+        let full = head(&path);
+        assert!(full.len() > 2_000, "the fixture lost its header");
+        // What the old 512-byte head saw: nothing it could name.
+        assert_eq!(sniff(&full[..512], &path), Family::Unknown);
+        // What `classify` saw, and what the info bar sees now.
+        assert_eq!(sniff(&full, &path), Family::Gcode);
+        assert_eq!(crate::meta::sniff_path(&path), Family::Gcode);
+    }
+
+    /// M13's fixture is the vendored hand (§6 M13): a real font already in
+    /// the tree, classified from its first four bytes like every other magic
+    /// family — and a `.woff`, which is the same file wrapped for the web and
+    /// is deliberately not one of ours.
+    #[test]
+    fn a_font_is_decided_from_its_first_four_bytes() {
+        let caveat = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("assets/fonts/caveat/Caveat.ttf");
+        assert_eq!(classify(&caveat).expect("classify"), DocKind::Font);
+        assert_eq!(crate::meta::sniff_path(&caveat), Family::Font);
+
+        let named = |bytes: &[u8], name: &str| sniff(bytes, Path::new(name));
+        assert_eq!(named(&[0, 1, 0, 0, 0, 9], "face.bin"), Family::Font);
+        assert_eq!(named(b"OTTO 	", "face.bin"), Family::Font);
+        assert_eq!(named(b"ttcf ", "face.bin"), Family::Font);
+        // The name never makes one, and never unmakes one either.
+        assert_eq!(named(b"wOFF ", "face.ttf"), Family::Unknown);
+        assert_eq!(named(&tiny_png(), "face.ttf"), Family::Png);
+    }
+
+    /// The four M10 families, decided from bytes the test writes itself — the
+    /// zoo above proves the real files land, and this proves *why* they do.
+    #[test]
+    fn the_m10_magic_numbers_are_read_from_the_first_bytes() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
+        // Both spellings of jxl. Only the bare codestream is a real file here;
+        // the container is twelve bytes of signature box and nothing else,
+        // which is exactly what the sniffer is allowed to see.
+        assert_eq!(sniff(&[0xff, 0x0a, 0x00, 0x00], Path::new("a.jxl")), Family::Jxl);
+        assert_eq!(sniff(JXL_CONTAINER, Path::new("a.jxl")), Family::Jxl);
+        assert_eq!(sniff(EXR_MAGIC, Path::new("a.exr")), Family::Exr);
+        assert_eq!(sniff(b"#?RADIANCE\n", Path::new("a.hdr")), Family::Hdr);
+        assert_eq!(sniff(b"#?RGBE\n", Path::new("a.hdr")), Family::Hdr);
+
+        // …and the extension cannot invent one of them.
+        assert_eq!(sniff(&tiny_png(), Path::new("liar.jxl")), Family::Png);
+
+        // The real files agree with the hand-written bytes.
+        for (name, want) in [
+            ("t-still.jxl", Family::Jxl),
+            ("x-anim-10f.jxl", Family::Jxl),
+            ("u-still.exr", Family::Exr),
+            ("v-still.hdr", Family::Hdr),
+            ("w-art-1p.ai", Family::Pdf),
+        ] {
+            assert_eq!(crate::meta::sniff_path(&dir.join(name)), want, "{name}");
+        }
+    }
+
+    /// A RAW is a TIFF plus a name, except for the five families that say so
+    /// outright — and those five must be recognized whatever they are called.
+    #[test]
+    fn raw_magic_beats_the_name_and_the_name_settles_the_rest() {
+        let named = |bytes: &[u8], name: &str| sniff(bytes, Path::new(name));
+
+        // Self-naming families, under a deliberately wrong extension.
+        assert_eq!(named(b"FUJIFILMCCD-RAW0201", "shot.tif"), Family::Raw);
+        assert_eq!(named(b"IIRO\x08\x00\x00\x00", "shot.tif"), Family::Raw);
+        assert_eq!(named(b"II\x55\x00\x18\x00\x00\x00", "shot.tif"), Family::Raw);
+        assert_eq!(named(b"II\x2a\x00\x10\x00\x00\x00CR\x02\x00", "shot.tif"), Family::Raw);
+        let mut cr3 = Vec::new();
+        cr3.extend_from_slice(&24u32.to_be_bytes());
+        cr3.extend_from_slice(b"ftypcrx ");
+        cr3.extend_from_slice(&0u32.to_be_bytes());
+        cr3.extend_from_slice(b"crx isom");
+        assert_eq!(named(&cr3, "shot.mp4"), Family::Raw);
+
+        // A plain TIFF header is a TIFF or a RAW depending only on the name,
+        // which is the whole reason the extension is consulted at all.
+        let tiff = b"II\x2a\x00\x08\x00\x00\x00";
+        assert_eq!(named(tiff, "scan.tif"), Family::Tiff);
+        assert_eq!(named(tiff, "shot.nef"), Family::Raw);
+        assert_eq!(named(tiff, "shot.ARW"), Family::Raw);
+        assert_eq!(named(b"MM\x00\x2a\x00\x00\x00\x08", "shot.pef"), Family::Raw);
+
+        // And a RAW-named file whose bytes are something else stays what its
+        // bytes say.
+        assert_eq!(named(&tiny_png(), "shot.dng"), Family::Png);
+    }
+
+    /// A RAW written by the `raw` module's own test helpers classifies as a
+    /// Still, which is the whole promise: a preview is a picture.
+    #[test]
+    fn a_test_written_raw_classifies_as_a_still() {
+        use crate::raw::tests as raw;
+        for (name, bytes) in [
+            ("shot.nef", raw::tiff_raw(1, &raw::jpeg(64, 48), &raw::jpeg(8, 6))),
+            ("shot.cr3", raw::cr3(&raw::jpeg(64, 48), &raw::jpeg(8, 6))),
+            ("shot.raf", raw::raf(&raw::jpeg(64, 48))),
+        ] {
+            let (_dir, path) = fixture(name, &bytes);
+            assert_eq!(classify(&path).expect(name), DocKind::Still, "{name}");
+            assert_eq!(sniff(&bytes, &path), Family::Raw, "{name}");
+        }
+    }
+
+    /// The one file this milestone deliberately turns away, and it says why.
+    #[test]
+    fn a_postscript_era_ai_is_refused_in_words() {
+        let (_dir, path) = fixture("logo.ai", b"%!PS-Adobe-3.0 EPSF-3.0\n%%Creator: Adobe");
+        let err = classify(&path).expect_err("refused");
+        assert!(matches!(err, DocError::Refused(_)), "{err:?}");
+        assert!(err.to_string().contains("PostScript"), "{err}");
+
+        // The modern spelling opens, because it is a PDF and nothing else.
+        let (_dir, path) = fixture("modern.ai", b"%PDF-1.5\n% art");
+        assert_eq!(classify(&path).expect("classify"), DocKind::Pdf);
+    }
+
+    /// A mesh is the **last** thing `sniff` will call a file, which is what
+    /// keeps an extension from ever outvoting real magic (§6 M11).
+    #[test]
+    fn a_mesh_is_the_last_answer_sniff_gives() {
+        // A `.stl` full of PNG bytes is a PNG, because PNG says so and STL
+        // has nothing to say at all.
+        assert_eq!(sniff(&tiny_png(), Path::new("part.stl")), Family::Png);
+        assert_eq!(sniff(&tiny_png(), Path::new("part.3mf")), Family::Png);
+        // A `.obj` that nothing else claimed is a mesh.
+        assert_eq!(sniff(b"v 0 0 0\n", Path::new("part.obj")), Family::Model);
+        // And a text file that happens to begin with `solid` — the word an
+        // ASCII STL opens with — is not one, because it is not called one.
+        assert_eq!(sniff(b"solid state physics\n", Path::new("notes.txt")), Family::Unknown);
     }
 
     #[test]

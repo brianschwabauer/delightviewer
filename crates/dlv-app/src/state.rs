@@ -69,6 +69,11 @@ pub enum Doc {
     Animated(Arc<Animation>),
     /// Video or audio: probed here, played by the controller.
     Temporal(TemporalInfo),
+    /// A 3D model (§6 M11) or a sliced print (§6 M14): parsed on the decode
+    /// worker into an indexed mesh or a list of extrusions, in millimetres,
+    /// and drawn by `mesh.rs`. Shared rather than copied — the export renders
+    /// from the same buffers the screen does.
+    Model(Arc<dlv_doc::Scene>),
     /// PDF or SVG: opened on the vector worker, which keeps the document and
     /// answers page renders (§4.4). What crosses the channel is its *shape* —
     /// page count and page sizes — because pdfium's handles are not `Send`.
@@ -444,6 +449,28 @@ fn spawn_worker(
                     }
                     Err(e) => Msg::Failed(path.clone(), e.to_string()),
                 },
+                DocKind::Model => match dlv_doc::model::load_scene(&path) {
+                    Ok(scene) => {
+                        match &scene {
+                            dlv_doc::Scene::Mesh(mesh) => log::info!(
+                                "t+{:>6.1}ms  parsed  mesh {} triangles {} vertices  {}",
+                                crate::since_start_ms(),
+                                mesh.triangle_count(),
+                                mesh.positions.len(),
+                                path.display()
+                            ),
+                            dlv_doc::Scene::Path(toolpath) => log::info!(
+                                "t+{:>6.1}ms  parsed  toolpath {} extrusions {} layers  {}",
+                                crate::since_start_ms(),
+                                toolpath.extrusions.len(),
+                                toolpath.layer_count(),
+                                path.display()
+                            ),
+                        }
+                        Msg::Loaded(path.clone(), Doc::Model(Arc::new(scene)))
+                    }
+                    Err(e) => Msg::Failed(path.clone(), e.to_string()),
+                },
                 DocKind::Video | DocKind::Audio => match probe_temporal(&path, kind) {
                     Ok(info) => Msg::Loaded(path.clone(), Doc::Temporal(info)),
                     Err(e) => Msg::Failed(path.clone(), e),
@@ -452,7 +479,7 @@ fn spawn_worker(
                 // then owns it for as long as it is on screen (§4.4). Nothing
                 // comes back on this thread; the `Loaded` for it is sent from
                 // there, which is also what clears `in_flight`.
-                DocKind::Pdf | DocKind::Svg => {
+                DocKind::Pdf | DocKind::Svg | DocKind::Font => {
                     if vectors.send(VecRequest::Open { path, kind }).is_err() {
                         return;
                     }

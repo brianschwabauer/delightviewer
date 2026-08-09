@@ -812,11 +812,13 @@ dependencies = [
  "image",
  "kamadak-exif",
  "log",
+ "miniz_oxide",
  "pdfium-render",
  "png",
  "resvg",
  "tempfile",
  "thiserror 2.0.19",
+ "ttf-parser",
  "twox-hash",
 ]
 

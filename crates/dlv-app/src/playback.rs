@@ -66,6 +66,38 @@ pub fn shuttle_step(
     }
 }
 
+/// **Where a `j`/`l` press starts from** — the rung the ladder is standing on,
+/// or 0 for "off the ladder entirely", which is what makes the next press 1×.
+///
+/// One function because there are two transports in this application (a clip's
+/// and a print's) and the convention is one convention: **a pause takes you off
+/// the ladder**. Press `l` four times to 8×, press `k`, and `l` plays at 1×
+/// again — which is what jkl has meant since the first tape machine had those
+/// three keys on it, and what Brian's hands expected on 2026-08-08 when a
+/// paused print resumed at 16×.
+///
+/// `playing` is the transport's own answer and covers every way of leaving the
+/// ladder — a pause, running off the end, a frame step. **That is the whole
+/// rule, and on a clip it was already right**: `Player::shuttle` has always
+/// read `is_playing()`, and a driven A/B against a build without the flag below
+/// resumes at 1× at every interval down to one step a frame. The bug Brian
+/// found was the print's alone, which read its own stored rate and never asked
+/// whether it was still running.
+///
+/// `off_ladder` is hardening for the one window where `playing` can lie: it is
+/// reported by the controller thread, and opening a file costs that thread a
+/// hardware-decoder probe and a trial decode (the window `play_pause` and
+/// `pending_transport` both already exist for). A `k` and an `l` inside it
+/// would both read the pre-pause state. The key that asked for the pause knows,
+/// so it says so.
+pub fn ladder_rung(playing: bool, rate: f64, off_ladder: bool) -> f64 {
+    if off_ladder || !playing {
+        0.0
+    } else {
+        rate
+    }
+}
+
 /// What the transport strip needs to draw itself.
 #[derive(Clone, Copy)]
 pub struct TransportState {
@@ -97,6 +129,11 @@ pub struct Player {
     /// loud this room is. The mixer hears their product.
     gain: f32,
     muted: bool,
+    /// **The `k` the controller has not answered yet.** Set by every key that
+    /// takes the transport off the shuttle ladder and cleared by the next
+    /// `j`/`l` — see [`ladder_rung`], which is where it is read and which says
+    /// why it is belt as well as braces.
+    off_ladder: bool,
     last_bump: Instant,
     /// Last pointer/transport activity — the strip's auto-hide clock.
     activity_at: Instant,
@@ -210,6 +247,7 @@ impl Player {
             volume: 1.0,
             gain: 1.0,
             muted: false,
+            off_ladder: true,
             last_bump: now,
             activity_at: now,
             shown: None,
@@ -257,6 +295,9 @@ impl Player {
         self.activity_at = now;
         self.shown = None;
         self.awaiting = info.has_video;
+        // A new file is a new ladder — `SetSource` puts the controller's rate
+        // back to 1× and the viewer must not think it is still at 8×.
+        self.off_ladder = true;
         self.playhead = Playhead::new(now);
         log::info!(
             "t+{:>6.1}ms  playback-source  {} ({:?}, {} µs)",
@@ -380,6 +421,11 @@ impl Player {
         // in the controller's own play handling, where they apply to every
         // route into playing rather than to this one key.
         self.pb.toggle_play();
+        // **Either way this key went, it is a step off the shuttle ladder.**
+        // Paused, the next `l` starts again at 1×; resumed, the controller's
+        // own `Play` has already put the rate back to 1× — so one line covers
+        // a toggle whose direction this thread deliberately does not know.
+        self.off_ladder = true;
         // The clock is the audio clock while audio is audible (§4.4), so this
         // line is also the evidence that the cpal stream is running. It records
         // the position the key was pressed at; which way the toggle went is the
@@ -393,15 +439,23 @@ impl Player {
 
     pub fn shuttle(&mut self, dir: f64, held: bool, now: Instant) {
         self.note_activity(now);
-        let current = if self.pb.is_playing() {
-            self.pb.rate()
-        } else {
-            0.0
-        };
+        let current = ladder_rung(self.pb.is_playing(), self.pb.rate(), self.off_ladder);
+        self.off_ladder = false;
+        let mut landed = current;
         if let Some(next) = shuttle_step(current, dir, held, &mut self.last_bump, now) {
-            self.pb.set_rate(dir * next);
+            landed = dir * next;
+            self.pb.set_rate(landed);
         }
         self.pb.play();
+        // The rate is logged rather than read back, for `play_pause`'s reason:
+        // `pb.rate()` is what the controller last *processed*, and this is what
+        // it has just been asked for. A driven run (§8) asserts the ladder from
+        // this line — it is the only place a clip's rung is stated.
+        log::info!(
+            "t+{:>6.1}ms  playback-shuttle  {landed}×  at {} µs",
+            crate::since_start_ms(),
+            self.pb.position_us()
+        );
     }
 
     pub fn skip(&mut self, delta_us: i64, now: Instant) {
@@ -425,6 +479,9 @@ impl Player {
         if self.pb.is_playing() {
             self.pb.pause();
         }
+        // A frame step is a pause with a destination, so it leaves the ladder
+        // for `play_pause`'s reason and by the same one line.
+        self.off_ladder = true;
         self.awaiting = self.has_video();
         self.pb.step(frames);
     }
@@ -492,6 +549,37 @@ impl Player {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **A pause takes you off the ladder**, on a clip exactly as on a print
+    /// (2026-08-08). The rung is what a `j`/`l` doubles, so a rung of zero is
+    /// what makes the next press 1× — and every way of stopping reports one.
+    #[test]
+    fn a_pause_puts_the_ladder_back_on_its_bottom_rung() {
+        // Playing along at 8×, `l` doubles: nothing here changed.
+        assert_eq!(ladder_rung(true, 8.0, false), 8.0);
+        assert_eq!(ladder_rung(true, -4.0, false), -4.0);
+        // Stopped — paused, stepped, run off the end — is off the ladder, and
+        // whatever rate the controller is still carrying is not a rung.
+        assert_eq!(ladder_rung(false, 8.0, false), 0.0);
+        // **And the flag is the window `playing` cannot cover.** The pause is
+        // processed on the controller thread and leaves the rate where it was,
+        // so a `k` and an `l` inside a busy stretch — opening a file — can both
+        // read `playing == true` at 8×. The key that asked for the pause is the
+        // one that knows.
+        assert_eq!(ladder_rung(true, 8.0, true), 0.0);
+        // A rung of zero is a fresh ladder in either direction — which is what
+        // makes `j` after a pause run at 1× backwards rather than at 16×.
+        let now = Instant::now();
+        let mut last = now;
+        let off = ladder_rung(true, 8.0, true);
+        assert_eq!(shuttle_step(off, 1.0, false, &mut last, now), Some(1.0));
+        assert_eq!(shuttle_step(off, -1.0, false, &mut last, now), Some(1.0));
+        assert_eq!(
+            shuttle_step(ladder_rung(true, 8.0, false), 1.0, false, &mut last, now),
+            Some(16.0),
+            "and an uninterrupted ladder still doubles"
+        );
+    }
 
     #[test]
     fn discrete_presses_double_up_the_ladder_to_128() {

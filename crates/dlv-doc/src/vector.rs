@@ -13,12 +13,16 @@
 //!   is found).
 //! - [`svg`] — resvg, single-page: a usvg tree is parsed once and can be drawn
 //!   at any scale forever after.
+//! - [`font`] — a **specimen sheet** (§6 M13): a font file has no picture in
+//!   it, so one is composed as an in-memory SVG and drawn through the same
+//!   resvg back end. It is the one implementor with no document behind it.
 //!
-//! **Pages are opaque.** Both back ends composite onto white, so a page is
-//! always fully opaque RGBA. An SVG with a transparent background is a picture
-//! of a *document*, and every document viewer in existence puts one on white;
-//! it also means the app never has to think about premultiplication when it
-//! hands the buffer to the GPU.
+//! **A page is paper; a drawing is not.** pdfium composites onto white, so a
+//! PDF page is always fully opaque RGBA. resvg does not (§6 M12): an SVG is
+//! very often an icon whose clear background is the point of it, so its raster
+//! comes back with its own alpha and the *app* decides what goes behind it
+//! (`b` cycles checker/white/black/theme, view state only). Either way the
+//! buffer is premultiplied, which is what the texture path wants.
 //!
 //! **Nothing here is `Send`.** pdfium is a C library with process-global
 //! bindings and pdfium-render's document handles are not thread-safe; a
@@ -26,6 +30,7 @@
 //! [`PageImage`] travels. `dlv-app`'s vector worker (`rerender.rs`) is that
 //! thread.
 
+pub mod font;
 pub mod pdf;
 pub mod svg;
 
@@ -59,6 +64,14 @@ pub trait VectorDoc {
     /// end but pdfium's.
     fn fields(&self) -> Vec<crate::form::Field> {
         Vec::new()
+    }
+
+    /// The document's own user space, when it has one that is not simply its
+    /// page size (§6 M12): an SVG's `viewBox`, which is the space its marks
+    /// are stored in. A page is measured in points from its own corner and has
+    /// nothing else to say, so the default is `None`.
+    fn view_box(&self) -> Option<crate::edit::Rect> {
+        None
     }
 }
 
@@ -141,6 +154,10 @@ pub struct VectorInfo {
     /// Empty for everything without an AcroForm, which is most documents and
     /// every drawing.
     pub fields: Vec<crate::form::Field>,
+    /// The user space annotations are stored in, when it is not the page's own
+    /// (§6 M12) — an SVG's `viewBox`. `None` for a PDF, whose points *are* the
+    /// space.
+    pub view_box: Option<crate::edit::Rect>,
 }
 
 impl VectorInfo {
@@ -178,6 +195,7 @@ pub fn info(doc: &dyn VectorDoc, kind: DocKind) -> VectorInfo {
             .map(|i| doc.page_size(i).unwrap_or((612.0, 792.0)))
             .collect(),
         fields: doc.fields(),
+        view_box: doc.view_box(),
     }
 }
 
@@ -186,6 +204,7 @@ pub fn open(path: &Path, kind: DocKind) -> Result<Box<dyn VectorDoc>> {
     match kind {
         DocKind::Pdf => Ok(Box::new(pdf::PdfDoc::open(path)?)),
         DocKind::Svg => Ok(Box::new(svg::SvgDoc::open(path)?)),
+        DocKind::Font => Ok(Box::new(font::FontDoc::open(path)?)),
         other => Err(DocError::Unsupported(format!("{other:?} is not a vector document"))),
     }
 }
@@ -277,7 +296,9 @@ mod tests {
         let three = doc.render(0, w3, h3).expect("render at density 3");
         assert_eq!((one.width, one.height), (w1, h1));
         assert_eq!((three.width, three.height), (w1 * 3, h1 * 3));
-        assert!(opaque(&one), "an SVG page is composited onto white");
+        // A drawing keeps its own alpha (§6 M12) — the fixture paints a white
+        // rectangle across itself, so it *happens* to be opaque, and what the
+        // back end must not do is impose that.
         assert!(ink(&one) > 0.005, "the svg came out blank ({})", ink(&one));
         assert!(ink(&three) > 0.005, "the 3x svg came out blank");
     }
@@ -322,6 +343,7 @@ mod tests {
             kind: DocKind::Pdf,
             pages: vec![(100.0, 200.0)],
             fields: Vec::new(),
+            view_box: None,
         };
         assert_eq!(info.page_count(), 1);
         assert_eq!(info.page_size(0), (100.0, 200.0));

@@ -130,6 +130,19 @@ pub enum Media {
     /// A PDF (§6 M7, grown in M9). Two tabs: the document as a document, and
     /// its pages as pictures.
     Document,
+    /// A 3D model (§6 M11, grown in M14). It began as **one tab, the image
+    /// tab** — a viewer does not write meshes, so the only thing to save was a
+    /// picture of the view. §6 M14 gave it a second answer worth a tab: a
+    /// **turntable**, one full turn of the part, which is a video's question
+    /// exactly ("save the moving thing" against "save the frame I am looking
+    /// at") and so takes a video's grammar. The card still *opens* on the
+    /// image tab, because that is what `s` writes and where M11 left it.
+    Model,
+    /// An SVG (§6 M12). Two tabs, the document's shape exactly: the drawing as
+    /// a drawing — where the only question is the name, since the crop rides
+    /// along as a viewBox and there was never a second format to write — and
+    /// the drawing as a picture, at a multiple of its own size.
+    Drawing,
 }
 
 impl Media {
@@ -137,7 +150,16 @@ impl Media {
     /// animation do — the frame on screen. A photograph's frame is the file,
     /// and a sound file has none at all. A PDF's pages-as-pictures is M9's.
     pub fn has_tabs(self) -> bool {
-        matches!(self, Media::Video | Media::Animated | Media::Document)
+        matches!(
+            self,
+            Media::Video
+                | Media::Animated
+                | Media::Document
+                | Media::Drawing
+                // §6 M14: the turntable and the still, which are two genuinely
+                // different questions about the same camera.
+                | Media::Model
+        )
     }
 
     /// The label on the second tab. A clip and an animation have exactly one
@@ -157,8 +179,13 @@ impl Media {
             Media::Animated => "Animation",
             Media::Audio => "Audio",
             Media::Video => "Video",
+            // A model's *primary* answer is the moving one, exactly as a
+            // clip's is — the picture lives on the image tab beside it, which
+            // is where §6 M9's grammar puts every frame-of-something.
+            Media::Model => "Animation",
             Media::Still => "Image",
             Media::Document => "PDF",
+            Media::Drawing => "SVG",
         }
     }
 }
@@ -175,15 +202,24 @@ pub enum Tab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stop {
     Tabs,
+    /// **Which animation a model writes** — a turn of the camera, or the print
+    /// drawing itself (2026-08-08). Only on a G-code toolpath: a mesh has no
+    /// print order, and the row is absent on one.
+    Motion,
     /// Which pages the image tab writes — all of them, or the one on screen.
     Pages,
     Format,
     /// Turn the document's form fields into ink (§6 M9). Only on a PDF, and
     /// only on one that has fields to turn.
     Flatten,
-    /// How many dots per inch a page is rasterized at. A raster of a vector
-    /// page has to say how big.
+    /// How big the raster is. Two vocabularies, one row: **dots per inch** for
+    /// a page of a PDF, which is a physical sheet with a real size, and a
+    /// **multiple of the window** for a 3D model, whose picture has no size
+    /// but the one the camera is framing it at (§6 M11).
     Resolution,
+    /// How long one turn of a model takes (§6 M14). The resolution row's
+    /// control saying a third vocabulary — three rungs, in seconds.
+    Duration,
     Quality,
     Audio,
     Name,
@@ -196,6 +232,8 @@ pub enum Stop {
 pub enum Target {
     Close,
     Tab(Tab),
+    /// True for the segment that exports the print.
+    Motion(bool),
     /// True for the segment that writes every page.
     Pages(bool),
     Format(usize),
@@ -203,6 +241,8 @@ pub enum Target {
     Flatten(bool),
     /// The resolution slider, with where along it the pointer is.
     Resolution(f32),
+    /// The turntable's duration slider (§6 M14), the same way.
+    Duration(f32),
     /// The slider, with where along it the pointer is: 0 at the left end, 1 at
     /// the right.
     Quality(f32),
@@ -220,10 +260,12 @@ impl Target {
         match self {
             Target::Close => None,
             Target::Tab(_) => Some(Stop::Tabs),
+            Target::Motion(_) => Some(Stop::Motion),
             Target::Pages(_) => Some(Stop::Pages),
             Target::Format(_) => Some(Stop::Format),
             Target::Flatten(_) => Some(Stop::Flatten),
             Target::Resolution(_) => Some(Stop::Resolution),
+            Target::Duration(_) => Some(Stop::Duration),
             Target::Quality(_) => Some(Stop::Quality),
             Target::Audio(_) => Some(Stop::Audio),
             Target::Name => Some(Stop::Name),
@@ -254,6 +296,27 @@ pub enum What {
         /// Every page, rather than the one on screen.
         all: bool,
         dpi: u32,
+    },
+    /// A picture of a model's view, rendered at `scale` times the window and
+    /// baked with the annotations (§6 M11).
+    Model {
+        format: Format,
+        scale: u32,
+    },
+    /// One full turn of a model, rendered offscreen frame by frame (§6 M14).
+    Turntable {
+        format: crate::turntable::TurnFormat,
+        seconds: u32,
+        /// A turn of the camera, or the print drawing itself (2026-08-08).
+        motion: crate::turntable::Motion,
+    },
+    /// An SVG, with its marks spliced into its own text (§6 M12).
+    Drawing,
+    /// A picture of a drawing, rendered at `scale` times its own size and
+    /// baked with the annotations (§6 M12).
+    Raster {
+        format: Format,
+        scale: u32,
     },
     /// A clip or a sound file.
     Clip {
@@ -450,6 +513,14 @@ pub struct SaveAs {
     pub page: usize,
     /// Dots per inch, as an index into [`dlv_doc::pdfsave::DPI_LADDER`].
     pub dpi_row: usize,
+    /// How long a turntable takes, as an index into
+    /// [`crate::turntable::DURATIONS`] (§6 M14).
+    pub duration_row: usize,
+    /// Which animation the primary tab writes (2026-08-08).
+    pub motion: crate::turntable::Motion,
+    /// Is there a print to export? True only for a G-code toolpath — a mesh
+    /// has no order to draw itself in, and gets no motion row at all.
+    pub has_print: bool,
     /// Whether the source has any audio to drop. No sound, no row.
     pub has_audio: bool,
     /// The container the source already is — what [`COPY_ROW`] writes, since a
@@ -483,16 +554,22 @@ pub struct SaveAs {
     /// and a single one could not say which knob the hand has hold of.
     pub sliding: bool,
     pub sliding_dpi: bool,
+    /// …and one for the duration track (§6 M14), for the same reason there are
+    /// two already: three tracks can be on the card at once and a single flag
+    /// could not say which knob the hand has hold of.
+    pub sliding_duration: bool,
     /// The format and tab the dialog opened on — where `0` puts it back.
     default_row: usize,
     default_tab: Tab,
     /// Animated band heights, so a row appearing or disappearing slides rather
     /// than teleports (`tick_anim`).
     pub audio_h: Tween,
+    pub motion_h: Tween,
     pub pages_h: Tween,
     pub format_h: Tween,
     pub flatten_h: Tween,
     pub resolution_h: Tween,
+    pub duration_h: Tween,
     pub quality_h: Tween,
     pub warn_h: Tween,
     /// The extension the name was last built for. The name follows the format
@@ -526,6 +603,9 @@ impl SaveAs {
             page_count: 1,
             page: 0,
             dpi_row: DPI_DEFAULT_ROW,
+            duration_row: crate::turntable::DURATION_DEFAULT_ROW,
+            motion: crate::turntable::Motion::Turntable,
+            has_print: false,
             has_audio: false,
             source_container,
             copy_block: None,
@@ -537,18 +617,54 @@ impl SaveAs {
             caret: 0,
             sliding: false,
             sliding_dpi: false,
+            sliding_duration: false,
             default_row: 0,
             default_tab: Tab::Primary,
             audio_h: Tween::at(0.0),
+            motion_h: Tween::at(0.0),
             pages_h: Tween::at(0.0),
             format_h: Tween::at(0.0),
             flatten_h: Tween::at(0.0),
             resolution_h: Tween::at(0.0),
+            duration_h: Tween::at(0.0),
             quality_h: Tween::at(0.0),
             warn_h: Tween::at(0.0),
             applied_ext: String::new(),
             applied_pages: 1,
         }
+    }
+
+    /// A model's dialog (§6 M11, grown in M14): two tabs — a **turntable**
+    /// (format and duration) and the **picture** it opens on (png/jpeg/avif, a
+    /// scale ladder, a quality knob).
+    ///
+    /// It opens on the *image* tab rather than on the primary one, which is the
+    /// one place this card departs from a clip's: `s` on a model writes a png
+    /// and always has, so `S` has to open where `s` would have gone. The turn
+    /// is one `←` away.
+    /// `has_print` is true for a G-code toolpath, which is the one model file
+    /// that can be exported as a **print** as well as as a turn (2026-08-08).
+    pub fn model(has_print: bool) -> SaveAs {
+        let mut d = SaveAs::base(Media::Model, Container::Mp4);
+        d.has_print = has_print;
+        d.dpi_row = SCALE_DEFAULT_ROW;
+        d.tab = Tab::Image;
+        d.default_tab = Tab::Image;
+        d.settle_focus();
+        d
+    }
+
+    /// A drawing's dialog (§6 M12): the SVG tab is a name and a Save, and the
+    /// image tab is the picture rows with a **scale** ladder rather than a dpi
+    /// one — a drawing has no physical size to print at, only its own units to
+    /// be a multiple of.
+    pub fn drawing() -> SaveAs {
+        let mut d = SaveAs::base(Media::Drawing, Container::Mp4);
+        d.dpi_row = SVG_SCALE_DEFAULT_ROW;
+        // The SVG tab has no format row to open on, exactly as the PDF tab has
+        // none (`has_format_choice`).
+        d.settle_focus();
+        d
     }
 
     /// A photograph's dialog, opened on the format the file already is — so
@@ -623,12 +739,17 @@ impl SaveAs {
         match (self.media, self.tab) {
             (_, Tab::Image) => STILL_KINDS,
             (Media::Still, _) => STILL_KINDS,
+            // §6 M14's turntable, on the model's primary tab. Its image tab
+            // takes `STILL_KINDS` through the arm above, like every other
+            // picture-of-something.
+            (Media::Model, _) => TURN_KINDS,
             // avif first: §6 M6 asks for "animated avif (optimized/small)" as
             // the headline export, and it is the smallest by a distance.
             (Media::Animated, _) => ANIM_KINDS,
             (Media::Video, _) => VIDEO_KINDS,
             (Media::Audio, _) => AUDIO_KINDS,
             (Media::Document, _) => DOC_KINDS,
+            (Media::Drawing, _) => DRAWING_KINDS,
         }
     }
 
@@ -648,6 +769,10 @@ impl SaveAs {
             Tab::Image => self.image_row = i,
             Tab::Primary => self.row = i,
         }
+        // A picture format reaches fewer rungs of the duration ladder than a
+        // video one does, so the length has to follow the format that was just
+        // chosen.
+        self.clamp_duration();
         self.settle_focus();
     }
 
@@ -684,6 +809,12 @@ impl SaveAs {
         if self.media.has_tabs() {
             out.push(Stop::Tabs);
         }
+        // **Motion first**, because it is the question the rest of the card is
+        // about: how long a thing lasts and what it is encoded as are both
+        // answers about *which* animation this is.
+        if self.has_motion_choice() {
+            out.push(Stop::Motion);
+        }
         // Audio before format: the three segmented pickers sit together, and
         // "what is in the file" is a question you answer before "what shape is
         // the file", not after.
@@ -704,12 +835,31 @@ impl SaveAs {
         if self.has_resolution() {
             out.push(Stop::Resolution);
         }
+        if self.has_duration() {
+            out.push(Stop::Duration);
+        }
         if self.has_quality() {
             out.push(Stop::Quality);
         }
         out.push(Stop::Name);
         out.push(Stop::Save);
         out
+    }
+
+    /// Is there an animation to choose between (2026-08-08)? Only a model, only
+    /// on its primary tab, and only where the file has a print order in it.
+    pub fn has_motion_choice(&self) -> bool {
+        self.media == Media::Model && self.tab == Tab::Primary && self.has_print
+    }
+
+    /// What the motion row's note says the choice does — the two sentences are
+    /// deliberately the same sentence with the halves swapped, because that is
+    /// exactly what the two exports are.
+    pub fn motion_note(&self) -> &'static str {
+        match self.motion {
+            crate::turntable::Motion::Turntable => "camera turns · part still",
+            crate::turntable::Motion::Print => "part draws · camera still",
+        }
     }
 
     /// Is there a page choice to make? Only on a document's image tab, and only
@@ -725,7 +875,7 @@ impl SaveAs {
     /// dressed as a question. Its pictures do have a format to pick, and the
     /// image tab still asks.
     pub fn has_format_choice(&self) -> bool {
-        !(self.media == Media::Document && self.tab == Tab::Primary)
+        !(matches!(self.media, Media::Document | Media::Drawing) && self.tab == Tab::Primary)
     }
 
     /// Is there a form to flatten? Only on a PDF, only on the PDF tab, and only
@@ -736,7 +886,101 @@ impl SaveAs {
 
     /// Does this save have to say how big a raster of a vector page is?
     pub fn has_resolution(&self) -> bool {
-        self.media == Media::Document && self.tab == Tab::Image
+        matches!(
+            self.media,
+            Media::Document | Media::Drawing | Media::Model
+        ) && self.tab == Tab::Image
+    }
+
+    /// Is there a turn to time? Only a model, and only on its turntable tab
+    /// (§6 M14).
+    pub fn has_duration(&self) -> bool {
+        self.media == Media::Model && self.tab == Tab::Primary
+    }
+
+    /// The rungs of [`DURATION_WORDS`] the chosen format reaches, and the last
+    /// of them. A picture format stops early — see
+    /// [`crate::turntable::DURATION_PICTURE_LAST_ROW`].
+    fn duration_ladder(&self) -> (&'static [&'static str], usize) {
+        let n = self.turn_format().duration_rungs();
+        (&DURATION_WORDS[..n], n - 1)
+    }
+
+    /// The duration row's knob — the resolution row's control saying seconds.
+    pub fn duration_knob(&self) -> Option<Knob> {
+        if !self.has_duration() {
+            return None;
+        }
+        let (words, last_row) = self.duration_ladder();
+        let last = last_row as f32;
+        Some(Knob {
+            t: self.duration_row.min(last_row) as f32 / last,
+            // What the number *is*, beside the rung it is on: a turn's rate is
+            // the format's and its length is this row's, so the frame count is
+            // the one fact neither of them says on its own.
+            value: format!(
+                "{} frames at {} fps",
+                self.seconds() * self.turn_format().fps(),
+                self.turn_format().fps()
+            ),
+            default_t: crate::turntable::DURATION_DEFAULT_ROW as f32 / last,
+            words,
+        })
+    }
+
+    /// How long one turn takes.
+    pub fn seconds(&self) -> u32 {
+        crate::turntable::DURATIONS[self.duration_row.min(self.duration_ladder().1)]
+    }
+
+    /// The turntable format the selection means.
+    pub fn turn_format(&self) -> crate::turntable::TurnFormat {
+        self.kinds()
+            .get(self.row())
+            .copied()
+            .and_then(crate::turntable::TurnFormat::from_label)
+            .unwrap_or(crate::turntable::TurnFormat::Webm)
+    }
+
+    fn step_duration(&mut self, delta: i32) {
+        let last = self.duration_ladder().1 as i32;
+        self.duration_row = (self.duration_row as i32 + delta).clamp(0, last) as usize;
+    }
+
+    /// Drop the duration slider somewhere: it snaps to a rung, for the
+    /// resolution row's reason.
+    pub fn set_duration_t(&mut self, t: f32) {
+        let last = self.duration_ladder().1;
+        self.duration_row = (t.clamp(0.0, 1.0) * last as f32).round() as usize;
+    }
+
+    /// Bring the duration back inside the ladder the *format* reaches — called
+    /// whenever the format row moves, so picking gif with 30 s selected lands on
+    /// the longest gif there is rather than on a rung that is not drawn.
+    fn clamp_duration(&mut self) {
+        self.duration_row = self.duration_row.min(self.duration_ladder().1);
+    }
+
+    /// The vocabulary the resolution row is speaking, and its default rung.
+    fn res_ladder(&self) -> (&'static [&'static str], usize) {
+        match self.media {
+            Media::Model => (&SCALE_WORDS, SCALE_DEFAULT_ROW),
+            Media::Drawing => (&SVG_SCALE_WORDS, SVG_SCALE_DEFAULT_ROW),
+            _ => (&DPI_WORDS, DPI_DEFAULT_ROW),
+        }
+    }
+
+    /// How many times its own size a picture of the view (§6 M11) or of a
+    /// drawing (§6 M12) is rendered at. Two ladders, because a model's picture
+    /// is a multiple of the *window* and stops being useful past 4×, while a
+    /// drawing is resolution-independent all the way up and 8× of an icon is a
+    /// perfectly ordinary thing to want.
+    pub fn scale(&self) -> u32 {
+        let ladder: &[u32] = match self.media {
+            Media::Drawing => &SVG_SCALE_LADDER,
+            _ => &SCALE_LADDER,
+        };
+        ladder[self.dpi_row.min(ladder.len() - 1)]
     }
 
     /// How many files Save would write. Only the image tab splits a document
@@ -759,24 +1003,34 @@ impl SaveAs {
         if !self.has_resolution() {
             return None;
         }
-        let last = (DPI_WORDS.len() - 1) as f32;
+        let (words, default_row) = self.res_ladder();
+        let last = (words.len() - 1) as f32;
         Some(Knob {
             t: self.dpi_row as f32 / last,
-            value: format!("{} dpi", self.dpi()),
-            default_t: DPI_DEFAULT_ROW as f32 / last,
-            words: &DPI_WORDS,
+            value: match self.media {
+                // The one thing a scale ladder can print that is not already
+                // on the rung: what the multiple is *of*. A model's picture is
+                // a multiple of the window it was composed in; a drawing's is
+                // a multiple of its own units, which is the only size a
+                // resolution-independent file has.
+                Media::Model => format!("{}× the window", self.scale()),
+                Media::Drawing => format!("{}× its own size", self.scale()),
+                _ => format!("{} dpi", self.dpi()),
+            },
+            default_t: default_row as f32 / last,
+            words,
         })
     }
 
     fn step_dpi(&mut self, delta: i32) {
-        let last = DPI_WORDS.len() as i32 - 1;
+        let last = self.res_ladder().0.len() as i32 - 1;
         self.dpi_row = (self.dpi_row as i32 + delta).clamp(0, last) as usize;
     }
 
     /// Drop the resolution slider somewhere: it snaps to a rung, because there
     /// are four resolutions and not a hundred.
     pub fn set_dpi_t(&mut self, t: f32) {
-        let last = (DPI_WORDS.len() - 1) as f32;
+        let last = (self.res_ladder().0.len() - 1) as f32;
         self.dpi_row = (t.clamp(0.0, 1.0) * last).round() as usize;
     }
 
@@ -818,6 +1072,13 @@ impl SaveAs {
             Stop::Format => self.step_format(delta),
             Stop::Quality => self.step_knob(delta),
             Stop::Resolution => self.step_dpi(delta),
+            Stop::Duration => self.step_duration(delta),
+            Stop::Motion => {
+                self.motion = match self.motion {
+                    crate::turntable::Motion::Turntable => crate::turntable::Motion::Print,
+                    crate::turntable::Motion::Print => crate::turntable::Motion::Turntable,
+                }
+            }
             Stop::Audio => self.mute = !self.mute,
             Stop::Pages => self.pages_all = !self.pages_all,
             Stop::Flatten => self.flatten = !self.flatten,
@@ -1038,6 +1299,30 @@ impl SaveAs {
     /// uses (§8). Looks on the other tab too, so a script can name an image
     /// format on a clip and land on the image tab.
     pub fn select(&mut self, name: &str) -> bool {
+        // **The two motion words are selectable too** (2026-08-08): the row is
+        // walked with the arrows and a script has no arrows, and a picture of
+        // the card exporting a print is exactly the thing a run has to be able
+        // to take. They cross to the animation tab the way a format does.
+        if let Some(motion) = match name {
+            "turntable" => Some(crate::turntable::Motion::Turntable),
+            "print" => Some(crate::turntable::Motion::Print),
+            _ => None,
+        } {
+            if self.media != Media::Model {
+                return false;
+            }
+            if motion == crate::turntable::Motion::Print && !self.has_print {
+                // Refused without moving the card: a script that names a print
+                // on a mesh has asked for something that is not there, and
+                // leaving it on the animation tab would be half-obeying.
+                return false;
+            }
+            self.set_tab(Tab::Primary);
+            self.motion = motion;
+            self.focus = Stop::Motion;
+            self.settle_focus();
+            return true;
+        }
         if let Some(i) = self.find_enabled(name) {
             self.set_row(i);
             return true;
@@ -1128,6 +1413,16 @@ impl SaveAs {
                     all: self.page_span() > 1,
                     dpi: self.dpi(),
                 },
+                Media::Drawing => What::Raster {
+                    format: self.format(),
+                    scale: self.scale(),
+                },
+                // §6 M11's picture of the view, now living on the tab every
+                // other picture-of-something lives on.
+                Media::Model => What::Model {
+                    format: self.format(),
+                    scale: self.scale(),
+                },
                 _ => What::Frame(self.format()),
             };
         }
@@ -1136,6 +1431,14 @@ impl SaveAs {
                 flatten: self.flatten,
             },
             Media::Still => What::Still(self.format()),
+            Media::Drawing => What::Drawing,
+            // The primary tab is the turn; the picture is the image tab's,
+            // handled above with every other frame-of-something.
+            Media::Model => What::Turntable {
+                format: self.turn_format(),
+                seconds: self.seconds(),
+                motion: self.motion,
+            },
             Media::Animated => match self.anim_format() {
                 Some(f) => What::Animation(f),
                 None => What::Frame(self.format()),
@@ -1162,6 +1465,10 @@ impl SaveAs {
             What::Animation(f) => f.ext(),
             What::Clip { container, .. } => container.ext(),
             What::Document { .. } => "pdf",
+            What::Model { format, .. } => format.ext(),
+            What::Turntable { format, .. } => format.ext(),
+            What::Drawing => "svg",
+            What::Raster { format, .. } => format.ext(),
         }
     }
 
@@ -1186,8 +1493,8 @@ impl SaveAs {
             // was never a choice, and the row went with it (`has_format_
             // choice`). What flattening costs is said on the flatten row,
             // which is the only thing on that tab there is anything to say
-            // about.
-            Media::Document => None,
+            // about. The SVG tab is the same shape with nothing at all to say.
+            Media::Document | Media::Drawing => None,
             Media::Animated => match self.kinds().get(self.row()).copied() {
                 Some("avif") => Some("smallest · no alpha".to_string()),
                 Some("gif") => Some("256 colours".to_string()),
@@ -1200,6 +1507,11 @@ impl SaveAs {
                 Some("webm") => Some("VP9".to_string()),
                 _ => None,
             },
+            // A turntable's note carries the **frame rate**, which is the one
+            // thing the format decides that the card cannot otherwise say
+            // (§6 M14: 30 fps for the video pair, 20 for the picture pair,
+            // because a gif's delay is a whole number of centiseconds).
+            Media::Model => Some(self.turn_format().note()),
             _ => None,
         }
     }
@@ -1249,7 +1561,9 @@ impl SaveAs {
         self.mute = false;
         self.flatten = false;
         self.pages_all = self.page_count > 1;
-        self.dpi_row = DPI_DEFAULT_ROW;
+        self.dpi_row = self.res_ladder().1;
+        self.duration_row = crate::turntable::DURATION_DEFAULT_ROW;
+        self.motion = crate::turntable::Motion::Turntable;
         self.name_edited = false;
         self.error = None;
         self.focus = Stop::Format;
@@ -1268,6 +1582,14 @@ impl SaveAs {
     pub fn tick_anim(&mut self, now: Instant) {
         self.audio_h.set(
             if self.has_audio_choice() {
+                LABEL_H + SEG_H + ROW_GAP
+            } else {
+                0.0
+            },
+            now,
+        );
+        self.motion_h.set(
+            if self.has_motion_choice() {
                 LABEL_H + SEG_H + ROW_GAP
             } else {
                 0.0
@@ -1306,6 +1628,14 @@ impl SaveAs {
             },
             now,
         );
+        self.duration_h.set(
+            if self.has_duration() {
+                SLIDER_LEAD + LABEL_H + SLIDER_H + ROW_GAP
+            } else {
+                0.0
+            },
+            now,
+        );
         self.quality_h.set(
             if self.has_quality() {
                 SLIDER_LEAD + LABEL_H + SLIDER_H + ROW_GAP
@@ -1326,10 +1656,12 @@ impl SaveAs {
         self.tick_anim(t);
         for tw in [
             &mut self.audio_h,
+            &mut self.motion_h,
             &mut self.pages_h,
             &mut self.format_h,
             &mut self.flatten_h,
             &mut self.resolution_h,
+            &mut self.duration_h,
             &mut self.quality_h,
             &mut self.warn_h,
         ] {
@@ -1341,10 +1673,12 @@ impl SaveAs {
     pub fn animating(&self, now: Instant) -> bool {
         ![
             &self.audio_h,
+            &self.motion_h,
             &self.pages_h,
             &self.format_h,
             &self.flatten_h,
             &self.resolution_h,
+            &self.duration_h,
             &self.quality_h,
             &self.warn_h,
         ]
@@ -1460,7 +1794,40 @@ const STILL_KINDS: &[&str] = &["png", "jpeg", "avif"];
 /// what is being written is there to read — the picker simply has nothing to
 /// pick between yet (§6 M9 adds the image tab).
 const DOC_KINDS: &[&str] = &["pdf"];
+
+/// The resolution row's *other* vocabulary (§6 M11): a model's picture is
+/// rendered at a multiple of the window, because that is the only size a shot
+/// composed with a camera has.
+pub const SCALE_WORDS: [&str; 3] = ["1×", "2×", "4×"];
+const SCALE_LADDER: [u32; 3] = [1, 2, 4];
+/// 2× is the default `s` writes at too, so Save-as opens on what the key does.
+const SCALE_DEFAULT_ROW: usize = 1;
+
+/// A drawing's own scale ladder (§6 M12) — one rung longer than a model's,
+/// because a vector has detail all the way up and an 8× icon is a real ask.
+pub const SVG_SCALE_WORDS: [&str; 4] = ["1×", "2×", "4×", "8×"];
+const SVG_SCALE_LADDER: [u32; 4] = [1, 2, 4, 8];
+const SVG_SCALE_DEFAULT_ROW: usize = 1;
+
+/// A drawing saves as a drawing. One segment rather than none, for the reason
+/// [`DOC_KINDS`] gives.
+const DRAWING_KINDS: &[&str] = &["svg"];
 const ANIM_KINDS: &[&str] = &["avif", "gif", "webp", "apng"];
+/// A turntable's formats (§6 M14). webm first: it is the smallest of the four
+/// by a distance at this quality, and a turn of a matcap render is exactly the
+/// flat-shaded content VP9 is best at.
+const TURN_KINDS: &[&str] = &["webm", "mp4", "gif", "webp"];
+/// The duration row's vocabulary — six rungs, in the unit they are asked about.
+/// Like the dpi numbers, they need no translating into words: everybody knows
+/// how long four seconds is. A format takes the *slice* of this it can reach
+/// (`TurnFormat::duration_rungs`), which is the quality ladder's own grammar.
+pub const DURATION_WORDS: [&str; 6] = ["1 s", "2 s", "4 s", "8 s", "15 s", "30 s"];
+
+/// Is this knob the duration row's? Its words are a slice of [`DURATION_WORDS`]
+/// rather than the whole array, so it is told apart by where they *start*.
+fn is_duration(words: &'static [&'static str]) -> bool {
+    std::ptr::eq(words.as_ptr(), DURATION_WORDS.as_ptr())
+}
 const VIDEO_KINDS: &[&str] = &["mp4", "webm", COPY_ROW];
 const AUDIO_KINDS: &[&str] = &["m4a", "mp3", "opus", "flac", "wav"];
 
@@ -1492,6 +1859,8 @@ const AUDIO_ID: usize = 100;
 const PAGES_ID: usize = 102;
 const FLATTEN_ID: usize = 104;
 const RESOLUTION_ID: usize = 106;
+const DURATION_ID: usize = 108;
+const MOTION_ID: usize = 112;
 const TAB_ID: usize = 110;
 const CLOSE_ID: usize = 120;
 const SAVE_ID: usize = 121;
@@ -1509,6 +1878,9 @@ pub fn hover_id(target: Target) -> usize {
         Target::Flatten(false) => FLATTEN_ID,
         Target::Flatten(true) => FLATTEN_ID + 1,
         Target::Resolution(_) => RESOLUTION_ID,
+        Target::Duration(_) => DURATION_ID,
+        Target::Motion(false) => MOTION_ID,
+        Target::Motion(true) => MOTION_ID + 1,
         Target::Tab(Tab::Primary) => TAB_ID,
         Target::Tab(Tab::Image) => TAB_ID + 1,
         Target::Close => CLOSE_ID,
@@ -1569,12 +1941,16 @@ pub struct Layout {
     /// The centre line the title and the close button share.
     pub header_y: f32,
     pub tabs: Option<Seg>,
+    /// The motion picker (2026-08-08): turntable or print.
+    pub motion: Option<Seg>,
     pub audio: Option<Seg>,
     pub pages: Option<Seg>,
     pub format: Option<Seg>,
     pub flatten: Option<Seg>,
     /// The resolution slider's track.
     pub resolution: Option<Rect>,
+    /// The turntable duration slider's track (§6 M14).
+    pub duration: Option<Rect>,
     /// The slider's track — the full width it can be dragged along.
     pub quality: Option<Rect>,
     pub name: Rect,
@@ -1603,10 +1979,12 @@ pub fn layout(area: Rect, d: &SaveAs, now: Instant) -> Layout {
     // ones from their own contents.
     let tabs_h = if d.media.has_tabs() { TABS_H + ROW_GAP } else { 0.0 };
     let audio_h = d.audio_h.value(now);
+    let motion_h = d.motion_h.value(now);
     let pages_h = d.pages_h.value(now);
     let format_h = d.format_h.value(now);
     let flatten_h = d.flatten_h.value(now);
     let resolution_h = d.resolution_h.value(now);
+    let duration_h = d.duration_h.value(now);
     let quality_h = d.quality_h.value(now);
     let name_h = LABEL_H + FIELD_H + ACTION_GAP;
     let warn_h = d.warn_h.value(now);
@@ -1614,11 +1992,13 @@ pub fn layout(area: Rect, d: &SaveAs, now: Instant) -> Layout {
     let height = PAD * 2.0
         + HEADER_H
         + tabs_h
+        + motion_h
         + audio_h
         + pages_h
         + format_h
         + flatten_h
         + resolution_h
+        + duration_h
         + quality_h
         + name_h
         + warn_h
@@ -1647,6 +2027,8 @@ pub fn layout(area: Rect, d: &SaveAs, now: Instant) -> Layout {
     };
 
     let tabs = (tabs_h > 0.0).then(|| Seg::new(top_of(band(Stop::Tabs, tabs_h, &mut y), 0.0, TABS_H), 2));
+    let motion_band = band(Stop::Motion, motion_h, &mut y);
+    let motion = (motion_h > 0.0).then(|| Seg::new(top_of(motion_band, LABEL_H, SEG_H), 2));
     let audio_band = band(Stop::Audio, audio_h, &mut y);
     let audio = (audio_h > 0.0).then(|| Seg::new(top_of(audio_band, LABEL_H, SEG_H), 2));
     let pages_band = band(Stop::Pages, pages_h, &mut y);
@@ -1659,6 +2041,9 @@ pub fn layout(area: Rect, d: &SaveAs, now: Instant) -> Layout {
     let resolution_band = band(Stop::Resolution, resolution_h, &mut y);
     let resolution =
         (resolution_h > 0.0).then(|| top_of(resolution_band, SLIDER_LEAD + LABEL_H, SLIDER_H));
+    let duration_band = band(Stop::Duration, duration_h, &mut y);
+    let duration =
+        (duration_h > 0.0).then(|| top_of(duration_band, SLIDER_LEAD + LABEL_H, SLIDER_H));
     let quality_band = band(Stop::Quality, quality_h, &mut y);
     let quality = (quality_h > 0.0).then(|| top_of(quality_band, SLIDER_LEAD + LABEL_H, SLIDER_H));
     let name = top_of(band(Stop::Name, name_h, &mut y), LABEL_H, FIELD_H);
@@ -1678,11 +2063,13 @@ pub fn layout(area: Rect, d: &SaveAs, now: Instant) -> Layout {
         close,
         header_y,
         tabs,
+        motion,
         audio,
         pages,
         format,
         flatten,
         resolution,
+        duration,
         quality,
         name,
         warn,
@@ -1711,6 +2098,13 @@ pub fn hit(area: Rect, d: &SaveAs, pos: egui::Pos2, now: Instant) -> Option<Targ
     if let Some(seg) = &l.tabs {
         if let Some(i) = seg.hit(pos) {
             return Some(Target::Tab(if i == 0 { Tab::Primary } else { Tab::Image }));
+        }
+    }
+    if let Some(seg) = &l.motion {
+        if l.open(Stop::Motion, LABEL_H + SEG_H + ROW_GAP) {
+            if let Some(i) = seg.hit(pos) {
+                return Some(Target::Motion(i == 1));
+            }
         }
     }
     if let Some(seg) = &l.audio {
@@ -1746,6 +2140,13 @@ pub fn hit(area: Rect, d: &SaveAs, pos: egui::Pos2, now: Instant) -> Option<Targ
             && track.contains(pos)
         {
             return Some(Target::Resolution(track_t(track, pos.x)));
+        }
+    }
+    if let Some(track) = l.duration {
+        if l.open(Stop::Duration, SLIDER_LEAD + LABEL_H + SLIDER_H + ROW_GAP)
+            && track.contains(pos)
+        {
+            return Some(Target::Duration(track_t(track, pos.x)));
         }
     }
     // Generous vertically: a 26 pt band is a comfortable grab for a line that
@@ -1826,6 +2227,28 @@ pub fn draw(painter: &Painter, area: Rect, d: &SaveAs, hovers: &Hovers, now: Ins
             d.mute as usize,
             d.focus == Stop::Audio,
             &|i| hover_id(Target::Audio(i == 1)),
+            &|_| true,
+            hovers,
+            FONT_SIZE,
+        );
+    }
+
+    if let (Some(seg), Some(band)) = (&l.motion, l.band(Stop::Motion)) {
+        let p = painter.with_clip_rect(band);
+        draw_label(
+            &p,
+            seg.strip,
+            "Motion",
+            d.focus == Stop::Motion,
+            Some((d.motion_note().to_string(), false)),
+        );
+        draw_seg(
+            &p,
+            seg,
+            &["Turntable", "Print"],
+            usize::from(d.motion == crate::turntable::Motion::Print),
+            d.focus == Stop::Motion,
+            &|i| hover_id(Target::Motion(i == 1)),
             &|_| true,
             hovers,
             FONT_SIZE,
@@ -1914,6 +2337,20 @@ pub fn draw(painter: &Painter, area: Rect, d: &SaveAs, hovers: &Hovers, now: Ins
             Some((knob.label(), false)),
         );
         draw_slider(&p, track, &knob, d.focus == Stop::Resolution, hovers);
+    }
+
+    if let (Some(track), Some(knob), Some(band)) =
+        (l.duration, d.duration_knob(), l.band(Stop::Duration))
+    {
+        let p = painter.with_clip_rect(band);
+        draw_label(
+            &p,
+            track,
+            "Duration",
+            d.focus == Stop::Duration,
+            Some((knob.label(), false)),
+        );
+        draw_slider(&p, track, &knob, d.focus == Stop::Duration, hovers);
     }
 
     if let (Some(track), Some(knob), Some(band)) = (l.quality, d.knob(), l.band(Stop::Quality)) {
@@ -2087,8 +2524,13 @@ fn draw_seg(
 fn draw_slider(painter: &Painter, track: Rect, knob: &Knob, focused: bool, hovers: &Hovers) {
     // The resolution row is the same control with a different vocabulary, and
     // it is told apart by the words it is wearing rather than by a flag.
-    let id = if std::ptr::eq(knob.words, &DPI_WORDS[..]) {
+    let id = if std::ptr::eq(knob.words, &DPI_WORDS[..])
+        || std::ptr::eq(knob.words, &SCALE_WORDS[..])
+        || std::ptr::eq(knob.words, &SVG_SCALE_WORDS[..])
+    {
         RESOLUTION_ID
+    } else if is_duration(knob.words) {
+        DURATION_ID
     } else {
         SLIDER_ID
     };
@@ -3209,6 +3651,357 @@ mod tests {
             hit(area(), &d, open.quality.expect("track").center(), done),
             Some(Target::Quality(_))
         ));
+    }
+
+    /// §6 M11: a model's picture rows are png/jpeg/avif, a scale ladder that
+    /// opens on the same 2× the `s` key writes at, a quality knob and a name —
+    /// and §6 M14 put them on the **image tab**, where the card still opens.
+    #[test]
+    fn a_models_card_is_the_picture_rows_and_a_scale_ladder() {
+        let d = SaveAs::model(false);
+        assert!(d.media.has_tabs(), "the turntable is the other answer");
+        assert_eq!(d.tab, Tab::Image, "and the picture is where `s` would go");
+        assert_eq!(
+            d.stops(),
+            vec![Stop::Tabs, Stop::Format, Stop::Resolution, Stop::Name, Stop::Save]
+        );
+        assert_eq!(d.kinds(), STILL_KINDS);
+        // png has no quality, so the knob comes and goes with the format —
+        // and the resolution row never does.
+        assert!(d.has_resolution());
+        assert!(!d.has_quality());
+        assert!(!d.has_pages_choice() && !d.has_flatten_choice() && !d.has_audio_choice());
+
+        let knob = d.resolution_knob().expect("a scale ladder");
+        assert_eq!(knob.words, &SCALE_WORDS[..]);
+        assert_eq!(d.scale(), 2);
+        assert_eq!(knob.word(), "default", "2× is where it opens");
+        assert!(knob.value.contains("2×"));
+        assert_eq!(d.what(), What::Model { format: Format::Png, scale: 2 });
+        assert_eq!(d.ext(), "png");
+
+        // The ladder is three rungs and it clamps rather than wrapping.
+        let mut d = SaveAs::model(false);
+        d.set_dpi_t(0.0);
+        assert_eq!(d.scale(), 1);
+        d.set_dpi_t(1.0);
+        assert_eq!(d.scale(), 4);
+        d.step_value(1);
+        assert_eq!(d.scale(), 4, "clamped at the top");
+
+        // jpeg brings a quality row with it, and `save-as=jpeg` reaches it.
+        let mut d = SaveAs::model(false);
+        assert!(d.select("jpeg"));
+        assert!(d.has_quality());
+        assert_eq!(d.what(), What::Model { format: Format::Jpeg(JPEG_DEFAULT_QUALITY), scale: 2 });
+        assert_eq!(d.ext(), "jpg");
+        assert!(d.select("avif"));
+        assert_eq!(d.ext(), "avif");
+        assert!(!d.select("pdf"), "a model has no document to save");
+
+        // `0` puts the scale back where it opened.
+        let mut d = SaveAs::model(false);
+        d.set_dpi_t(1.0);
+        d.reset();
+        assert_eq!(d.scale(), 2);
+    }
+
+    /// §6 M14: the model's other tab is a **turntable** — four formats, a
+    /// duration ladder that opens on four seconds, no quality row and no scale
+    /// row, and a job that says how long the turn is rather than how big.
+    #[test]
+    fn a_models_animation_tab_is_a_turntable_with_a_duration() {
+        use crate::turntable::{Motion, TurnFormat};
+
+        let mut d = SaveAs::model(false);
+        d.set_tab(Tab::Primary);
+        assert_eq!(d.media.primary_tab(), "Animation");
+        assert_eq!(d.kinds(), TURN_KINDS);
+        assert_eq!(
+            d.stops(),
+            vec![Stop::Tabs, Stop::Format, Stop::Duration, Stop::Name, Stop::Save]
+        );
+        // No quality and no scale: the encoder's settings are the container's
+        // own, and a turn is rendered at the view's size (§6 M14).
+        assert!(!d.has_quality() && !d.has_resolution());
+
+        let knob = d.duration_knob().expect("a duration ladder");
+        assert_eq!(
+            knob.words,
+            &DURATION_WORDS[..],
+            "a video container reaches every rung"
+        );
+        assert_eq!(knob.word(), "default", "4 s is where it opens");
+        assert_eq!(d.seconds(), 4);
+        assert_eq!(
+            d.what(),
+            What::Turntable {
+                format: TurnFormat::Webm,
+                seconds: 4,
+                motion: Motion::Turntable
+            }
+        );
+        assert_eq!(d.ext(), "webm");
+        // 120 frames at 30 fps, which is what the row says out loud.
+        assert!(knob.value.contains("120 frames"), "{}", knob.value);
+
+        // The ladder clamps at both ends, like every other rung ladder here —
+        // and the arrows only reach it while the focus is on its row, which is
+        // the card's one axis rule (`step_value`).
+        d.focus = Stop::Duration;
+        d.step_value(-1);
+        assert_eq!(d.seconds(), 2);
+        d.step_value(-1);
+        assert_eq!(d.seconds(), 1);
+        d.step_value(-1);
+        assert_eq!(d.seconds(), 1, "clamped at the bottom");
+        d.set_duration_t(1.0);
+        assert_eq!(d.seconds(), 30, "and the top of the ladder is half a minute");
+        assert!(
+            d.duration_knob().expect("knob").value.contains("900 frames"),
+            "the note tells the truth about a long turn"
+        );
+
+        // A gif turns at 20 fps, because a gif's delay is in centiseconds — and
+        // it takes the **slice** of the ladder it can hold (2026-08-08): the two
+        // long rungs are a file this viewer would truncate on reopen, so a gif
+        // stops at eight seconds and the 30 s selection comes down with it.
+        assert!(d.select("gif"));
+        assert_eq!(d.ext(), "gif");
+        assert_eq!(
+            d.duration_knob().expect("knob").words,
+            &DURATION_WORDS[..4],
+            "a picture format's ladder is four rungs"
+        );
+        assert_eq!(
+            d.what(),
+            What::Turntable {
+                format: TurnFormat::Gif,
+                seconds: 8,
+                motion: Motion::Turntable
+            }
+        );
+        assert!(d
+            .duration_knob()
+            .expect("knob")
+            .value
+            .contains("160 frames at 20 fps"));
+        // …and the slider's right-hand end is that eighth second, not a rung
+        // that is not drawn.
+        d.set_duration_t(1.0);
+        assert_eq!(d.seconds(), 8);
+        // Crossing back to a video container does *not* restore the 30: what the
+        // card shows is what it will write.
+        assert!(d.select("mp4"));
+        assert_eq!(d.seconds(), 8);
+
+        // `save-as=png` from a script crosses back to the picture, which is
+        // where the still formats live (`select` walks both tabs).
+        assert!(d.select("png"));
+        assert_eq!(d.tab, Tab::Image);
+        assert_eq!(d.what(), What::Model { format: Format::Png, scale: 2 });
+
+        // `0` puts the card back on the tab it opened on — the picture.
+        let mut d = SaveAs::model(false);
+        d.set_tab(Tab::Primary);
+        d.set_duration_t(1.0);
+        d.reset();
+        assert_eq!(d.tab, Tab::Image);
+        assert_eq!(d.seconds(), 4);
+    }
+
+    /// **The motion row** (2026-08-08, decided with Brian): a G-code file's
+    /// Animation tab asks *which* animation — a turn of the camera, or the
+    /// print drawing itself — and a mesh's does not have the row at all,
+    /// because a surface has no print order (M9's absent-not-disabled rule).
+    #[test]
+    fn a_toolpath_animation_tab_asks_which_motion_and_a_meshs_does_not() {
+        use crate::turntable::{Motion, TurnFormat};
+
+        let mut d = SaveAs::model(true);
+        d.set_tab(Tab::Primary);
+        assert!(d.has_motion_choice());
+        assert_eq!(
+            d.stops(),
+            vec![
+                Stop::Tabs,
+                Stop::Motion,
+                Stop::Format,
+                Stop::Duration,
+                Stop::Name,
+                Stop::Save
+            ]
+        );
+        // It opens on the turn, which is what a model's animation tab has
+        // always written.
+        assert_eq!(d.motion, Motion::Turntable);
+        assert_eq!(
+            d.what(),
+            What::Turntable {
+                format: TurnFormat::Webm,
+                seconds: 4,
+                motion: Motion::Turntable
+            }
+        );
+        assert_eq!(d.motion_note(), "camera turns · part still");
+
+        // `→` on the row crosses to the print, and back — a two-word row is a
+        // toggle whichever direction the arrow points.
+        d.focus = Stop::Motion;
+        d.step_value(1);
+        assert_eq!(d.motion, Motion::Print);
+        assert_eq!(d.motion_note(), "part draws · camera still");
+        assert_eq!(
+            d.what(),
+            What::Turntable {
+                format: TurnFormat::Webm,
+                seconds: 4,
+                motion: Motion::Print
+            }
+        );
+        // The rest of the row grammar is untouched: the same formats, the same
+        // duration ladder, the same extension.
+        assert_eq!(d.kinds(), TURN_KINDS);
+        assert_eq!(d.seconds(), 4);
+        assert_eq!(d.ext(), "webm");
+        d.step_value(-1);
+        assert_eq!(d.motion, Motion::Turntable);
+
+        // The picture tab never has it: a still of a model is a still.
+        d.set_tab(Tab::Image);
+        assert!(!d.has_motion_choice());
+        assert!(!d.stops().contains(&Stop::Motion));
+
+        // `0` puts it back on the turn.
+        d.set_tab(Tab::Primary);
+        d.step_value(1);
+        d.focus = Stop::Motion;
+        d.step_value(1);
+        d.reset();
+        assert_eq!(d.motion, Motion::Turntable);
+
+        // **A mesh has no row.** Not a disabled one — none.
+        let mut mesh = SaveAs::model(false);
+        mesh.set_tab(Tab::Primary);
+        assert!(!mesh.has_motion_choice());
+        assert!(!mesh.stops().contains(&Stop::Motion));
+        assert_eq!(
+            mesh.stops(),
+            vec![Stop::Tabs, Stop::Format, Stop::Duration, Stop::Name, Stop::Save]
+        );
+    }
+
+    /// …and the row is a real target for the pointer once it has finished
+    /// opening, on the same rule every other row that comes and goes follows.
+    #[test]
+    fn the_motion_row_is_clickable_once_it_has_opened() {
+        let mut d = SaveAs::model(true);
+        d.set_tab(Tab::Primary);
+        d.settle_anim();
+        let now = Instant::now();
+        let l = layout(area(), &d, now);
+        let seg = l.motion.as_ref().expect("a motion row");
+        assert_eq!(
+            hit(area(), &d, seg.cells[1].center(), now),
+            Some(Target::Motion(true))
+        );
+        assert_eq!(
+            hit(area(), &d, seg.cells[0].center(), now),
+            Some(Target::Motion(false))
+        );
+        // A press anywhere on it moves the keyboard there too.
+        assert_eq!(Target::Motion(true).stop(), Some(Stop::Motion));
+        // The two segments are two hover targets, not one.
+        assert_ne!(hover_id(Target::Motion(true)), hover_id(Target::Motion(false)));
+
+        // …and `save-as=print` reaches it from a script, since the row has no
+        // key of its own (§8).
+        let mut d = SaveAs::model(true);
+        assert!(d.select("print"), "a toolpath can be printed");
+        assert_eq!(d.tab, Tab::Primary);
+        assert_eq!(d.motion, crate::turntable::Motion::Print);
+        assert!(d.select("turntable"));
+        assert_eq!(d.motion, crate::turntable::Motion::Turntable);
+        let mut mesh = SaveAs::model(false);
+        assert!(!mesh.select("print"), "a mesh has no print to export");
+        assert_eq!(mesh.tab, Tab::Image, "and the card has not moved");
+        assert!(!SaveAs::still(Format::Png).select("print"));
+
+        // A mesh has nothing there to press.
+        let mut mesh = SaveAs::model(false);
+        mesh.set_tab(Tab::Primary);
+        mesh.settle_anim();
+        assert!(layout(area(), &mesh, now).motion.is_none());
+    }
+
+    /// §6 M12: a drawing's card is the PDF's shape with a drawing's answers —
+    /// an SVG tab that asks only for a name, and an image tab whose scale
+    /// ladder runs one rung further than a model's.
+    #[test]
+    fn a_drawings_card_is_a_name_on_one_tab_and_a_scale_ladder_on_the_other() {
+        let d = SaveAs::drawing();
+        assert!(d.media.has_tabs());
+        assert_eq!(d.media.primary_tab(), "SVG");
+        assert_eq!(d.media.image_tab(), "Image");
+        // The SVG tab: no format to pick (there is one answer and it is "svg"),
+        // no resolution, no quality — a name and a Save.
+        assert_eq!(d.tab, Tab::Primary);
+        assert!(!d.has_format_choice());
+        assert!(!d.has_resolution() && !d.has_quality());
+        assert!(!d.has_pages_choice() && !d.has_flatten_choice() && !d.has_audio_choice());
+        assert_eq!(d.stops(), vec![Stop::Tabs, Stop::Name, Stop::Save]);
+        assert_eq!(d.what(), What::Drawing);
+        assert_eq!(d.ext(), "svg");
+        assert_eq!(d.kinds(), DRAWING_KINDS);
+
+        // The image tab: png/jpeg/avif, the scale ladder, a quality knob when
+        // the format has one, a name.
+        let d = SaveAs::drawing().on_image_tab();
+        assert_eq!(d.tab, Tab::Image);
+        assert_eq!(d.kinds(), STILL_KINDS);
+        assert_eq!(
+            d.stops(),
+            vec![Stop::Tabs, Stop::Format, Stop::Resolution, Stop::Name, Stop::Save]
+        );
+        let knob = d.resolution_knob().expect("a scale ladder");
+        assert_eq!(knob.words, &SVG_SCALE_WORDS[..]);
+        assert_eq!(knob.words.len(), 4, "a drawing reaches 8×");
+        assert_eq!(d.scale(), 2, "and opens on 2×, like every other picture of a document");
+        assert_eq!(knob.word(), "default");
+        assert!(knob.value.contains("2×"), "a drawing counts in its own units: {}", knob.value);
+        assert!(!knob.value.contains("dpi"), "a drawing has no dots per inch: {}", knob.value);
+        assert_eq!(d.what(), What::Raster { format: Format::Png, scale: 2 });
+        assert_eq!(d.ext(), "png");
+
+        // The ladder clamps at both ends, and the top one is the new rung.
+        let mut d = SaveAs::drawing().on_image_tab();
+        d.set_dpi_t(0.0);
+        assert_eq!(d.scale(), 1);
+        d.set_dpi_t(1.0);
+        assert_eq!(d.scale(), 8);
+        d.step_value(1);
+        assert_eq!(d.scale(), 8, "clamped at the top");
+
+        // `save-as=jpeg` crosses to the tab the format lives on (§8).
+        let mut d = SaveAs::drawing();
+        assert!(d.select("jpeg"));
+        assert_eq!(d.tab, Tab::Image);
+        assert!(d.has_quality());
+        assert_eq!(
+            d.what(),
+            What::Raster {
+                format: Format::Jpeg(JPEG_DEFAULT_QUALITY),
+                scale: 2
+            }
+        );
+        assert!(!d.select("pdf"), "a drawing is not a document");
+
+        // `0` puts the scale and the tab back where they opened.
+        let mut d = SaveAs::drawing().on_image_tab();
+        d.set_dpi_t(1.0);
+        d.reset();
+        assert_eq!(d.scale(), 2);
+        assert_eq!(d.tab, Tab::Image, "it opened on the image tab");
     }
 
     #[test]

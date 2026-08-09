@@ -70,12 +70,12 @@ commands! {
     PlayPause,        "play-pause",       "Play / pause",              Transport;
     ShuttleReverse,   "shuttle-reverse",  "Shuttle reverse",           Transport;
     ShuttleForward,   "shuttle-forward",  "Shuttle forward",           Transport;
-    SkipBack,         "skip-back",        "Skip back 10 s",            Transport;
-    SkipForward,      "skip-forward",     "Skip forward 10 s",         Transport;
+    SkipBack,         "skip-back",        "Skip back 10 s, or 10 layers",  Transport;
+    SkipForward,      "skip-forward",     "Skip forward 10 s, or 10 layers", Transport;
     PrevEdge,         "prev-edge",        "Previous edge",             Transport;
     NextEdge,         "next-edge",        "Next edge",                 Transport;
-    StepBack,         "step-back",        "Step back one frame",       Transport;
-    StepForward,      "step-forward",     "Step forward one frame",    Transport;
+    StepBack,         "step-back",        "Step back a frame, or a command", Transport;
+    StepForward,      "step-forward",     "Step forward a frame, or a command", Transport;
     Mute,             "mute",             "Mute",                      Transport;
     VolumeUp,         "volume-up",        "Volume up",                 Transport;
     VolumeDown,       "volume-down",      "Volume down",               Transport;
@@ -89,8 +89,8 @@ commands! {
     PageDown,         "page-down",        "Next page",                 Navigation;
     // A *folder* page: ten files at a time, which is what PgUp/PgDn mean
     // everywhere there is a list and no document to page through.
-    JumpBack,         "jump-back",        "Back 10 files",             Navigation;
-    JumpForward,      "jump-forward",     "Forward 10 files",          Navigation;
+    JumpBack,         "jump-back",        "Back 10 files, or one layer", Navigation;
+    JumpForward,      "jump-forward",     "Forward 10 files, or one layer", Navigation;
     PageFirst,        "page-first",       "First page",                Navigation;
     PageLast,         "page-last",        "Last page",                 Navigation;
 
@@ -101,6 +101,14 @@ commands! {
     ZoomActual,       "zoom-actual",      "Zoom to 100%",              View;
     ZoomDouble,       "zoom-double",      "Zoom to 200%",              View;
     ToggleInfo,       "toggle-info",      "Info panel",                View;
+    CycleBackground,  "cycle-background", "Background behind alpha",   View;
+    // §6 M14. One key for the whole control: it turns the plane on, then walks
+    // it round the three axes, then puts it away — because "is it cut" and
+    // "which way" are the same question asked one press apart.
+    SectionPlane,     "section-plane",    "Section plane: x / y / z / off", View;
+    // `W` (2026-08-08). The plane and its position hold still and the half you
+    // are looking at swaps — one key, not a second axis ladder.
+    FlipSection,      "flip-section",     "Flip the cut to the other side", View;
     Fullscreen,       "fullscreen",       "Fullscreen",                View;
     ToggleEdit,       "toggle-edit",      "Edit mode",                 View;
 

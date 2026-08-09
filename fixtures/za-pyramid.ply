@@ -1,0 +1,21 @@
+ply
+format ascii 1.0
+comment delightviewer M11 fixture: a square pyramid
+element vertex 5
+property float x
+property float y
+property float z
+element face 6
+property list uchar int vertex_indices
+end_header
+0 0 0
+30 0 0
+30 30 0
+0 30 0
+15 15 24
+3 0 3 2
+3 0 2 1
+3 0 1 4
+3 1 2 4
+3 2 3 4
+3 3 0 4

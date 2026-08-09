@@ -49,6 +49,10 @@ const NAME_GAP: f32 = 12.0;
 /// The name is the one field that can be arbitrarily long; past this it is
 /// elided, so the fields on the right never move.
 const MAX_NAME: f32 = 340.0;
+/// The room the name keeps whatever the facts want — a mark and a character or
+/// two of it. Below this the facts start giving way instead, which is the only
+/// case where they do.
+const MIN_NAME: f32 = 44.0;
 
 /// Where the dates were drawn, so the caller can hover them for the raw stamp.
 pub type DateHit = Rect;
@@ -95,8 +99,44 @@ pub fn draw_bar(
     // — a longer date must not push the size off the end of the bar.
     let mut fields: Vec<String> = Vec::with_capacity(4);
     fields.push(meta.format.clone());
-    if let Some((w, h)) = meta.dimensions {
-        fields.push(format!("{w} × {h}"));
+    if let Some(field) = dimension_field(meta) {
+        fields.push(field);
+    }
+    // A model's facts (§6 M11), in the order they are asked about: how big is
+    // it, how heavy is the mesh, will it print, and what will it cost in
+    // filament. The last one is absent when there is no volume to quote, which
+    // is the same silence `rows()` keeps for the same reason.
+    if let Some(m) = &meta.model {
+        fields.push(m.triangle_field());
+        fields.push(m.watertight_field().to_string());
+        if let Some(field) = m.volume_field() {
+            fields.push(field);
+        }
+    }
+    // A print's facts (§6 M14), the mesh's rule exactly: how big, how it is
+    // built, and what it costs. The estimate is absent where the slicer's
+    // comments did not carry one.
+    if let Some(g) = &meta.gcode {
+        fields.push(g.layer_field());
+        if let Some(field) = g.estimate_field() {
+            fields.push(field);
+        }
+    }
+    // A typeface's facts (§6 M13): what it is called, how much of it there
+    // is, and — only for a collection, where it is a fact rather than a
+    // formality — how many faces the file holds.
+    if let Some(f) = &meta.font {
+        fields.push(f.name_field());
+        fields.push(f.glyph_field());
+        fields.push(f.upem_field());
+        if let Some(field) = f.faces_field() {
+            fields.push(field);
+        }
+        // The weight axis, for a variable face — which is what the sheet's
+        // waterfall is now *of*, so the bar names the range the picture walks.
+        if let Some(field) = f.weight_field() {
+            fields.push(field);
+        }
     }
     fields.push(dlv_doc::meta::human_size(meta.size_bytes));
     let dates = meta.dates();
@@ -108,11 +148,28 @@ pub fn draw_bar(
     // arbitrarily long and the only one the eye can reconstruct from an
     // ellipsis — "IMG_20250915_10…" is still recognizably the file you are
     // looking at, where a truncated resolution is a wrong number.
-    let fields_w: f32 = fields
-        .iter()
-        .map(|f| text_width_in(painter, f, font.clone()))
-        .sum::<f32>()
-        + FIELD_GAP * (fields.len().saturating_sub(1)) as f32;
+    let width_of = |fields: &[String]| -> f32 {
+        fields
+            .iter()
+            .map(|f| text_width_in(painter, f, font.clone()))
+            .sum::<f32>()
+            + FIELD_GAP * (fields.len().saturating_sub(1)) as f32
+    };
+    let mut fields_w = width_of(&fields);
+
+    // …and when even the facts do not fit, the **first** one gives way rather
+    // than running off the left edge over the name (§6 M13 found this with a
+    // `NotoSansCJK-Regular.ttc`: six fields, one of them "65535 glyphs"). The
+    // fields are drawn right to left, so the first is the leftmost and the
+    // most general — "OpenType" is the one whose loss costs the reader least,
+    // and the sheet behind it says the same thing anyway.
+    let room = bar.right() - MARGIN - x - NAME_GAP - MIN_NAME;
+    if fields_w > room && !fields.is_empty() {
+        let first = text_width_in(painter, &fields[0], font.clone());
+        let allowed = first - (fields_w - room);
+        fields[0] = elide(painter, &fields[0], &font, allowed);
+        fields_w = width_of(&fields);
+    }
     let name_room = (bar.right() - MARGIN - fields_w - NAME_GAP - x).min(MAX_NAME);
     painter.text(
         egui::pos2(x, mid),
@@ -159,6 +216,33 @@ pub fn draw_bar(
     date_rect
 }
 
+/// The size field, which on a camera RAW says what it is the size **of**.
+///
+/// The bar carries no labels — it is four facts in a row, read as a sentence —
+/// so a qualification has to ride inside the value or it does not exist. A
+/// forty-megapixel RAW whose embedded preview is 1620 × 1080 would otherwise
+/// print a small number for a big file, which is a lie a photographer would
+/// act on (§6 M10).
+fn dimension_field(meta: &Meta) -> Option<String> {
+    // A mesh is measured in millimetres in three directions, and it says so in
+    // the value for exactly the RAW's reason: "20 × 20 × 20" with no unit on a
+    // bar with no labels is a number nobody can act on, and mm is a *decision*
+    // for three of the four formats (§6 M11) rather than something read out of
+    // the file.
+    if let Some(m) = &meta.model {
+        return Some(m.size_field());
+    }
+    if let Some(g) = &meta.gcode {
+        return Some(g.size_field());
+    }
+    let (w, h) = meta.dimensions?;
+    Some(if meta.preview_dimensions {
+        format!("embedded preview {w} × {h}")
+    } else {
+        format!("{w} × {h}")
+    })
+}
+
 /// The transport's scrim, flipped: opaque at the top edge, gone by the time it
 /// reaches the picture. Painted rather than a card, so the bar has no bottom
 /// edge to read as a box sitting on the image.
@@ -200,7 +284,15 @@ pub fn draw_date_tooltip(painter: &Painter, anchor: Rect, raw: &str) {
 /// rather than binary search: the strings here are a few dozen characters and
 /// the bar is drawn at most once a frame.
 fn elide(painter: &Painter, text: &str, font: &FontId, max: f32) -> String {
-    if max <= 0.0 || text_width_in(painter, text, font.clone()) <= max {
+    // No room at all is a real answer, and the mark is what says so. It used
+    // to return the whole name, which drew it *over* the facts — invisible
+    // until a file turned up whose name and facts together were wider than the
+    // bar, which is exactly what a font's five fields and a
+    // `NotoSansCJK-Regular.ttc` are (§6 M13).
+    if max <= 0.0 {
+        return ELLIPSIS.to_string();
+    }
+    if text_width_in(painter, text, font.clone()) <= max {
         return text.to_string();
     }
     let mut chars: Vec<char> = text.chars().collect();
@@ -305,6 +397,44 @@ mod tests {
         });
     }
 
+    /// A camera RAW's number goes out saying what it is a number of (§6 M10).
+    /// The bar has no labels — it is four facts in a row — so the label has to
+    /// ride inside the value or it does not exist.
+    #[test]
+    fn a_raws_dimensions_say_they_are_the_previews() {
+        let raw = Meta {
+            file_name: "IMG_0042.CR3".into(),
+            format: "CR3 RAW".into(),
+            dimensions: Some((1620, 1080)),
+            preview_dimensions: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            dimension_field(&raw).as_deref(),
+            Some("embedded preview 1620 × 1080")
+        );
+
+        // Everything else is the bare pair it has always been.
+        let jpeg = Meta {
+            dimensions: Some((4000, 3000)),
+            ..Default::default()
+        };
+        assert_eq!(dimension_field(&jpeg).as_deref(), Some("4000 × 3000"));
+        assert_eq!(dimension_field(&Meta::default()), None);
+
+        // The bar still lays out with the longer string in it.
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            let meta = Meta {
+                size_bytes: 1024 * 1024 * 32,
+                modified: Some(std::time::SystemTime::UNIX_EPOCH),
+                ..raw.clone()
+            };
+            let hit = draw_bar(ui.painter(), area(), &meta, 0, 1).expect("dates");
+            assert!(hit.right() <= area().right() - MARGIN + 0.01, "{hit:?}");
+        });
+    }
+
     /// **Every glyph the chrome prints has to exist in the font.**
     ///
     /// egui ships one proportional face and falls back to a tofu box for
@@ -332,6 +462,9 @@ mod tests {
                 // it, and a later edit that reaches for a prettier one has to
                 // find out here rather than on screen.
                 dlv_doc::meta::EDITED_MARK,
+                // A model's own vocabulary (§6 M11): the cubed sign in
+                // "8.0 cm³" and the thin space grouping "12 480 triangles".
+                "\u{00B3}\u{2009}",
             ] {
                 for c in s.chars() {
                     assert!(
@@ -342,6 +475,97 @@ mod tests {
                 }
             }
         });
+    }
+
+    /// §6 M11: a model's dimension field is three numbers and a unit, and the
+    /// mesh facts follow it as their own fields.
+    #[test]
+    fn a_models_bar_says_millimetres_and_grams() {
+        let mut meta = Meta::default();
+        assert_eq!(dimension_field(&meta), None);
+        meta.dimensions = Some((800, 600));
+        assert_eq!(dimension_field(&meta).as_deref(), Some("800 × 600"));
+        // The model's three numbers win over any pixel size that got set:
+        // there is no pixel size a mesh could honestly report.
+        meta.model = Some(dlv_doc::meta::ModelFacts {
+            size_mm: (120.0, 80.4, 45.3),
+            triangles: 12_480,
+            watertight: true,
+            volume_cm3: Some(31.7),
+            pla_grams: Some(39.3),
+            petg_grams: Some(40.2),
+            unit_assumed: true,
+        });
+        assert_eq!(dimension_field(&meta).as_deref(), Some("120 × 80.4 × 45.3 mm"));
+        let facts = meta.model.expect("facts");
+        assert_eq!(facts.triangle_field(), "12\u{2009}480 triangles");
+        assert_eq!(facts.volume_field().as_deref(), Some("31.7 cm³ · 39.3 g PLA"));
+
+        // …and it draws, which is what the glyph test above is protecting.
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            let area = ui.max_rect();
+            draw_bar(ui.painter(), area, &meta, 0, 1);
+        });
+    }
+
+    /// §6 M13: a font has no dimensions to print — the specimen sheet's size
+    /// is the app's, not the file's — so the bar says what a typeface is
+    /// instead, and a collection's face count only when there is more than one.
+    #[test]
+    fn a_fonts_bar_names_the_face_instead_of_a_size() {
+        let mut meta = Meta {
+            font: Some(dlv_doc::vector::font::FontFacts {
+                family: "Caveat".into(),
+                style: "Regular".into(),
+                glyphs: 254,
+                units_per_em: 1000,
+                faces: 1,
+                variable: false,
+                weight_axis: None,
+            }),
+            ..Meta::default()
+        };
+        assert_eq!(dimension_field(&meta), None, "a sheet is not a picture's size");
+        let facts = meta.font.clone().expect("facts");
+        assert_eq!(facts.name_field(), "Caveat Regular");
+        assert_eq!(facts.glyph_field(), "254 glyphs");
+        assert_eq!(facts.upem_field(), "1000 units/em");
+        assert_eq!(facts.faces_field(), None, "one face is not worth a field");
+        assert_eq!(facts.weight_field(), None, "a static face has no axis");
+        // A variable one wears the axis its waterfall walks (the review's
+        // second item), which is a sixth field and gives way like the rest.
+        let mut variable = facts.clone();
+        variable.variable = true;
+        variable.weight_axis = Some((400.0, 700.0));
+        assert_eq!(variable.weight_field().as_deref(), Some("wght 400–700"));
+
+        // The five fields plus a long name is what first pushed the name into
+        // the facts: it must give way to a mark rather than draw over them.
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            let font = FontId::proportional(BAR_FONT);
+            assert_eq!(
+                elide(ui.painter(), "NotoSansCJK-Regular.ttc", &font, -20.0),
+                ELLIPSIS
+            );
+        });
+
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            let area = ui.max_rect();
+            draw_bar(ui.painter(), area, &meta, 0, 1);
+        });
+
+        // A collection says how many faces it kept out of sight (§6 M13 shows
+        // the first one).
+        if let Some(f) = &mut meta.font {
+            f.faces = 6;
+        }
+        assert_eq!(
+            meta.font.expect("facts").faces_field().as_deref(),
+            Some("6 faces")
+        );
     }
 
     /// A file with no stat at all still draws — it simply has no dates box.

@@ -17,6 +17,10 @@ image.workspace = true
 # animated-PNG encoder in the Rust ecosystem worth the name.
 png = "0.18"
 dv-media.workspace = true
+# The one thing a 3MF needs that is impractical to rewrite (§6 M11): deflate.
+# Already in the build behind the png codec, so naming it costs no new
+# compilation — everything else about the zip a 3MF is lives in `model.rs`.
+miniz_oxide = "0.8"
 # `GradeParams` itself (§4.5): the grade the viewer edits IS delightvideo's,
 # so the parameter set and its shader packing cannot drift. dv-core is pure
 # logic and is already in the build through dv-playback.
@@ -45,6 +49,12 @@ resvg = { version = "0.48", default-features = false, features = [
     "system-fonts",
     "svgz",
 ] }
+
+# What a font says about itself (§6 M13): family, style, glyph count, units per
+# em, and how many faces a collection holds. **Not a new dependency** — resvg
+# already builds this exact version through fontdb, so naming it costs no new
+# compilation, exactly as `png` and `miniz_oxide` above do.
+ttf-parser = "0.25"
 
 [dev-dependencies]
 tempfile = "3"

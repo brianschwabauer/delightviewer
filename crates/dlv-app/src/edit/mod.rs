@@ -198,6 +198,31 @@ pub enum Media {
     /// over a page of text is a control with nothing to say. No trim either;
     /// a page has no clock, it has neighbours.
     Document,
+    /// A 3D model (§6 M11). Every annotation tool and the signature, in
+    /// **screen space over a frozen camera** — `Tab` stops the orbit, because
+    /// what you are marking up is a *shot*, the way a clip's mark is anchored
+    /// at a moment rather than to the subject.
+    ///
+    /// No grade, for the document's reason: the colours on screen are the
+    /// shader's, not the file's, and lifting the shadows of a matcap is
+    /// grading the renderer rather than the model. **And no crop**, which is
+    /// the one genuinely new answer here — a crop of a shot you compose with
+    /// the camera *is* the camera, so the tool would be a second, worse
+    /// spelling of the dolly that is already under your hand.
+    Model,
+    /// An SVG (§6 M12). The document's tool set **minus the pixelate**, drawn
+    /// in the drawing's own `viewBox` coordinates and saved as native elements
+    /// spliced into the file's own text (`dlv_doc::svgsave`).
+    ///
+    /// No grade, for the document's reason — the colours are the author's, and
+    /// they are in the source, where a slider has no business. And **no
+    /// pixelate**, which is this milestone's own answer: a mosaic drawn over an
+    /// SVG would leave the words it covered sitting in the markup underneath
+    /// it, and a redaction that can be read with a text editor is not a
+    /// redaction. Rasterizing the document to make it true would turn a drawing
+    /// into a picture, which is not a thing a drawing editor may do behind your
+    /// back — so the tool is absent, and `x` says why.
+    Drawing,
 }
 
 impl Media {
@@ -205,23 +230,47 @@ impl Media {
     /// tool this document does not have means nothing here — it is not a
     /// mis-press to complain about. Only a sound file has none of them: since
     /// the video annotations, everything with a picture takes every tool.
-    pub fn allows(self, _tool: Tool) -> bool {
+    pub fn allows(self, tool: Tool) -> bool {
+        if tool == Tool::Crop {
+            return self.has_crop();
+        }
+        if tool == Tool::Pixelate {
+            return self.has_pixelate();
+        }
         self != Media::Audio
+    }
+
+    /// Is there a redaction to offer? Everything with pixels of its own can be
+    /// mosaicked truthfully; a **drawing** cannot, and [`Media::Drawing`] says
+    /// why.
+    pub fn has_pixelate(self) -> bool {
+        !matches!(self, Media::Audio | Media::Drawing)
+    }
+
+    /// Is there a crop to offer? Everything with pixels of its own has one; a
+    /// model does not, and [`Media::Model`] says why.
+    pub fn has_crop(self) -> bool {
+        !matches!(self, Media::Audio | Media::Model)
     }
 
     /// The toolbar's slots, in order, with the shape slot standing in for
     /// whichever of [`Tool::SHAPES`] is in hand.
     pub fn toolbar(self, shape: Tool) -> Vec<Tool> {
         match self {
-            Media::Still | Media::Animated | Media::Video | Media::Document => {
-                vec![
-                    Tool::Pan,
-                    Tool::Arrow,
-                    shape,
-                    Tool::Signature,
-                    Tool::Pixelate,
-                    Tool::Crop,
-                ]
+            Media::Still
+            | Media::Animated
+            | Media::Video
+            | Media::Document
+            | Media::Model
+            | Media::Drawing => {
+                let mut tools = vec![Tool::Pan, Tool::Arrow, shape, Tool::Signature];
+                if self.has_pixelate() {
+                    tools.push(Tool::Pixelate);
+                }
+                if self.has_crop() {
+                    tools.push(Tool::Crop);
+                }
+                tools
             }
             Media::Audio => Vec::new(),
         }
@@ -230,7 +279,12 @@ impl Media {
     /// Which slot of [`Media::toolbar`] is the shape slot, if any.
     pub fn shape_slot(self) -> Option<usize> {
         match self {
-            Media::Still | Media::Animated | Media::Video | Media::Document => Some(2),
+            Media::Still
+            | Media::Animated
+            | Media::Video
+            | Media::Document
+            | Media::Model
+            | Media::Drawing => Some(2),
             Media::Audio => None,
         }
     }
@@ -250,7 +304,10 @@ impl Media {
     /// says so out loud, because a key that silently does nothing reads as
     /// broken.
     pub fn has_grade(self) -> bool {
-        !matches!(self, Media::Audio | Media::Document)
+        !matches!(
+            self,
+            Media::Audio | Media::Document | Media::Model | Media::Drawing
+        )
     }
 
     /// Does an annotation drawn here get a time window — and therefore does the
@@ -272,6 +329,8 @@ impl Media {
             dlv_doc::DocKind::Video => Media::Video,
             dlv_doc::DocKind::Audio => Media::Audio,
             dlv_doc::DocKind::Pdf => Media::Document,
+            dlv_doc::DocKind::Model => Media::Model,
+            dlv_doc::DocKind::Svg => Media::Drawing,
             _ => Media::Still,
         }
     }
@@ -1313,16 +1372,101 @@ mod tests {
         }
         assert!(Media::Document.has_annotations());
         assert!(!Media::Document.has_grade());
-        // …and it is the only kind with a picture that says no to the grade.
+        // …and only two kinds with a picture say no to the grade: a document,
+        // whose ink is the file's, and a model, whose shading is the viewer's.
         for media in [Media::Still, Media::Animated, Media::Video] {
             assert!(media.has_grade(), "{media:?}");
         }
+        assert!(!Media::Model.has_grade());
+        assert!(!Media::Drawing.has_grade());
         assert!(!Media::Audio.has_grade());
         assert_eq!(Media::from_kind(dlv_doc::DocKind::Pdf), Media::Document);
-        // An SVG never reaches edit mode, and must not be mistaken for one.
-        assert_eq!(Media::from_kind(dlv_doc::DocKind::Svg), Media::Still);
+        // A drawing is its own kind of edit (§6 M12) and must not be mistaken
+        // for a photograph — the difference is a whole save path.
+        assert_eq!(Media::from_kind(dlv_doc::DocKind::Svg), Media::Drawing);
         // It opens on the arrow, like a screenshot does.
         assert_eq!(document(0).tool, Tool::Arrow);
+    }
+
+    /// §6 M12: a drawing is a document, tool for tool, minus the **pixelate**
+    /// — the one tool whose mark an SVG cannot honestly make, since the words
+    /// it covers stay in the markup underneath it.
+    #[test]
+    fn a_drawing_gets_every_tool_but_the_pixelate() {
+        let bar = Media::Drawing.toolbar(Tool::Box);
+        assert!(!bar.contains(&Tool::Pixelate), "{bar:?}");
+        assert_eq!(
+            bar,
+            vec![Tool::Pan, Tool::Arrow, Tool::Box, Tool::Signature, Tool::Crop]
+        );
+        // Dropping an entry from the middle must not move the shape slot.
+        assert_eq!(Media::Drawing.shape_slot(), Some(2));
+        assert_eq!(
+            Media::Drawing.toolbar(Tool::Box)[Media::Drawing.shape_slot().expect("a slot")],
+            Tool::Box
+        );
+        for &tool in Tool::ALL {
+            assert_eq!(Media::Drawing.allows(tool), tool != Tool::Pixelate, "{tool:?}");
+        }
+        // A crop it does have — it is the drawing's viewBox, and that is the
+        // least destructive crop in the whole app.
+        assert!(Media::Drawing.has_crop());
+        assert!(Media::Drawing.has_annotations());
+        assert!(!Media::Drawing.has_grade());
+        // Neither axis: a drawing has no clock and one page.
+        assert!(!Media::Drawing.is_timed());
+        assert!(!Media::Drawing.is_paged());
+        // And every other kind with pixels keeps the redaction it can make
+        // truthfully.
+        for media in [Media::Still, Media::Animated, Media::Video, Media::Document, Media::Model] {
+            assert!(media.has_pixelate(), "{media:?}");
+        }
+    }
+
+    /// §6 M11: a model is a document, tool for tool, minus the grade **and**
+    /// minus the crop — and the crop is the new answer, so it is the one this
+    /// asserts hardest.
+    #[test]
+    fn a_model_gets_every_tool_but_the_grade_and_the_crop() {
+        let bar = Media::Model.toolbar(Tool::Box);
+        assert!(!bar.contains(&Tool::Crop), "{bar:?}");
+        assert_eq!(
+            bar,
+            vec![Tool::Pan, Tool::Arrow, Tool::Box, Tool::Signature, Tool::Pixelate]
+        );
+        // The shape slot has not moved: dropping the *last* entry cannot
+        // disturb the one at index 2.
+        assert_eq!(Media::Model.shape_slot(), Some(2));
+        assert_eq!(
+            Media::Model.toolbar(Tool::Box)[Media::Model.shape_slot().expect("a slot")],
+            Tool::Box
+        );
+        // Every tool but the crop, and the crop is refused by name so `c` can
+        // say why rather than doing nothing.
+        for &tool in Tool::ALL {
+            assert_eq!(
+                Media::Model.allows(tool),
+                tool != Tool::Crop,
+                "{tool:?}"
+            );
+        }
+        assert!(Media::Model.has_annotations());
+        assert!(!Media::Model.has_grade());
+        assert!(!Media::Model.has_crop());
+        // A model has neither of the two axes a mark can be pinned to: no
+        // clock, no pages.
+        assert!(!Media::Model.is_timed());
+        assert!(!Media::Model.is_paged());
+        assert_eq!(Media::from_kind(dlv_doc::DocKind::Model), Media::Model);
+        // …and every other picture kind keeps its crop.
+        for media in [Media::Still, Media::Animated, Media::Video, Media::Document] {
+            assert!(media.has_crop(), "{media:?}");
+            assert!(media.toolbar(Tool::Box).contains(&Tool::Crop), "{media:?}");
+        }
+        assert_eq!(
+            EditState::new(Path::new("/tmp/x.stl"), Media::Model).tool,
+            Tool::Arrow
+        );
     }
 
     /// A mark made on a page belongs to that page, and to no other — the

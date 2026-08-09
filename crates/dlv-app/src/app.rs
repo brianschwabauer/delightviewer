@@ -31,6 +31,11 @@ use crate::rerender::{PageStep, VectorView};
 use crate::state::{Doc, Frame, Library, Msg, PageRaster};
 use crate::ui;
 
+/// What `s` writes a model's view at, as a multiple of the window (§6 M11).
+/// A picture of a 3D view at window resolution is the one size nobody wants —
+/// it is what the screen already showed.
+const MODEL_SAVE_SCALE: u32 = 2;
+
 /// Fixed floating size, matched by the Hyprland windowrule (§1). Content
 /// letterboxes inside it; there is deliberately no probe-then-size.
 const WINDOW_SIZE: (f64, f64) = (875.0, 600.0);
@@ -228,6 +233,18 @@ enum Step {
     Cmd(Command, Option<String>),
     /// `drag=x1,y1,x2,y2` in window points.
     Drag(egui::Pos2, egui::Pos2),
+    /// `handdrag=x1:y1:x2:y2` — the same four numbers, delivered as a **real
+    /// pointer** (2026-08-08).
+    ///
+    /// `drag=` is the *edit layer's* pointer: it replaces `crate::edit::Pointer`
+    /// inside `edit_pointer` and the view layers under it never see it — which
+    /// is exactly right for drawing an arrow, and exactly wrong for asking
+    /// *which layer gets this drag*. The orbit camera, the scrubber and the
+    /// gesture machine read `gesture::Input`, and nothing in `drag=` reaches it,
+    /// so the leak Brian found (a card's slider also orbiting the model behind
+    /// it) could not be photographed at all. This one is written into `Input`
+    /// itself, so every layer answers it the way it answers a hand.
+    HandDrag(egui::Pos2, egui::Pos2),
     /// `dismiss=<points>` — hold the pan-y dismiss at this drop, positive
     /// downwards, so the affordance it draws can be captured. It is the one
     /// gesture with no keyboard spelling *and* no pointer path the edit layer
@@ -255,6 +272,23 @@ enum Step {
     /// job. The field while it is being typed into is a thing with a look of
     /// its own, and a script has to be able to photograph it.
     Type(String),
+    /// `section=<0..1>` — put the section plane (§6 M14) at this fraction of
+    /// the part, the dismiss's reason again: the plane is slid with `Ctrl` and
+    /// the pointer, a synthetic `drag=` carries no modifier, and where the cut
+    /// *is* is the whole of what a shot of it shows.
+    Section(f32),
+    /// `cutdrag=<dx>:<dy>` — the plane **dragged**, in window points, `dy`
+    /// positive downwards (the review's first item).
+    ///
+    /// `section=` above names where the plane ends up and skips the gesture;
+    /// this is the gesture, which is the half that was wrong. It runs
+    /// `ModelView::drag_section` with exactly the deltas a hand's `Ctrl`-drag
+    /// produces, so what it exercises is the arithmetic that decides *which
+    /// way* — the direction of the drag against the plane's normal projected
+    /// into the window. What it does not exercise is the one line in
+    /// `model_pointer` that reads `input.ctrl`, which no synthetic pointer
+    /// carries and which M14 already shipped unchanged.
+    CutDrag(f32, f32),
     /// `menu=x:y` — open the right-click menu at a point, in window points.
     /// The second button has no keyboard spelling and `drag=` is the *primary*
     /// one, so this is the only way a script can reach the one overlay whose
@@ -267,11 +301,14 @@ impl Step {
         match self {
             Step::Cmd(cmd, _) => cmd.name(),
             Step::Drag(..) => "drag",
+            Step::HandDrag(..) => "handdrag",
             Step::Dismiss(..) => "dismiss",
             Step::PageDrag(..) => "pagedrag",
             Step::PageDrop(..) => "pagedrop",
             Step::Tap => "tap",
             Step::Type(..) => "type",
+            Step::Section(..) => "section",
+            Step::CutDrag(..) => "cutdrag",
             Step::Menu(..) => "menu",
         }
     }
@@ -330,6 +367,28 @@ impl DebugScript {
                 }
                 continue;
             }
+            // `cutdrag=dx:dy` — the review's first item. `section=` names where
+            // the plane ends up; this is the *gesture*, which is the half that
+            // was wrong: a drag of `dx`/`dy` window points with `Ctrl` held,
+            // run through `ModelView::drag_section` exactly as a hand's is.
+            if canonical == "cutdrag" {
+                match arg
+                    .as_deref()
+                    .and_then(|a| a.split_once(':'))
+                    .and_then(|(x, y)| Some((x.trim().parse().ok()?, y.trim().parse().ok()?)))
+                {
+                    Some((dx, dy)) => steps.push(Step::CutDrag(dx, dy)),
+                    None => log::warn!("DLV_DEBUG_CMDS: cutdrag wants dx:dy in window points"),
+                }
+                continue;
+            }
+            if canonical == "section" {
+                match arg.as_deref().and_then(|a| a.trim().parse::<f32>().ok()) {
+                    Some(t) => steps.push(Step::Section(t)),
+                    None => log::warn!("DLV_DEBUG_CMDS: section wants a fraction, 0 to 1"),
+                }
+                continue;
+            }
             if canonical == "menu" {
                 match arg
                     .as_deref()
@@ -349,10 +408,11 @@ impl DebugScript {
                 steps.push(Step::Type(arg.clone().unwrap_or_default()));
                 continue;
             }
-            if canonical == "drag" {
-                match parse_drag(arg.as_deref()) {
+            if canonical == "drag" || canonical == "handdrag" {
+                let hand = canonical == "handdrag";
+                match parse_drag(arg.as_deref(), hand) {
                     Some(step) => steps.push(step),
-                    None => log::warn!("DLV_DEBUG_CMDS: drag wants x1,y1,x2,y2"),
+                    None => log::warn!("DLV_DEBUG_CMDS: {canonical} wants x1,y1,x2,y2"),
                 }
                 continue;
             }
@@ -435,12 +495,15 @@ impl DebugScript {
     }
 }
 
-fn parse_drag(arg: Option<&str>) -> Option<Step> {
+fn parse_drag(arg: Option<&str>, hand: bool) -> Option<Step> {
     let parts: Vec<f32> = arg?
         .split(&[',', ':'][..])
         .filter_map(|s| s.trim().parse::<f32>().ok())
         .collect();
     match parts[..] {
+        [x1, y1, x2, y2] if hand => {
+            Some(Step::HandDrag(egui::pos2(x1, y1), egui::pos2(x2, y2)))
+        }
         [x1, y1, x2, y2] => Some(Step::Drag(egui::pos2(x1, y1), egui::pos2(x2, y2))),
         _ => None,
     }
@@ -452,6 +515,54 @@ fn parse_drag(arg: Option<&str>) -> Option<Step> {
 enum Scrub {
     Transport,
     Waveform,
+}
+
+/// **Who the pointer belongs to this frame**, decided once before any layer is
+/// asked for it (2026-08-08).
+///
+/// The cards already own the keyboard — a key pressed with Save-as up goes to
+/// Save-as and to nothing else — and this is the same rule for the hand. It has
+/// to be decided *above* the layers rather than inside them, because the layer
+/// that leaked is the one that answers first: `model_pointer` claims every drag
+/// on a model before the gesture machine ever runs, so a card that only blocked
+/// the machine (which is what "return true from `edit_pointer`" does) stopped a
+/// pan behind a still and left the orbit turning behind a card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PointerOwner {
+    /// The help sheet, the right-click menu, or the press a modal swallowed:
+    /// **nothing** reads the pointer, the card layer included.
+    Blocked,
+    /// A card is up — Save-as, the signature pad, the rename field, the
+    /// unsaved-edits confirm. `edit_pointer` answers it and every view layer
+    /// under it is skipped.
+    Card,
+    /// Nothing is up, so the view layers take their usual turn.
+    View,
+}
+
+impl PointerOwner {
+    /// `blocking` is the help sheet / the menu / a swallowed press; `card` is
+    /// any of the four modal cards. Blocking wins, because the sheet and the
+    /// menu are drawn over everything including a card.
+    fn of(blocking: bool, card: bool) -> PointerOwner {
+        match (blocking, card) {
+            (true, _) => PointerOwner::Blocked,
+            (false, true) => PointerOwner::Card,
+            (false, false) => PointerOwner::View,
+        }
+    }
+
+    /// Do the layers under an overlay get the pointer at all — the page number,
+    /// the form fields, the print strip, **the orbit camera**, the scrubber and
+    /// the gesture machine?
+    fn reaches_view(self) -> bool {
+        matches!(self, PointerOwner::View)
+    }
+
+    /// Nothing at all reads it, not even the card layer.
+    fn blocks_all(self) -> bool {
+        matches!(self, PointerOwner::Blocked)
+    }
 }
 
 /// A scripted pointer drag, played out one phase per frame so the app sees the
@@ -715,19 +826,50 @@ enum SaveRoute {
     /// The marks written into the pages' own content and the whole document
     /// saved as a copy (`dlv_doc::pdfsave`).
     Document,
+    /// The view rendered offscreen at export resolution, read back, and fed
+    /// through the still bake (§6 M11). The one save in the app that is not
+    /// baked from source pixels, because a mesh has no source pixels.
+    Model,
+    /// The marks spliced into the drawing's own text as one group, and the
+    /// crop written as its viewBox (§6 M12, `dlv_doc::svgsave`). The only save
+    /// in the app that writes **source**.
+    Drawing,
 }
 
 impl SaveRoute {
-    /// `None` when edit mode is not open on anything saveable — an SVG, which
-    /// is the one document kind that stays view-only.
+    /// `None` when edit mode is not open on anything saveable — which, since
+    /// §6 M12 gave the drawing its own save, is nothing at all. The `Option`
+    /// stays because the *kind* is optional: there may be no session.
     fn of(kind: Option<DocKind>) -> Option<SaveRoute> {
         match kind? {
             DocKind::Still => Some(SaveRoute::Still),
             DocKind::AnimatedStill => Some(SaveRoute::Animated),
             DocKind::Video | DocKind::Audio => Some(SaveRoute::Clip),
             DocKind::Pdf => Some(SaveRoute::Document),
-            DocKind::Svg => None,
+            DocKind::Model => Some(SaveRoute::Model),
+            DocKind::Svg => Some(SaveRoute::Drawing),
+            // §6 M13: a specimen sheet is a picture of a file, not the file,
+            // and a font is view-only. There is nothing here to save.
+            DocKind::Font => None,
         }
+    }
+}
+
+/// Is this drawing gzipped? A `.svgz` is a drawing whose *source* is not text
+/// (§6 M12), so it is refused at the gate rather than at the save: nobody
+/// should spend five minutes annotating a file that cannot take a mark.
+///
+/// The two magic bytes decide it, not the extension — a `.svg` that is really
+/// gzip is a file yazi will hand over just as happily.
+fn is_compressed_svg(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 2];
+    match file.read_exact(&mut magic) {
+        Ok(()) => dlv_doc::svgsave::is_compressed(&magic),
+        Err(_) => false,
     }
 }
 
@@ -819,6 +961,11 @@ pub struct App {
     /// The open PDF or SVG: pages, the density debounce and the page-texture
     /// LRU (§4.4).
     vector: Option<VectorView>,
+    /// The open 3D model: the mesh, the orbit camera and the pipeline that
+    /// draws it (§6 M11). What it puts on screen goes into `image` like any
+    /// other picture, which is what buys the slide, the crossfade, the
+    /// annotation mapping and the screenshot hook for nothing.
+    model: Option<crate::mesh::ModelView>,
 
     /// The edit session (§4.5). Kept across a `Tab` out of edit mode so
     /// re-entering shows the same edits; dropped when the file changes.
@@ -862,6 +1009,11 @@ pub struct App {
     bypass: bool,
     /// A scripted drag in flight (`DLV_DEBUG_CMDS` `drag=`, §8).
     synth: Option<SynthDrag>,
+    /// A scripted **hand** drag in flight (`handdrag=`, §8) — the one that is
+    /// written into `gesture::Input` so every layer sees it, and where its
+    /// pointer was last frame, which is what a delta is made of.
+    hand: Option<SynthDrag>,
+    hand_last: Option<egui::Pos2>,
     /// The scrubber a press landed on, if any. It keeps the pointer for the
     /// whole drag — the Range's `setPointerCapture` — so a scrub that wanders
     /// off the strip keeps seeking instead of turning into a swipe.
@@ -894,6 +1046,14 @@ pub struct App {
     /// coming back from edit mode to a bar you did not put away would be the
     /// app changing your mind for you).
     info_open: bool,
+    /// What goes behind a picture with transparency in it (§6 M12) — a
+    /// setting, like the info bar: it survives navigation, because "show me
+    /// the alpha" is a thing you turn on for a folder of icons and not for one
+    /// of them.
+    bg: Background,
+    /// Whether the file on screen has any transparency, remembered per path so
+    /// the answer is one pass over the pixels and not one per frame.
+    transparency: Option<(PathBuf, bool)>,
     /// Where the pointer was this frame, in screen points — what the info
     /// bar's date tooltip is hit-tested against, and the one thing
     /// `draw_overlays` needs that it does not otherwise have.
@@ -984,6 +1144,9 @@ pub struct App {
 
     /// Deadline for the next scheduled repaint (repaint-on-event policy).
     repaint_at: Option<Instant>,
+    /// The open drawing, and when it was last looked at on disk (§6 M12's
+    /// live reload).
+    watch: Option<Watch>,
     /// A transport key pressed before the controller for the file existed: the
     /// command, whether it came from key repeat, the file it was meant for, and
     /// when. `open_temporal` replays it, and only for that same file and within
@@ -1039,6 +1202,7 @@ impl App {
             player: None,
             anim: None,
             vector: None,
+            model: None,
             edit: None,
             edit_mode: false,
             graded: None,
@@ -1054,6 +1218,8 @@ impl App {
             bypass: false,
             key_mods: Mods::NONE,
             synth: None,
+            hand: None,
+            hand_last: None,
             scrub: None,
             transport_hits: None,
             scrub_overshoot: 0.0,
@@ -1064,6 +1230,8 @@ impl App {
             keymap,
             pending_chords: Vec::new(),
             info_open: false,
+            bg: Background::default(),
+            transparency: None,
             pointer_pos: None,
             menu: None,
             play_flash: None,
@@ -1097,6 +1265,7 @@ impl App {
             debug: DebugScript::from_env(),
             quit: false,
             repaint_at: None,
+            watch: None,
             pending_transport: None,
             logged_first_frame: false,
             picker: None,
@@ -1297,9 +1466,60 @@ impl App {
                 ));
                 self.open_temporal(&path, &info);
             }
+            Doc::Model(scene) => {
+                // A mesh reports its stats and a toolpath its layers (§6 M14).
+                // Two `with_` calls rather than one because the two files have
+                // genuinely different facts, and an `Option` per row would be a
+                // panel that had to be asked what it was looking at.
+                let meta = Meta::read(&path, Some(DocKind::Model), None);
+                self.meta = Some(match scene.as_ref() {
+                    dlv_doc::Scene::Mesh(mesh) => {
+                        let stats = mesh.stats();
+                        log::info!(
+                            "t+{:>6.1}ms  mesh  {} triangles, {:.1}x{:.1}x{:.1}mm, {}watertight  {}",
+                            crate::since_start_ms(),
+                            stats.triangles,
+                            stats.size_mm[0],
+                            stats.size_mm[1],
+                            stats.size_mm[2],
+                            if stats.watertight { "" } else { "not " },
+                            path.display()
+                        );
+                        meta.with_model(stats)
+                    }
+                    dlv_doc::Scene::Path(toolpath) => {
+                        log::info!(
+                            "t+{:>6.1}ms  toolpath  {} extrusions, {} layers  {}",
+                            crate::since_start_ms(),
+                            toolpath.extrusions.len(),
+                            toolpath.layer_count(),
+                            path.display()
+                        );
+                        meta.with_gcode(toolpath)
+                    }
+                });
+                let Some(gfx) = &self.gfx else { return };
+                let aspect = gfx.surface_config.width as f32 / gfx.surface_config.height.max(1) as f32;
+                self.model = Some(crate::mesh::ModelView::new(
+                    &gfx.device,
+                    path.clone(),
+                    scene,
+                    aspect,
+                    Instant::now(),
+                ));
+                // The pixels arrive from `tick_model` on this same frame; the
+                // crossfade starts when they do, not now.
+                return;
+            }
             Doc::Vector(info) => {
                 let nominal = dlv_doc::vector::nominal_size(info.page_size(0));
-                self.meta = Some(Meta::read(&path, Some(info.kind), Some(nominal)));
+                // **A specimen sheet has no dimensions to report** (§6 M13).
+                // The sheet is a page this app composed, so 816 × 1056 is a
+                // fact about the viewer and not about the file — and the bar
+                // carries no labels to say which it meant. The font's own
+                // numbers (glyphs, units per em) take the row instead.
+                let size = (info.kind != DocKind::Font).then_some(nominal);
+                self.meta = Some(Meta::read(&path, Some(info.kind), size));
                 log::info!(
                     "t+{:>6.1}ms  vector  {} page(s), {:.0}x{:.0}pt",
                     crate::since_start_ms(),
@@ -1413,6 +1633,30 @@ impl App {
     /// is how you keep going round a folder. Ten past it is not — a jump that
     /// lands somewhere the eye cannot predict is a jump you have to undo, and
     /// in a folder of six files a wrapping ten would go nowhere at all.
+    /// `PgUp`/`PgDn`: **one layer on a print, ten files anywhere else.**
+    ///
+    /// The key is the same and the unit is the file's — the rule the whole
+    /// keymap already follows, and the same shape `[`/`]` take on a clip being
+    /// cut. `direction` is ±1 of whichever unit this turns out to be.
+    fn jump_or_layer(&mut self, direction: i32, now: Instant) {
+        if self.print_transport().is_some() {
+            let toast = self.print_transport_mut().map(|print| {
+                let layer = print.step_layer(direction as i64, now);
+                format!("Layer {} of {}", layer + 1, print.layer_count())
+            });
+            self.log_print(if direction < 0 {
+                Command::JumpBack
+            } else {
+                Command::JumpForward
+            });
+            if let Some(text) = toast {
+                self.toasts.notify(text, false);
+            }
+            return;
+        }
+        self.jump_files(direction * JUMP_STEP, now);
+    }
+
     fn jump_files(&mut self, delta: i32, now: Instant) {
         let len = self.siblings.len();
         if len <= 1 {
@@ -1478,6 +1722,7 @@ impl App {
         // Same reasoning as the player below: a page texture is freed here, so
         // a PDF cannot be the thing that slides away.
         self.close_vector();
+        self.close_model();
         // Leaving a video must stop its audio, not merely stop drawing it. The
         // controller itself is kept — reopening one is a `set_source`.
         if let (Some(player), Some(gfx)) = (&mut self.player, &mut self.gfx) {
@@ -1542,6 +1787,9 @@ impl App {
                 Some(Vec2::new(info.width as f32, info.height as f32))
             }
             Doc::Temporal(_) => None,
+            // A model has no shape until a camera is pointed at it, so a ghost
+            // slab for one is the window's own shape.
+            Doc::Model(_) => None,
             Doc::Vector(info) => {
                 let (w, h) = dlv_doc::vector::nominal_size(info.page_size(0));
                 Some(Vec2::new(w as f32, h as f32))
@@ -1703,8 +1951,11 @@ impl App {
             // Ten files, not one — and not animated: a slide transition of ten
             // files is a slide transition of the two on either end of a jump
             // nobody watched happen.
-            Command::JumpBack => self.jump_files(-JUMP_STEP, input.now),
-            Command::JumpForward => self.jump_files(JUMP_STEP, input.now),
+            // …and on a **print** they are one layer, which is the PDF's page
+            // grammar on the other file in this application with a stack of
+            // numbered things in it (`print_transport_key` says why).
+            Command::JumpBack => self.jump_or_layer(-1, input.now),
+            Command::JumpForward => self.jump_or_layer(1, input.now),
 
             // ── Edit mode (§4.5, §6 M4) ─────────────────────────────────────
             Command::ToolPan => self.set_tool(Tool::Pan),
@@ -1878,10 +2129,70 @@ impl App {
             | Command::ZoomFit
             | Command::ZoomActual
             | Command::ZoomDouble => {
+                // On a model the zoom keys are the camera's: `=`/`-` dolly and
+                // `0` re-frames (§6 M11). `1`/`2` — "100 %" and "200 %" — have
+                // nothing to be a percentage *of*, so they re-frame too rather
+                // than doing nothing.
+                if let Some(view) = &mut self.model {
+                    if !view.is_frozen() {
+                        match cmd {
+                            Command::ZoomIn => view.orbit.dolly(-crate::mesh::KEY_DOLLY),
+                            Command::ZoomOut => view.orbit.dolly(crate::mesh::KEY_DOLLY),
+                            _ => view.orbit.reframe(),
+                        }
+                    }
+                    return;
+                }
                 self.gestures.command(cmd, input);
             }
 
             Command::ToggleInfo => self.info_open = !self.info_open,
+            Command::CycleBackground => {
+                // A key that silently does nothing reads as broken, so an
+                // opaque picture is told what it would have changed and why it
+                // did not change anything.
+                if !self.content_is_transparent() {
+                    self.toasts
+                        .notify(
+                            "Nothing transparent here to put a background behind".to_string(),
+                            false,
+                        );
+                    return;
+                }
+                self.bg = self.bg.next();
+                self.toasts
+                    .notify(format!("Background: {}", self.bg.label()), false);
+            }
+            // §6 M14's section plane. A model only — on anything else the key
+            // says why, the same courtesy `b` pays an opaque picture.
+            Command::SectionPlane | Command::FlipSection => {
+                let Some(gfx) = &self.gfx else { return };
+                let device = gfx.device.clone();
+                let flip = cmd == Command::FlipSection;
+                let Some(view) = &mut self.model else {
+                    self.toasts.notify(
+                        "Only a 3D model can be cut open".to_string(),
+                        false,
+                    );
+                    return;
+                };
+                let said = if flip {
+                    view.flip_section(&device)
+                } else {
+                    view.cycle_section(&device)
+                };
+                let hint = view.has_section();
+                self.toasts.notify(
+                    match hint {
+                        // The plane is under the hand the moment it exists, and
+                        // a control nobody is told about is a control nobody
+                        // uses: the toast is where that sentence goes.
+                        true => format!("{said} · Ctrl-drag to move it"),
+                        false => said,
+                    },
+                    false,
+                );
+            }
             Command::Fullscreen => self.toggle_fullscreen(),
 
             Command::CopyImage => self.copy_image(),
@@ -2022,6 +2333,186 @@ impl App {
 
     /// One frame of the re-render pipeline: start the page-turn slide a landed
     /// raster earned, run the debounce, and point the view at the current page.
+    /// Draw the model, if there is one, and hand the result to the draw path
+    /// as an ordinary picture.
+    ///
+    /// **It renders into `image`.** That one line is what makes a model cost
+    /// nothing anywhere else: the slide transition, the crossfade, the
+    /// letterbox, the annotation `Mapping`, the `DLV_DEBUG_SHOT` capture and
+    /// the info bar all act on `image` and have never had to know what put it
+    /// there. The camera does the framing, so the view transform it is drawn
+    /// with is the identity — which is exactly what `View::FIT` at scale 1 is.
+    fn tick_model(&mut self, input: &gesture::Input) {
+        if self.model.is_none() {
+            return;
+        }
+        // The print's clock, advanced on wall time (the review's third item).
+        // It runs before the render so the reveal this frame draws is the one
+        // this frame's clock says — a tick after the pass would be a frame
+        // behind for the whole of a playback.
+        if let Some(print) = self.model.as_mut().and_then(|v| v.print.as_mut()) {
+            print.tick(input.now);
+        }
+        // Physical pixels, not points: what is being rendered is the real
+        // framebuffer, and 1× of the export ladder is what the screen has.
+        let (width, height) = match &self.gfx {
+            Some(gfx) => (gfx.surface_config.width, gfx.surface_config.height),
+            None => return,
+        };
+        let aspect = width as f32 / height.max(1) as f32;
+        let resized = self
+            .model
+            .as_ref()
+            .is_some_and(|v| v.size != (width.max(1), height.max(1)));
+        if resized {
+            if let Some(view) = &mut self.model {
+                view.refit(aspect);
+            }
+        }
+        let first = self.swapped_at.is_none();
+        let (Some(view), Some(gfx)) = (&mut self.model, &mut self.gfx) else {
+            return;
+        };
+        let Some(tex) = view.render(
+            &gfx.device,
+            &gfx.queue,
+            &mut gfx.renderer,
+            width,
+            height,
+        ) else {
+            return;
+        };
+        self.image = Some(Texture {
+            _handle: None,
+            id: tex.id,
+            size: (tex.width, tex.height),
+            orientation: Orientation::Normal,
+        });
+        if first {
+            self.swapped_at = Some(input.now);
+            log::info!("t+{:>6.1}ms  real-frame-swapped", crate::since_start_ms());
+        }
+    }
+
+    /// One frame of a scripted **hand** drag (§8 `handdrag=`), written straight
+    /// into the frame's `Input` so that every layer — the orbit camera, the
+    /// scrubber, the card and the gesture machine — answers it exactly as it
+    /// answers a hand. `drag=`'s pointer is the edit layer's own and never
+    /// reaches any of them, which is why routing needed a second word.
+    fn apply_hand_drag(&mut self, input: &mut gesture::Input, area: egui::Rect) {
+        let Some((p, more)) = self.hand.as_mut().map(SynthDrag::step) else {
+            return;
+        };
+        if !more {
+            self.hand = None;
+        }
+        let Some(pos) = p.pos else { return };
+        let prev = self.hand_last.unwrap_or(pos);
+        self.hand_last = p.down.then_some(pos);
+        input.pointer = Some(Vec2::new(pos.x - area.center().x, pos.y - area.center().y));
+        input.pointer_down = p.down;
+        input.pointer_pressed = p.pressed;
+        input.pointer_released = p.released;
+        input.pointer_delta = Vec2::new(pos.x - prev.x, pos.y - prev.y);
+    }
+
+    /// **The orbit camera's pointer** (§6 M11).
+    ///
+    /// It is answered here rather than through the gesture machine, and that is
+    /// the whole implementation of §6 M11's "on a model the pan-y dismiss and
+    /// the pan-x sibling handoff are **off**": a drag never reaches the machine
+    /// at all, so there is no handoff to accumulate and no dismiss to commit.
+    /// `←`/`→` still walk the siblings and `Esc`/`q` still quit, because those
+    /// are keys and keys were never the machine's.
+    ///
+    /// Returns true while it is holding the pointer.
+    fn model_pointer(
+        &mut self,
+        area: egui::Rect,
+        input: &gesture::Input,
+        scripted: Option<crate::edit::Pointer>,
+    ) -> bool {
+        let viewport_height = area.height().max(1.0);
+        // Cloned before the view is borrowed: sliding the section plane rebuilds
+        // its outline, which is a buffer and therefore needs the device.
+        let device = self.gfx.as_ref().map(|g| g.device.clone());
+        let Some(view) = &mut self.model else {
+            return false;
+        };
+        // Edit mode has the camera frozen and the tools have the pointer: a
+        // drag there draws, and the shot holds still under it.
+        if view.is_frozen() {
+            return false;
+        }
+        // The wheel dollies whether or not the button is down — it is the one
+        // control that works while the hand is nowhere near the model.
+        let mut dolly = 0.0;
+        for (unit, delta, _ctrl) in &input.wheel {
+            dolly += gesture::normalize_wheel(*delta, *unit).y;
+        }
+        if input.wheel.is_empty() && (input.zoom_delta - 1.0).abs() > 1e-3 {
+            // egui's own pinch, normalized — the same fallback the gesture
+            // machine takes, and only when there were no wheel events, since
+            // egui synthesizes this *from* ctrl+wheel.
+            dolly -= (input.zoom_delta - 1.0) * 200.0;
+        }
+        if dolly != 0.0 {
+            view.orbit.dolly(dolly);
+        }
+        // A double-click re-frames, which is `0` with the hand instead of the
+        // keyboard — the same pairing a picture's double-click-to-fit is.
+        if input.pointer_double {
+            view.orbit.reframe();
+            return true;
+        }
+        // A scripted drag (§8) is absolute positions with no delta, so the
+        // delta is made here. It is the same three phases a hand runs — press,
+        // move, release — which is what makes a photographed orbit an orbit
+        // and not a second code path pretending to be one.
+        if let Some(p) = scripted {
+            match (p.pressed, p.down, p.released) {
+                (true, _, _) => view.drag_from = p.pos,
+                (_, true, _) => {
+                    if let (Some(from), Some(to)) = (view.drag_from, p.pos) {
+                        if p.shift {
+                            view.orbit.pan_by(to.x - from.x, to.y - from.y, viewport_height);
+                        } else {
+                            view.orbit.orbit_by(to.x - from.x, to.y - from.y);
+                        }
+                        view.drag_from = Some(to);
+                    }
+                }
+                _ => view.drag_from = None,
+            }
+            return true;
+        }
+        if !input.pointer_down {
+            return false;
+        }
+        let (dx, dy) = (input.pointer_delta.x, input.pointer_delta.y);
+        if dx != 0.0 || dy != 0.0 {
+            // **Ctrl slides the section plane** (§6 M14), and everything else
+            // is unchanged: Shift or the middle button pans, and the plain drag
+            // orbits, because orbiting is what you came to a model to do. The
+            // toggle deliberately does *not* claim the drag while it is up — a
+            // cut is a thing you look at from several sides, so taking the
+            // orbit away for as long as the plane exists would cost more than
+            // the modifier does.
+            if let (true, Some(device)) = (input.ctrl && view.has_section(), device.as_ref()) {
+                // Both axes of the drag, because the plane's normal points
+                // somewhere on the screen and only the camera knows where
+                // (`ModelView::drag_section`).
+                view.drag_section(device, dx, dy, viewport_height);
+            } else if input.shift || input.middle_down {
+                view.orbit.pan_by(dx, dy, viewport_height);
+            } else {
+                view.orbit.orbit_by(dx, dy);
+            }
+        }
+        self.cursor = Some(egui::CursorIcon::Grabbing);
+        true
+    }
+
     fn tick_vector(&mut self, input: &gesture::Input) {
         if self.vector.is_none() {
             self.gestures.set_pages(None);
@@ -2117,6 +2608,29 @@ impl App {
         }
     }
 
+    /// Put the open model away, freeing the texture the draw is holding — the
+    /// same invalidation `close_vector` does, and the same trap avoided.
+    fn close_model(&mut self) {
+        let Some(mut view) = self.model.take() else {
+            return;
+        };
+        if let Some(gfx) = &mut self.gfx {
+            view.close(&mut gfx.renderer);
+        }
+        if self.image.as_ref().is_some_and(|t| t._handle.is_none()) {
+            self.image = None;
+        }
+        if self.outgoing.as_ref().is_some_and(|t| t._handle.is_none()) {
+            self.outgoing = None;
+        }
+    }
+
+    /// Is a 3D model what the window is showing? The orbit camera owns the
+    /// pointer while it is (§6 M11), so the gesture machine is not asked.
+    fn is_model_view(&self) -> bool {
+        self.model.is_some()
+    }
+
     // ── Edit mode (§4.5) ───────────────────────────────────────────────────
 
     /// `Tab`. Edit mode targets **stills** (§6 M4); everything else says so
@@ -2134,12 +2648,25 @@ impl App {
             Some(Doc::Temporal(_)) => None,
             // §6 M6: every still tool, on a picture that keeps moving.
             Some(Doc::Animated(_)) => None,
-            // A PDF is annotated and cropped (§6 M7); an SVG is a picture
-            // whose source is the picture, and stays view-only.
+            // A PDF is annotated and cropped (§6 M7); an SVG is annotated and
+            // cropped too (§6 M12), and saved by editing its own source — so
+            // the one drawing that stays view-only is the **compressed** one,
+            // which has no source to edit until somebody gunzips it.
             Some(Doc::Vector(info)) => match info.kind {
                 DocKind::Pdf => None,
+                DocKind::Svg if is_compressed_svg(&path) => {
+                    Some(dlv_doc::svgsave::COMPRESSED_REFUSAL)
+                }
+                DocKind::Svg => None,
+                // §6 M13: the sheet is composed, not authored — a mark on one
+                // would belong to a picture the app made up, and the file it
+                // came from has nowhere to put it.
+                DocKind::Font => Some("Fonts are view-only"),
                 _ => Some("Drawings cannot be edited"),
             },
+            // §6 M11: every tool and the signature, in screen space over a
+            // camera the mode freezes.
+            Some(Doc::Model(_)) => None,
             None => Some("Nothing to edit yet"),
         };
         if let Some(reason) = reason {
@@ -2152,6 +2679,7 @@ impl App {
             Some(Doc::Animated(_)) => DocKind::AnimatedStill,
             Some(Doc::Temporal(info)) => info.kind,
             Some(Doc::Vector(info)) => info.kind,
+            Some(Doc::Model(_)) => DocKind::Model,
             _ => DocKind::Still,
         });
         if !matches!(&self.edit, Some(state) if state.path == path) {
@@ -2168,6 +2696,12 @@ impl App {
             }
         }
         self.edit_mode = true;
+        // **The camera stops** (§6 M11). What is being annotated is a shot,
+        // and a mark in screen space over a model that is still turning would
+        // be pointing at whatever swung under it.
+        if let Some(view) = &mut self.model {
+            view.set_frozen(true);
+        }
         self.help.close();
     }
 
@@ -2197,6 +2731,10 @@ impl App {
                 anim.toggle_freeze(Instant::now());
             }
         }
+        // The camera is handed back where the freeze found it.
+        if let Some(view) = &mut self.model {
+            view.set_frozen(false);
+        }
         self.close_grade();
     }
 
@@ -2216,13 +2754,18 @@ impl App {
             Some(Doc::Still(_)) => DocKind::Still,
             Some(Doc::Animated(_)) => DocKind::AnimatedStill,
             Some(Doc::Temporal(info)) => info.kind,
-            // A PDF keeps the mode; an SVG ends it rather than letting edit
-            // mode follow you into a document with no tools.
+            // A PDF and an SVG both keep the mode; a **compressed** drawing
+            // ends it, rather than letting edit mode follow you into a file
+            // that cannot take a mark.
             Some(Doc::Vector(info)) if info.kind == DocKind::Pdf => DocKind::Pdf,
+            Some(Doc::Vector(info)) if info.kind == DocKind::Svg && !is_compressed_svg(&path) => {
+                DocKind::Svg
+            }
+            Some(Doc::Model(_)) => DocKind::Model,
             Some(Doc::Vector(_)) => {
                 self.leave_edit();
                 self.toasts
-                    .notify("Drawings cannot be edited".to_string(), false);
+                    .notify(dlv_doc::svgsave::COMPRESSED_REFUSAL.to_string(), false);
                 return;
             }
             // Still decoding: come back next frame. A file that failed to
@@ -2256,6 +2799,10 @@ impl App {
             Some(Doc::Animated(_)) => DocKind::AnimatedStill,
             Some(Doc::Temporal(info)) => info.kind,
             Some(Doc::Vector(info)) if info.kind == DocKind::Pdf => DocKind::Pdf,
+            Some(Doc::Vector(info)) if info.kind == DocKind::Svg && !is_compressed_svg(&path) => {
+                DocKind::Svg
+            }
+            Some(Doc::Model(_)) => DocKind::Model,
             Some(Doc::Vector(_)) | None => return,
         };
         self.edit = Some(EditState::new(&path, crate::edit::Media::from_kind(kind)));
@@ -2277,6 +2824,24 @@ impl App {
         // about, it is a key that means nothing here — the toolbar already
         // says which ones exist.
         if !self.edit.as_ref().is_some_and(|s| s.media.allows(tool)) {
+            // …with two exceptions, which are the tools a document *has* on
+            // every other kind of file. A key that silently does nothing reads
+            // as broken, and each of the two is missing for a reason worth one
+            // sentence (§6 M11's crop on a model, §6 M12's pixelate on a
+            // drawing).
+            let media = self.edit.as_ref().map(|s| s.media);
+            let reason = match (tool, media) {
+                (Tool::Crop, Some(crate::edit::Media::Model)) => {
+                    Some("A model has no crop — the camera is the crop")
+                }
+                (Tool::Pixelate, Some(crate::edit::Media::Drawing)) => {
+                    Some("A drawing cannot be redacted — the words would stay in the source")
+                }
+                _ => None,
+            };
+            if let Some(reason) = reason {
+                self.toasts.notify(reason.to_string(), false);
+            }
             return;
         }
         let bounds = self.edit_bounds().unwrap_or_default();
@@ -2336,12 +2901,25 @@ impl App {
         // a key that silently ignores you reads as broken. The toolbar and the
         // key therefore answer the same question in the two places somebody
         // asks it.
-        if self.edit_kind() == Some(DocKind::Pdf)
-            || (!self.edit_mode && matches!(self.library.get(&self.path()), Some(Doc::Vector(info)) if info.kind == DocKind::Pdf))
-        {
-            self.toasts
-                .notify("A document has no grade — the ink is the file's".to_string(), false);
-            return;
+        // Asked of the *media* rather than of a named kind, which is what
+        // made a second no-grade document kind (§6 M11's model) a one-line
+        // change rather than a second `==` beside this one.
+        let kind = self
+            .edit_kind()
+            .or_else(|| (!self.edit_mode).then(|| self.view_kind()).flatten());
+        if let Some(kind) = kind {
+            if !crate::edit::Media::from_kind(kind).has_grade() && kind != DocKind::Audio {
+                self.toasts.notify(
+                    match kind {
+                        DocKind::Model => {
+                            "A model has no grade — the shading is the viewer's".to_string()
+                        }
+                        _ => "A document has no grade — the ink is the file's".to_string(),
+                    },
+                    false,
+                );
+                return;
+            }
         }
         if !self.edit_mode {
             self.toggle_edit();
@@ -2498,9 +3076,29 @@ impl App {
         // density the zoom asked for, and the two are related by nothing the
         // annotation layer has to know about — `Mapping` fits the same aspect
         // either way.
+        //
+        // **A drawing is measured in its own viewBox** (§6 M12), which is the
+        // space its author writes in and therefore the space a mark has to be
+        // stored in for `svgsave` to put it into the file with no transform.
+        // It is the same idea one step further: the resolution-independent
+        // thing to put an arrow on is whatever the document calls a coordinate.
         if let Some(view) = self.vector.as_ref().filter(|v| v.path == *path) {
+            if let Some(box_) = view.info.view_box {
+                return Some(box_);
+            }
             let (w, h) = view.info.page_size(view.page);
             return Some(dlv_doc::edit::Rect::from_size(w, h));
+        }
+        // **A model's marks live on the frame that was rendered** (§6 M11).
+        // There is no source picture to anchor them to — the picture *is* the
+        // camera's output — so the space is the view's own pixel grid, which
+        // is also the 1× of the export ladder. A 2× export renders the same
+        // camera twice as big and scales the marks by two (`EditDoc::scaled`).
+        if let Some(view) = self.model.as_ref().filter(|v| v.path == *path) {
+            return Some(dlv_doc::edit::Rect::from_size(
+                view.size.0 as f32,
+                view.size.1 as f32,
+            ));
         }
         // A video frame carries no EXIF, so its display grid and its source
         // grid are the same one (M4's handoff note) — the crop rectangle *is*
@@ -2513,6 +3111,19 @@ impl App {
         }
     }
 
+    /// What kind of document is on screen, whether or not edit mode is open —
+    /// which is the question `g` asks in view mode.
+    fn view_kind(&self) -> Option<DocKind> {
+        match self.library.get(&self.path()) {
+            Some(Doc::Still(_)) => Some(DocKind::Still),
+            Some(Doc::Animated(_)) => Some(DocKind::AnimatedStill),
+            Some(Doc::Temporal(info)) => Some(info.kind),
+            Some(Doc::Vector(info)) => Some(info.kind),
+            Some(Doc::Model(_)) => Some(DocKind::Model),
+            None => None,
+        }
+    }
+
     /// What kind of document edit mode is open on. `None` when it is not.
     fn edit_kind(&self) -> Option<DocKind> {
         let path = &self.edit.as_ref()?.path;
@@ -2521,6 +3132,7 @@ impl App {
             Some(Doc::Animated(_)) => Some(DocKind::AnimatedStill),
             Some(Doc::Temporal(info)) => Some(info.kind),
             Some(Doc::Vector(info)) => Some(info.kind),
+            Some(Doc::Model(_)) => Some(DocKind::Model),
             _ => None,
         }
     }
@@ -2591,6 +3203,119 @@ impl App {
         }
     }
 
+    /// **The icon-editing loop** (§6 M12): the open drawing is looked at every
+    /// [`RELOAD_POLL`], and a file that has changed underneath the viewer is
+    /// re-read into the same view.
+    ///
+    /// Only a drawing is watched, and deliberately so: an SVG is *source*, it
+    /// is edited in another window by the person looking at it here, and the
+    /// half-second round trip from `:w` to a redrawn icon is the whole feature.
+    /// Nothing else in the app is edited that way — a photograph is not
+    /// rewritten by a text editor — so nothing else pays for the `stat`.
+    ///
+    /// **An open session with unsaved marks stops the reload**, and says so
+    /// once. The conservative answer is the only defensible one: re-reading
+    /// the file rebuilds the page and leaves the marks floating over a picture
+    /// that may have moved under them, and silently discarding somebody's
+    /// annotations because another program touched the file is not a thing a
+    /// viewer may do. The new stamp is recorded either way, so the warning
+    /// happens once per change and not once per poll.
+    fn tick_reload(&mut self, now: Instant) {
+        let drawing = self
+            .vector
+            .as_ref()
+            .filter(|v| v.info.kind == DocKind::Svg)
+            .map(|v| v.path.clone());
+        let Some(path) = drawing else {
+            self.watch = None;
+            return;
+        };
+        let stamp = file_stamp(&path);
+        match &mut self.watch {
+            // A different file, or the first one: start from what is there now.
+            Some(watch) if watch.path == path => {
+                if now < watch.next {
+                    return;
+                }
+                watch.next = now + RELOAD_POLL;
+                if watch.stamp == stamp {
+                    return;
+                }
+                watch.stamp = stamp;
+            }
+            _ => {
+                self.watch = Some(Watch {
+                    path,
+                    stamp,
+                    next: now + RELOAD_POLL,
+                    warned: false,
+                });
+                return;
+            }
+        }
+        let Some(watch) = &mut self.watch else { return };
+        let path = watch.path.clone();
+        let dirty = self
+            .edit
+            .as_ref()
+            .is_some_and(|s| s.path == path && s.is_dirty());
+        if dirty {
+            let first = !watch.warned;
+            watch.warned = true;
+            if first {
+                self.toasts.notify(
+                    "The file changed on disk — your marks are still here, so the view is not reloading"
+                        .to_string(),
+                    false,
+                );
+            }
+            return;
+        }
+        watch.warned = false;
+        log::info!("reloading {} — it changed on disk", path.display());
+        self.restore_page = None;
+        self.close_vector();
+        self.library.forget(&path);
+        self.library.request(&path);
+        // The pixels are about to be rebuilt, and so is the answer to "is any
+        // of this transparent" — an icon can gain or lose its alpha in an edit.
+        self.transparency = None;
+        self.image = None;
+        self.swapped_at = None;
+        // The view transform is untouched on purpose: this is the same file,
+        // and coming back to a re-fitted picture every time you save in the
+        // other window would make the loop useless at any zoom but the first.
+    }
+
+    /// Does the file on screen have anything transparent in it — and therefore
+    /// is there a background for `b` to put behind it (§6 M12)?
+    ///
+    /// **One pass over the pixels, remembered by path.** A 4000×3000 still is
+    /// twelve million alpha bytes and the answer never changes while the file
+    /// is on screen, so it is computed the first time anybody asks and kept
+    /// until the file does.
+    ///
+    /// A **drawing** answers yes without being looked at: an SVG's background
+    /// is whatever is behind it by construction (`vector::svg` stopped painting
+    /// one in M12), and an icon that happens to have an opaque rectangle across
+    /// it is still a file where the question makes sense.
+    fn content_is_transparent(&mut self) -> bool {
+        let path = self.path();
+        if let Some((known, answer)) = &self.transparency {
+            if *known == path {
+                return *answer;
+            }
+        }
+        let answer = match self.library.get(&path) {
+            Some(Doc::Still(frame)) => frame.rgba.chunks_exact(4).any(|p| p[3] < 255),
+            Some(Doc::Animated(anim)) => dlv_doc::animsave::has_transparency(anim),
+            Some(Doc::Vector(info)) => info.kind == DocKind::Svg,
+            _ => false,
+        };
+        self.transparency = Some((path, answer));
+        answer
+    }
+
     /// Where the picture is on screen this frame, and which part of it is
     /// showing — see `edit/mod.rs`. `None` when there is nothing to map onto.
     /// The crop the *preview* is showing through, which is the document's crop
@@ -2631,15 +3356,24 @@ impl App {
         let Some(view) = &self.vector else {
             return Some(crop);
         };
-        let (pw, ph) = view.info.page_size(view.page);
+        // A page's own space starts at its corner; a **drawing's** viewBox can
+        // start anywhere at all, so the origin comes off before the scale goes
+        // on. That is the whole difference between the two documents here.
+        let (ox, oy, pw, ph) = match view.info.view_box {
+            Some(b) => (b.x0, b.y0, b.width(), b.height()),
+            None => {
+                let (w, h) = view.info.page_size(view.page);
+                (0.0, 0.0, w, h)
+            }
+        };
         let (nw, nh) = view.nominal();
         let kx = nw as f32 / pw.max(1.0);
         let ky = nh as f32 / ph.max(1.0);
         Some(dlv_doc::edit::Rect {
-            x0: crop.x0 * kx,
-            y0: crop.y0 * ky,
-            x1: crop.x1 * kx,
-            y1: crop.y1 * ky,
+            x0: (crop.x0 - ox) * kx,
+            y0: (crop.y0 - oy) * ky,
+            x1: (crop.x1 - ox) * kx,
+            y1: (crop.y1 - oy) * ky,
         })
     }
 
@@ -3490,28 +4224,44 @@ impl App {
         };
         let target = ui::saveas::hit(area, dialog, pos, now);
         let covers = ui::saveas::covers(area, dialog, pos, now);
-        let (sliding, sliding_dpi) = (dialog.sliding, dialog.sliding_dpi);
+        let (sliding, sliding_dpi, sliding_duration) =
+            (dialog.sliding, dialog.sliding_dpi, dialog.sliding_duration);
 
         // A live slider drag owns the pointer wherever it has wandered to, so
         // running off the end of the track does not drop the knob.
-        if sliding || sliding_dpi {
+        if sliding || sliding_dpi || sliding_duration {
             let layout = ui::saveas::layout(area, dialog, now);
-            let track = if sliding { layout.quality } else { layout.resolution };
+            let track = if sliding {
+                layout.quality
+            } else if sliding_dpi {
+                layout.resolution
+            } else {
+                layout.duration
+            };
             if let Some(track) = track {
                 let t = ui::saveas::track_t(track, pos.x);
                 if let Some(d) = &mut self.saveas {
                     if sliding {
                         d.set_knob(t);
                         d.sliding = pointer.down;
-                    } else {
+                    } else if sliding_dpi {
                         d.set_dpi_t(t);
                         d.sliding_dpi = pointer.down;
+                    } else {
+                        d.set_duration_t(t);
+                        d.sliding_duration = pointer.down;
                     }
                 }
             }
             self.cursor = Some(egui::CursorIcon::Grabbing);
             self.bar_hot = Some(ui::editbar::Hit::ExportRow(ui::saveas::hover_id(
-                if sliding { Target::Quality(0.0) } else { Target::Resolution(0.0) },
+                if sliding {
+                    Target::Quality(0.0)
+                } else if sliding_dpi {
+                    Target::Resolution(0.0)
+                } else {
+                    Target::Duration(0.0)
+                },
             )));
             return true;
         }
@@ -3520,7 +4270,9 @@ impl App {
         if covers {
             self.cursor = Some(match target {
                 Some(Target::Name) => egui::CursorIcon::Text,
-                Some(Target::Quality(_) | Target::Resolution(_)) => egui::CursorIcon::Grab,
+                Some(Target::Quality(_) | Target::Resolution(_) | Target::Duration(_)) => {
+                    egui::CursorIcon::Grab
+                }
                 Some(_) => egui::CursorIcon::PointingHand,
                 None => egui::CursorIcon::Default,
             });
@@ -3571,6 +4323,20 @@ impl App {
                     if let Some(d) = &mut self.saveas {
                         d.set_dpi_t(t);
                         d.sliding_dpi = true;
+                    }
+                }
+                Some(Target::Duration(t)) => {
+                    if let Some(d) = &mut self.saveas {
+                        d.set_duration_t(t);
+                        d.sliding_duration = true;
+                    }
+                }
+                Some(Target::Motion(print)) => {
+                    if let Some(d) = &mut self.saveas {
+                        d.motion = match print {
+                            true => crate::turntable::Motion::Print,
+                            false => crate::turntable::Motion::Turntable,
+                        };
                     }
                 }
                 Some(Target::Pages(all)) => {
@@ -3645,6 +4411,18 @@ impl App {
                 self.vector.as_ref().map(|v| v.page).unwrap_or(0),
                 self.vector.as_ref().is_some_and(|v| v.info.has_form()),
             ),
+            // A model saves a picture of the view and nothing else (§6 M11),
+            // so the card is the image rows: format, the scale ladder, quality,
+            // a name.
+            // The motion row is a toolpath's: only a G-code file has a print
+            // order to draw itself in (2026-08-08).
+            DocKind::Model => SaveAs::model(
+                self.model
+                    .as_ref()
+                    .is_some_and(|v| matches!(v.scene.as_ref(), dlv_doc::model::Scene::Path(_))),
+            ),
+            // A drawing saves as a drawing, and as a picture of one (§6 M12).
+            DocKind::Svg => SaveAs::drawing(),
             _ => SaveAs::still(dlv_doc::save::Format::same_as(&path)),
         };
         // The stream-copy note is a **clip's**: it explains why "trim only"
@@ -4087,6 +4865,14 @@ impl App {
             } => self.save_clip(dest, container, mode, mute, crf, audio_q),
             What::Document { flatten } => self.save_document_with(dest, flatten),
             What::Pages { format, all, dpi } => self.save_pages(format, all, dpi, dest),
+            What::Model { format, scale } => self.save_model_image(format, scale, dest),
+            What::Turntable {
+                format,
+                seconds,
+                motion,
+            } => self.save_turntable(format, seconds, motion, dest),
+            What::Drawing => self.save_drawing(dest),
+            What::Raster { format, scale } => self.save_drawing_image(format, scale, dest),
         }
     }
 
@@ -4120,6 +4906,21 @@ impl App {
             }
             Some(SaveRoute::Document) => {
                 self.save_document(dest);
+                return;
+            }
+            Some(SaveRoute::Drawing) => {
+                self.save_drawing(dest);
+                return;
+            }
+            Some(SaveRoute::Model) => {
+                // §6 M11's `s`: the view at **twice** the window. A screenshot
+                // of a 3D view at window resolution is the one size nobody
+                // wants — it is what the screen already showed.
+                self.save_model_image(
+                    format.unwrap_or(dlv_doc::save::Format::Png),
+                    MODEL_SAVE_SCALE,
+                    dest,
+                );
                 return;
             }
             Some(SaveRoute::Still) => {}
@@ -4189,6 +4990,65 @@ impl App {
         if let Some(state) = &mut self.edit {
             state.saved = true;
         }
+    }
+
+    /// `s` / `Ctrl`+`s` / the dialog, for an SVG (§6 M12).
+    ///
+    /// Like a PDF's, it hands the worker a **path** rather than pixels — the
+    /// thing being edited is the file's own text, and the app is not holding
+    /// it. Unlike a PDF's, what comes out is that same text with one group in
+    /// it, which is what makes `s` on a drawing a thing you can read the diff
+    /// of.
+    fn save_drawing(&mut self, dest: Dest) {
+        let Some(state) = &self.edit else { return };
+        let path = state.path.clone();
+        let edit = state.doc.clone();
+        self.ensure_saver();
+        let Some(saver) = &mut self.saver else { return };
+        let (dest, overwrite) = resolve(saver, &path, dest, "svg");
+        let name = dest
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        saver.submit(crate::export::Job::Svg(crate::export::SvgJob {
+            dest,
+            src: path,
+            edit,
+            overwrite,
+        }));
+        self.saving_toast(format!("Saving {name}…"));
+        if let Some(state) = &mut self.edit {
+            state.saved = true;
+        }
+    }
+
+    /// A drawing as a picture (§6 M12's Image tab, and `Alt`+`s`): the document
+    /// rendered at `scale` times its own size with the marks baked on.
+    fn save_drawing_image(&mut self, format: dlv_doc::save::Format, scale: u32, dest: Dest) {
+        let path = self.path();
+        let edit = self
+            .edit
+            .as_ref()
+            .filter(|s| s.path == path)
+            .map(|s| s.doc.clone())
+            .unwrap_or_default();
+        self.ensure_saver();
+        let Some(saver) = &mut self.saver else { return };
+        let (dest, _) = resolve(saver, &path, dest, format.ext());
+        let name = dest
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        saver.submit(crate::export::Job::SvgImage(Box::new(
+            crate::export::SvgImageJob {
+                src: path,
+                dest,
+                format,
+                scale,
+                edit,
+            },
+        )));
+        self.saving_toast(format!("Saving {name} at {scale}×…"));
     }
 
     /// A PDF's pages, as pictures (§6 M9's Image tab, and `Alt`+`s`).
@@ -4369,7 +5229,144 @@ impl App {
                 dlv_doc::pdfsave::DPI_DEFAULT,
                 Dest::Versioned,
             ),
-            Some(DocKind::Svg) | None => {}
+            // `Alt`+`s` on a model is `s`: the only picture a model has is
+            // the view, which is what `s` already writes.
+            Some(DocKind::Model) => self.save_edits(Dest::Versioned, None),
+            Some(DocKind::Svg) | Some(DocKind::Font) | None => {}
+        }
+    }
+
+    /// **The one export that is not baked from the source** (§6 M11).
+    ///
+    /// A mesh has no source pixels, so the picture is *made*: the same pass
+    /// that drew the window runs again at `scale` times its size into an
+    /// offscreen target, is read back, and is handed to `dlv_doc::save`'s
+    /// ordinary still bake with the annotations scaled to match. Everything
+    /// downstream — the encoder, the versioned name, the toast, the cancel —
+    /// is the still path exactly, which is the whole reason the readback lands
+    /// here rather than in a job kind of its own.
+    ///
+    /// The render happens on the event loop rather than on the save worker,
+    /// unlike a video frame's: what is being photographed is *this* camera,
+    /// and a camera the hand can still move is not a thing to hand across a
+    /// thread.
+    fn save_model_image(&mut self, format: dlv_doc::save::Format, scale: u32, dest: Dest) {
+        self.ensure_save_session();
+        let Some(state) = &self.edit else { return };
+        let path = state.path.clone();
+        // The marks were drawn on the 1× view; at 4× they have to grow with it
+        // or the arrow is a hairline on a picture four times the size.
+        let edit = state.doc.scaled(scale as f32);
+        let rendered = match (&self.model, &self.gfx) {
+            (Some(view), Some(gfx)) => view.render_scaled(&gfx.device, &gfx.queue, scale),
+            _ => Err("no model on screen".to_string()),
+        };
+        let (width, height, rgba) = match rendered {
+            Ok(out) => out,
+            Err(e) => {
+                self.toasts.notify(format!("Save failed: {e}"), true);
+                return;
+            }
+        };
+        self.ensure_saver();
+        let Some(saver) = &mut self.saver else { return };
+        let (dest, overwrite) = resolve(saver, &path, dest, format.ext());
+        let name = dest
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        saver.submit(crate::export::Job::Still(crate::export::StillJob {
+            dest,
+            format,
+            frame: Arc::new(Frame {
+                width,
+                height,
+                rgba,
+                // A GPU readback is already the right way up and the right way
+                // round; there is no EXIF in a mesh.
+                orientation: Orientation::Normal,
+                kind: DocKind::Still,
+            }),
+            edit,
+            overwrite,
+        }));
+        self.saving_toast(format!("Saving {name}…"));
+        if let Some(state) = &mut self.edit {
+            state.saved = true;
+        }
+    }
+
+    /// **The turntable** (§6 M14): one full turn of the model, rendered frame
+    /// by frame on the save worker and piped to ffmpeg.
+    ///
+    /// The camera, the scene and the section plane are read *here*, on the
+    /// event loop, and handed over as values — so orbiting on while the turn
+    /// encodes cannot change what is being written, which is the rule every
+    /// other save in this app already follows. The *rendering* is the worker's,
+    /// unlike `save_model_image`'s: a hundred frames of readback would freeze
+    /// the window for as many seconds, and unlike a single picture there is
+    /// nothing about a turn that the hand can still be moving.
+    fn save_turntable(
+        &mut self,
+        format: crate::turntable::TurnFormat,
+        seconds: u32,
+        motion: crate::turntable::Motion,
+        dest: Dest,
+    ) {
+        self.ensure_save_session();
+        let Some(state) = &self.edit else { return };
+        let path = state.path.clone();
+        let Some(view) = &self.model else {
+            self.toasts
+                .notify("No model on screen".to_string(), true);
+            return;
+        };
+        let (size, scale) = crate::turntable::render_size(view.size, format);
+        // The marks were drawn on the view's own pixels; a capped render is a
+        // smaller picture and they come down with it (`EditDoc::scaled`).
+        let edit = state.doc.scaled(scale);
+        let plan = crate::turntable::Plan {
+            dest: PathBuf::new(),
+            scene: view.scene.clone(),
+            orbit: view.camera(),
+            section: view.section,
+            reveal: view.reveal(),
+            size,
+            seconds,
+            format,
+            motion,
+            edit,
+        };
+        let Some((device, queue)) = self
+            .gfx
+            .as_ref()
+            .map(|g| (g.device.clone(), g.queue.clone()))
+        else {
+            return;
+        };
+        self.ensure_saver();
+        let Some(saver) = &mut self.saver else { return };
+        let (dest, _) = resolve(saver, &path, dest, format.ext());
+        let name = dest
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let plan = crate::turntable::Plan { dest, ..plan };
+        saver.submit(crate::export::Job::Turntable(Box::new(
+            crate::export::TurntableJob {
+                plan,
+                device,
+                queue,
+            },
+        )));
+        // A print is not a turn, and the word that goes past says which one is
+        // running — the same word the transport's own toast uses.
+        self.saving_toast(match motion {
+            crate::turntable::Motion::Print => format!("Printing {name}…"),
+            crate::turntable::Motion::Turntable => format!("Turning {name}…"),
+        });
+        if let Some(state) = &mut self.edit {
+            state.saved = true;
         }
     }
 
@@ -4757,6 +5754,17 @@ impl App {
             }
             return;
         }
+        // **A print takes the transport keys first** (the review's third item).
+        // It is a whole second transport rather than a mode of the player's:
+        // there is no controller, no audio and no decoded frame, and what the
+        // clock advances is a *reveal*. The keys mean what §5 says they mean —
+        // `k`/`Space` play, `j`/`l` shuttle the same doubling ladder, `[`/`]`
+        // the ends, `,`/`.` one command — and the two that have a print's own
+        // reading are written out below.
+        if self.print_transport().is_some() {
+            self.print_transport_key(cmd, now, held);
+            return;
+        }
         // `[` / `]` walk the *marks* — the in and out points and both edges of
         // every cut, with the file's own ends always in the list. Before
         // anything is marked that is exactly what they did before (start and
@@ -4826,6 +5834,92 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    /// One transport key on a G-code print (the review's third item).
+    ///
+    /// **Two of them read differently, and both for the same reason: a print's
+    /// coarse unit is a layer, not a second.** `J`/`L` are a clip's ±10 s and
+    /// are a print's ±10 layers, and `PgUp`/`PgDn` — which are ten *files* on
+    /// anything else and a *page* on a PDF — are one layer here, which is the
+    /// same key doing the same job on the other file in this application with a
+    /// stack of numbered things in it. Both are reported in a toast, because a
+    /// layer number is the fact a person is looking for and the picture alone
+    /// cannot say "47".
+    fn print_transport_key(&mut self, cmd: Command, now: Instant, held: bool) {
+        let toast = {
+            let Some(print) = self.print_transport_mut() else {
+                return;
+            };
+            match cmd {
+                Command::PlayPause => print.play_pause(now),
+                Command::ShuttleReverse => {
+                    print.shuttle(-1.0, held, now);
+                    None
+                }
+                Command::ShuttleForward => {
+                    print.shuttle(1.0, held, now);
+                    None
+                }
+                Command::SkipBack | Command::SkipForward => {
+                    let dir = if cmd == Command::SkipForward { 1 } else { -1 };
+                    let layer = print.step_layer(dir * crate::print::SKIP_LAYERS, now);
+                    Some(format!("Layer {} of {}", layer + 1, print.layer_count()))
+                }
+                Command::PrevEdge => {
+                    print.seek_edge(false, now);
+                    None
+                }
+                Command::NextEdge => {
+                    print.seek_edge(true, now);
+                    None
+                }
+                Command::StepBack => {
+                    print.step(false, now);
+                    None
+                }
+                Command::StepForward => {
+                    print.step(true, now);
+                    None
+                }
+                // A print is silent, and a key that would change a volume it
+                // does not have says so rather than doing nothing.
+                Command::Mute | Command::VolumeUp | Command::VolumeDown => {
+                    Some("A print makes no sound".to_string())
+                }
+                _ => None,
+            }
+        };
+        self.log_print(cmd);
+        if let Some(text) = toast {
+            self.toasts.notify(text, false);
+        }
+    }
+
+    /// Where a transport key left the print, in the log.
+    ///
+    /// Logged for the same reason `vector-page` is (§8): a driven run has to be
+    /// able to say *which* key landed where, and a picture of a toolpath
+    /// half-drawn cannot be read back into a command number.
+    fn log_print(&self, cmd: Command) {
+        let Some(print) = self.print_transport() else {
+            return;
+        };
+        log::info!(
+            // The **rate** is on the line as of 2026-08-08: the shuttle ladder
+            // is a piece of state a picture of a toolpath cannot show at all,
+            // and "`l` after a `k` plays at 1× again" is a sentence a driven
+            // run has to be able to check rather than watch.
+            "t+{:>6.1}ms  print  {}  {} / {}  layer {}/{}  {}  {}×",
+            crate::since_start_ms(),
+            cmd.name(),
+            ui::transport::timecode(print.position_us()),
+            ui::transport::timecode(print.state().duration_us),
+            print.layer() + 1,
+            print.layer_count(),
+            if print.is_playing() { "playing" } else { "paused" },
+            print.state().rate
+        );
     }
 
     /// `↑` / `↓` — two readings of one key, decided by which mode is on.
@@ -5405,6 +6499,7 @@ impl App {
                     .button_double_clicked(egui::PointerButton::Primary),
                 shift: i.modifiers.shift,
                 secondary_pressed: i.pointer.button_pressed(egui::PointerButton::Secondary),
+                middle_down: i.pointer.button_down(egui::PointerButton::Middle),
                 pointer_delta: Vec2::new(i.pointer.delta().x, i.pointer.delta().y),
                 // egui reports points per second; the Carousel's momentum
                 // constant is in points per millisecond.
@@ -5771,6 +6866,12 @@ impl App {
             if let Some(deadline) = self.vector.as_ref().and_then(VectorView::deadline) {
                 next = Some(next.map_or(deadline, |n| n.min(deadline)));
             }
+            // §6 M12's live reload: the poll is the last link in the same
+            // chain, so an idle event loop still wakes up twice a second while
+            // a drawing is on screen — and not at all when one is not.
+            if let Some(deadline) = self.watch.as_ref().map(|w| w.next) {
+                next = Some(next.map_or(deadline, |n| n.min(deadline)));
+            }
             self.repaint_at = next;
         }
     }
@@ -5787,16 +6888,23 @@ impl App {
             .as_ref()
             .filter(|p| p.kind().is_some())
             .is_some_and(|p| now < p.strip_deadline());
+        // A print being played, and its strip still fading — the same two
+        // reasons a clip keeps the loop awake (the review's third item).
+        let printing = self
+            .print_transport()
+            .is_some_and(|p| p.is_playing() || now < p.strip_deadline());
         let springing = self
             .scrub_spring
             .is_some_and(|(_, at)| now.saturating_duration_since(at) < SCRUB_SPRING);
         fading
             || playing
             || strip_awake
+            || printing
             || springing
             // A scripted drag is played one phase per frame and there is no
             // input event to carry it (§8).
             || self.synth.is_some()
+            || self.hand.is_some()
             // A hold that has not moved produces no input events, and the
             // moment it becomes a bypass has to arrive anyway.
             || self.press_started.is_some()
@@ -5833,13 +6941,15 @@ impl App {
         let painter = ui.painter().clone();
         painter.rect_filled(area, 0, BG);
 
-        let input = self.gather_input(ui.ctx(), area);
+        let mut input = self.gather_input(ui.ctx(), area);
+        self.apply_hand_drag(&mut input, area);
         // Edit mode takes the swipe away — see `Gestures::set_swipe_navigates`.
         // Re-stated every frame rather than at the `Tab`, so there is no path
         // into or out of the mode that can forget to say it.
         self.gestures.set_swipe_navigates(!self.edit_mode);
         self.sync_edit_clock();
         self.sync_edit_page();
+        self.tick_reload(Instant::now());
         self.upload_neighbours(ui.ctx(), &input);
         // Both are answered by whatever claims the pointer below; anything they
         // are still holding from last frame is stale.
@@ -5909,24 +7019,49 @@ impl App {
                 commands.push((cmd, false, Mods::NONE));
             }
         }
-        let modal = self.help.open || self.swallow_press || self.menu.is_some();
+        // Who the pointer belongs to, decided once (see `PointerOwner`). The
+        // `modal` name is kept for the hard block — the sheet, the menu, the
+        // swallowed press — and `owner.reaches_view()` is the gate every layer
+        // under a card now sits behind.
+        let owner = PointerOwner::of(
+            self.help.open || self.swallow_press || self.menu.is_some(),
+            // `modal_up` carries the help sheet too, which is harmless: a block
+            // wins over a card, and the sheet is both.
+            modal_up,
+        );
+        let modal = owner.blocks_all();
+        let to_view = owner.reaches_view();
 
         // One step of a scripted drag (§8), taken once and shared by the two
         // view-mode layers below — see `scripted_pointer` for why it is stepped
         // here rather than by each of them.
-        let scripted = (!modal && !self.edit_mode && self.saveas.is_none() && self.sigpad.is_none())
+        let scripted = (to_view && !self.edit_mode)
             .then(|| self.scripted_pointer())
             .flatten();
         // The page number claims its own press before anything else can read
         // it as a swipe (§6 M7) — a drag on it turns pages and nothing else.
-        let paging = !modal && self.page_pointer(area, &input, scripted);
+        let paging = to_view && self.page_pointer(area, &input, scripted);
         // Then the document's own form fields (§6 M8). A press on one is *not*
         // claimed — see `form_pointer`: a drag is a pan wherever it starts, and
         // what makes a click a fill is that it did not travel.
-        let filling = !modal && !paging && self.form_pointer(area, &input, scripted);
+        let filling = to_view && !paging && self.form_pointer(area, &input, scripted);
+        // **The print's strip claims the pointer before the orbit does** (the
+        // review's third item). A press on the scrubber is a scrub, and a press
+        // anywhere else on a model is an orbit — which is the same ordering the
+        // page number and the form fields already have against the pan, and the
+        // reason it has to come first: `model_pointer` claims *every* drag.
+        let printing = to_view && self.print_pointer(area, &input);
+        // The orbit camera takes the drag on a model, before the gesture
+        // machine can read it as a swipe or a dismiss (§6 M11) — and therefore
+        // before a card could have stopped it by claiming the drag, which is
+        // why `to_view` and not `!modal` is the gate here.
+        let orbiting = to_view
+            && !printing
+            && self.is_model_view()
+            && self.model_pointer(area, &input, scripted);
         // A press on a scrubber claims the pointer for the whole drag: a seek
         // is never also a swipe.
-        let scrubbing = !modal && !paging && !filling && self.media_pointer(area, &input);
+        let scrubbing = to_view && !paging && !filling && self.media_pointer(area, &input);
         // The edit layer gets first refusal on the pointer: a drag with a tool
         // in hand is an annotation, not a pan (`edit/mod.rs`). The `Pan` tool
         // is what hands it back.
@@ -5947,8 +7082,17 @@ impl App {
         // before the gesture machine runs so a bypassing hold is not also a
         // pan, and after `edit_pointer` so a tool's drag is never one. A hold
         // on a modal is not a hold on the picture.
-        self.tick_bypass(&input, claimed || modal, scrubbing);
-        if !claimed && !scrubbing && self.rename.is_none() && !modal && !self.is_audio_view() {
+        self.tick_bypass(&input, claimed || !to_view, scrubbing);
+        if !claimed
+            && !scrubbing
+            && !orbiting
+            && to_view
+            && !self.is_audio_view()
+            // A model's picture is the camera's, so there is nothing for the
+            // view transform to do with it — and a wheel that dollied must not
+            // also zoom the quad it was drawn into.
+            && !self.is_model_view()
+        {
             for event in self.gestures.update(&input) {
                 match event {
                     GestureEvent::Navigate(offset) => self.navigate(offset, input.now, true),
@@ -6085,7 +7229,26 @@ impl App {
                     phase: 0,
                 });
             }
-            Some(Step::Dismiss(drop)) => self.gestures.hold_dismiss(*drop),
+            Some(Step::HandDrag(from, to)) => {
+                self.hand = Some(SynthDrag {
+                    from: *from,
+                    to: *to,
+                    phase: 0,
+                });
+                self.hand_last = None;
+            }
+            // …and it is refused on a model, because a hand cannot do it there
+            // (§6 M11: the pan-y dismiss is off, the orbit owns the drag). A
+            // script is a stand-in for a hand, so one that could hold a
+            // dismiss the hand cannot would photograph a gesture that does not
+            // exist — which is worse than not being able to photograph it.
+            Some(Step::Dismiss(drop)) => {
+                if self.is_model_view() {
+                    log::warn!("DLV_DEBUG_CMDS: a model has no pan-y dismiss — the orbit has the drag");
+                } else {
+                    self.gestures.hold_dismiss(*drop);
+                }
+            }
             Some(Step::PageDrag(offset)) => self.gestures.hold_page_handoff(*offset),
             Some(Step::PageDrop(offset)) => {
                 self.gestures.hold_page_handoff(*offset);
@@ -6097,6 +7260,32 @@ impl App {
                     if let gesture::GestureEvent::PageStep(delta) = event {
                         self.page_step(delta, &input, true);
                     }
+                }
+            }
+            Some(Step::Section(t)) => {
+                let device = self.gfx.as_ref().map(|g| g.device.clone());
+                match (&mut self.model, device) {
+                    (Some(view), Some(device)) if view.has_section() => {
+                        // The plane's own units, straight in — this is the
+                        // `Ctrl`-drag's destination without the drag.
+                        view.set_section_t(&device, *t);
+                    }
+                    _ => log::warn!("DLV_DEBUG_CMDS: section= wants a model with a plane up (w)"),
+                }
+            }
+            Some(Step::CutDrag(dx, dy)) => {
+                let device = self.gfx.as_ref().map(|g| g.device.clone());
+                let height = area.height().max(1.0);
+                match (&mut self.model, device) {
+                    (Some(view), Some(device)) if view.has_section() => {
+                        view.drag_section(&device, *dx, *dy, height);
+                        log::info!(
+                            "t+{:>6.1}ms  cutdrag  {dx:+.0},{dy:+.0} pt  →  t = {:.3}",
+                            crate::since_start_ms(),
+                            view.section.t
+                        );
+                    }
+                    _ => log::warn!("DLV_DEBUG_CMDS: cutdrag= wants a model with a plane up (w)"),
                 }
             }
             Some(Step::Menu(at)) => self.menu = Some(self.context_menu(*at)),
@@ -6221,6 +7410,7 @@ impl App {
         }
         self.tick_media(ui.ctx(), input.now);
         self.tick_vector(&input);
+        self.tick_model(&input);
         self.tick_grade();
         self.tick_preview_bake(ui.ctx());
         if self.has_file() {
@@ -6271,6 +7461,17 @@ impl App {
     /// — an animated still gets no controls, by design (§1).
     fn has_transport(&self) -> bool {
         self.player.as_ref().is_some_and(|p| p.kind().is_some())
+    }
+
+    /// **The print's transport** (the review's third item), when the file on
+    /// screen is a toolpath. A mesh answers `None` and so does everything else,
+    /// which is what makes every call site below a one-line `if let`.
+    fn print_transport(&self) -> Option<&crate::print::PrintTransport> {
+        self.model.as_ref()?.print.as_ref()
+    }
+
+    fn print_transport_mut(&mut self) -> Option<&mut crate::print::PrintTransport> {
+        self.model.as_mut()?.print.as_mut()
     }
 
     /// Pointer work that belongs to the transport: keeping the strip awake,
@@ -6682,6 +7883,77 @@ impl App {
         );
     }
 
+    /// **The pointer on a print's strip** (the review's third item) — the play
+    /// glyph is a button, the bar is a scrubber, and everything else on the
+    /// window belongs to the orbit camera.
+    ///
+    /// It is `media_pointer` with the player swapped for the print transport
+    /// and the waveform arm gone: a print has no waveform, no edit-mode strip
+    /// of its own, and no click-anywhere-to-play (the click-anywhere on a model
+    /// is a drag, and the drag is the orbit's).
+    fn print_pointer(&mut self, area: egui::Rect, input: &gesture::Input) -> bool {
+        if self.print_transport().is_none() {
+            return false;
+        }
+        let now = input.now;
+        let moved = input.pointer_delta.x.abs() + input.pointer_delta.y.abs() > 0.1;
+        // Sampled before the activity note wakes the strip: a press on an
+        // *invisible* strip is a press on the model, not a blind seek.
+        let strip_alpha = self
+            .print_transport()
+            .map(|p| p.strip_alpha(now))
+            .unwrap_or(0.0);
+        if moved || input.pointer_down || input.pointer_pressed {
+            if let Some(print) = self.print_transport_mut() {
+                print.note_activity(now);
+            }
+        }
+        let Some(p) = input.pointer else {
+            return self.scrub.is_some();
+        };
+        let pos = area.center() + egui::vec2(p.x, p.y);
+        let (glyph, bar) = match self.transport_hits {
+            Some(h) => (h.glyph, h.bar),
+            None => return false,
+        };
+        if input.pointer_pressed {
+            self.scrub_spring = None;
+            if strip_alpha > 0.01 && glyph.expand(2.0).contains(pos) {
+                let toast = self.print_transport_mut().and_then(|p| p.play_pause(now));
+                let playing = self.print_transport().is_some_and(|p| p.is_playing());
+                self.play_flash = Some((now, playing));
+                if let Some(text) = toast {
+                    self.toasts.notify(text, false);
+                }
+                self.scrub = None;
+                return true;
+            }
+            self.scrub = (strip_alpha > 0.01
+                && bar.expand2(egui::vec2(4.0, 10.0)).contains(pos))
+            .then_some(Scrub::Transport);
+        }
+        if self.scrub != Some(Scrub::Transport) {
+            return false;
+        }
+        if input.pointer_down || input.pointer_pressed {
+            let f = ((pos.x - bar.left()) / bar.width().max(1.0)).clamp(0.0, 1.0);
+            if let Some(print) = self.print_transport_mut() {
+                print.seek_fraction(f, now);
+            }
+            // The Range's rubber band, exactly as a clip's has it — one shared
+            // function, so the two strips cannot stretch differently.
+            self.scrub_overshoot = ui::transport::overshoot_past(bar, pos.x);
+        }
+        if input.pointer_released {
+            self.scrub = None;
+            if self.scrub_overshoot != 0.0 {
+                self.scrub_spring = Some((self.scrub_overshoot, now));
+                self.scrub_overshoot = 0.0;
+            }
+        }
+        true
+    }
+
     fn media_pointer(&mut self, area: egui::Rect, input: &gesture::Input) -> bool {
         if !self.has_transport() {
             self.scrub = None;
@@ -6764,16 +8036,7 @@ impl App {
             // says "this is the end" by going elastic rather than by going
             // dead. Only the seek bar has it — the waveform is not a handle.
             self.scrub_overshoot = match (target, self.transport_hits.map(|h| h.bar)) {
-                (Scrub::Transport, Some(b)) => {
-                    let overflow = if pos.x < b.left() {
-                        pos.x - b.left()
-                    } else if pos.x > b.right() {
-                        pos.x - b.right()
-                    } else {
-                        0.0
-                    };
-                    ui::transport::overshoot_for(overflow)
-                }
+                (Scrub::Transport, Some(b)) => ui::transport::overshoot_past(b, pos.x),
                 _ => 0.0,
             };
         }
@@ -6992,6 +8255,10 @@ impl App {
             self.placeholder = None;
         }
 
+        // Asked before anything borrows the textures, since the answer costs a
+        // pass over the pixels the first time and none after that.
+        let transparent = self.bg != Background::Theme && self.content_is_transparent();
+
         // In edit mode the picture on screen is the *edited* one: the graded
         // copy when the grade is live (`tick_grade`), through the crop when
         // one is applied. Both are `None` at the identity, and then this is
@@ -7005,6 +8272,15 @@ impl App {
             _ if self.showing_edits() => self.graded.as_ref().or(self.image.as_ref()),
             _ => self.image.as_ref(),
         };
+
+        // **What goes behind the transparency** (§6 M12), and only when there
+        // is transparency to go behind: an opaque photograph would only ever
+        // have it hidden, and drawing a checkerboard nobody can see is a
+        // per-frame cost for nothing.
+        if let (Some(tex), true) = (main, transparent) {
+            let placed = placed_rect(area, tex.display_size(), view, x, dismiss, crop);
+            draw_background(painter, area, placed, self.bg);
+        }
 
         match (self.placeholder.as_ref(), main) {
             (Some(p), Some(i)) => {
@@ -7150,7 +8426,46 @@ impl App {
                             pending_cut: *pending_cut,
                             editing: edit_mode,
                         }),
+                    &[],
                 );
+            }
+        }
+
+        // **The print's own strip** (the review's third item) — the same
+        // instrument, drawn from a different clock, with the layer boundaries
+        // in the lane a clip keeps for its trim.
+        if self.print_transport().is_some() {
+            let grab = ui::transport::Grab {
+                scrubbing: self.scrub == Some(Scrub::Transport),
+                down: pointer_down,
+                overshoot: self.scrub_overshoot_at(now),
+            };
+            let edit_mode = self.edit_mode;
+            if let Some(print) = self.model.as_ref().and_then(|v| v.print.as_ref()) {
+                let alpha = if edit_mode { 1.0 } else { print.strip_alpha(now) };
+                let layers = print.layer_fractions();
+                self.transport_hits = ui::transport::draw(
+                    painter,
+                    area,
+                    &print.state(),
+                    alpha,
+                    pointer,
+                    grab,
+                    None,
+                    layers,
+                );
+                // The layer the head is on, over the strip. It is the print's
+                // *timecode* — the number a person watching one is reading —
+                // and the strip's own two labels are already the minutes.
+                if alpha > 0.01 {
+                    ui::transport::layer_caption(
+                        painter,
+                        area,
+                        alpha,
+                        print.layer() + 1,
+                        print.layer_count(),
+                    );
+                }
             }
         }
     }
@@ -7925,19 +9240,8 @@ fn draw_item(
     if display.x <= 0.0 || rect.width() <= 0.0 || rect.height() <= 0.0 {
         return;
     }
-    // A crop is drawn by shrinking the *content*, not by clipping the quad:
-    // the crop is what is being looked at, so it is what gets fitted, zoomed
-    // and panned — and `edit::Mapping` does the same arithmetic, which is why
-    // an annotation lands on the same pixel before and after a crop.
     let crop = crop.map(|c| c.clamped_to(dlv_doc::edit::Rect::from_size(display.x, display.y)));
-    let display = match crop {
-        Some(c) if c.width() >= 1.0 && c.height() >= 1.0 => Vec2::new(c.width(), c.height()),
-        _ => display,
-    };
-    let fitted = gesture::fit_size(display, Vec2::new(rect.width(), rect.height()));
-    let size = egui::vec2(fitted.x * view.scale, fitted.y * view.scale);
-    let centre = rect.center() + egui::vec2(view.pan.x + x_offset, view.pan.y + y_offset);
-    let placed = egui::Rect::from_center_size(centre, size);
+    let placed = placed_rect(rect, display, view, x_offset, y_offset, crop);
 
     // Nothing outside the window needs tessellating — during a slide, half of
     // what is drawn is off screen by construction.
@@ -7957,6 +9261,149 @@ fn draw_item(
     // Clip to the window so a zoomed or sliding image cannot paint over the
     // overlays' margins.
     painter.with_clip_rect(rect).add(egui::Shape::mesh(mesh));
+}
+
+/// How often the open drawing is looked at on disk (§6 M12). Half a second is
+/// the number §6 asks for, and it is the right one: a `stat` is nothing, and a
+/// reload anybody notices waiting for is not a live reload.
+const RELOAD_POLL: Duration = Duration::from_millis(500);
+
+/// The open drawing, as the reload watcher holds it.
+struct Watch {
+    path: PathBuf,
+    /// Modified time and length, together — a `touch` that does not change the
+    /// bytes is not a change, and an editor that rewrites a file within a
+    /// filesystem timestamp tick usually changes its length.
+    stamp: Option<(std::time::SystemTime, u64)>,
+    /// When it is next worth looking.
+    next: Instant,
+    /// Has the "your marks are in the way" warning already been given for the
+    /// change on disk? One per change, not one per poll.
+    warned: bool,
+}
+
+/// What a file looks like from the outside, for [`Watch`]. `None` for a file
+/// that is not there — which is itself a change worth noticing, and equally a
+/// state a reload cannot do anything about.
+fn file_stamp(path: &Path) -> Option<(std::time::SystemTime, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
+/// What goes behind a picture that has transparency in it (§6 M12), cycled by
+/// `b`.
+///
+/// **View state, never the file.** Nothing here is ever exported: a save of a
+/// transparent picture keeps its alpha, and a save of a drawing keeps its
+/// clear background. This is a question about *looking* — "is that white area
+/// white, or is it a hole?" — and the checker is the answer every drawing tool
+/// has given to it for thirty years, which is why it is where the cycle starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Background {
+    #[default]
+    Checker,
+    White,
+    Black,
+    /// Nothing at all: the app's own ground, which is what everything opaque
+    /// sits on and what a transparent picture used to sit on.
+    Theme,
+}
+
+impl Background {
+    pub fn next(self) -> Background {
+        match self {
+            Background::Checker => Background::White,
+            Background::White => Background::Black,
+            Background::Black => Background::Theme,
+            Background::Theme => Background::Checker,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Background::Checker => "checker",
+            Background::White => "white",
+            Background::Black => "black",
+            Background::Theme => "theme",
+        }
+    }
+}
+
+/// The side of one checker square, in screen points. Big enough to read as a
+/// pattern rather than as noise, small enough that a 64 px icon shows several.
+const CHECKER: f32 = 8.0;
+
+/// Paint `bg` inside `rect`. The checker is drawn in the **screen's** grid
+/// rather than the picture's, so zooming does not turn it into a moiré of
+/// half-squares — it is a backdrop, not part of the picture.
+fn draw_background(painter: &egui::Painter, area: egui::Rect, rect: egui::Rect, bg: Background) {
+    let rect = rect.intersect(area);
+    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return;
+    }
+    let painter = painter.with_clip_rect(rect);
+    match bg {
+        Background::Theme => {}
+        Background::White => {
+            painter.rect_filled(rect, 0, egui::Color32::WHITE);
+        }
+        Background::Black => {
+            painter.rect_filled(rect, 0, egui::Color32::BLACK);
+        }
+        Background::Checker => {
+            let light = egui::Color32::from_gray(200);
+            let dark = egui::Color32::from_gray(160);
+            painter.rect_filled(rect, 0, light);
+            let x0 = (rect.left() / CHECKER).floor() as i32;
+            let y0 = (rect.top() / CHECKER).floor() as i32;
+            let x1 = (rect.right() / CHECKER).ceil() as i32;
+            let y1 = (rect.bottom() / CHECKER).ceil() as i32;
+            for gy in y0..y1 {
+                for gx in x0..x1 {
+                    if (gx + gy) % 2 == 0 {
+                        continue;
+                    }
+                    painter.rect_filled(
+                        egui::Rect::from_min_size(
+                            egui::pos2(gx as f32 * CHECKER, gy as f32 * CHECKER),
+                            egui::vec2(CHECKER, CHECKER),
+                        ),
+                        0,
+                        dark,
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Where a picture of `display` pixels lands on screen under the view
+/// transform — fitted, scaled about the centre, then panned.
+///
+/// Shared with [`draw_background`], which is the whole reason it is a function:
+/// a backdrop drawn anywhere but exactly behind the picture is a border, and a
+/// second copy of this arithmetic is a border waiting to happen.
+///
+/// A crop is drawn by shrinking the *content*, not by clipping the quad: the
+/// crop is what is being looked at, so it is what gets fitted, zoomed and
+/// panned — and `edit::Mapping` does the same arithmetic, which is why an
+/// annotation lands on the same pixel before and after a crop.
+fn placed_rect(
+    area: egui::Rect,
+    display: Vec2,
+    view: View,
+    x_offset: f32,
+    y_offset: f32,
+    crop: Option<dlv_doc::edit::Rect>,
+) -> egui::Rect {
+    let display = match crop {
+        Some(c) if c.width() >= 1.0 && c.height() >= 1.0 => Vec2::new(c.width(), c.height()),
+        _ => display,
+    };
+    let fitted = gesture::fit_size(display, Vec2::new(area.width(), area.height()));
+    let size = egui::vec2(fitted.x * view.scale, fitted.y * view.scale);
+    let centre = area.center() + egui::vec2(view.pan.x + x_offset, view.pan.y + y_offset);
+    egui::Rect::from_center_size(centre, size)
 }
 
 /// A textured quad whose UVs carry the EXIF transform. Rotating the *sampling*
@@ -8065,6 +9512,96 @@ mod tests {
 
     /// The regression test for the M6 routing bug: every kind of document goes
     /// to the save path it actually wants, and — the part that broke — an
+    /// §6 M12: `b` walks one way round a four-state cycle and comes back to
+    /// where it started, and the checker is where it starts — the answer every
+    /// drawing tool has given to "is that white or is it a hole".
+    #[test]
+    fn the_background_cycles_once_round_and_starts_on_the_checker() {
+        assert_eq!(Background::default(), Background::Checker);
+        let mut bg = Background::default();
+        let mut seen = vec![bg];
+        for _ in 0..3 {
+            bg = bg.next();
+            assert!(!seen.contains(&bg), "{bg:?} came round twice");
+            seen.push(bg);
+        }
+        assert_eq!(bg.next(), Background::Checker, "and back to the start");
+        assert_eq!(
+            seen,
+            vec![
+                Background::Checker,
+                Background::White,
+                Background::Black,
+                Background::Theme
+            ],
+            "§6 M12 names the order"
+        );
+        for bg in seen {
+            assert!(!bg.label().is_empty());
+        }
+    }
+
+    /// **An open card owns the pointer wholesale** (2026-08-08, from Brian's
+    /// testing): dragging the Save-as card's resolution slider over a 3D model
+    /// also orbited the model behind it.
+    ///
+    /// The reason is worth pinning here rather than in a comment. A card used to
+    /// stop a drag by *claiming* it — `edit_pointer` returns true, and the
+    /// gesture machine is asked only when nothing claimed it — which works for
+    /// every layer that runs after it and for none of the layers that run
+    /// before. `model_pointer` runs before, deliberately (it has to beat the
+    /// gesture machine to the drag, §6 M11), and so do the page number, the form
+    /// fields and the print strip. So the gate is decided once, above all of
+    /// them, and this test is the tripwire for putting a layer back on the wrong
+    /// side of it.
+    #[test]
+    fn an_open_card_owns_the_pointer_and_the_view_layers_never_see_it() {
+        // Nothing up: the orbit, the scrubber and the gesture machine get their
+        // usual turn.
+        let open = PointerOwner::of(false, false);
+        assert_eq!(open, PointerOwner::View);
+        assert!(open.reaches_view());
+        assert!(!open.blocks_all());
+
+        // A card up — Save-as, the signature pad, the rename field, the
+        // unsaved-edits confirm. The card layer still answers (that is where
+        // the slider lives); nothing under it does.
+        let card = PointerOwner::of(false, true);
+        assert_eq!(card, PointerOwner::Card);
+        assert!(
+            !card.reaches_view(),
+            "the orbit camera must not turn behind an open card"
+        );
+        assert!(
+            !card.blocks_all(),
+            "and the card's own slider must still get the drag"
+        );
+
+        // The help sheet and the right-click menu are scrims: not even the card
+        // layer reads the pointer under one.
+        let blocked = PointerOwner::of(true, false);
+        assert_eq!(blocked, PointerOwner::Blocked);
+        assert!(!blocked.reaches_view() && blocked.blocks_all());
+        // A sheet over a card is still a sheet.
+        assert_eq!(PointerOwner::of(true, true), PointerOwner::Blocked);
+    }
+
+    /// A drawing's marks are read out of a file that changes underneath the
+    /// viewer, so what is watched is a stamp rather than a hash — and it has
+    /// to notice both halves of it (§6 M12).
+    #[test]
+    fn a_file_stamp_moves_when_the_file_does() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let path = dir.path().join("icon.svg");
+        assert_eq!(file_stamp(&path), None, "a file that is not there has no stamp");
+        std::fs::write(&path, "<svg/>").expect("write");
+        let first = file_stamp(&path).expect("a stamp");
+        std::fs::write(&path, "<svg></svg>").expect("rewrite");
+        let second = file_stamp(&path).expect("a stamp");
+        assert_ne!(first, second, "a rewrite that changed the length was missed");
+        assert_eq!(second, file_stamp(&path).expect("a stamp"), "and it is stable");
+    }
+
     /// animated still goes to the **animated** bake and not to the clip walk,
     /// even though it is just as much "not a still" as a video is.
     #[test]
@@ -8078,11 +9615,16 @@ mod tests {
         );
         assert_eq!(SaveRoute::of(Some(K::Video)), Some(SaveRoute::Clip));
         assert_eq!(SaveRoute::of(Some(K::Audio)), Some(SaveRoute::Clip));
-        // A PDF's marks go into the pages themselves (§6 M7); a drawing has no
-        // save path at all, and neither does "nothing open".
+        // A PDF's marks go into the pages themselves (§6 M7) and a drawing's
+        // into its own text (§6 M12) — two documents, two answers. Only
+        // "nothing open" has none.
         assert_eq!(SaveRoute::of(Some(K::Pdf)), Some(SaveRoute::Document));
-        assert_eq!(SaveRoute::of(Some(K::Svg)), None);
+        assert_eq!(SaveRoute::of(Some(K::Svg)), Some(SaveRoute::Drawing));
         assert_eq!(SaveRoute::of(None), None);
+        // …and a font, which is the first kind since M4 with no save at all
+        // (§6 M13): the specimen sheet is a picture the app composed, and the
+        // file behind it has nowhere to put a mark.
+        assert_eq!(SaveRoute::of(Some(K::Font)), None);
         // The three animated-ish kinds are genuinely three different answers —
         // the distinction the old ordering collapsed.
         assert_ne!(
@@ -8234,3 +9776,4 @@ mod tests {
         assert!(state.tick(&ctx, now, &doc, true).is_none());
     }
 }
+

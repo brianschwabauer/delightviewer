@@ -20,14 +20,36 @@ use std::path::{Path, PathBuf};
 
 /// Extensions the viewer will attempt to open. Cheap first pass only — the
 /// real decision is the magic sniff in [`crate::classify`] (§4.2).
+/// M10 added the format free wins to this list (§6 M10): `jxl`, `exr` and
+/// `hdr` beside the other stills; the ten camera RAWs; `ai`, which is a PDF,
+/// beside `pdf`; and the containers ffmpeg was already able to open but the
+/// index had never named.
+///
+/// It stays one **flat const** because the file chooser hands it straight to
+/// the XDG portal as a filter (`fileops::pick_file`) — the RAW half is also
+/// [`crate::raw::RAW_EXTENSIONS`], which the classifier needs on its own, and a
+/// test below pins the two together rather than letting either drift.
 pub const OPENABLE_EXTENSIONS: &[&str] = &[
     // stills
     "png", "jpg", "jpeg", "jpe", "jfif", "webp", "gif", "bmp", "tif", "tiff", "avif", "heic",
-    "heif", "ico", "qoi", "tga", "pnm", "ppm", "pgm", "pbm", "dds", "ff", // vector / documents
-    "svg", "svgz", "pdf", // video
+    "heif", "ico", "qoi", "tga", "pnm", "ppm", "pgm", "pbm", "dds", "ff", "jxl", "exr", "hdr",
+    // vector / documents
+    "svg", "svgz", "pdf", "ai", // video
     "mp4", "m4v", "mov", "mkv", "webm", "avi", "wmv", "flv", "mpg", "mpeg", "m2ts", "ts", "ogv",
-    "3gp", // audio
+    "3gp", "mts", "m2t", "mxf", "vob", "asf", "rm", "rmvb", "3g2", "f4v", "y4m", "divx",
+    // audio
     "mp3", "flac", "wav", "ogg", "oga", "opus", "m4a", "aac", "wma", "aiff", "aif", "ape", "mka",
+    "ac3", "dts", "amr", "au", "ra", "caf", "w64", "tak", // camera raw
+    "dng", "cr2", "cr3", "nef", "arw", "raf", "orf", "rw2", "pef", "srw",
+    // 3D models (§6 M11) — also `crate::model::MODEL_EXTENSIONS`, which the
+    // classifier needs on its own; a test below pins the two together.
+    "stl", "obj", "ply", "3mf",
+    // sliced prints (§6 M14) — also `crate::gcode::GCODE_EXTENSIONS`, pinned
+    // together by the same test.
+    "gcode", "gco", "g",
+    // fonts (§6 M13) — shown as a specimen sheet, view-only. woff/woff2 are
+    // a Future idea and are deliberately absent.
+    "ttf", "otf", "ttc",
 ];
 
 /// Is `path`'s extension one the viewer indexes as openable?
@@ -286,6 +308,72 @@ mod tests {
         let s = Siblings::for_file(&dir.path().join("mystery.blob"));
         assert_eq!(names(s.files()), vec!["a.png", "mystery.blob", "z.png"]);
         assert_eq!(s.index(), 1);
+    }
+
+    /// M10's additions are indexed, and the RAW half of the list is the same
+    /// ten extensions the classifier decides a TIFF-shaped RAW by. Two lists
+    /// of camera formats that could disagree is a `.nef` that opens from the
+    /// command line and is invisible to `←`/`→`.
+    #[test]
+    fn the_m10_extensions_are_all_indexed() {
+        for ext in crate::raw::RAW_EXTENSIONS {
+            assert!(
+                OPENABLE_EXTENSIONS.contains(ext),
+                "{ext} classifies as RAW but is not indexed"
+            );
+        }
+        for name in [
+            "a.jxl", "a.exr", "a.hdr", "logo.ai", "shot.CR3", "shot.dng", "clip.mts", "clip.mxf",
+            "clip.y4m", "tone.ac3", "tone.caf",
+        ] {
+            assert!(is_openable(Path::new(name)), "{name}");
+        }
+        assert!(!is_openable(Path::new("notes.txt")));
+        assert!(!is_openable(Path::new("archive.cbz")));
+    }
+
+    /// The same rule for M11's meshes, and the same reason: `model::sniff`
+    /// routes four extensions and the index has to name every one of them or a
+    /// `.3mf` opens from yazi and cannot be arrowed away from.
+    #[test]
+    fn the_m11_model_extensions_are_all_indexed() {
+        for ext in crate::model::MODEL_EXTENSIONS {
+            assert!(
+                OPENABLE_EXTENSIONS.contains(ext),
+                "{ext} classifies as a model but is not indexed"
+            );
+        }
+        for name in ["part.stl", "part.STL", "part.obj", "part.ply", "part.3mf"] {
+            assert!(is_openable(Path::new(name)), "{name}");
+        }
+    }
+
+    /// M14's three, which are indexed for the mesh extensions' reason — a
+    /// `.gcode` beside an `.stl` in a project folder is exactly the file the
+    /// arrow keys are for.
+    #[test]
+    fn the_m14_gcode_extensions_are_all_indexed() {
+        for ext in crate::gcode::GCODE_EXTENSIONS {
+            assert!(
+                OPENABLE_EXTENSIONS.contains(ext),
+                "{ext} classifies as a toolpath but is not indexed"
+            );
+        }
+        for name in ["part.gcode", "part.GCODE", "part.gco", "part.g"] {
+            assert!(is_openable(Path::new(name)), "{name}");
+        }
+    }
+
+    /// M13's three, and the two the milestone deliberately left out — a
+    /// `.woff` that arrowed past would be a file the viewer said nothing
+    /// about, where one that is simply not indexed is a file it does not open.
+    #[test]
+    fn the_m13_font_extensions_are_indexed_and_the_web_wrappers_are_not() {
+        for name in ["Caveat.ttf", "Inter.OTF", "system.ttc"] {
+            assert!(is_openable(Path::new(name)), "{name}");
+        }
+        assert!(!is_openable(Path::new("Inter.woff")));
+        assert!(!is_openable(Path::new("Inter.woff2")));
     }
 
     #[test]

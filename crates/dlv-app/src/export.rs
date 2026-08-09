@@ -48,11 +48,23 @@ pub enum Job {
     /// carries a path rather than pixels; unlike it, it writes **many** files
     /// and counts them out loud.
     PdfImages(Box<PdfImagesJob>),
+    /// An SVG (§6 M12): the marks spliced into the drawing's own text as one
+    /// group. Carries a path rather than pixels for [`PdfJob`]'s reason turned
+    /// around — the thing being written *is* the source file, and the app is
+    /// holding a parsed tree rather than the bytes.
+    Svg(SvgJob),
+    /// A drawing as a picture (§6 M12's Image tab): rendered at a multiple of
+    /// its own size, with the marks baked into the pixels.
+    SvgImage(Box<SvgImageJob>),
     /// One frame of a clip, as a still (`Alt`+`s`). The decode is the only
     /// part that is not [`StillJob`]'s: the frame has to be pulled out of the
     /// file before there are any pixels to bake, and that is seconds of
     /// seeking on a long source — squarely worker work.
     VideoFrame(Box<VideoFrameJob>),
+    /// A model's turntable (§6 M14): a hundred-odd offscreen renders piped
+    /// into ffmpeg. It carries the *scene* rather than pixels — the frames do
+    /// not exist yet — and the app's device, because they are made on the GPU.
+    Turntable(Box<TurntableJob>),
 }
 
 impl Job {
@@ -62,7 +74,10 @@ impl Job {
             Job::Animated(j) => &j.dest,
             Job::Video(j) => &j.plan.dest,
             Job::VideoFrame(j) => &j.dest,
+            Job::Turntable(j) => &j.plan.dest,
             Job::Pdf(j) => &j.dest,
+            Job::Svg(j) => &j.dest,
+            Job::SvgImage(j) => &j.dest,
             // The set's first member, which is what the toast names — one
             // file's name is a poor description of forty, and the message says
             // how many there were beside it.
@@ -86,12 +101,18 @@ impl Job {
             Job::Animated(j) => j.overwrite,
             Job::Video(j) => j.overwrite,
             Job::Pdf(j) => j.overwrite,
+            Job::Svg(j) => j.overwrite,
+            // A picture of a drawing is never an overwrite of the drawing it
+            // came out of: they are different kinds of file.
+            Job::SvgImage(_) => false,
             // A picture of a page is never an overwrite of the document it came
             // out of: they are different kinds of file.
             Job::PdfImages(_) => false,
             // Always a new file: the frame is not the clip, so there is
             // nothing it could sensibly overwrite.
             Job::VideoFrame(_) => false,
+            // Nor is a turn of a model the model it turns.
+            Job::Turntable(_) => false,
         }
     }
 }
@@ -109,6 +130,16 @@ pub struct VideoFrameJob {
     pub edit: EditDoc,
     /// The app's own wgpu device, cloned: the NV12→RGBA conversion is the
     /// preview's own shader, so the saved pixel is the previewed pixel.
+    pub device: egui_wgpu::wgpu::Device,
+    pub queue: egui_wgpu::wgpu::Queue,
+}
+
+/// One turntable save (§6 M14).
+pub struct TurntableJob {
+    pub plan: crate::turntable::Plan,
+    /// The app's own wgpu device and queue, cloned: the turn is rendered by the
+    /// same pipeline the window is, so a frame of the file is a frame of the
+    /// screen.
     pub device: egui_wgpu::wgpu::Device,
     pub queue: egui_wgpu::wgpu::Queue,
 }
@@ -149,6 +180,29 @@ pub struct PdfJob {
     /// What *this write* does, as against what the document is — §6 M9's
     /// flatten.
     pub options: dlv_doc::pdfsave::Options,
+}
+
+/// One SVG save.
+pub struct SvgJob {
+    pub dest: PathBuf,
+    /// The file to read the text out of. A drawing save is the second one that
+    /// re-opens its source, and for a plainer reason than the PDF's: what is
+    /// being written is that text with one group added to it.
+    pub src: PathBuf,
+    /// A snapshot, so drawing on while a save runs cannot change what is being
+    /// written.
+    pub edit: EditDoc,
+    pub overwrite: bool,
+}
+
+/// A drawing, written out as a picture.
+pub struct SvgImageJob {
+    pub src: PathBuf,
+    pub dest: PathBuf,
+    pub format: Format,
+    /// How many times the drawing's own size the raster is.
+    pub scale: u32,
+    pub edit: EditDoc,
 }
 
 /// A PDF's pages, written out as pictures.
@@ -409,6 +463,19 @@ impl Saver {
                             .map(|_| None)
                             .map_err(|e| e.to_string())
                     }
+                    Job::Svg(j) => dlv_doc::svgsave::save(&j.src, &j.dest, &j.edit)
+                        .map(|_| None)
+                        .map_err(|e| e.to_string()),
+                    Job::SvgImage(j) => dlv_doc::svgsave::export_image(
+                        &j.src,
+                        &j.edit,
+                        j.scale,
+                        j.format,
+                        &j.dest,
+                        &|| stop.is_cancelled(seq),
+                    )
+                    .map(|_| None)
+                    .map_err(|e| e.to_string()),
                     Job::PdfImages(j) => {
                         // Every page is a render and an encode, so this is the
                         // third job kind that has to count itself out loud.
@@ -465,6 +532,30 @@ impl Saver {
                         .map_err(|e| e.to_string())
                     })
                     .map(|_| None),
+                    Job::Turntable(j) => {
+                        // A turn is a hundred renders and an encode, so it
+                        // counts itself out loud like every other long job.
+                        let tx = done_tx.clone();
+                        let waker = waker.clone();
+                        let name = name.clone();
+                        let stop = stop.clone();
+                        let mut report = move |f: f32| {
+                            if stop.is_cancelled(seq) {
+                                return false;
+                            }
+                            let _ = tx.send((
+                                seq,
+                                Done::Progress {
+                                    name: name.clone(),
+                                    fraction: f,
+                                },
+                            ));
+                            waker();
+                            true
+                        };
+                        crate::turntable::run(&j.plan, &j.device, &j.queue, &mut report)
+                            .map(|_| None)
+                    }
                     Job::Video(j) => {
                         // A long job reports in as it goes; the toast is the
                         // only place a five-second encode is visible.

@@ -275,6 +275,15 @@ impl Container {
         }
     }
 
+    /// The codec arguments a **turntable** (§6 M14) is written with: this
+    /// container's own, at its own default quality. A turntable offers no
+    /// quality row — it is a short synthetic clip of a matcap render, and there
+    /// is nothing about it that wants a different opinion from the one `s`
+    /// already has about a clip.
+    pub fn turntable_codec_args(self) -> Vec<String> {
+        self.video_codec_args(self.default_crf())
+    }
+
     /// A video container's soundtrack is not a setting the dialog offers —
     /// the audio row there is keep-or-drop, and a clip's sound riding along at
     /// a fixed good bitrate is what "same file, trimmed" means. Only an
