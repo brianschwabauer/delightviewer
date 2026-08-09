@@ -86,21 +86,29 @@ impl Tool {
         Tool::Crop,
     ];
 
-    /// The five tools that share the toolbar's one **shape** slot, in the order
-    /// its dropdown lists them.
+    /// The tools that share the toolbar's one **shape** slot, in the order its
+    /// dropdown lists them.
     ///
     /// They are the tools you reach for occasionally and then not again for an
-    /// hour: five separate buttons spent a third of the strip on the tail of
-    /// the distribution, and the arrow — which is most of what anybody draws —
-    /// was one of nine identical boxes rather than the second thing on the bar.
-    /// Photoshop's answer, and this one: one slot, wearing whichever of them
-    /// you used last.
+    /// hour: separate buttons spent a third of the strip on the tail of the
+    /// distribution. Photoshop's answer, and this one: one slot, wearing
+    /// whichever of them you used last.
+    ///
+    /// **The arrow leads, and is the default.** It is most of what anybody
+    /// draws on a screenshot, so it is the shape the slot starts on and the
+    /// first row of the list — the slot is only ever one click from the tool
+    /// that does the quick annotation, and the rest are one click further.
+    /// The **pixelate** joins the end of it for the opposite reason: a
+    /// redaction is a rectangle dragged out of a corner exactly like a box is,
+    /// and it was a permanent button for something most files never need.
     pub const SHAPES: &'static [Tool] = &[
+        Tool::Arrow,
         Tool::Box,
         Tool::Ellipse,
         Tool::Highlight,
         Tool::Pen,
         Tool::Text,
+        Tool::Pixelate,
     ];
 
     /// Does this tool live in the shape slot?
@@ -237,7 +245,22 @@ impl Media {
         if tool == Tool::Pixelate {
             return self.has_pixelate();
         }
+        if tool == Tool::Signature {
+            return self.has_signature();
+        }
         self != Media::Audio
+    }
+
+    /// Is there anything here worth signing? **A page, and only a page.**
+    ///
+    /// Signing is a thing you do to a *document* — a lease, a form, a letter —
+    /// and the tool carried the same permanent button on a screenshot, a clip
+    /// and a 3D model, where nobody has ever wanted to put their name. It is
+    /// not a shape either (the mark it makes is already decided), so it keeps
+    /// its own slot rather than joining [`Tool::SHAPES`] — it simply is not on
+    /// the strip at all anywhere else, the way the crop is not on a model.
+    pub fn has_signature(self) -> bool {
+        matches!(self, Media::Document)
     }
 
     /// Is there a redaction to offer? Everything with pixels of its own can be
@@ -255,6 +278,11 @@ impl Media {
 
     /// The toolbar's slots, in order, with the shape slot standing in for
     /// whichever of [`Tool::SHAPES`] is in hand.
+    ///
+    /// Four at most now: the hand, the shape, the signature where there is
+    /// something to sign, and the crop. The arrow and the pixelate moved into
+    /// the shape list, which is where every tool that draws by dragging a
+    /// rectangle out of a corner belongs.
     pub fn toolbar(self, shape: Tool) -> Vec<Tool> {
         match self {
             Media::Still
@@ -263,9 +291,9 @@ impl Media {
             | Media::Document
             | Media::Model
             | Media::Drawing => {
-                let mut tools = vec![Tool::Pan, Tool::Arrow, shape, Tool::Signature];
-                if self.has_pixelate() {
-                    tools.push(Tool::Pixelate);
+                let mut tools = vec![Tool::Pan, self.shape_or_first(shape)];
+                if self.has_signature() {
+                    tools.push(Tool::Signature);
                 }
                 if self.has_crop() {
                     tools.push(Tool::Crop);
@@ -284,8 +312,29 @@ impl Media {
             | Media::Video
             | Media::Document
             | Media::Model
-            | Media::Drawing => Some(2),
+            | Media::Drawing => Some(1),
             Media::Audio => None,
+        }
+    }
+
+    /// The shape list, for this kind of document — [`Tool::SHAPES`] minus the
+    /// ones it does not have. A drawing has no pixelate, and offering one on a
+    /// list it cannot act on would be a row that answers with a toast.
+    pub fn shapes(self) -> Vec<Tool> {
+        Tool::SHAPES
+            .iter()
+            .copied()
+            .filter(|t| self.allows(*t))
+            .collect()
+    }
+
+    /// `shape` if this document has it, and the first shape it does have
+    /// otherwise — so a pixelate remembered from a screenshot does not sit in
+    /// an SVG's shape slot doing nothing.
+    fn shape_or_first(self, shape: Tool) -> Tool {
+        match self.allows(shape) && shape.is_shape() {
+            true => shape,
+            false => self.shapes().first().copied().unwrap_or(Tool::Arrow),
         }
     }
 
@@ -392,7 +441,9 @@ pub struct EditState {
     pub history: History,
     pub tool: Tool,
     /// The last shape used, which is what the toolbar's one shape slot wears
-    /// and what clicking it picks up. Defaults to the box.
+    /// and what clicking it picks up. Defaults to the **arrow** — the tool a
+    /// quick annotation is made of, and the one the slot should be sitting on
+    /// when the strip appears.
     pub shape: Tool,
     /// Is the shape slot's dropdown showing? Opened by the caret, or by
     /// pressing and holding the slot itself.
@@ -424,10 +475,15 @@ pub struct EditState {
     /// purpose the app never moves it again — a control that overrides a
     /// deliberate choice is worse than one that starts on the wrong value.
     pub color_chosen: bool,
-    /// Is the palette dropdown showing? The toolbar wears one swatch — the one
-    /// you are drawing with — because in practice one colour does almost every
-    /// job; the other eight are a click or a number key away.
-    pub palette_open: bool,
+    /// Is the **stroke** dropdown showing — the colour, the width, and (on a
+    /// clip) how long a mark lasts, in one plate?
+    ///
+    /// The toolbar wears one button, drawn as a sample of the stroke it would
+    /// make, because in practice one colour and one width do almost every job.
+    /// The nine colours, the three widths and the duration were three controls
+    /// spread across a third of the strip to say what a single line of ink
+    /// says at a glance; they are one click, or a number key, away.
+    pub stroke_menu_open: bool,
     /// How thick the stroke is, as a preset. The width in source pixels falls
     /// out of it and the frame's size ([`EditState::stroke_width`]).
     pub size: StrokeSize,
@@ -521,7 +577,7 @@ impl EditState {
                 Media::Audio => Tool::Pan,
                 _ => Tool::Arrow,
             },
-            shape: Tool::Box,
+            shape: media.shape_or_first(Tool::Arrow),
             shape_menu_open: false,
             signatures: Vec::new(),
             signature: None,
@@ -529,7 +585,7 @@ impl EditState {
             save_menu_open: false,
             color: 0,
             color_chosen: false,
-            palette_open: false,
+            stroke_menu_open: false,
             size: StrokeSize::default(),
             grade_open: false,
             grade_row: 0,
@@ -772,8 +828,20 @@ impl EditState {
 
     /// Shut every dropdown on the strip. They are mutually exclusive — two
     /// open menus over one small window is two menus you have to dismiss.
+    ///
+    /// The duration field lives **inside** the stroke dropdown, so closing
+    /// that plate has to land what is half-typed in it rather than let the
+    /// number vanish with the menu it was standing in.
     pub fn close_menus(&mut self) {
-        self.palette_open = false;
+        self.stroke_menu_open = false;
+        self.close_duration_field(true);
+        self.close_other_menus();
+    }
+
+    /// Every dropdown *but* the stroke one — what opening the duration field
+    /// needs, since that field is a row of the stroke plate and closing it
+    /// would be closing the thing being clicked.
+    pub fn close_other_menus(&mut self) {
         self.shape_menu_open = false;
         self.signature_menu_open = false;
         self.save_menu_open = false;
@@ -807,19 +875,20 @@ impl EditState {
     /// Returns false when there was nothing to cancel and Esc should fall
     /// through to leaving edit mode.
     pub fn cancel(&mut self) -> bool {
-        if self.palette_open
+        // The duration field is the innermost thing on the strip — it is a row
+        // *inside* the stroke dropdown, so it has to go before the plate it is
+        // standing on — and, unlike the text annotation below it, Esc
+        // **discards** what is in it. Half a number is not worth keeping, and
+        // there is nothing to lose: the old duration is still there.
+        if self.close_duration_field(false) {
+            return true;
+        }
+        if self.stroke_menu_open
             || self.shape_menu_open
             || self.signature_menu_open
             || self.save_menu_open
         {
             self.close_menus();
-            return true;
-        }
-        // The duration field is the innermost thing on the strip, and — unlike
-        // the text annotation below it — Esc **discards** what is in it. Half
-        // a number is not worth keeping, and there is nothing to lose: the old
-        // duration is still there.
-        if self.close_duration_field(false) {
             return true;
         }
         // **Text is always committed.** Esc leaves the field, it does not
@@ -1071,7 +1140,13 @@ mod tests {
             Media::Still.toolbar(Tool::Box)
         );
         for &tool in Tool::ALL {
-            assert!(Media::Animated.allows(tool), "{tool:?}");
+            // …every tool a *picture* has, which is all of them but the
+            // signature: signing is a document's business (`has_signature`).
+            assert_eq!(
+                Media::Animated.allows(tool),
+                tool != Tool::Signature,
+                "{tool:?}"
+            );
         }
         assert!(Media::Animated.has_annotations());
         assert_eq!(
@@ -1087,20 +1162,58 @@ mod tests {
         assert!(!Media::Audio.has_annotations());
     }
 
-    /// The five shapes share one slot, and the slot is where the toolbar puts
-    /// whichever of them is in hand.
+    /// Every tool that draws by dragging a rectangle out of a corner shares
+    /// one slot, and the slot is where the toolbar puts whichever of them is
+    /// in hand. The **arrow leads** — it is the first row and the default,
+    /// because it is most of what anybody draws.
     #[test]
-    fn the_shape_slot_holds_five_tools_and_the_bar_shows_the_last_one() {
-        assert_eq!(Tool::SHAPES.len(), 5);
+    fn the_shape_slot_holds_the_drawing_tools_and_leads_with_the_arrow() {
+        assert_eq!(Tool::SHAPES.first(), Some(&Tool::Arrow));
         for &tool in Tool::SHAPES {
             assert!(tool.is_shape(), "{tool:?}");
         }
-        for &tool in &[Tool::Pan, Tool::Arrow, Tool::Pixelate, Tool::Crop] {
+        // The hand is not a shape, and neither is the crop or the signature:
+        // one is no tool at all and the other two do not lay down ink.
+        for &tool in &[Tool::Pan, Tool::Crop, Tool::Signature] {
             assert!(!tool.is_shape(), "{tool:?} must keep its own slot");
         }
         let slot = Media::Still.shape_slot().expect("a still has a shape slot");
         assert_eq!(Media::Still.toolbar(Tool::Pen)[slot], Tool::Pen);
         assert_eq!(Media::Audio.shape_slot(), None);
+        // A still opens on the arrow, and so does its shape slot.
+        assert_eq!(
+            EditState::new(Path::new("/tmp/x.png"), Media::Still).shape,
+            Tool::Arrow
+        );
+        // A shape this document does not have never reaches the slot: a
+        // pixelate remembered from a screenshot would be a button that only
+        // ever answers with a toast on an SVG.
+        assert!(!Media::Drawing.shapes().contains(&Tool::Pixelate));
+        assert_eq!(Media::Drawing.toolbar(Tool::Pixelate)[slot], Tool::Arrow);
+        assert_eq!(Media::Still.toolbar(Tool::Pixelate)[slot], Tool::Pixelate);
+    }
+
+    /// Signing is a **document's** tool — and nothing else's. It is not on the
+    /// strip anywhere else, and `n` says why rather than doing nothing.
+    #[test]
+    fn only_a_document_can_be_signed() {
+        assert!(Media::Document.has_signature());
+        assert!(Media::Document.toolbar(Tool::Arrow).contains(&Tool::Signature));
+        for media in [
+            Media::Still,
+            Media::Animated,
+            Media::Video,
+            Media::Audio,
+            Media::Model,
+            Media::Drawing,
+        ] {
+            assert!(!media.has_signature(), "{media:?}");
+            assert!(!media.allows(Tool::Signature), "{media:?}");
+            assert!(
+                !media.toolbar(Tool::Arrow).contains(&Tool::Signature),
+                "{media:?}"
+            );
+        }
     }
 
     /// Every tool says what the pointer should look like — the missing cursor
@@ -1363,9 +1476,11 @@ mod tests {
     /// document has no use for.
     #[test]
     fn a_document_gets_every_tool_but_the_grade() {
+        // Tool for tool *plus* the signature, which is the one thing a
+        // document has that a photograph does not.
         assert_eq!(
             Media::Document.toolbar(Tool::Box),
-            Media::Still.toolbar(Tool::Box)
+            vec![Tool::Pan, Tool::Box, Tool::Signature, Tool::Crop]
         );
         for &tool in Tool::ALL {
             assert!(Media::Document.allows(tool), "{tool:?}");
@@ -1395,18 +1510,22 @@ mod tests {
     fn a_drawing_gets_every_tool_but_the_pixelate() {
         let bar = Media::Drawing.toolbar(Tool::Box);
         assert!(!bar.contains(&Tool::Pixelate), "{bar:?}");
-        assert_eq!(
-            bar,
-            vec![Tool::Pan, Tool::Arrow, Tool::Box, Tool::Signature, Tool::Crop]
-        );
-        // Dropping an entry from the middle must not move the shape slot.
-        assert_eq!(Media::Drawing.shape_slot(), Some(2));
+        assert_eq!(bar, vec![Tool::Pan, Tool::Box, Tool::Crop]);
+        // The pixelate is dropped from the *shape list* now, which is where it
+        // lives — the toolbar never carried it in the first place.
+        assert_eq!(Media::Drawing.shape_slot(), Some(1));
         assert_eq!(
             Media::Drawing.toolbar(Tool::Box)[Media::Drawing.shape_slot().expect("a slot")],
             Tool::Box
         );
+        assert!(!Media::Drawing.shapes().contains(&Tool::Pixelate));
+        assert!(Media::Still.shapes().contains(&Tool::Pixelate));
         for &tool in Tool::ALL {
-            assert_eq!(Media::Drawing.allows(tool), tool != Tool::Pixelate, "{tool:?}");
+            assert_eq!(
+                Media::Drawing.allows(tool),
+                !matches!(tool, Tool::Pixelate | Tool::Signature),
+                "{tool:?}"
+            );
         }
         // A crop it does have — it is the drawing's viewBox, and that is the
         // least destructive crop in the whole app.
@@ -1430,23 +1549,23 @@ mod tests {
     fn a_model_gets_every_tool_but_the_grade_and_the_crop() {
         let bar = Media::Model.toolbar(Tool::Box);
         assert!(!bar.contains(&Tool::Crop), "{bar:?}");
-        assert_eq!(
-            bar,
-            vec![Tool::Pan, Tool::Arrow, Tool::Box, Tool::Signature, Tool::Pixelate]
-        );
+        assert_eq!(bar, vec![Tool::Pan, Tool::Box]);
         // The shape slot has not moved: dropping the *last* entry cannot
-        // disturb the one at index 2.
-        assert_eq!(Media::Model.shape_slot(), Some(2));
+        // disturb the one at index 1.
+        assert_eq!(Media::Model.shape_slot(), Some(1));
         assert_eq!(
             Media::Model.toolbar(Tool::Box)[Media::Model.shape_slot().expect("a slot")],
             Tool::Box
         );
+        // It keeps the whole shape list — a model is marked up with arrows and
+        // boxes like anything else, and it can be redacted truthfully.
+        assert_eq!(Media::Model.shapes(), Tool::SHAPES.to_vec());
         // Every tool but the crop, and the crop is refused by name so `c` can
         // say why rather than doing nothing.
         for &tool in Tool::ALL {
             assert_eq!(
                 Media::Model.allows(tool),
-                tool != Tool::Crop,
+                !matches!(tool, Tool::Crop | Tool::Signature),
                 "{tool:?}"
             );
         }

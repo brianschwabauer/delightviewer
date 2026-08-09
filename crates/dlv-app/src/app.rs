@@ -2111,7 +2111,7 @@ impl App {
                     state.set_color(index);
                     // Reaching a colour by its number is also how you find out
                     // the dropdown was not needed — so it goes away.
-                    state.palette_open = false;
+                    state.close_menus();
                 }
             }
             Command::SetIn => self.set_mark(true),
@@ -2837,6 +2837,10 @@ impl App {
                 (Tool::Pixelate, Some(crate::edit::Media::Drawing)) => {
                     Some("A drawing cannot be redacted — the words would stay in the source")
                 }
+                // The signature is a *document's* tool. `n` is a key anybody
+                // who has signed a PDF here will try again on the next file,
+                // and silence would read as broken.
+                (Tool::Signature, Some(_)) => Some("Signing is for documents — open a PDF to sign"),
                 _ => None,
             };
             if let Some(reason) = reason {
@@ -3694,7 +3698,11 @@ impl App {
                             if let Some(state) = &mut self.edit {
                                 if state.duration_field.is_none() {
                                     annotate::commit_text(state);
-                                    state.close_menus();
+                                    // Every dropdown *but* the stroke one: the
+                                    // number is a row of that plate, and
+                                    // closing it would be closing the thing
+                                    // being clicked.
+                                    state.close_other_menus();
                                     state.open_duration_field();
                                 }
                             }
@@ -3951,17 +3959,22 @@ impl App {
             }
             // Picking a colour closes the menu: a dropdown that stays open
             // after it has been used is a dropdown you have to dismiss.
+            //
+            // **Except this one**, which is three settings in one plate. You
+            // pick a colour and then look at the widths, in that colour, right
+            // underneath — closing after the first of the three would make the
+            // second and third cost a second trip. It shuts when you click off
+            // it, the way the plate's own dead space no longer does anything.
             Hit::Color(i) => {
                 if let Some(state) = &mut self.edit {
                     state.set_color(i);
-                    state.palette_open = false;
                 }
             }
-            Hit::Palette => {
+            Hit::Stroke => {
                 if let Some(state) = &mut self.edit {
-                    let open = state.palette_open;
+                    let open = state.stroke_menu_open;
                     state.close_menus();
-                    state.palette_open = !open;
+                    state.stroke_menu_open = !open;
                 }
             }
             Hit::Size(size) => {
@@ -3969,6 +3982,9 @@ impl App {
                     state.size = size;
                 }
             }
+            // Dead space inside the stroke plate: swallowed on purpose, so a
+            // near miss does not shut the menu out from under the pointer.
+            Hit::StrokeDead => {}
             // The one-shot keys, as buttons.
             Hit::Action(action) => match action {
                 Action::SetIn => self.set_mark(true),
@@ -4466,6 +4482,23 @@ impl App {
     /// A tool whose mark has not been chosen yet is not a tool, it is a
     /// question, and the honest thing to do with a question is ask it.
     fn arm_signature(&mut self) {
+        // Reaching for it is a request to edit, exactly as reaching for any
+        // other tool is — and the media question can only be asked once there
+        // is a session to ask it of.
+        if !self.edit_mode {
+            self.toggle_edit();
+            if !self.edit_mode {
+                return;
+            }
+        }
+        // A document this cannot be used on goes through `set_tool`, which is
+        // where the sentence saying why lives. Otherwise `n` on a screenshot
+        // would open the signature pad for a tool with nowhere to put its
+        // output.
+        if !self.edit.as_ref().is_some_and(|s| s.media.has_signature()) {
+            self.set_tool(Tool::Signature);
+            return;
+        }
         if self.adopted().is_empty() {
             self.open_signature_pad();
             return;
@@ -5993,17 +6026,14 @@ impl App {
                 let mut tools = Vec::new();
                 for tool in state.media.toolbar(state.shape) {
                     tools.push(tool);
-                    // The strip's one shape slot wears whichever of five you
-                    // used last; the other four are only reachable by holding
-                    // it or by their own keys. They go **here**, right after
-                    // the slot they belong to — a list where "ellipse" turns
-                    // up four rows below "box" reads as two unrelated groups.
+                    // The strip's one shape slot wears whichever of them you
+                    // used last; the rest are only reachable by holding it or
+                    // by their own keys. They go **here**, right after the
+                    // slot they belong to — a list where "ellipse" turns up
+                    // four rows below "box" reads as two unrelated groups.
                     if Some(tool) == state.media.shape_slot().map(|_| state.shape) {
                         tools.extend(
-                            Tool::SHAPES
-                                .iter()
-                                .copied()
-                                .filter(|t| *t != state.shape && state.media.allows(*t)),
+                            state.media.shapes().into_iter().filter(|t| *t != state.shape),
                         );
                     }
                 }

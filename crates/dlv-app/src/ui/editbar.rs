@@ -27,10 +27,20 @@
 //! toolbar you have to read every time; five groups of two or three is one you
 //! learn the shape of.
 //!
-//! The one slot that is not a single tool is the **shape** slot: box, ellipse,
-//! highlighter, pen and text share it, Photoshop-style. It wears whichever of
-//! them was last used, a click picks that one up again, and pressing and
-//! holding — or clicking the caret — opens the list.
+//! **Two buttons carry a whole panel each.** The **shape** slot is every tool
+//! that draws by dragging a rectangle out of a corner — arrow, box, ellipse,
+//! highlighter, pen, text, pixelate — Photoshop-style: it wears whichever was
+//! last used, a click picks that one up again, and pressing and holding, or
+//! clicking the caret, opens the list. The **stroke** button beside it is the
+//! colour, the width and (on a clip) how long a mark lasts, drawn as a sample
+//! of the line it would make; the three of them were three controls spread
+//! across a third of the strip to say what one stroke of ink says at a glance.
+//! The two stand together, because "what shape" and "in what ink" are the two
+//! halves of one question and they are what the hand is on all day.
+//!
+//! A slot with a list behind it is drawn as a **split button** — see
+//! [`split_slot`], which is where the question of how a control says "I am two
+//! targets" in the *middle* of a toolbar is answered.
 
 use egui::{Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Stroke, StrokeKind, Vec2};
 
@@ -50,7 +60,12 @@ const SLOT_H: f32 = 30.0;
 const ICON: f32 = 16.0;
 const SWATCH: f32 = 18.0;
 const CARET_W: f32 = 8.0;
-const SIZE_SLOT: f32 = 24.0;
+/// The stroke button's picture: a sample of the line it would draw, in the
+/// colour and at the width that are in hand. One control, one glance — a
+/// swatch said the colour, three dots said the width and a number said the
+/// duration, and between them they spent a third of the strip restating what
+/// a single stroke of ink shows.
+const SAMPLE_W: f32 = 20.0;
 /// The annotation-duration control (video only): the number of seconds, and
 /// nothing else.
 ///
@@ -67,6 +82,9 @@ const DURATION_FONT: f32 = 11.5;
 /// The widest label the control ever wears, so the strip does not shift under
 /// the pointer as the number changes width.
 const DURATION_WIDEST: &str = "30 s";
+/// What the duration row calls itself, now that it is a row of a menu rather
+/// than a bare number on a toolbar with only a tooltip to explain it.
+const DURATION_LABEL: &str = "duration";
 /// How far the pointer travels for one second of duration. Six pixels puts the
 /// whole 1–30 s range inside 174 px of drag — a comfortable flick — while
 /// keeping a single second reachable without a steady hand.
@@ -75,8 +93,6 @@ pub const DURATION_PX_PER_SECOND: f32 = 6.0;
 /// wobbled. The same idea, and nearly the same number, as `annotate`'s
 /// `MOVE_THRESHOLD`.
 pub const DURATION_SCRUB_THRESHOLD: f32 = 3.0;
-/// A slot that carries a dropdown caret as well as an icon.
-const MENU_SLOT_W: f32 = SLOT_W + CARET_W + 4.0;
 /// The save control is a **split button**: a save half and a menu half, two
 /// separate targets rather than one slot with a caret parked in the corner of
 /// it. `CARET_SLOT_W` is the menu half — narrower than a full button, because
@@ -92,19 +108,46 @@ const MENU_SLOT_W: f32 = SLOT_W + CARET_W + 4.0;
 const CARET_SLOT_W: f32 = 18.0;
 const SPLIT_GAP: f32 = 2.0;
 const SAVE_W: f32 = SLOT_W + SPLIT_GAP + CARET_SLOT_W;
+/// A tool slot that is really two: the tool, and the caret that opens its list.
+/// The shape slot and the signature slot are both this shape now — same
+/// geometry as the save button, so there is one split-button in the app rather
+/// than a split one and a caret-in-the-corner one.
+const MENU_SLOT_W: f32 = SAVE_W;
+/// **How a mid-toolbar split button says so.** The save control wears a muted
+/// plate at rest, which works because it sits alone at the end of the strip
+/// and is the one control anybody hunts for. The same fill in the *middle* of
+/// a row would read as one lit button among dark ones — as state, not as
+/// structure — so a tool slot says it two quieter ways instead: a **hairline
+/// seam** in the gap between the halves, always there, and a faint plate under
+/// **both** halves the moment the pointer comes near either of them. The
+/// approach reveals the seam is a division; the stronger plate on the half you
+/// are actually over says which side a click would land on.
+///
+/// Inset far enough that the seam is plainly **shorter** than a group divider
+/// (`GROUP_GAP`'s hairline, inset 11 from a 42 px strip): the two marks are
+/// both vertical rules a few pixels wide, and a seam that stood as tall as a
+/// divider would read as "the caret belongs to the next group".
+const SEAM_INSET: f32 = 9.0;
 /// The corner rounding every plate on the strip wears.
 const PLATE_ROUND: u8 = 6;
 /// Between buttons in the same group, and between groups either side of a
 /// divider.
 const GAP: f32 = 4.0;
 const GROUP_GAP: f32 = 9.0;
-/// The palette dropdown: three columns of three, under its button. Each cell
-/// is a swatch with the number key that reaches it printed *under* it — over
-/// it, the digit would be invisible on white and on yellow.
+/// The stroke dropdown's colour grid: three columns of three, under its button.
+/// Each cell is a swatch with the number key that reaches it printed *under*
+/// it — over it, the digit would be invisible on white and on yellow.
 const MENU_COLS: usize = 3;
 const MENU_CELL: f32 = 26.0;
 const MENU_CELL_H: f32 = 34.0;
 const MENU_PAD: f32 = 6.0;
+/// The stroke dropdown's other sections: the three widths, and — on a clip —
+/// how long a mark lasts. Two hairlines divide the plate into *colour*,
+/// *width* and *time*, which is the whole of what a stroke is; they are one
+/// dropdown rather than three because nobody sets a width without having just
+/// looked at the colour it will be.
+const SECTION_H: f32 = 30.0;
+const SECTION_GAP: f32 = 7.0;
 /// A list-shaped dropdown (the shape picker, the save menu): icon, name, and
 /// the key that reaches it.
 const ROW_H: f32 = 26.0;
@@ -288,11 +331,16 @@ pub enum Hit {
     /// The close button at the head of the strip — the way back to preview
     /// mode with the pointer.
     Chip,
-    /// Pick a colour, by palette index — from the dropdown, or from the button
-    /// when it is the only swatch on show.
+    /// Pick a colour, by palette index — a swatch in the stroke dropdown.
     Color(usize),
-    /// Open or close the palette dropdown.
-    Palette,
+    /// The combined stroke button: open or close the dropdown that holds the
+    /// colour, the width and (on a clip) the duration.
+    Stroke,
+    /// The stroke dropdown's own plate, between its cells. A press here does
+    /// **nothing** — it is swallowed so a click that misses a swatch by two
+    /// pixels does not shut the menu out from under the pointer, which matters
+    /// more now that the plate is three sections tall and holds a text field.
+    StrokeDead,
     Size(StrokeSize),
     /// The slider that says how long the **next** annotation lasts. Only a clip
     /// has one; nothing else on the strip has a value you can drag.
@@ -323,28 +371,35 @@ pub enum Hit {
 pub struct Layout {
     pub rect: Rect,
     pub chip: Rect,
-    /// Every slot in the modes group, in order. The shape slot carries whatever
-    /// shape is in hand, which is why this is a `Vec` and not a static list.
+    /// Every tool slot, in order. The shape slot carries whatever shape is in
+    /// hand, which is why this is a `Vec` and not a static list. A slot with a
+    /// list behind it holds only its **icon half** here; the caret half is its
+    /// own rect on `shape`/`signature`.
     pub tools: Vec<(Tool, Rect)>,
-    /// Which of `tools` is the shape slot, and the caret's own target inside it.
+    /// Which of `tools` is the shape slot, and the caret half beside it.
     pub shape: Option<(usize, Rect)>,
     pub shape_menu: Vec<(Tool, Rect)>,
     pub shape_menu_rect: Option<Rect>,
-    /// Which of `tools` is the signature slot, and the caret's own target
-    /// inside it.
+    /// Which of `tools` is the signature slot, and the caret half beside it.
     pub signature: Option<(usize, Rect)>,
     pub signature_menu: Vec<(SignatureRow, Rect)>,
     pub signature_menu_rect: Option<Rect>,
-    /// The one visible swatch — the colour in hand, and the dropdown's button.
-    pub palette: Option<Rect>,
-    /// The dropdown's cells, empty unless it is open.
-    pub menu: Vec<(usize, Rect)>,
+    /// The combined stroke button — a sample of the line in hand, and the
+    /// dropdown's button.
+    pub stroke: Option<Rect>,
+    /// The dropdown's swatches, empty unless it is open.
+    pub swatches: Vec<(usize, Rect)>,
     /// The dropdown's own plate, for hit-testing "did the click land on the
     /// menu at all".
-    pub menu_rect: Option<Rect>,
+    pub stroke_menu_rect: Option<Rect>,
+    /// The three widths, in the dropdown — so also empty unless it is open.
     pub sizes: Vec<(StrokeSize, Rect)>,
-    /// The annotation-duration slider's whole control, on a clip.
+    /// The scrubbable duration number, in the dropdown, on a clip. Its *value*
+    /// box, not the row: that is what the number is drawn in, what a scrub
+    /// starts on, and where the text field lands when it is clicked.
     pub duration: Option<Rect>,
+    /// The row that number sits in, for the label beside it.
+    pub duration_row: Option<Rect>,
     /// The grade mode and the one-shot trim keys, as buttons.
     pub actions: Vec<(Action, Rect)>,
     /// The save half of the split button, and the menu half beside it.
@@ -355,9 +410,9 @@ pub struct Layout {
     pub dividers: Vec<f32>,
 }
 
-/// The palette button's width: swatch, a gap, and the caret — laid out as
-/// three things in a row rather than a caret parked on top of the swatch.
-const PALETTE_W: f32 = PAD + SWATCH + 5.0 + CARET_W + PAD;
+/// The stroke button's width: the sample, a gap, and the caret — laid out as
+/// three things in a row rather than a caret parked on top of the sample.
+const STROKE_W: f32 = PAD + SAMPLE_W + 5.0 + CARET_W + PAD;
 
 /// The grade, which is a mode, and travels with the tools rather than with the
 /// trim keys (`Action::Grade` is only an `Action` because it was one first).
@@ -465,40 +520,54 @@ pub fn layout(area: Rect, state: &EditState, painter: &Painter) -> Layout {
         0 => 0.0,
         n => n as f32 * slot + (n - 1) as f32 * GAP,
     };
-    // The shape slot is wider than the rest of its group: it carries a caret.
-    // The shape slot and the signature slot are both wider than the rest of
-    // their group: each carries a caret.
-    let carets = usize::from(shape_slot.is_some())
-        + tool_list.iter().filter(|t| **t == Tool::Signature).count();
-    let tools_w = row_w(tool_list.len(), SLOT_W) + carets as f32 * (MENU_SLOT_W - SLOT_W);
-    let modes_w = match (tools_w, modes.len()) {
-        (_, 0) => tools_w,
-        (0.0, n) => row_w(n, SLOT_W),
-        (w, n) => w + GAP + row_w(n, SLOT_W),
+    let wears_caret = |i: usize, tool: Tool| Some(i) == shape_slot || tool == Tool::Signature;
+    let slot_w = |i: usize, tool: Tool| match wears_caret(i, tool) {
+        true => MENU_SLOT_W,
+        false => SLOT_W,
+    };
+    // **What am I drawing with, and what does it look like** — the shape slot
+    // and the stroke button, side by side in the first group, because they are
+    // the two halves of one answer and they are what the hand is on all day.
+    // Everything else the document has (the signature, the crop, the grade)
+    // stands behind a divider from them.
+    let draws_w = match tool_list.is_empty() {
+        true => 0.0,
+        false => {
+            let head: f32 = tool_list
+                .iter()
+                .take(2)
+                .enumerate()
+                .map(|(i, &t)| slot_w(i, t) + GAP)
+                .sum();
+            head + if annots { STROKE_W } else { -GAP }
+        }
+    };
+    let rest_w = {
+        let tools: f32 = tool_list
+            .iter()
+            .enumerate()
+            .skip(2)
+            .map(|(i, &t)| slot_w(i, t) + GAP)
+            .sum();
+        let w = tools + row_w(modes.len(), SLOT_W);
+        match (tools > 0.0, modes.is_empty()) {
+            // A trailing gap with nothing after it.
+            (true, true) => w - GAP,
+            _ => w,
+        }
     };
     let clips_w = row_w(clips.len(), SLOT_W);
-    // One swatch, not nine: the colour you are drawing with, and a way to get
-    // at the other eight. Almost every annotation anybody makes is red, and a
-    // palette that is always open spends a third of the strip saying so.
     let timed = state.media.is_timed();
-    // Sized to the widest number it can ever wear, so the strip does not shift
-    // sideways under the pointer as the value is scrubbed.
+    // Sized to the widest number it can ever wear, so the plate does not
+    // change width as the value is scrubbed.
     let duration_w = text_width(painter, DURATION_WIDEST, DURATION_FONT) + DURATION_PAD * 2.0;
-    let colors_w = if annots {
-        PALETTE_W
-            + GAP
-            + row_w(StrokeSize::ALL.len(), SIZE_SLOT)
-            + if timed { GAP + duration_w } else { 0.0 }
-    } else {
-        0.0
-    };
     let save_w = SAVE_W;
     let chip_w = SLOT_W;
 
     // Every group but the first is preceded by a divider, which costs a group
     // gap either side of it.
     let divider_cost = GROUP_GAP * 2.0 + 1.0;
-    let groups = [modes_w, clips_w, colors_w, save_w];
+    let groups = [draws_w, rest_w, clips_w, save_w];
     let total = PAD * 2.0
         + chip_w
         + groups
@@ -527,31 +596,46 @@ pub fn layout(area: Rect, state: &EditState, painter: &Painter) -> Layout {
         *x += 1.0 + GROUP_GAP;
     };
 
-    // ── Modes: the tools, then the grade ────────────────────────────────────
+    // A tool slot with a list behind it is two rects: the icon half, and the
+    // caret half attached to its right — the save button's geometry exactly.
     let mut tools = Vec::with_capacity(tool_list.len());
     let mut shape = None;
     let mut signature = None;
-    let mut actions = Vec::with_capacity(modes.len() + clips.len());
-    if modes_w > 0.0 {
-        divider(&mut x);
-        for (i, &tool) in tool_list.iter().enumerate() {
-            let wears_caret = Some(i) == shape_slot || tool == Tool::Signature;
-            let w = if wears_caret { MENU_SLOT_W } else { SLOT_W };
-            let r = slot(x, w);
-            if wears_caret {
-                // The caret owns the right end of the slot; the rest of it is
-                // the tool itself.
-                let caret = Rect::from_min_max(
-                    egui::pos2(r.right() - PAD - CARET_W, r.top()),
-                    r.right_bottom(),
-                );
-                match tool {
-                    Tool::Signature => signature = Some((i, caret)),
-                    _ => shape = Some((i, caret)),
-                }
+    let mut place_tool = |x: &mut f32, i: usize, tool: Tool, tools: &mut Vec<(Tool, Rect)>| {
+        let r = slot(*x, SLOT_W);
+        if wears_caret(i, tool) {
+            let caret = slot(*x + SLOT_W + SPLIT_GAP, CARET_SLOT_W);
+            match tool {
+                Tool::Signature => signature = Some((i, caret)),
+                _ => shape = Some((i, caret)),
             }
-            tools.push((tool, r));
-            x += w + GAP;
+        }
+        tools.push((tool, r));
+        *x += slot_w(i, tool) + GAP;
+    };
+
+    // ── What am I drawing with: the shape slot and the stroke ───────────────
+    let mut stroke = None;
+    if draws_w > 0.0 {
+        divider(&mut x);
+        for (i, &tool) in tool_list.iter().take(2).enumerate() {
+            place_tool(&mut x, i, tool, &mut tools);
+        }
+        match annots {
+            true => {
+                stroke = Some(slot(x, STROKE_W));
+                x += STROKE_W;
+            }
+            false => x -= GAP,
+        }
+    }
+
+    // ── Everything else this document has, and the grade ────────────────────
+    let mut actions = Vec::with_capacity(modes.len() + clips.len());
+    if rest_w > 0.0 {
+        divider(&mut x);
+        for (i, &tool) in tool_list.iter().enumerate().skip(2) {
+            place_tool(&mut x, i, tool, &mut tools);
         }
         for &action in modes {
             actions.push((action, slot(x, SLOT_W)));
@@ -570,81 +654,108 @@ pub fn layout(area: Rect, state: &EditState, painter: &Painter) -> Layout {
         x -= GAP;
     }
 
-    // ── Colour and width ────────────────────────────────────────────────────
-    let mut palette = None;
-    let mut menu = Vec::new();
-    let mut menu_rect = None;
-    let mut sizes = Vec::new();
-    let mut duration = None;
-    if annots {
-        divider(&mut x);
-        let button = slot(x, PALETTE_W);
-        palette = Some(button);
-        if state.palette_open {
-            let rows = PALETTE.len().div_ceil(MENU_COLS);
-            let plate = Rect::from_min_size(
-                egui::pos2(
-                    button.center().x - (MENU_CELL * MENU_COLS as f32) / 2.0 - MENU_PAD,
-                    rect.bottom() + 6.0,
-                ),
-                Vec2::new(
-                    MENU_CELL * MENU_COLS as f32 + MENU_PAD * 2.0,
-                    MENU_CELL_H * rows as f32 + MENU_PAD * 2.0,
-                ),
-            );
-            for i in 0..PALETTE.len() {
-                let (col, row) = (i % MENU_COLS, i / MENU_COLS);
-                menu.push((
-                    i,
-                    Rect::from_min_size(
-                        egui::pos2(
-                            plate.left() + MENU_PAD + col as f32 * MENU_CELL,
-                            plate.top() + MENU_PAD + row as f32 * MENU_CELL_H,
-                        ),
-                        Vec2::new(MENU_CELL, MENU_CELL_H),
-                    ),
-                ));
-            }
-            menu_rect = Some(plate);
-        }
-        x += PALETTE_W + GAP;
-
-        for &size in StrokeSize::ALL {
-            sizes.push((size, slot(x, SIZE_SLOT)));
-            x += SIZE_SLOT + GAP;
-        }
-        x -= GAP;
-
-        // How long the mark lasts is the same kind of question as how thick and
-        // what colour it is, so it stands in the same group rather than behind
-        // a divider of its own.
-        if timed {
-            x += GAP;
-            duration = Some(slot(x, duration_w));
-            x += duration_w;
-        }
-    }
-
     // ── Save, at the far end and on its own ─────────────────────────────────
     divider(&mut x);
     let save_button = slot(x, SLOT_W);
     let save_caret = slot(x + SLOT_W + SPLIT_GAP, CARET_SLOT_W);
     let save = Some((save_button, save_caret));
 
+    // ── The stroke dropdown: colour, then width, then time ──────────────────
+    let mut swatches = Vec::new();
+    let mut stroke_menu_rect = None;
+    let mut sizes = Vec::new();
+    let mut duration = None;
+    let mut duration_row = None;
+    if let (true, Some(button)) = (state.stroke_menu_open, stroke) {
+        let grid_w = MENU_CELL * MENU_COLS as f32;
+        let rows = PALETTE.len().div_ceil(MENU_COLS);
+        // Wide enough for the colours, and for the duration row's label and
+        // number when there is one — the grid then centres in whatever that
+        // came to.
+        let label_w = text_width(painter, DURATION_LABEL, ROW_FONT);
+        let width = match timed {
+            true => grid_w.max(label_w + ROW_KEY_GAP + duration_w) + MENU_PAD * 2.0,
+            false => grid_w + MENU_PAD * 2.0,
+        };
+        let height = MENU_PAD * 2.0
+            + MENU_CELL_H * rows as f32
+            + SECTION_GAP * 2.0
+            + 1.0
+            + SECTION_H
+            + if timed { SECTION_GAP * 2.0 + 1.0 + SECTION_H } else { 0.0 };
+        let mut left = button.center().x - width / 2.0;
+        left = left.clamp(
+            area.left() + MARGIN,
+            (area.right() - MARGIN - width).max(area.left() + MARGIN),
+        );
+        let plate = Rect::from_min_size(
+            egui::pos2(left, rect.bottom() + 6.0),
+            Vec2::new(width, height),
+        );
+        let grid_left = plate.center().x - grid_w / 2.0;
+        for i in 0..PALETTE.len() {
+            let (col, row) = (i % MENU_COLS, i / MENU_COLS);
+            swatches.push((
+                i,
+                Rect::from_min_size(
+                    egui::pos2(
+                        grid_left + col as f32 * MENU_CELL,
+                        plate.top() + MENU_PAD + row as f32 * MENU_CELL_H,
+                    ),
+                    Vec2::new(MENU_CELL, MENU_CELL_H),
+                ),
+            ));
+        }
+        // The widths, as one row of three across the same grid — samples of
+        // the line, in the colour just chosen, rather than three dots that
+        // stand for it.
+        //
+        // They take the **whole** row rather than the swatches' three columns:
+        // the plate is only ever as wide as its widest section, and a middle
+        // section that stopped short of both edges would read as a third
+        // alignment in a plate that already has two.
+        let mut y = plate.top() + MENU_PAD + MENU_CELL_H * rows as f32 + SECTION_GAP * 2.0 + 1.0;
+        let cell_w = (plate.width() - MENU_PAD * 2.0) / StrokeSize::ALL.len() as f32;
+        for (n, &size) in StrokeSize::ALL.iter().enumerate() {
+            sizes.push((
+                size,
+                Rect::from_min_size(
+                    egui::pos2(plate.left() + MENU_PAD + n as f32 * cell_w, y),
+                    Vec2::new(cell_w, SECTION_H),
+                ),
+            ));
+        }
+        y += SECTION_H;
+        if timed {
+            y += SECTION_GAP * 2.0 + 1.0;
+            let row = Rect::from_min_size(
+                egui::pos2(plate.left() + MENU_PAD, y),
+                Vec2::new(plate.width() - MENU_PAD * 2.0, SECTION_H),
+            );
+            duration_row = Some(row);
+            duration = Some(Rect::from_center_size(
+                egui::pos2(row.right() - duration_w / 2.0, row.center().y),
+                Vec2::new(duration_w, SLOT_H - 6.0),
+            ));
+        }
+        stroke_menu_rect = Some(plate);
+    }
+
     // ── The two list-shaped dropdowns ───────────────────────────────────────
     let mut shape_menu = Vec::new();
     let mut shape_menu_rect = None;
     if state.shape_menu_open {
-        if let Some((i, _)) = shape {
-            let rows: Vec<(&str, &str)> = Tool::SHAPES.iter().map(|t| (t.label(), t.key())).collect();
+        if let Some((i, caret)) = shape {
+            let shapes = state.media.shapes();
+            let rows: Vec<(&str, &str)> = shapes.iter().map(|t| (t.label(), t.key())).collect();
             let plate = dropdown(
                 area,
-                tools[i].1,
+                tools[i].1.union(caret),
                 rect,
                 rows_width(painter, &rows),
-                Tool::SHAPES.len(),
+                shapes.len(),
             );
-            for (n, &tool) in Tool::SHAPES.iter().enumerate() {
+            for (n, &tool) in shapes.iter().enumerate() {
                 shape_menu.push((tool, row_rect(plate, n)));
             }
             shape_menu_rect = Some(plate);
@@ -663,7 +774,7 @@ pub fn layout(area: Rect, state: &EditState, painter: &Painter) -> Layout {
     let mut signature_menu = Vec::new();
     let mut signature_menu_rect = None;
     if state.signature_menu_open {
-        if let Some((i, _)) = signature {
+        if let Some((i, caret)) = signature {
             let n = state.signatures.len() + 1;
             let mut width: f32 = SIG_PREVIEW_W
                 + ROW_PAD * 3.0
@@ -678,7 +789,7 @@ pub fn layout(area: Rect, state: &EditState, painter: &Painter) -> Layout {
                 );
             }
             let height = SIG_ROW_H * n as f32 + MENU_PAD * 2.0;
-            let mut left = tools[i].1.center().x - width / 2.0;
+            let mut left = tools[i].1.union(caret).center().x - width / 2.0;
             left = left.clamp(
                 area.left() + MARGIN,
                 (area.right() - MARGIN - width).max(area.left() + MARGIN),
@@ -726,11 +837,12 @@ pub fn layout(area: Rect, state: &EditState, painter: &Painter) -> Layout {
         signature,
         signature_menu,
         signature_menu_rect,
-        palette,
-        menu,
-        menu_rect,
+        stroke,
+        swatches,
+        stroke_menu_rect,
         sizes,
         duration,
+        duration_row,
         actions,
         save,
         save_menu,
@@ -750,15 +862,23 @@ fn row_rect(plate: Rect, n: usize) -> Rect {
 pub fn hit(layout: &Layout, pos: Pos2) -> Option<Hit> {
     // The dropdowns first: they hang *below* the strip, so a hit test that
     // started with the strip's own rect would never reach them.
-    for (i, r) in &layout.menu {
+    for (i, r) in &layout.swatches {
         if r.contains(pos) {
             return Some(Hit::Color(*i));
         }
     }
-    if layout.menu_rect.is_some_and(|m| m.contains(pos)) {
+    for (size, r) in &layout.sizes {
+        if r.contains(pos) {
+            return Some(Hit::Size(*size));
+        }
+    }
+    if layout.duration.is_some_and(|r| r.contains(pos)) {
+        return Some(Hit::Duration);
+    }
+    if layout.stroke_menu_rect.is_some_and(|m| m.contains(pos)) {
         // Inside the plate but between cells: swallowed, not a miss that
         // closes the menu out from under the pointer.
-        return Some(Hit::Palette);
+        return Some(Hit::StrokeDead);
     }
     for (tool, r) in &layout.shape_menu {
         if r.contains(pos) {
@@ -818,16 +938,8 @@ pub fn hit(layout: &Layout, pos: Pos2) -> Option<Hit> {
             return Some(Hit::Save);
         }
     }
-    if layout.palette.is_some_and(|r| r.contains(pos)) {
-        return Some(Hit::Palette);
-    }
-    for (size, r) in &layout.sizes {
-        if r.contains(pos) {
-            return Some(Hit::Size(*size));
-        }
-    }
-    if layout.duration.is_some_and(|r| r.contains(pos)) {
-        return Some(Hit::Duration);
+    if layout.stroke.is_some_and(|r| r.contains(pos)) {
+        return Some(Hit::Stroke);
     }
     for (action, r) in &layout.actions {
         if r.contains(pos) {
@@ -846,7 +958,7 @@ pub fn hit(layout: &Layout, pos: Pos2) -> Option<Hit> {
 /// on a menu hanging off it — is not a drag on the picture.
 pub fn covers(layout: &Layout, pos: Pos2) -> bool {
     layout.rect.contains(pos)
-        || layout.menu_rect.is_some_and(|m| m.contains(pos))
+        || layout.stroke_menu_rect.is_some_and(|m| m.contains(pos))
         || layout.shape_menu_rect.is_some_and(|m| m.contains(pos))
         || layout.signature_menu_rect.is_some_and(|m| m.contains(pos))
         || layout.save_menu_rect.is_some_and(|m| m.contains(pos))
@@ -893,121 +1005,63 @@ pub fn draw(painter: &Painter, layout: &Layout, state: &EditState, hovers: &Hove
 
     // Tools: the picture and the key, boxed when active.
     for (i, (tool, r)) in layout.tools.iter().enumerate() {
-        let is_shape = layout.shape.map(|(s, _)| s) == Some(i);
-        let is_sig = layout.signature.map(|(s, _)| s) == Some(i);
+        let menu = match (layout.shape, layout.signature) {
+            (Some((s, caret)), _) if s == i => Some((caret, Hit::ShapeMenu, state.shape_menu_open)),
+            (_, Some((s, caret))) if s == i => {
+                Some((caret, Hit::SignatureMenu, state.signature_menu_open))
+            }
+            _ => None,
+        };
         let target = Hit::Tool(*tool);
         // The grade is a mode, and while it is on it is *the* mode: leaving the
         // hand lit beside it would be two boxes claiming the same thing.
         let active = *tool == state.tool && !state.grade_open;
-        let face = button_face(
+        let Some((caret_r, caret_target, open)) = menu else {
+            button_face(
+                painter,
+                *r,
+                active,
+                hovers.hover(target),
+                hovers.press(target),
+                0.0,
+                |p, at, ink| icon(p, *tool, at, ink),
+            );
+            continue;
+        };
+        split_slot(
             painter,
-            *r,
+            (*r, hovers.hover(target), hovers.press(target)),
+            (caret_r, hovers.hover(caret_target), hovers.press(caret_target)),
             active,
-            hovers.hover(target).max(match (is_shape, is_sig) {
-                (true, _) => hovers.hover(Hit::ShapeMenu),
-                (_, true) => hovers.hover(Hit::SignatureMenu),
-                _ => 0.0,
-            }),
-            hovers.press(target),
-            // The caret takes the right end of a menu slot, so its picture sits
-            // in what is left rather than in the middle of the whole slot.
-            if is_shape || is_sig { CARET_W + 4.0 } else { 0.0 },
+            open,
             |p, at, ink| icon(p, *tool, at, ink),
         );
-        if is_shape || is_sig {
-            caret(
-                painter,
-                egui::pos2(face.right() - PAD - CARET_W / 2.0, face.center().y),
-                if is_sig { state.signature_menu_open } else { state.shape_menu_open },
-            );
-        }
     }
 
-    // The colour in hand, as a button. A caret says there is more behind it —
+    // The stroke in hand, as one button: a sample of the line it would draw,
+    // in its colour and at its width. A caret says there is more behind it —
     // *beside* it, not on top of it.
-    if let Some(button) = layout.palette {
-        let button = pressed_rect(button, hovers.press(Hit::Palette));
-        plate(painter, button, false, hovers.hover(Hit::Palette));
-        let c = PALETTE[state.color.min(PALETTE.len() - 1)].1;
-        let sw = Rect::from_center_size(
-            egui::pos2(button.left() + PAD + SWATCH / 2.0, button.center().y),
-            Vec2::splat(SWATCH),
-        );
-        painter.rect_filled(
-            sw,
-            CornerRadius::same(4),
-            Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]),
-        );
-        painter.rect_stroke(
-            sw,
-            CornerRadius::same(4),
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 60)),
-            StrokeKind::Outside,
+    if let Some(button) = layout.stroke {
+        let button = pressed_rect(button, hovers.press(Hit::Stroke));
+        // Not lit while its menu is up: the accent box means *this tool is in
+        // your hand* everywhere else on the strip, and a second meaning for it
+        // is a highlight you have to work out. The caret is already pointing
+        // the other way, and the plate is hanging underneath.
+        plate(painter, button, false, hovers.hover(Hit::Stroke));
+        stroke_sample(
+            painter,
+            Rect::from_center_size(
+                egui::pos2(button.left() + PAD + SAMPLE_W / 2.0, button.center().y),
+                Vec2::new(SAMPLE_W, SWATCH),
+            ),
+            state.color,
+            state.size,
         );
         caret(
             painter,
             egui::pos2(button.right() - PAD - CARET_W / 2.0, button.center().y),
-            state.palette_open,
+            state.stroke_menu_open,
         );
-    }
-
-    // Small · Medium · Large, drawn as what they are — three dots at the three
-    // thicknesses, so the control shows the answer rather than spelling it.
-    for (size, r) in &layout.sizes {
-        let active = *size == state.size;
-        let target = Hit::Size(*size);
-        let r = pressed_rect(*r, hovers.press(target));
-        plate(painter, r, active, hovers.hover(target));
-        let radius = match size {
-            StrokeSize::Small => 2.0,
-            StrokeSize::Medium => 3.5,
-            StrokeSize::Large => 5.0,
-        };
-        painter.circle_filled(r.center(), radius, if active { ACCENT } else { TEXT_DIM });
-    }
-
-    // How long the next annotation lasts, on a clip: the number, scrubbable.
-    // The only control here that carries a *value* rather than a state, so the
-    // only one that prints one.
-    if let Some(control) = layout.duration {
-        let typing = state.duration_field.is_some();
-        let warm = hovers.hover(Hit::Duration);
-        if typing {
-            // **Being in a field has to look like being in a field** — the
-            // same plate and accent border the text annotation wears while the
-            // keyboard is going into it. The digits themselves are drawn by
-            // the widget (`App::draw_duration_field`).
-            painter.rect_filled(
-                control,
-                CornerRadius::same(PLATE_ROUND),
-                Color32::from_black_alpha(130),
-            );
-            painter.rect_stroke(
-                control,
-                CornerRadius::same(PLATE_ROUND),
-                Stroke::new(1.5, ACCENT),
-                StrokeKind::Middle,
-            );
-        } else {
-            plate(painter, control, false, warm);
-            painter.text(
-                control.center(),
-                Align2::CENTER_CENTER,
-                duration_label(state.annot_duration_us),
-                FontId::proportional(DURATION_FONT),
-                mix(TEXT_DIM, TEXT, warm),
-            );
-            // A hairline under the number: the convention that says "this
-            // digit is draggable" everywhere a scrubbable value exists, and
-            // the only thing on the strip that tells you so before you try.
-            painter.line_segment(
-                [
-                    egui::pos2(control.left() + DURATION_PAD, control.bottom() - 7.0),
-                    egui::pos2(control.right() - DURATION_PAD, control.bottom() - 7.0),
-                ],
-                Stroke::new(1.0, mix(Color32::from_rgb(72, 72, 84), ACCENT, warm)),
-            );
-        }
     }
 
     // The grade mode and the one-shot keys. The grade button is "on" while its
@@ -1069,7 +1123,7 @@ pub fn draw(painter: &Painter, layout: &Layout, state: &EditState, hovers: &Hove
     // stands down while the pointer is on a button. Not drawn at all while a
     // dropdown is open: the menu is already spelling out names and keys, in the
     // same place this would land.
-    let menu_open = state.palette_open
+    let menu_open = state.stroke_menu_open
         || state.shape_menu_open
         || state.signature_menu_open
         || state.save_menu_open;
@@ -1088,9 +1142,28 @@ pub fn draw(painter: &Painter, layout: &Layout, state: &EditState, hovers: &Hove
     // says is a line of type that has to be read to be dismissed.
 
     // The dropdowns, over whatever they hang across.
-    if let Some(plate_rect) = layout.menu_rect {
+    if let Some(plate_rect) = layout.stroke_menu_rect {
         card(painter, plate_rect);
-        for (i, r) in &layout.menu {
+        // The hairlines between colour, width and time. They are drawn from
+        // the sections themselves rather than from a stored list, because the
+        // gap either side of one is the only thing that decides where it goes.
+        let mut rules: Vec<f32> = Vec::with_capacity(2);
+        if let Some((_, first)) = layout.sizes.first() {
+            rules.push(first.top() - SECTION_GAP);
+        }
+        if let Some(row) = layout.duration_row {
+            rules.push(row.top() - SECTION_GAP);
+        }
+        for y in rules {
+            painter.line_segment(
+                [
+                    egui::pos2(plate_rect.left() + MENU_PAD, y),
+                    egui::pos2(plate_rect.right() - MENU_PAD, y),
+                ],
+                Stroke::new(1.0, Color32::from_rgb(52, 52, 62)),
+            );
+        }
+        for (i, r) in &layout.swatches {
             let c = PALETTE[*i].1;
             let sw = Rect::from_min_size(
                 egui::pos2(r.left() + 4.0, r.top() + 4.0),
@@ -1134,6 +1207,74 @@ pub fn draw(painter: &Painter, layout: &Layout, state: &EditState, hovers: &Hove
                 FontId::proportional(9.0),
                 Color32::from_rgb(132, 132, 144),
             );
+        }
+
+        // Small · Medium · Large, drawn as what they are — a sample of the
+        // line at each width, **in the colour that was just picked one section
+        // up**. Three grey dots stood for the widths; a stroke of the actual
+        // ink is the thing itself, and putting the two sections in one plate is
+        // what lets the second one answer in terms of the first.
+        for (size, r) in &layout.sizes {
+            let active = *size == state.size;
+            let target = Hit::Size(*size);
+            let r = pressed_rect(*r, hovers.press(target));
+            plate(painter, r.shrink2(Vec2::new(1.0, 2.0)), active, hovers.hover(target));
+            stroke_sample(
+                painter,
+                Rect::from_center_size(r.center(), Vec2::new(r.width() - 10.0, r.height())),
+                state.color,
+                *size,
+            );
+        }
+
+        // How long the next annotation lasts, on a clip: the number,
+        // scrubbable. The only control in the app that carries a *value*
+        // rather than a state, so the only one that prints one.
+        if let (Some(control), Some(row)) = (layout.duration, layout.duration_row) {
+            painter.text(
+                egui::pos2(row.left(), row.center().y),
+                Align2::LEFT_CENTER,
+                DURATION_LABEL,
+                FontId::proportional(ROW_FONT),
+                TEXT_DIM,
+            );
+            let warm = hovers.hover(Hit::Duration);
+            if state.duration_field.is_some() {
+                // **Being in a field has to look like being in a field** — the
+                // same plate and accent border the text annotation wears while
+                // the keyboard is going into it. The digits themselves are
+                // drawn by the widget (`App::draw_duration_field`).
+                painter.rect_filled(
+                    control,
+                    CornerRadius::same(PLATE_ROUND),
+                    Color32::from_black_alpha(130),
+                );
+                painter.rect_stroke(
+                    control,
+                    CornerRadius::same(PLATE_ROUND),
+                    Stroke::new(1.5, ACCENT),
+                    StrokeKind::Middle,
+                );
+            } else {
+                plate(painter, control, false, warm);
+                painter.text(
+                    control.center(),
+                    Align2::CENTER_CENTER,
+                    duration_label(state.annot_duration_us),
+                    FontId::proportional(DURATION_FONT),
+                    mix(TEXT_DIM, TEXT, warm),
+                );
+                // A hairline under the number: the convention that says "this
+                // digit is draggable" everywhere a scrubbable value exists,
+                // and the only thing here that tells you so before you try.
+                painter.line_segment(
+                    [
+                        egui::pos2(control.left() + DURATION_PAD, control.bottom() - 5.0),
+                        egui::pos2(control.right() - DURATION_PAD, control.bottom() - 5.0),
+                    ],
+                    Stroke::new(1.0, mix(Color32::from_rgb(72, 72, 84), ACCENT, warm)),
+                );
+            }
         }
     }
 
@@ -1273,9 +1414,19 @@ fn tip_for(hit: Hit, state: &EditState) -> Option<(String, &'static str)> {
             None => ("start a cut".to_string(), ";"),
         },
         Hit::Chip => ("leave edit mode".to_string(), "Tab"),
-        Hit::Palette => (
-            PALETTE[state.color.min(PALETTE.len() - 1)].0.to_string(),
-            "1 – 9",
+        // One button, three settings — so the tip is the sentence the button
+        // is a picture of, and carries both families of key.
+        Hit::Stroke => (
+            format!(
+                "{} · {} stroke{}",
+                PALETTE[state.color.min(PALETTE.len() - 1)].0,
+                state.size.name(),
+                match state.media.is_timed() {
+                    true => format!(" · {}", duration_label(state.annot_duration_us)),
+                    false => String::new(),
+                }
+            ),
+            "1-9 +/-",
         ),
         Hit::Size(size) => (format!("{} stroke", size.name()), "+ / −"),
         // The one control with no key: it sets a *number*, and the strip has
@@ -1297,6 +1448,7 @@ fn tip_for(hit: Hit, state: &EditState) -> Option<(String, &'static str)> {
         | Hit::Shape(_)
         | Hit::Signature(_)
         | Hit::SaveAction(_)
+        | Hit::StrokeDead
         | Hit::ExportRow(_)
         | Hit::Page => return None,
     })
@@ -1306,15 +1458,18 @@ fn tip_for(hit: Hit, state: &EditState) -> Option<(String, &'static str)> {
 fn anchor_of(layout: &Layout, hit: Hit) -> Option<Rect> {
     match hit {
         Hit::Tool(tool) => layout.tools.iter().find(|(t, _)| *t == tool).map(|(_, r)| *r),
-        Hit::ShapeMenu => layout.shape.map(|(i, _)| layout.tools[i].1),
-        Hit::SignatureMenu => layout.signature.map(|(i, _)| layout.tools[i].1),
+        // A split slot's tip points at the *whole* control: the name it gives
+        // is the tool's, and hanging it off the 18 px caret alone would leave
+        // it visibly off-centre from the thing it names.
+        Hit::ShapeMenu => layout.shape.map(|(i, caret)| layout.tools[i].1.union(caret)),
+        Hit::SignatureMenu => layout.signature.map(|(i, caret)| layout.tools[i].1.union(caret)),
         Hit::Action(action) => layout
             .actions
             .iter()
             .find(|(a, _)| *a == action)
             .map(|(_, r)| *r),
         Hit::Chip => Some(layout.chip),
-        Hit::Palette => layout.palette,
+        Hit::Stroke => layout.stroke,
         Hit::Size(size) => layout.sizes.iter().find(|(s, _)| *s == size).map(|(_, r)| *r),
         Hit::Duration => layout.duration,
         Hit::Save => layout.save.map(|(r, _)| r),
@@ -1423,6 +1578,111 @@ fn split_half(
     plate_rounded(painter, r, false, hover, round);
     draw(painter, r, mix(TEXT_DIM, TEXT, hover));
     r
+}
+
+/// A tool slot that is really two — the tool, and the caret that opens its
+/// list — drawn so the division is visible *before* a click lands on one half
+/// or the other.
+///
+/// It cannot borrow the save button's answer (a muted plate at rest) because
+/// it does not stand where the save button stands: alone at the end of the
+/// strip, that fill reads as "this control is special", and in the middle of a
+/// row of dark icon buttons the same fill reads as "this tool is on". So the
+/// structure is said two quieter ways — see [`SEAM_INSET`]:
+///
+/// 1. a **hairline seam** in the gap between the halves, at rest and always;
+/// 2. a **faint plate under both halves** as soon as the pointer is near
+///    either of them, with the real hover plate on top of the half it is
+///    actually over.
+///
+/// So: the row stays quiet, the approach shows you the button is divided, and
+/// the brighter half tells you which side the click is going to.
+fn split_slot(
+    painter: &Painter,
+    icon: (Rect, f32, f32),
+    caret_half: (Rect, f32, f32),
+    active: bool,
+    open: bool,
+    draw_icon: impl FnOnce(&Painter, Rect, Color32),
+) {
+    let (icon_r, icon_hover, icon_press) = icon;
+    let (caret_r, caret_hover, caret_press) = caret_half;
+    let left = CornerRadius { nw: PLATE_ROUND, sw: PLATE_ROUND, ne: 0, se: 0 };
+    let right = CornerRadius { nw: 0, sw: 0, ne: PLATE_ROUND, se: PLATE_ROUND };
+    let near = icon_hover.max(caret_hover);
+    let icon_r = pressed_rect(icon_r, icon_press);
+    let caret_r = pressed_rect(caret_r, caret_press);
+
+    // The whole control, faintly, while the pointer is anywhere on it — the
+    // wash that reveals there are two halves here at all. An *active* tool
+    // already wears its accent box, so it does not also take this.
+    if near > 0.0 && !active {
+        for (r, round) in [(icon_r, left), (caret_r, right)] {
+            painter.rect_filled(
+                r,
+                round,
+                Color32::from_rgba_unmultiplied(255, 255, 255, (9.0 * near) as u8),
+            );
+        }
+    }
+    plate_rounded(painter, icon_r, active, icon_hover, left);
+    plate_rounded(painter, caret_r, false, caret_hover, right);
+    let ink = if active { ACCENT } else { mix(TEXT_DIM, TEXT, icon_hover) };
+    draw_icon(
+        painter,
+        Rect::from_center_size(icon_r.center(), Vec2::splat(ICON)),
+        ink,
+    );
+    caret(painter, caret_r.center(), open);
+
+    // The seam, last, so neither plate paints over it. It brightens with the
+    // approach rather than disappearing under it: the hover says *which* half,
+    // and the seam is what makes "which half" a question worth having asked.
+    let x = (icon_r.right() + caret_r.left()) / 2.0;
+    painter.line_segment(
+        [
+            egui::pos2(x, icon_r.top() + SEAM_INSET),
+            egui::pos2(x, icon_r.bottom() - SEAM_INSET),
+        ],
+        Stroke::new(
+            1.0,
+            mix(Color32::from_rgb(58, 58, 68), Color32::from_rgb(96, 96, 110), near),
+        ),
+    );
+}
+
+/// A sample of the stroke in hand: a line of `size`'s thickness in `color`,
+/// centred in `r`.
+///
+/// The line is laid over a slightly wider one in a neutral light grey, which
+/// is the same trick the swatches use a white border for and for the same
+/// reason — the black stroke is otherwise a gap in a dark toolbar rather than
+/// a colour, and the white one needs an edge to sit on a plate at all.
+fn stroke_sample(painter: &Painter, r: Rect, color: usize, size: StrokeSize) {
+    let c = PALETTE[color.min(PALETTE.len() - 1)].1;
+    let width = match size {
+        StrokeSize::Small => 2.0,
+        StrokeSize::Medium => 3.6,
+        StrokeSize::Large => 5.4,
+    };
+    let ends = [
+        egui::pos2(r.left(), r.center().y),
+        egui::pos2(r.right(), r.center().y),
+    ];
+    painter.line_segment(
+        ends,
+        Stroke::new(
+            width + 2.0,
+            Color32::from_rgba_unmultiplied(255, 255, 255, 40),
+        ),
+    );
+    painter.line_segment(
+        ends,
+        Stroke::new(
+            width,
+            Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]),
+        ),
+    );
 }
 
 /// One button on the strip: its box and its picture, centred in whatever the
@@ -1881,14 +2141,15 @@ mod tests {
                 assert_eq!(hit(&layout, caret.center()), Some(Hit::ShapeMenu));
             }
         }
-        for (size, r) in &layout.sizes {
-            assert_eq!(hit(&layout, r.center()), Some(Hit::Size(*size)), "{size:?}");
-        }
         for (action, r) in &layout.actions {
             assert_eq!(hit(&layout, r.center()), Some(Hit::Action(*action)), "{action:?}");
         }
-        let palette = layout.palette.expect("palette button");
-        assert_eq!(hit(&layout, palette.center()), Some(Hit::Palette));
+        let stroke = layout.stroke.expect("stroke button");
+        assert_eq!(hit(&layout, stroke.center()), Some(Hit::Stroke));
+        // The widths and the duration are *inside* that button's dropdown, so
+        // there is nothing of them on the strip until it is opened.
+        assert!(layout.sizes.is_empty());
+        assert!(layout.duration.is_none());
         let (save, save_caret) = layout.save.expect("save button");
         assert_eq!(hit(&layout, save.center()), Some(Hit::Save));
         assert_eq!(hit(&layout, save_caret.center()), Some(Hit::SaveMenu));
@@ -1909,9 +2170,9 @@ mod tests {
             let layout = laid_out(&state);
             let mut boxes = vec![layout.chip];
             boxes.extend(layout.tools.iter().map(|(_, r)| *r));
-            boxes.extend(layout.palette);
-            boxes.extend(layout.sizes.iter().map(|(_, r)| *r));
-            boxes.extend(layout.duration);
+            boxes.extend(layout.shape.map(|(_, caret)| caret));
+            boxes.extend(layout.signature.map(|(_, caret)| caret));
+            boxes.extend(layout.stroke);
             boxes.extend(layout.actions.iter().map(|(_, r)| *r));
             boxes.extend(layout.save.map(|(r, _)| r));
             boxes.extend(layout.save.map(|(_, r)| r));
@@ -1936,39 +2197,83 @@ mod tests {
         }
     }
 
-    /// The palette is one swatch until it is asked for, and then it is all
-    /// nine — laid out *below* the strip, where the hit test still finds them.
+    /// The stroke button is one sample of the line in hand until it is asked
+    /// for, and then it is the nine colours, the three widths and — on a clip
+    /// — the duration, in one plate below the strip.
     #[test]
-    fn the_palette_opens_into_nine_swatches_below_the_strip() {
+    fn the_stroke_button_opens_colour_width_and_time_in_one_plate() {
         let mut state = EditState::new(Path::new("/tmp/x.png"), Media::Still);
         let shut = laid_out(&state);
-        assert!(shut.menu.is_empty());
-        assert!(shut.menu_rect.is_none());
+        assert!(shut.stroke.is_some());
+        assert!(shut.swatches.is_empty());
+        assert!(shut.sizes.is_empty());
+        assert!(shut.stroke_menu_rect.is_none());
 
-        state.palette_open = true;
+        state.stroke_menu_open = true;
         let open = laid_out(&state);
-        assert_eq!(open.menu.len(), PALETTE.len());
-        let plate = open.menu_rect.expect("plate");
+        assert_eq!(open.swatches.len(), PALETTE.len());
+        assert_eq!(open.sizes.len(), StrokeSize::ALL.len());
+        // A still has no clock, so no duration row — the plate is two
+        // sections, not three.
+        assert!(open.duration.is_none());
+        let plate = open.stroke_menu_rect.expect("plate");
         assert!(plate.top() >= open.rect.bottom(), "menu overlaps the strip");
-        for (i, r) in &open.menu {
+        for (i, r) in &open.swatches {
             assert_eq!(hit(&open, r.center()), Some(Hit::Color(*i)), "swatch {i}");
+            assert!(plate.contains_rect(*r), "swatch {i} escapes the plate");
             assert!(covers(&open, r.center()));
+        }
+        // The widths sit *below* the colours, so picking one is picking it in
+        // the ink you have just been looking at.
+        for (size, r) in &open.sizes {
+            assert_eq!(hit(&open, r.center()), Some(Hit::Size(*size)), "{size:?}");
+            assert!(plate.contains_rect(*r), "{size:?} escapes the plate");
+            for (_, sw) in &open.swatches {
+                assert!(r.top() >= sw.bottom(), "{size:?} is not under the colours");
+            }
         }
         // The strip does not grow when the menu opens — the menu hangs off it.
         assert!((open.rect.width() - shut.rect.width()).abs() < 0.01);
+
+        // A clip's plate carries the third section, under the other two.
+        let mut clip = EditState::new(Path::new("/tmp/x.mp4"), Media::Video);
+        clip.stroke_menu_open = true;
+        let open = laid_out(&clip);
+        let plate = open.stroke_menu_rect.expect("plate");
+        let number = open.duration.expect("a clip sets how long a mark lasts");
+        assert_eq!(hit(&open, number.center()), Some(Hit::Duration));
+        assert!(plate.contains_rect(number));
+        for (_, r) in &open.sizes {
+            assert!(number.top() >= r.bottom(), "the duration is not last");
+        }
+        // Dead space in the plate is swallowed, not a miss: a click two pixels
+        // off a swatch must not shut the menu the pointer is standing in.
+        assert_eq!(
+            hit(&open, egui::pos2(plate.center().x, plate.top() + 1.0)),
+            Some(Hit::StrokeDead)
+        );
     }
 
-    /// The shape slot: five tools in one button, and the list that reaches the
-    /// other four. It wears whichever one is in hand, so the strip says what
-    /// pressing it would do.
+    /// The shape slot: every drawing tool in one button, and the list that
+    /// reaches the rest. It wears whichever one is in hand, so the strip says
+    /// what pressing it would do — and it opens on the **arrow**.
     #[test]
     fn the_shape_slot_carries_the_last_shape_and_opens_a_list() {
         let mut state = EditState::new(Path::new("/tmp/x.png"), Media::Still);
-        assert_eq!(state.shape, Tool::Box);
+        assert_eq!(state.shape, Tool::Arrow);
         let shut = laid_out(&state);
-        let (i, _) = shut.shape.expect("shape slot");
-        assert_eq!(shut.tools[i].0, Tool::Box);
+        let (i, caret) = shut.shape.expect("shape slot");
+        assert_eq!(shut.tools[i].0, Tool::Arrow);
         assert!(shut.shape_menu.is_empty());
+        // Two targets, attached — the save button's geometry, so a click can
+        // only ever land on the half it is over.
+        assert!(!shut.tools[i].1.intersects(caret));
+        assert!((caret.left() - shut.tools[i].1.right() - SPLIT_GAP).abs() < 0.01);
+        assert_eq!(hit(&shut, caret.center()), Some(Hit::ShapeMenu));
+        assert_eq!(
+            hit(&shut, shut.tools[i].1.center()),
+            Some(Hit::Tool(Tool::Arrow))
+        );
 
         state.shape = Tool::Highlight;
         state.shape_menu_open = true;
@@ -1976,6 +2281,9 @@ mod tests {
         let (i, _) = open.shape.expect("shape slot");
         assert_eq!(open.tools[i].0, Tool::Highlight);
         assert_eq!(open.shape_menu.len(), Tool::SHAPES.len());
+        // The arrow leads the list, and the pixelate joined the end of it.
+        assert_eq!(open.shape_menu.first().map(|(t, _)| *t), Some(Tool::Arrow));
+        assert!(open.shape_menu.iter().any(|(t, _)| *t == Tool::Pixelate));
         let plate = open.shape_menu_rect.expect("plate");
         assert!(plate.top() >= open.rect.bottom());
         for (tool, r) in &open.shape_menu {
@@ -2160,14 +2468,14 @@ mod tests {
 
     /// A clip carries the whole tool set *and* the trim keys — the annotation
     /// tools arrived with the time window — while an audio file has neither a
-    /// tool nor a palette. Both still lay out and still hit-test cleanly. The
+    /// tool nor a stroke. Both still lay out and still hit-test cleanly. The
     /// trim keys are their own group, and the grade travels with the tools.
     #[test]
     fn a_clip_carries_the_whole_toolbar_and_its_own_groups() {
-        for (media, tools, has_palette, actions) in [
+        for (media, tools, has_stroke, actions) in [
             (
                 Media::Video,
-                6,
+                3,
                 true,
                 vec![Action::Grade, Action::SetIn, Action::SetOut, Action::Cut],
             ),
@@ -2177,13 +2485,12 @@ mod tests {
                 false,
                 vec![Action::SetIn, Action::SetOut, Action::Cut],
             ),
-            (Media::Still, 6, true, vec![Action::Grade]),
+            (Media::Still, 3, true, vec![Action::Grade]),
         ] {
             let state = EditState::new(Path::new("/tmp/x.mp4"), media);
             let layout = laid_out(&state);
             assert_eq!(layout.tools.len(), tools, "{media:?}");
-            assert_eq!(layout.palette.is_some(), has_palette, "{media:?}");
-            assert_eq!(layout.sizes.len(), if has_palette { 3 } else { 0 });
+            assert_eq!(layout.stroke.is_some(), has_stroke, "{media:?}");
             assert_eq!(
                 layout.actions.iter().map(|(a, _)| *a).collect::<Vec<_>>(),
                 actions,
@@ -2240,10 +2547,9 @@ mod tests {
                 let mut targets: Vec<Hit> = vec![Hit::Chip, Hit::Save, Hit::SaveMenu];
                 targets.extend(layout.tools.iter().map(|(t, _)| Hit::Tool(*t)));
                 targets.extend(layout.actions.iter().map(|(a, _)| Hit::Action(*a)));
-                targets.extend(layout.sizes.iter().map(|(s, _)| Hit::Size(*s)));
-                targets.extend(layout.palette.map(|_| Hit::Palette));
-                targets.extend(layout.duration.map(|_| Hit::Duration));
+                targets.extend(layout.stroke.map(|_| Hit::Stroke));
                 targets.extend(layout.shape.map(|_| Hit::ShapeMenu));
+                targets.extend(layout.signature.map(|_| Hit::SignatureMenu));
                 for hit in targets {
                     let tip = tip_for(hit, &state);
                     assert!(tip.is_some(), "{media:?}: {hit:?} has no tooltip");
@@ -2312,7 +2618,7 @@ mod tests {
         let _ = ctx.run_ui(Default::default(), |ui| {
             for media in [Media::Still, Media::Animated, Media::Video, Media::Audio] {
                 let mut state = EditState::new(Path::new("/tmp/x"), media);
-                state.palette_open = true;
+                state.stroke_menu_open = true;
                 state.shape_menu_open = true;
                 state.save_menu_open = true;
                 let area = Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(875.0, 600.0));
@@ -2331,22 +2637,32 @@ mod tests {
             ANNOT_DURATION_DEFAULT_US, ANNOT_DURATION_MAX_US, ANNOT_DURATION_MIN_US,
         };
 
+        // It is a row of the stroke dropdown now, so it is nowhere at all
+        // until that plate is open — and not even then on anything with no
+        // clock to measure a mark against.
         for media in [Media::Still, Media::Animated, Media::Audio] {
-            let state = EditState::new(Path::new("/tmp/x"), media);
+            let mut state = EditState::new(Path::new("/tmp/x"), media);
+            state.stroke_menu_open = true;
             assert!(laid_out(&state).duration.is_none(), "{media:?}");
         }
-        let state = EditState::new(Path::new("/tmp/x.mp4"), Media::Video);
+        let mut state = EditState::new(Path::new("/tmp/x.mp4"), Media::Video);
+        assert!(laid_out(&state).duration.is_none(), "shut, it is not on show");
+        state.stroke_menu_open = true;
         let layout = laid_out(&state);
         let control = layout.duration.expect("a clip has the number");
         assert_eq!(hit(&layout, control.center()), Some(Hit::Duration));
-        assert!(layout.rect.contains_rect(control));
+        assert!(layout
+            .stroke_menu_rect
+            .expect("plate")
+            .contains_rect(control));
         // Compact: the number and its padding, not a track. The old slider was
         // 104 px wide and this is the whole point of replacing it.
         assert!(control.width() < 46.0, "{} px is not compact", control.width());
-        // …and it does not resize as the value changes, or the strip would
+        // …and it does not resize as the value changes, or the plate would
         // shift sideways under the pointer mid-scrub.
         let mut wide = EditState::new(Path::new("/tmp/x.mp4"), Media::Video);
         wide.set_annot_duration(ANNOT_DURATION_MAX_US);
+        wide.stroke_menu_open = true;
         let widest = laid_out(&wide).duration.expect("the number");
         assert!((widest.width() - control.width()).abs() < 0.01);
 
