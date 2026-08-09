@@ -253,6 +253,34 @@ impl Siblings {
         }
         self.rebind(&path);
     }
+
+    /// Fold a file that has just appeared in the folder into the list, at its
+    /// sorted position, **without moving off what is on screen** — a save is
+    /// not a navigation, so `→` afterwards goes to whatever was next before,
+    /// unless the new file now sits between here and there.
+    ///
+    /// `true` when it was not already a member. Not openable, or in another
+    /// folder, is the caller's question: this indexes what it is given.
+    pub fn add(&mut self, path: &Path) -> bool {
+        let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        if self.files.iter().any(|p| p == &path) {
+            return false;
+        }
+        // The selection is a position in a list that is about to grow, so it
+        // is held by *identity* across the sort rather than by number — the
+        // one thing an index cannot survive is an insertion before it.
+        let current = self.files.get(self.index).cloned();
+        self.files.push(path);
+        sort(&mut self.files);
+        if let Some(current) = current {
+            self.index = self
+                .files
+                .iter()
+                .position(|p| p == &current)
+                .unwrap_or(self.index);
+        }
+        true
+    }
 }
 
 #[cfg(test)]
@@ -308,6 +336,43 @@ mod tests {
         let s = Siblings::for_file(&dir.path().join("mystery.blob"));
         assert_eq!(names(s.files()), vec!["a.png", "mystery.blob", "z.png"]);
         assert_eq!(s.index(), 1);
+    }
+
+    /// A save writes a file into a folder that was listed once, when it was
+    /// opened. The new file has to join that listing where a fresh one would
+    /// have put it — and `photo-v1.png`, saved from `photo.png`, sorts
+    /// *before* the file it came out of, which is the case that would move the
+    /// picture on screen if the index were kept as a number.
+    #[test]
+    fn a_saved_file_joins_the_listing_without_moving_off_the_current_one() {
+        let dir = dir_with(&["b.png", "photo.png"]);
+        let mut s = Siblings::for_file(&dir.path().join("photo.png"));
+        assert_eq!(s.index(), 1);
+        let saved = dir.path().join("photo-v1.png");
+        std::fs::write(&saved, b"x").expect("write");
+        assert!(s.add(&saved));
+        assert_eq!(names(s.files()), vec!["b.png", "photo-v1.png", "photo.png"]);
+        assert_eq!(
+            s.current().and_then(|p| p.file_name()).unwrap_or_default(),
+            "photo.png"
+        );
+        // And it is now what `←` reaches, which is the whole point.
+        assert_eq!(
+            s.peek(-1).and_then(|p| p.file_name()).unwrap_or_default(),
+            "photo-v1.png"
+        );
+    }
+
+    /// An overwrite writes a name that is already in the listing, and a page
+    /// set's second export writes forty of them: adding twice must not double
+    /// the folder.
+    #[test]
+    fn adding_a_file_that_is_already_indexed_changes_nothing() {
+        let dir = dir_with(&["a.png", "b.png"]);
+        let mut s = Siblings::for_file(&dir.path().join("a.png"));
+        assert!(!s.add(&dir.path().join("b.png")));
+        assert_eq!(names(s.files()), vec!["a.png", "b.png"]);
+        assert_eq!(s.index(), 0);
     }
 
     /// M10's additions are indexed, and the RAW half of the list is the same

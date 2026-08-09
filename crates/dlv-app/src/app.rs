@@ -5879,7 +5879,10 @@ impl App {
             return;
         }
         let crate::export::Done::Ok {
-            dest, overwrite, ..
+            dest,
+            dests,
+            overwrite,
+            ..
         } = &done
         else {
             // A save that did not happen has nothing to show anybody, and the
@@ -5890,6 +5893,13 @@ impl App {
             }
             return;
         };
+        // A file that was written next to the one on screen is now one of its
+        // siblings, and `←`/`→` have to know that: the folder was indexed when
+        // it was opened, and the save is the one change to it the viewer made
+        // itself. Only this folder — an export somewhere else is not part of
+        // the sequence being walked — and only names the index would have
+        // taken (`.dlvsig` and friends are written here too).
+        self.index_saved(dests);
         // `s o`: the file exists now, which is the first moment it could be
         // pointed at.
         if std::mem::take(&mut self.reveal_saved) {
@@ -5920,6 +5930,50 @@ impl App {
         // The pending navigation the save was standing in for.
         if let Some((offset, _)) = self.nav_confirm.take() {
             self.proceed_navigation(offset, Instant::now());
+        }
+    }
+
+    /// Fold files the viewer has just written into the folder's index, so that
+    /// `←`/`→` reach them without reopening anything.
+    ///
+    /// The sibling list is a listing taken once, when the file was opened, and
+    /// a save is the one change to that folder the viewer makes itself — a
+    /// `-v1` written and then unreachable is the viewer disagreeing with its
+    /// own file manager about what is in the folder. So the new names go in
+    /// where a fresh listing would have put them, and nothing else moves: the
+    /// file on screen stays on screen (`Siblings::add`), because saving is not
+    /// navigating.
+    ///
+    /// Two things are *not* indexed, and both for the reason the original
+    /// listing did not take them: a file written to another folder (the Save-as
+    /// card can send one anywhere, and it is not part of the sequence being
+    /// walked), and a name the index does not claim — the `.dlvsig` beside a
+    /// signed PDF is written here too and is not something to look at.
+    fn index_saved(&mut self, dests: &[PathBuf]) {
+        // Both sides of the comparison, resolved the same way: the listing's
+        // paths came through `canonicalize` and a destination's did not, so
+        // `/home/me/pics` and a symlinked `~/pics` would otherwise read as two
+        // different folders and the save would vanish.
+        fn canonical(p: &Path) -> PathBuf {
+            p.canonicalize().unwrap_or_else(|_| p.to_path_buf())
+        }
+        let Some(dir) = self.siblings.current().and_then(Path::parent).map(canonical) else {
+            return;
+        };
+        let mut added = false;
+        for dest in dests {
+            if !dlv_doc::siblings::is_openable(dest) {
+                continue;
+            }
+            if dest.parent().map(canonical).as_ref() != Some(&dir) {
+                continue;
+            }
+            added |= self.siblings.add(dest);
+        }
+        if added {
+            // A new file may now be the one `→` lands on, and the whole point
+            // of the preload is that it has already been decoded when it does.
+            self.preload_neighbours();
         }
     }
 

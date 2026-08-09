@@ -259,6 +259,11 @@ impl Cancel {
 pub enum Done {
     Ok {
         dest: PathBuf,
+        /// **Every** file the job wrote — `dest` alone for all of them except
+        /// a page set. The toast still names `dest`; this is for the caller
+        /// that has to fold the new files back into the folder's index, which
+        /// cares about all forty pages and not just the first.
+        dests: Vec<PathBuf>,
         bytes: u64,
         millis: u64,
         overwrite: bool,
@@ -283,6 +288,7 @@ impl Done {
                 millis,
                 overwrite,
                 snap_us,
+                ..
             } => {
                 let name = dest
                     .file_name()
@@ -393,6 +399,9 @@ impl Saver {
             for (seq, job) in job_rx {
                 let t = Instant::now();
                 let dest = job.dest().to_path_buf();
+                // Taken before the match consumes `job` — the result has to
+                // carry the whole set, and by then there is no job to ask.
+                let dests = job.dests();
                 let overwrite = job.overwrite();
                 let name = file_name(&dest);
                 // A cancel that arrives while this job is still queued costs
@@ -597,6 +606,7 @@ impl Saver {
                         );
                         Done::Ok {
                             dest,
+                            dests,
                             bytes,
                             millis: t.elapsed().as_millis() as u64,
                             overwrite,
@@ -764,6 +774,7 @@ mod tests {
     fn the_toast_names_the_file_and_its_size() {
         let done = Done::Ok {
             dest: PathBuf::from("/tmp/shot-v1.png"),
+            dests: vec![PathBuf::from("/tmp/shot-v1.png")],
             bytes: 4096,
             millis: 12,
             overwrite: false,
@@ -773,6 +784,7 @@ mod tests {
         assert!(!done.is_error());
         let done = Done::Ok {
             dest: PathBuf::from("/tmp/shot.png"),
+            dests: vec![PathBuf::from("/tmp/shot.png")],
             bytes: 4096,
             millis: 12,
             overwrite: true,
@@ -787,6 +799,7 @@ mod tests {
     fn a_snapped_save_says_how_far_it_snapped() {
         let done = Done::Ok {
             dest: PathBuf::from("/tmp/clip-v1.mp4"),
+            dests: vec![PathBuf::from("/tmp/clip-v1.mp4")],
             bytes: 2048,
             millis: 1500,
             overwrite: false,
@@ -798,6 +811,7 @@ mod tests {
         );
         let done = Done::Ok {
             dest: PathBuf::from("/tmp/clip-v1.mp4"),
+            dests: vec![PathBuf::from("/tmp/clip-v1.mp4")],
             bytes: 2048,
             millis: 90,
             overwrite: false,
