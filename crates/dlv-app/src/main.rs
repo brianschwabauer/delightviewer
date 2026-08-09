@@ -6,6 +6,7 @@
 //! before pixels, real frame swapped in when it lands.
 
 mod app;
+mod chapters;
 mod command;
 mod dbus;
 mod edit;

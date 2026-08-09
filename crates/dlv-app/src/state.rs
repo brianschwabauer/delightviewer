@@ -48,7 +48,10 @@ impl Frame {
 /// What the app needs to know about a video or audio file before handing it to
 /// the playback controller (§4.6). The pixels and the clock come from
 /// dv-playback; this is only the routing information.
-#[derive(Debug, Clone, Copy)]
+///
+/// Not `Copy` any more: the chapters ride along, shared rather than copied so
+/// that the places that took an info by value still cost one refcount bump.
+#[derive(Debug, Clone)]
 pub struct TemporalInfo {
     pub kind: DocKind,
     pub duration_us: i64,
@@ -59,6 +62,8 @@ pub struct TemporalInfo {
     /// The video frame rate as a rational — what M5's rawvideo export pipe
     /// has to be told, and the only place the source's timing is known.
     pub fps: (u32, u32),
+    /// The container's chapters, in source order; empty for most files.
+    pub chapters: Arc<[dv_media::Chapter]>,
 }
 
 /// A decoded document, whatever kind it turned out to be.
@@ -690,6 +695,7 @@ fn probe_temporal(path: &Path, kind: DocKind) -> Result<TemporalInfo, String> {
             (Some(n), Some(d)) if n > 0 && d > 0 => (n, d),
             _ => (25, 1),
         },
+        chapters: info.chapters.into(),
     })
 }
 

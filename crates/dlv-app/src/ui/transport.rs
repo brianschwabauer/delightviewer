@@ -209,6 +209,7 @@ pub fn draw(
     grab: Grab,
     marks: Option<Marks>,
     layers: &[f32],
+    chapters: &[f32],
 ) -> Option<Hits> {
     let scrubbing = grab.scrubbing;
     if alpha <= 0.01 {
@@ -425,6 +426,36 @@ pub fn draw(
         }
     }
 
+    // ── The chapter starts ─────────────────────────────────────────────────
+    //
+    // The same statement a print's layer boundaries make — "here are the
+    // places you might want to stop" — but drawn *in* the track rather than in
+    // the band under it: a clip's band belongs to the trim and the cuts, and a
+    // chapter is not an edit. Each notch takes the ink its side of the playhead
+    // needs — dark over the near-white played segment, bright over the dim
+    // rest — and they are thinned by the same rule so a podcast with ninety
+    // chapters does not become a grey bar.
+    {
+        let (top, bottom) = (mid - 5.0, mid + 5.0);
+        let mut last = f32::NEG_INFINITY;
+        for f in chapters {
+            let x = bar.left() + bar.width() * f.clamp(0.0, 1.0);
+            if x - last < LAYER_TICK_MIN {
+                continue;
+            }
+            last = x;
+            let ink = if x < fx {
+                a(Color32::BLACK, 0.55)
+            } else {
+                a(Color32::WHITE, 0.85)
+            };
+            painter.line_segment(
+                [egui::pos2(x, top), egui::pos2(x, bottom)],
+                egui::Stroke::new(2.0, ink),
+            );
+        }
+    }
+
     // ── The edits, over the track (§6 M5's strip, folded in here) ──────────
     //
     // Over, not under: the played segment is near-white and 5 px thick, and a
@@ -614,6 +645,31 @@ pub fn layer_caption(painter: &Painter, area: Rect, alpha: f32, layer: usize, co
     );
 }
 
+/// **The chapter you are in**, in the slot `layer_caption` uses and for its
+/// reason: the strip's own two labels are times, and a name is not one.
+///
+/// The text is already sanitized (`chapters::strip_title`) — nothing outside
+/// ASCII + `·` reaches the default font, which draws tofu for the rest.
+pub fn chapter_caption(painter: &Painter, area: Rect, alpha: f32, title: &str) {
+    if title.is_empty() {
+        return;
+    }
+    let strip = rect(area);
+    let ink = Color32::from_rgba_unmultiplied(
+        TEXT.r(),
+        TEXT.g(),
+        TEXT.b(),
+        (alpha.clamp(0.0, 1.0) * 255.0) as u8,
+    );
+    painter.text(
+        egui::pos2(strip.center().x, strip.top() - 9.0),
+        Align2::CENTER_CENTER,
+        title,
+        FontId::proportional(FONT_SIZE - 1.0),
+        ink,
+    );
+}
+
 /// How far through the file the playhead is, 0..=1.
 pub fn progress(state: &TransportState) -> f32 {
     if state.duration_us <= 0 {
@@ -748,6 +804,7 @@ mod tests {
                         editing,
                     }),
                     &[],
+                    &[],
                 );
                 let hits = hits.expect("the strip lays out at 875 px");
                 // The lane lives inside the strip whichever mode drew it.
@@ -777,8 +834,18 @@ mod tests {
             let area = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(875.0, 600.0));
             for count in [1usize, 24, 300, 5000] {
                 let layers: Vec<f32> = (0..count).map(|i| i as f32 / count as f32).collect();
-                let hits = draw(ui.painter(), area, &state, 1.0, None, Grab::default(), None, &layers)
-                    .expect("the strip lays out at 875 px");
+                let hits = draw(
+                    ui.painter(),
+                    area,
+                    &state,
+                    1.0,
+                    None,
+                    Grab::default(),
+                    None,
+                    &layers,
+                    &[],
+                )
+                .expect("the strip lays out at 875 px");
                 assert!(rect(area).contains_rect(hits.bar));
                 // No two ticks may land closer than the minimum, whatever the
                 // print's layer count.

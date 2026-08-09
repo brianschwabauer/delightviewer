@@ -1587,6 +1587,23 @@ impl App {
                     Some(info.kind),
                     (info.width > 0).then_some((info.width, info.height)),
                 ));
+                if !info.chapters.is_empty() {
+                    log::info!(
+                        "t+{:>6.1}ms  chapters  {}  {}",
+                        crate::since_start_ms(),
+                        info.chapters.len(),
+                        info.chapters
+                            .iter()
+                            .enumerate()
+                            .map(|(i, c)| format!(
+                                "{}@{}",
+                                crate::chapters::strip_title(&c.title, i + 1),
+                                crate::ui::transport::timecode(c.start_us)
+                            ))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    );
+                }
                 let video = info.kind == DocKind::Video;
                 self.open_temporal(&path, &info);
                 // A clip's real frame is its first *video* frame, which the
@@ -3328,6 +3345,15 @@ impl App {
         }
     }
 
+    /// The chapters of the file on screen. Empty for everything that is not a
+    /// chaptered container, which is nearly everything.
+    fn view_chapters(&self) -> std::sync::Arc<[dv_media::Chapter]> {
+        match self.library.get(&self.path()) {
+            Some(Doc::Temporal(info)) => info.chapters.clone(),
+            _ => std::sync::Arc::from([] as [dv_media::Chapter; 0]),
+        }
+    }
+
     /// What kind of document edit mode is open on. `None` when it is not.
     fn edit_kind(&self) -> Option<DocKind> {
         let path = &self.edit.as_ref()?.path;
@@ -3354,7 +3380,8 @@ impl App {
             .filter(|p| p.kind().is_some())
             .map(Player::position_us)
             .unwrap_or(0);
-        Some((*info, at.clamp(0, info.duration_us.max(0))))
+        let end = info.duration_us.max(0);
+        Some((info.clone(), at.clamp(0, end)))
     }
 
     /// Is the annotation-duration number open for typing? While it is, it owns
@@ -6358,6 +6385,29 @@ impl App {
                 // silently jumping to the end of the file.
                 return;
             }
+            // **In view mode the edges are the chapters**, with the file's own
+            // two ends always in the list — so an unchaptered file is exactly
+            // the start/end pair `seek_edge` used to jump between, and a
+            // chaptered one walks its chapters instead. `[` follows the
+            // prev-track convention: past the first couple of seconds it
+            // restarts the chapter you are in rather than leaving it.
+            let chapters = self.view_chapters();
+            if !chapters.is_empty() {
+                if let Some(player) = self.player.as_mut().filter(|p| p.kind().is_some()) {
+                    let at = player.position_us();
+                    let duration = player.state().duration_us;
+                    let edges = crate::chapters::edges(duration, &chapters);
+                    let forward = cmd == Command::NextEdge;
+                    if let Some(to) = crate::chapters::seek_target(&edges, at, forward) {
+                        player.note_activity(now);
+                        // The file's end is an *edge* rather than a frame:
+                        // landing on it shows nothing, so stop a frame inside.
+                        let last = edges.last().copied().unwrap_or(0);
+                        player.seek_to(if to >= last { (to - 40_000).max(0) } else { to });
+                    }
+                    return;
+                }
+            }
         }
         let Some(player) = self.player.as_mut().filter(|p| p.kind().is_some()) else {
             // The controller does not exist yet: this is a temporal file that
@@ -9075,6 +9125,13 @@ impl App {
             // moving the mouse to think.
             let edit_mode = self.edit_mode;
             let looping = self.looping;
+            // The chapter notches are a *view* thing: in edit mode the track
+            // is already carrying the trim, the cuts and the annotation lane,
+            // and a fourth set of marks on it is clutter rather than help.
+            // Two is the threshold — one chapter is the whole file, and a
+            // notch at zero says nothing the left edge does not already say.
+            let chapters = self.view_chapters();
+            let show_chapters = !edit_mode && chapters.len() >= 2;
             if let Some(player) = &mut self.player {
                 let mut state = player.state_at(now);
                 state.looping = looping;
@@ -9082,6 +9139,16 @@ impl App {
                     1.0
                 } else {
                     player.strip_alpha(now)
+                };
+                let duration = state.duration_us.max(1) as f32;
+                let ticks: Vec<f32> = if show_chapters {
+                    chapters
+                        .iter()
+                        .map(|c| c.start_us as f32 / duration)
+                        .filter(|f| *f > 0.0)
+                        .collect()
+                } else {
+                    Vec::new()
                 };
                 self.transport_hits = ui::transport::draw(
                     painter,
@@ -9098,7 +9165,15 @@ impl App {
                             editing: edit_mode,
                         }),
                     &[],
+                    &ticks,
                 );
+                // The chapter's name, in the slot a print's layer number uses.
+                if show_chapters && alpha > 0.01 {
+                    if let Some(i) = crate::chapters::current(&chapters, state.position_us) {
+                        let title = crate::chapters::strip_title(&chapters[i].title, i + 1);
+                        ui::transport::chapter_caption(painter, area, alpha, &title);
+                    }
+                }
             }
         }
 
@@ -9127,6 +9202,7 @@ impl App {
                     grab,
                     None,
                     layers,
+                    &[],
                 );
                 // The layer the head is on, over the strip. It is the print's
                 // *timecode* — the number a person watching one is reading —
