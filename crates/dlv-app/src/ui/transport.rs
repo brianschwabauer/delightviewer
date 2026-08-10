@@ -86,6 +86,77 @@ fn draw_state_glyph(painter: &Painter, centre: egui::Pos2, playing: bool, color:
     }
 }
 
+/// The side of the box the two state badges are drawn in.
+///
+/// Sized to the strip's type rather than to the strip: these sit in the row the
+/// timecode is in, and a glyph taller than the digits beside it reads as a
+/// button rather than as a state. 13 px against a 12 px font is the optical
+/// match, not the geometric one — outlines read smaller than letters do.
+const BADGE: f32 = 13.0;
+
+/// A badge's box, right-aligned at `right` and centred on the strip's line —
+/// the glyph's answer to `Align2::RIGHT_CENTER`.
+fn badge_box(right: f32, mid: f32) -> Rect {
+    Rect::from_center_size(
+        egui::pos2(right - BADGE / 2.0, mid),
+        egui::vec2(BADGE, BADGE),
+    )
+}
+
+/// **Muted**: a speaker with a cross beside it, drawn rather than spelled.
+///
+/// The word `muted` was four times the width of the fact, in the one strip
+/// where width is the position bar's to spend — and a crossed speaker is the
+/// picture every player on the machine already uses for it.
+///
+/// A cross **beside** the cone rather than a slash **through** it, which is the
+/// version this had first: the cone is filled, and a stroke of the same ink laid
+/// over a filled shape is a stroke you cannot see. Struck-through mute glyphs
+/// draw their slash in the background's colour, and the background here is an
+/// arbitrary frame of video under a scrim.
+fn mute_glyph(painter: &Painter, box_: Rect, ink: Color32) {
+    let n = crate::ui::editbar::Nib::new(painter, box_, 0.92, ink);
+    // The cone, filled: a box and a trapezoid rather than one concave outline,
+    // so the shape reads solid at 13 px the way the play triangle does — and so
+    // both halves are convex, which is all `poly` can fill.
+    n.rect((0.0, 0.34), (0.20, 0.66), true);
+    n.poly(
+        &[(0.18, 0.34), (0.18, 0.66), (0.46, 0.94), (0.46, 0.06)],
+        true,
+    );
+    // …and the cross, which is the whole message. Set in from the cone so the
+    // two read as a glyph and its mark, not as one tangle.
+    n.line((0.60, 0.30), (0.98, 0.70));
+    n.line((0.98, 0.30), (0.60, 0.70));
+}
+
+/// **Loop**: a circular arrow — the arc that comes back to where it started,
+/// which is what the state means.
+fn loop_glyph(painter: &Painter, box_: Rect, ink: Color32) {
+    let n = crate::ui::editbar::Nib::new(painter, box_, 1.0, ink);
+    // Nearly closed: the gap is what the arrowhead sits in, and a full circle
+    // with a head on it reads as a circle with a nick in it.
+    const R: f32 = 0.40;
+    const END: f32 = 4.5;
+    let arc = n.arc((0.5, 0.5), R, -1.0, END);
+    n.path(&arc);
+    // The head points *along* the travel, not at the centre: the barbs come back
+    // from the tip against the tangent, which at the top of the circle is
+    // rightwards. A head aimed anywhere else turns the arrow into a tick.
+    if let Some(&(hx, hy)) = arc.last() {
+        let (tx, ty) = (-END.sin(), END.cos());
+        for side in [-1.0, 1.0] {
+            n.line(
+                (hx, hy),
+                (
+                    hx - 0.17 * tx + side * 0.11 * ty,
+                    hy - 0.17 * ty - side * 0.11 * tx,
+                ),
+            );
+        }
+    }
+}
+
 /// How the position bar is being handled this frame — the delightstack
 /// `Range`'s three states, plus the elastic overshoot it gives you when a drag
 /// runs off the end of the track.
@@ -284,37 +355,26 @@ pub fn draw(
     // answers "is it still on", which is the question you have four minutes
     // later. Same slot, same accent, same rule as the mute beside it.
     if state.looping {
-        let w = crate::ui::text_width(painter, "loop", FONT_SIZE);
-        painter.text(
-            egui::pos2(right, mid),
-            Align2::RIGHT_CENTER,
-            "loop",
-            font.clone(),
-            a(ACCENT, 1.0),
-        );
-        right -= w + GAP;
+        loop_glyph(painter, badge_box(right, mid), a(ACCENT, 1.0));
+        right -= BADGE + GAP;
     }
     let boosted = state.volume > 1.001;
-    if state.muted || state.volume < 0.999 || boosted {
-        let label = if state.muted {
-            "muted".to_string()
-        } else {
-            format!("vol {}%", (state.volume * 100.0).round() as i32)
-        };
+    if state.muted {
+        // Muted outranks the level: a level is what you would hear, and while
+        // it is muted you would hear none of it.
+        mute_glyph(painter, badge_box(right, mid), a(ACCENT, 1.0));
+        right -= BADGE + GAP;
+    } else if state.volume < 0.999 || boosted {
+        // A *number* is still a number — a percentage has no picture, and the
+        // glyphs replaced the two badges that were words for a state.
+        let label = format!("vol {}%", (state.volume * 100.0).round() as i32);
         let w = crate::ui::text_width(painter, &label, FONT_SIZE);
         painter.text(
             egui::pos2(right, mid),
             Align2::RIGHT_CENTER,
             &label,
             font.clone(),
-            a(
-                if state.muted || boosted {
-                    ACCENT
-                } else {
-                    TEXT_DIM
-                },
-                1.0,
-            ),
+            a(if boosted { ACCENT } else { TEXT_DIM }, 1.0),
         );
         right -= w + GAP;
     }
@@ -812,6 +872,52 @@ mod tests {
                 let strip = rect(area);
                 assert!(strip.contains_rect(hits.bar));
             }
+        });
+    }
+
+    /// The two state badges are **glyphs**, and they draw inside their own box
+    /// on the strip's line — the one test that would catch a painter panic in a
+    /// badge nobody laid out, and the arithmetic that keeps them off the
+    /// position bar.
+    #[test]
+    fn the_mute_and_loop_badges_are_glyphs_inside_the_strip() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            let area = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(875.0, 600.0));
+            let strip = rect(area);
+            let mid = strip.center().y;
+            let box_ = badge_box(strip.right(), mid);
+            assert!(strip.contains_rect(box_), "{box_:?}");
+            // Both badges fit on the strip's line, which is what says they are
+            // the timecode's size and not a button's.
+            assert!(box_.height() <= HEIGHT - 4.0);
+            mute_glyph(ui.painter(), box_, ACCENT);
+            loop_glyph(ui.painter(), box_, ACCENT);
+            // …and a full strip with both of them up still leaves a bar.
+            let state = TransportState {
+                position_us: 1_000_000,
+                duration_us: 10_000_000,
+                playing: true,
+                rate: 1.0,
+                muted: true,
+                volume: 0.5,
+                looping: true,
+            };
+            let hits = draw(
+                ui.painter(),
+                area,
+                &state,
+                1.0,
+                None,
+                Grab::default(),
+                None,
+                &[],
+                &[],
+            )
+            .expect("the strip lays out at 875 px");
+            assert!(strip.contains_rect(hits.bar));
+            // Muted outranks the level: the two never share the slot.
+            assert!(hits.bar.right() < box_.left());
         });
     }
 
