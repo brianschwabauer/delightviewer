@@ -33,12 +33,37 @@ pub type Row = (String, String);
 pub const EDITED_MARK: &str = "\u{21BB}";
 
 /// A file's metadata, ready to render.
+///
+/// **It arrives in two halves** (2026-08-10). Everything a `stat` and one head
+/// read can answer — the name, the format, the size, the dates — is
+/// microseconds and comes back first ([`Meta::read_cheap`]); the EXIF parse, a
+/// font's face table and the one ffmpeg probe that is left are the *expensive*
+/// half ([`RichMeta`]) and land on top of it a moment later ([`Meta::merge`]).
+///
+/// The reason is a flash. The info bar used to be drawn only when a whole
+/// `Meta` existed, and a whole `Meta` for a 60 MB camera RAW is tens of
+/// milliseconds of EXIF — so every arrow key blanked the bar for a frame or
+/// three, on exactly the files whose facts somebody had the bar up *for*. The
+/// bar can print six of its eight fields off a `stat`, so now it does.
 #[derive(Debug, Clone, Default)]
 pub struct Meta {
     pub path: PathBuf,
     pub file_name: String,
     /// Human format name ("PNG", "JPEG", "AVIF"), or the codec for A/V.
+    ///
+    /// Empty only for a container no magic sniffer names and that nobody has
+    /// yet said what it is — an A/V file whose cheap half has landed and whose
+    /// document has not (see [`Meta::with_doc`]).
     pub format: String,
+    /// What the head bytes said the file is. Kept because the expensive half is
+    /// decided by it — a font has a face to parse and a JPEG has EXIF, and
+    /// neither has the other — and re-sniffing to find out would be the second
+    /// opinion [`head_of`] exists to prevent.
+    pub family: Family,
+    /// Has the expensive half landed yet? The bar does not care (a missing
+    /// field is a field it does not draw), but the cache does: a cheap-only
+    /// entry is one that still owes an EXIF read.
+    pub rich: bool,
     pub size_bytes: u64,
     pub dimensions: Option<(u32, u32)>,
     pub modified: Option<SystemTime>,
@@ -198,11 +223,105 @@ fn grouped(n: usize) -> String {
     out
 }
 
+/// The half of a file's facts that costs real work to learn, kept apart from
+/// the half that does not.
+///
+/// Everything in here opens the file again and reads more than its head: the
+/// EXIF reader takes a TIFF-based RAW into memory *whole* to find its way
+/// around it, a font's facts are a table parse, and a container no sniffer
+/// recognized is an ffmpeg probe. None of it is knowable in microseconds and
+/// none of it is needed to draw the bar's first six fields — so it travels on
+/// its own and lands second.
+///
+/// It is also the only half worth **caching**: the cheap half is a `stat` the
+/// cache key needs anyway, and this is the part that makes arrowing back
+/// through a folder of RAWs expensive.
+#[derive(Debug, Clone, Default)]
+pub struct RichMeta {
+    pub exif: Vec<Row>,
+    pub font: Option<crate::vector::font::FontFacts>,
+    /// The codec label for a container no magic sniffer names — the one thing
+    /// in the crate that still asks ffmpeg for a *label*. `None` when nothing
+    /// had to be asked.
+    pub av_format: Option<String>,
+}
+
+impl RichMeta {
+    /// Read the expensive half. `probe_av` is the caller saying it does **not**
+    /// already know what an unrecognized container is — the app usually does,
+    /// because opening it probed it once already, and that answer rides in on
+    /// [`Meta::with_doc`] instead.
+    pub fn read(path: &Path, family: Family, probe_av: bool) -> RichMeta {
+        RichMeta {
+            // **Only the families that can carry it.** This used to run on
+            // every file the viewer opened, including meshes, toolpaths, fonts
+            // and video — an open, a `BufReader` and a failed container parse
+            // apiece, for a field none of them has ever had.
+            exif: match family {
+                Family::Jpeg
+                | Family::Tiff
+                | Family::Raw
+                | Family::Png
+                | Family::Webp
+                | Family::Avif
+                | Family::Jxl => read_exif_summary(path),
+                _ => Vec::new(),
+            },
+            font: (family == Family::Font)
+                .then(|| crate::vector::font::facts(path).ok())
+                .flatten(),
+            av_format: (probe_av && family == Family::Unknown).then(|| av_format(path)),
+        }
+    }
+}
+
 impl Meta {
     /// Gather what can be known without decoding. `dimensions` comes from the
     /// app layer, which already has the decoded frame; passing `None` simply
     /// omits that row.
+    ///
+    /// The one-shot form: both halves, in order, on the calling thread. The app
+    /// asks for them separately (see [`Meta::read_cheap`]) so the bar can draw
+    /// off the first one; this is for the callers that have nothing to draw
+    /// until they have all of it — a mesh, whose facts the app is about to
+    /// attach anyway, and the tests.
     pub fn read(path: &Path, kind: Option<DocKind>, dimensions: Option<(u32, u32)>) -> Meta {
+        let mut meta = Meta::read_cheap(path).with_doc(kind, dimensions, None);
+        let rich = RichMeta::read(path, meta.family, meta.format.is_empty());
+        meta.merge(rich);
+        meta
+    }
+
+    /// **The free half**: a file's name and nothing else, without touching the
+    /// disk at all.
+    ///
+    /// Even the cheap half above is a `stat` and a 64 KiB read on a worker
+    /// thread, and a worker thread answers on the *next* frame — so there was
+    /// still one frame per navigation with no `Meta` at all, and the info bar
+    /// was not drawn on it. This is what it is drawn from instead: the name is
+    /// knowledge the app already holds, so the strip keeps its position and its
+    /// title and the facts arrive into the space to their right, which is the
+    /// direction the bar's own truncation already works in.
+    pub fn naming(path: &Path) -> Meta {
+        Meta {
+            path: path.to_path_buf(),
+            file_name: path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            ..Meta::default()
+        }
+    }
+
+    /// The cheap half: one `stat`, one head read, and the arithmetic on top of
+    /// them. Microseconds, and the answer the bar draws its first frame from.
+    ///
+    /// Deliberately knows **nothing about the open document** — no kind, no
+    /// dimensions. Those are facts about what the app decoded rather than about
+    /// the file on disk, and keeping them out is what lets one of these be
+    /// cached per `(path, mtime)` and handed to whatever asks next
+    /// ([`Meta::with_doc`] puts them back on).
+    pub fn read_cheap(path: &Path) -> Meta {
         let stat = std::fs::metadata(path).ok();
         // **One head, read once, sniffed once.** The format label used to come
         // from its own 512-byte look at the file while `classify` had already
@@ -217,19 +336,72 @@ impl Meta {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default(),
-            format: describe_format(path, &head, family, kind),
+            format: format_base(path, &head, family),
+            family,
+            rich: false,
             size_bytes: stat.as_ref().map(|m| m.len()).unwrap_or(0),
-            dimensions,
+            dimensions: None,
             modified: stat.as_ref().and_then(|m| m.modified().ok()),
             created: stat.as_ref().and_then(|m| m.created().ok()),
-            exif: read_exif_summary(path),
+            exif: Vec::new(),
             preview_dimensions: family == Family::Raw,
             model: None,
             gcode: None,
-            font: (family == Family::Font)
-                .then(|| crate::vector::font::facts(path).ok())
-                .flatten(),
+            font: None,
         }
+    }
+
+    /// Put back what only the *open document* knows: how big the picture turned
+    /// out to be, whether the container is animated, and what an unrecognized
+    /// container's codecs are.
+    ///
+    /// All three are the app's to say. The app has them because it has already
+    /// decoded (or probed) the file — which is the whole reason the info bar no
+    /// longer probes for a second opinion.
+    pub fn with_doc(
+        mut self,
+        kind: Option<DocKind>,
+        dimensions: Option<(u32, u32)>,
+        av_format: Option<&str>,
+    ) -> Meta {
+        if dimensions.is_some() {
+            self.dimensions = dimensions;
+        }
+        if self.format.is_empty() {
+            if let Some(codecs) = av_format {
+                self.format = codecs.to_string();
+            }
+        }
+        // A recognized container plus "animated" is the whole story for a
+        // still, and it is the one thing in the label that the *classification*
+        // decided rather than the bytes.
+        if kind == Some(DocKind::AnimatedStill)
+            && !self.format.is_empty()
+            && !self.format.ends_with("(animated)")
+        {
+            self.format = format!("{} (animated)", self.format);
+        }
+        self
+    }
+
+    /// Land the expensive half on top of the cheap one.
+    ///
+    /// Merging rather than replacing is the point: the app has usually attached
+    /// a mesh's or a toolpath's facts by now, and the bar is already drawn from
+    /// what is here. Nothing already known is taken back — a format the
+    /// document named beats a probe's answer, because the document *is* the
+    /// probe's answer.
+    pub fn merge(&mut self, rich: RichMeta) {
+        self.exif = rich.exif;
+        if rich.font.is_some() {
+            self.font = rich.font;
+        }
+        if self.format.is_empty() {
+            if let Some(codecs) = rich.av_format {
+                self.format = codecs;
+            }
+        }
+        self.rich = true;
     }
 
     /// Attach the mesh facts (§6 M11). The app calls this because the app is
@@ -274,7 +446,13 @@ impl Meta {
         } else {
             self.format.clone()
         };
-        rows.push(("Format".into(), format));
+        // Only when something has named it. An A/V file whose cheap half has
+        // landed and whose document has not is the one case, and a bare
+        // "Format" with nothing after it would be the panel saying it knows
+        // something it does not.
+        if !format.is_empty() {
+            rows.push(("Format".into(), format));
+        }
         if let Some((w, h)) = self.dimensions {
             let label = if self.preview_dimensions {
                 "Embedded preview"
@@ -355,7 +533,13 @@ impl Meta {
                 (None, false) => {}
             }
         }
-        rows.push(("Size".into(), human_size(self.size_bytes)));
+        // A size of nothing is nobody having said what the size is — a
+        // [`Meta::naming`], drawn before the `stat` has come back. "0 B" would
+        // be the panel answering a question it has not asked yet, and the one
+        // file it would be right about is a zero-byte file that will not open.
+        if self.size_bytes > 0 {
+            rows.push(("Size".into(), human_size(self.size_bytes)));
+        }
         if let Some(t) = self.modified {
             rows.push(("Modified".into(), format_time(t)));
         }
@@ -419,13 +603,15 @@ pub fn human_size(bytes: u64) -> String {
     }
 }
 
-/// The format name for the bar and the panel's first row.
+/// The format name for the bar and the panel's first row, as far as the head
+/// bytes can say it. **Empty means "the bytes did not say"** — the caller
+/// (`Meta::with_doc`) fills that in from the document it has already opened.
 ///
 /// **The family is handed in rather than sniffed again.** It is
-/// [`Meta::read`]'s, which is [`sniff`] over the same bytes `classify` reads,
-/// which is what makes the label agree with the decision that opened the file
-/// (see [`head_of`]).
-fn describe_format(path: &Path, head: &[u8], family: Family, kind: Option<DocKind>) -> String {
+/// [`Meta::read_cheap`]'s, which is [`sniff`] over the same bytes `classify`
+/// reads, which is what makes the label agree with the decision that opened the
+/// file (see [`head_of`]).
+fn format_base(path: &Path, head: &[u8], family: Family) -> String {
     let base = match family {
         Family::Png => "PNG",
         Family::Jpeg => "JPEG",
@@ -470,14 +656,13 @@ fn describe_format(path: &Path, head: &[u8], family: Family, kind: Option<DocKin
         Family::Font => return crate::vector::font::flavour(head).to_string(),
         Family::Unknown => "",
     };
-    // A recognized container plus "animated" is the whole story for a still;
-    // anything else is worth asking ffmpeg about, once.
-    if !base.is_empty() {
-        return match kind {
-            Some(DocKind::AnimatedStill) => format!("{base} (animated)"),
-            _ => base.to_string(),
-        };
-    }
+    base.to_string()
+}
+
+/// The codec label for a container nothing else could name — the last ffmpeg
+/// call in this file, and one the app can usually save entirely by handing its
+/// own probe's answer to [`Meta::with_doc`].
+fn av_format(path: &Path) -> String {
     match dv_media::probe(path) {
         Ok(info) => {
             let mut parts: Vec<String> = Vec::new();
@@ -935,6 +1120,161 @@ mod tests {
             sniff(b"Groceries: milk\nGo to the shop\n", Path::new("list.gcode")),
             Family::Unknown
         );
+    }
+
+    /// A 16×8 JPEG carrying one EXIF tag — the orientation, which is the field
+    /// the summary is most sure to find. Built here rather than taken from
+    /// `fixtures/` because what is under test is the *split*, and a fixture
+    /// whose EXIF someone strips later would make this pass for the wrong
+    /// reason.
+    fn jpeg_with_exif() -> Vec<u8> {
+        let img = image::RgbImage::from_fn(16, 8, |x, _| image::Rgb([x as u8 * 16, 40, 90]));
+        let mut jpeg = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut jpeg, image::ImageFormat::Jpeg)
+            .expect("encode jpeg");
+        let mut jpeg = jpeg.into_inner();
+
+        // Little-endian TIFF with a one-entry IFD0.
+        let mut tiff: Vec<u8> = Vec::new();
+        tiff.extend_from_slice(b"II\x2a\x00");
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+        tiff.extend_from_slice(&1u16.to_le_bytes());
+        tiff.extend_from_slice(&0x0112u16.to_le_bytes()); // Orientation
+        tiff.extend_from_slice(&3u16.to_le_bytes()); // SHORT
+        tiff.extend_from_slice(&1u32.to_le_bytes());
+        tiff.extend_from_slice(&6u32.to_le_bytes()); // inline value
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+
+        let mut app1: Vec<u8> = vec![0xff, 0xe1];
+        app1.extend_from_slice(&((tiff.len() + 8) as u16).to_be_bytes());
+        app1.extend_from_slice(b"Exif\0\0");
+        app1.extend_from_slice(&tiff);
+        jpeg.splice(2..2, app1);
+        jpeg
+    }
+
+    /// **The cheap half answers the bar without doing any of the expensive
+    /// work**, and the expensive half lands on top of it without taking
+    /// anything back. This is the flash the split exists to kill: six of the
+    /// bar's eight fields off a `stat`.
+    #[test]
+    fn the_cheap_half_is_a_whole_bar_and_the_rich_half_only_adds() {
+        // A JPEG with EXIF in it, so there is something for the second half to
+        // actually bring.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("shot.jpg");
+        std::fs::write(&path, jpeg_with_exif()).expect("write jpeg");
+        let cheap = Meta::read_cheap(&path);
+        assert_eq!(cheap.format, "JPEG");
+        assert_eq!(cheap.family, Family::Jpeg);
+        assert!(cheap.size_bytes > 0, "the size is a stat");
+        assert!(cheap.modified.is_some(), "and so are the dates");
+        assert!(cheap.file_name.ends_with(".jpg"));
+        assert!(!cheap.rich, "nothing expensive has been read yet");
+        assert!(cheap.exif.is_empty(), "the EXIF parse is the other half");
+        assert!(
+            cheap.dimensions.is_none(),
+            "a picture's size is the decoder's fact, not the file's"
+        );
+        // The bar's own rows draw off it: format, size and a date, with no
+        // blank in the list.
+        let rows = cheap.rows();
+        assert!(rows.iter().any(|(k, v)| k == "Format" && v == "JPEG"));
+        assert!(rows.iter().any(|(k, _)| k == "Size"));
+        assert!(rows.iter().all(|(_, v)| !v.is_empty()));
+
+        // The document's facts go on without a second read of the file.
+        let mut full = cheap
+            .clone()
+            .with_doc(Some(DocKind::Still), Some((2, 3)), None);
+        assert_eq!(full.dimensions, Some((2, 3)));
+        let rich = RichMeta::read(&path, full.family, full.format.is_empty());
+        assert!(!rich.exif.is_empty(), "this fixture has EXIF");
+        assert!(rich.av_format.is_none(), "a JPEG is not asked about");
+        full.merge(rich);
+        assert!(full.rich);
+        assert!(full.exif.iter().any(|(k, _)| k == "Orientation"));
+        // Nothing the cheap half said was taken back.
+        assert_eq!(full.format, cheap.format);
+        assert_eq!(full.size_bytes, cheap.size_bytes);
+        assert_eq!(full.dimensions, Some((2, 3)));
+        // …and the one-shot read is the two of them, so the split cannot drift.
+        let once = Meta::read(&path, Some(DocKind::Still), Some((2, 3)));
+        assert_eq!(once.format, full.format);
+        assert_eq!(once.exif, full.exif);
+        assert!(once.rich);
+    }
+
+    /// **The free half says only the one thing it knows** (2026-08-10). Even the
+    /// cheap half is a worker's answer and so a frame late, which is the frame
+    /// the info bar used to be missing from; this is what it draws instead, and
+    /// its whole promise is that it invents nothing — no size, no dates, no
+    /// format, so a bar or a panel drawn from it prints a name and waits.
+    #[test]
+    fn the_naming_half_is_a_name_and_no_claims() {
+        let meta = Meta::naming(std::path::Path::new("/photos/IMG_0042.CR3"));
+        assert_eq!(meta.file_name, "IMG_0042.CR3");
+        assert_eq!(meta.path, std::path::PathBuf::from("/photos/IMG_0042.CR3"));
+        assert!(!meta.rich, "nothing has been read at all");
+        assert_eq!(meta.size_bytes, 0);
+        assert!(meta.dates().is_none());
+        // And the panel keeps the same silence the bar does: no row invented out
+        // of a size nobody has stated.
+        assert!(meta.rows().is_empty(), "{:?}", meta.rows());
+    }
+
+    /// The expensive half only does the work the *family* can pay for: a mesh
+    /// has no EXIF, a toolpath has no face table, and neither is worth an open.
+    /// (It used to attempt an EXIF container parse on every file the viewer
+    /// opened, video included.)
+    #[test]
+    fn the_rich_half_skips_the_families_that_cannot_have_it() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
+        for (name, family) in [
+            ("y-cube-20mm.stl", Family::Model),
+            ("zc-print-24l.gcode", Family::Gcode),
+            ("n-doc-3p.pdf", Family::Pdf),
+        ] {
+            let rich = RichMeta::read(&dir.join(name), family, false);
+            assert!(rich.exif.is_empty(), "{name}");
+            assert!(rich.font.is_none(), "{name}");
+            assert!(rich.av_format.is_none(), "{name}");
+        }
+    }
+
+    /// **Nobody probes twice.** A container no sniffer names has an empty label
+    /// until somebody says what it is — and the app, which probed the file to
+    /// open it at all, says so through `with_doc` rather than making the info
+    /// panel ask ffmpeg a second time.
+    #[test]
+    fn an_unnamed_container_takes_the_apps_word_for_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("clip.mkv");
+        std::fs::write(&path, b"not really a matroska file").expect("write");
+        let cheap = Meta::read_cheap(&path);
+        assert_eq!(cheap.family, Family::Unknown);
+        assert_eq!(cheap.format, "", "the bytes did not say");
+
+        let named =
+            cheap
+                .clone()
+                .with_doc(Some(DocKind::Video), Some((1920, 1080)), Some("H264 / AAC"));
+        assert_eq!(named.format, "H264 / AAC");
+        // …and with the label already in hand, the expensive half has nothing
+        // to ask.
+        let rich = RichMeta::read(&path, named.family, named.format.is_empty());
+        assert!(rich.av_format.is_none(), "it probed anyway");
+
+        // An animated container wears the suffix, once, however many times the
+        // document's facts are applied.
+        let gif = Meta {
+            format: "GIF".into(),
+            ..Default::default()
+        };
+        let twice = gif
+            .with_doc(Some(DocKind::AnimatedStill), None, None)
+            .with_doc(Some(DocKind::AnimatedStill), None, None);
+        assert_eq!(twice.format, "GIF (animated)");
     }
 
     /// §6 M10 opened `.ai` through the PDF path; this is what the bar calls it.

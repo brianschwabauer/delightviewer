@@ -40,7 +40,7 @@ pub enum DocKind {
 
 /// The container a file's magic says it is. `still.rs` routes on this to pick
 /// a decoder; `classify` uses it to decide [`DocKind`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Family {
     Png,
     Jpeg,
@@ -78,6 +78,10 @@ pub enum Family {
     /// either.
     Font,
     /// Not a container we recognize from magic; ask ffmpeg.
+    ///
+    /// The default, so a `Meta` that has not read anything yet says "no idea"
+    /// rather than claiming to be a PNG.
+    #[default]
     Unknown,
 }
 

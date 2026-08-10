@@ -13,6 +13,7 @@
 
 pub mod blank;
 pub mod chords;
+pub mod details;
 pub mod dismiss;
 pub mod editbar;
 pub mod formfill;

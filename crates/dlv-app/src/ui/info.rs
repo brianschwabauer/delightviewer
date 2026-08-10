@@ -118,7 +118,15 @@ pub fn draw_bar(painter: &Painter, area: Rect, meta: &Meta, index: usize, total:
     // Right to left because the field that can grow is the *first* one drawn
     // — a longer date must not push the size off the end of the bar.
     let mut fields: Vec<String> = Vec::with_capacity(4);
-    fields.push(meta.format.clone());
+    // **A field with nothing in it is not a field.** The bar is drawn from
+    // whichever half of the `Meta` has landed, and for a container no magic
+    // sniffer names — an A/V file, before its probe's answer arrives — the
+    // format is genuinely not known yet. An empty string here would print as a
+    // separator with a gap either side of it, which reads as a fact that failed
+    // rather than as one that has not been said.
+    if !meta.format.is_empty() {
+        fields.push(meta.format.clone());
+    }
     if let Some(field) = dimension_field(meta) {
         fields.push(field);
     }
@@ -158,7 +166,13 @@ pub fn draw_bar(painter: &Painter, area: Rect, meta: &Meta, index: usize, total:
             fields.push(field);
         }
     }
-    fields.push(dlv_doc::meta::human_size(meta.size_bytes));
+    // Same silence as the format, for the same reason: a bar drawn off a
+    // `Meta::naming` — the navigation frame, before any read has answered — has
+    // no size yet, and "0 B" is a fact that failed rather than one nobody has
+    // stated.
+    if meta.size_bytes > 0 {
+        fields.push(dlv_doc::meta::human_size(meta.size_bytes));
+    }
     let dates = meta.dates();
     if let Some((friendly, _)) = &dates {
         fields.push(friendly.clone());
@@ -424,24 +438,65 @@ pub fn draw_position(painter: &Painter, area: Rect, index: usize, total: usize, 
     if total <= 1 || alpha <= 0.01 {
         return;
     }
-    let text = format!("{} / {}", index + 1, total);
-    let a = (alpha.clamp(0.0, 1.0) * 255.0) as u8;
-    // A shadow under it: this is the one bit of chrome with no plate and no
-    // scrim, and a flat grey line vanishes on a bright frame.
     let at = egui::pos2(area.left() + MARGIN, area.top() + MARGIN);
+    transient(
+        painter,
+        at,
+        Align2::LEFT_TOP,
+        &format!("{} / {}", index + 1, total),
+        alpha,
+    );
+}
+
+/// The other transient number: the live zoom, as `240%`, drawn top-**right**.
+///
+/// The opposite corner from the position indicator on purpose. The two appear
+/// together constantly — arrowing through a folder zoomed in shows both at once
+/// — and one slot with two numbers taking turns in it is a slot you have to
+/// read before you know which fact you are looking at.
+///
+/// `under_bar` drops it below the info bar, which owns the whole top strip
+/// while it is up: this is the one fact the bar does not carry itself, so
+/// unlike the position it cannot simply stand down for it.
+pub fn draw_zoom(painter: &Painter, area: Rect, percent: u32, alpha: f32, under_bar: bool) {
+    if alpha <= 0.01 {
+        return;
+    }
+    let top = area.top() + MARGIN + if under_bar { HEIGHT } else { 0.0 };
+    let at = egui::pos2(area.right() - MARGIN, top);
+    transient(
+        painter,
+        at,
+        Align2::RIGHT_TOP,
+        &format!("{percent}%"),
+        alpha,
+    );
+}
+
+/// One transient number, in the bar's type with a shadow under it.
+///
+/// A shadow rather than a plate: these are the two bits of chrome with no card
+/// and no scrim, and a flat grey line vanishes on a bright frame.
+fn transient(painter: &Painter, at: egui::Pos2, align: Align2, text: &str, alpha: f32) {
+    let alpha = alpha.clamp(0.0, 1.0);
     painter.text(
         at + Vec2::new(0.0, 1.0),
-        Align2::LEFT_TOP,
-        &text,
+        align,
+        text,
         FontId::proportional(BAR_FONT),
-        Color32::from_rgba_unmultiplied(0, 0, 0, (alpha.clamp(0.0, 1.0) * 170.0) as u8),
+        Color32::from_rgba_unmultiplied(0, 0, 0, (alpha * 170.0) as u8),
     );
     painter.text(
         at,
-        Align2::LEFT_TOP,
+        align,
         text,
         FontId::proportional(BAR_FONT),
-        Color32::from_rgba_unmultiplied(BAR_TEXT.r(), BAR_TEXT.g(), BAR_TEXT.b(), a),
+        Color32::from_rgba_unmultiplied(
+            BAR_TEXT.r(),
+            BAR_TEXT.g(),
+            BAR_TEXT.b(),
+            (alpha * 255.0) as u8,
+        ),
     );
 }
 
@@ -596,6 +651,51 @@ mod tests {
         });
     }
 
+    /// **The navigation frame, before anything has been read** (2026-08-10): a
+    /// `Meta::naming` carries a name and nothing else, and the bar draws from it
+    /// rather than standing down — the blank strip on every arrow key was the
+    /// flash, and even a cache hit is a frame late.
+    ///
+    /// What it must *not* do is invent the missing facts. A size of nothing is
+    /// nobody having said what the size is, so the fields list is genuinely
+    /// empty and the name has the whole strip until the read answers.
+    #[test]
+    fn a_bar_with_only_a_name_draws_the_name_and_claims_nothing_else() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            let name = "an-absurdly-long-file-name-".repeat(8) + ".png";
+            let meta = Meta::naming(&std::path::PathBuf::from("/photos").join(&name));
+            assert_eq!(meta.file_name, name);
+            let bar = draw_bar(ui.painter(), area(), &meta, 3, 12);
+            assert!(bar.dates.is_none(), "no date, so nothing to hover");
+            // Long enough to be elided, which is what puts the whole story in
+            // the hover panel — and the whole story here is the name alone.
+            let over = bar.overflow.expect("the name was cut, so there is a panel");
+            assert_eq!(over.name, meta.file_name);
+            assert!(
+                over.fields.is_empty(),
+                "a bar with no facts printed some: {:?}",
+                over.fields
+            );
+        });
+    }
+
+    /// The two transient numbers draw at every stage of their fade, in both of
+    /// the zoom readout's positions — the smoke test for a painter that has no
+    /// plate to lay out and so nothing else to catch a bad call.
+    #[test]
+    fn the_transient_numbers_draw_through_their_fade() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            for alpha in [0.0, 0.01, 0.5, 1.0, 2.0] {
+                draw_position(ui.painter(), area(), 2, 42, alpha);
+                for under_bar in [false, true] {
+                    draw_zoom(ui.painter(), area(), 240, alpha, under_bar);
+                }
+            }
+        });
+    }
+
     /// **Every glyph the chrome prints has to exist in the font.**
     ///
     /// egui ships one proportional face and falls back to a tofu box for
@@ -615,6 +715,8 @@ mod tests {
                 ELLIPSIS,
                 "\u{00D7}", // the × between the dimensions
                 "0123456789 / ",
+                // The zoom readout's own sign — `240%`.
+                "%",
                 "abcdefghijklmnopqrstuvwxyz",
                 "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
                 "Jan Feb Mar Apr May June July Aug Sept Oct Nov Dec",
@@ -737,6 +839,45 @@ mod tests {
             meta.font.expect("facts").faces_field().as_deref(),
             Some("6 faces")
         );
+    }
+
+    /// **The cheap half is a whole bar.** Name, position, format, size and the
+    /// dates, with no dimensions and no EXIF — which is what is on screen for
+    /// the frame or two before the decode lands, and used to be a blank strip.
+    #[test]
+    fn the_bar_draws_from_the_cheap_half_alone() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            let cheap = Meta {
+                file_name: "IMG_0042.CR3".into(),
+                format: "CR3 RAW".into(),
+                size_bytes: 1024 * 1024 * 58,
+                modified: Some(std::time::SystemTime::UNIX_EPOCH),
+                created: Some(std::time::SystemTime::UNIX_EPOCH),
+                ..Default::default()
+            };
+            let bar = draw_bar(ui.painter(), area(), &cheap, 2, 42);
+            assert!(bar.dates.is_some(), "the dates are a stat");
+            assert!(bar.overflow.is_none(), "four fields fit in 875 pt");
+
+            // A container nothing has named yet prints one field fewer rather
+            // than an empty one with a separator hanging off it.
+            let unnamed = Meta {
+                file_name: "clip.mkv".into(),
+                size_bytes: 1024 * 1024,
+                modified: Some(std::time::SystemTime::UNIX_EPOCH),
+                ..Default::default()
+            };
+            let narrow = Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(260.0, 200.0));
+            let over = draw_bar(ui.painter(), narrow, &unnamed, 0, 1).overflow;
+            if let Some(over) = over {
+                assert!(
+                    over.fields.iter().all(|f| !f.is_empty()),
+                    "{:?}",
+                    over.fields
+                );
+            }
+        });
     }
 
     /// A file with no stat at all still draws — it simply has no dates box.
