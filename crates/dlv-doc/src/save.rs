@@ -11,10 +11,11 @@
 //! **The order is the whole specification:**
 //! 1. **Grade**, per pixel, in source order (`grade.rs` — the CPU port of the
 //!    frame shader's WGSL, pinned to it by a tolerance test).
-//! 2. **Orientation**, baked into the pixels. This is the one place the viewer
-//!    rotates a buffer (§4.2 reports orientation everywhere else) — the saved
-//!    file must look like what was on screen, and the tag is not carried over,
-//!    so the pixels have to carry it instead.
+//! 2. **Orientation**, baked into the pixels: the file's own EXIF tag with the
+//!    edit's rotation and flips composed onto it (§6 M15). This is the one
+//!    place the viewer rotates a buffer (§4.2 reports orientation everywhere
+//!    else) — the saved file must look like what was on screen, and the tag is
+//!    not carried over, so the pixels have to carry it instead.
 //! 3. **Annotations**, in display-oriented source pixels (`edit.rs`), in the
 //!    order they were drawn.
 //! 4. **Crop**, last, so annotations can be trimmed by it exactly as the
@@ -39,7 +40,10 @@ pub enum Format {
     Jpeg(u8),
     /// "Optimized avif" (§4.5) through the ffmpeg CLI: libaom-av1 at `crf`,
     /// `-cpu-used speed`, `-still-picture`.
-    Avif { crf: u8, speed: u8 },
+    Avif {
+        crf: u8,
+        speed: u8,
+    },
 }
 
 /// The export default (§6 M4): quality 90 is the point past which a JPEG
@@ -96,7 +100,8 @@ pub struct Baked {
 }
 
 /// Steps 1–4. `width`/`height`/`rgba` are the decoder's output, in **source**
-/// order; `orientation` is what the file asked for.
+/// order; `orientation` is what the *file* asked for — the edit's own rotation
+/// rides in `edit.orient` and is composed onto it in step 2.
 pub fn bake(
     width: u32,
     height: u32,
@@ -111,7 +116,12 @@ pub fn bake(
     let mut pixels = rgba.to_vec();
     crate::grade::apply(&mut pixels, &edit.grade);
 
-    // 2. Orientation into the pixels.
+    // 2. Orientation into the pixels — the file's own tag with the **user's**
+    // rotation and flips on top of it (§6 M15). One transform, composed here
+    // and nowhere else, so a rotate cannot cost a second pass over a
+    // 60-megapixel buffer and cannot disagree with the drawn quad, which
+    // composes the same two the same way.
+    let orientation = orientation.then(edit.orient);
     let (w, h, pixels) = orient(width, height, &pixels, orientation);
 
     // 3. Annotations, at source resolution. Every one in the list, whatever
@@ -160,9 +170,16 @@ pub fn save(
     orientation: Orientation,
     edit: &EditDoc,
 ) -> Result<u64> {
-    save_cancellable(dest, format, width, height, rgba, orientation, edit, &|| {
-        false
-    })
+    save_cancellable(
+        dest,
+        format,
+        width,
+        height,
+        rgba,
+        orientation,
+        edit,
+        &|| false,
+    )
 }
 
 /// [`save`], with a way out.
@@ -244,10 +261,8 @@ pub fn encode(baked: &Baked, format: Format) -> Result<Vec<u8>> {
             let rgb = flatten_on_white(baked);
             let img = image::RgbImage::from_raw(baked.width, baked.height, rgb)
                 .ok_or_else(|| DocError::Decode("jpeg: buffer size mismatch".into()))?;
-            let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(
-                &mut out,
-                quality.clamp(1, 100),
-            );
+            let mut encoder =
+                image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality.clamp(1, 100));
             encoder.encode_image(&img)?;
         }
         Format::Avif { .. } => {
@@ -305,7 +320,10 @@ fn encode_avif(baked: &Baked, dest: &Path, crf: u8, speed: u8) -> Result<()> {
         use std::io::{BufRead, BufReader};
         let mut lines: Vec<String> = Vec::new();
         if let Some(err) = stderr {
-            for line in BufReader::new(err).lines().map_while(std::result::Result::ok) {
+            for line in BufReader::new(err)
+                .lines()
+                .map_while(std::result::Result::ok)
+            {
                 lines.push(line);
                 if lines.len() > 8 {
                     lines.remove(0);
@@ -382,13 +400,18 @@ pub(crate) fn temp_sibling(dest: &Path) -> PathBuf {
 /// Apply an EXIF orientation to the pixels, returning the display-oriented
 /// buffer and its size.
 ///
+/// `pub` for the **video** walk, which cannot use `bake`: its frames are graded
+/// and cropped on the GPU and its annotations are drawn into the cropped frame,
+/// so the one stage it still needs from here is this one
+/// (`dlv_app::videoexport::walk`).
+///
 /// Walked from the **destination** side — for every output pixel, where it
 /// came from — rather than scattering the source into it. The two are the same
 /// permutation written the other way round and land the same bytes, but only
 /// this direction gives each thread a contiguous, disjoint slice of what it
 /// writes: a source row of a transposed image is a destination *column*, which
 /// no band of `chunks_mut` can own.
-fn orient(w: u32, h: u32, rgba: &[u8], orientation: Orientation) -> (u32, u32, Vec<u8>) {
+pub fn orient(w: u32, h: u32, rgba: &[u8], orientation: Orientation) -> (u32, u32, Vec<u8>) {
     use Orientation as O;
     if orientation == O::Normal {
         return (w, h, rgba.to_vec());
@@ -561,7 +584,13 @@ fn draw_op(pixmap: &mut tiny_skia::Pixmap, op: &AnnotOp) {
         AnnotOp::Ellipse { rect, style, .. } => {
             if let Some(r) = sk_rect(rect) {
                 if let Some(oval) = PathBuilder::from_oval(r) {
-                    pixmap.stroke_path(&oval, &paint(style.color), &stroke(style.width), turn, None);
+                    pixmap.stroke_path(
+                        &oval,
+                        &paint(style.color),
+                        &stroke(style.width),
+                        turn,
+                        None,
+                    );
                 }
             }
         }
@@ -684,11 +713,7 @@ fn pixelate_turned(pixmap: &mut tiny_skia::Pixmap, rect: Rect, block: f32, angle
 
     let cell_of = |x: u32, y: u32| -> Option<usize> {
         // The pixel's centre, put back in the region's own upright frame.
-        let p = rotate_about(
-            Point::new(x as f32 + 0.5, y as f32 + 0.5),
-            pivot,
-            -angle,
-        );
+        let p = rotate_about(Point::new(x as f32 + 0.5, y as f32 + 0.5), pivot, -angle);
         if !rect.contains(p) {
             return None;
         }
@@ -902,7 +927,12 @@ mod tests {
     fn a_signature_bakes_into_the_box_it_was_placed_in() {
         use crate::signature::Ink;
 
-        let rect = Rect { x0: 40.0, y0: 60.0, x1: 200.0, y1: 100.0 };
+        let rect = Rect {
+            x0: 40.0,
+            y0: 60.0,
+            x1: 200.0,
+            y1: 100.0,
+        };
         let bake_ink = |ink: Ink| {
             let doc = EditDoc {
                 annots: vec![AnnotOp::Signature {
@@ -948,11 +978,18 @@ mod tests {
             assert_eq!(inked(baked, 0, 0, 240, 58), 0, "{what}: ink above the box");
             assert_eq!(inked(baked, 0, 103, 240, 160), 0, "{what}: ink below");
             assert_eq!(inked(baked, 0, 0, 37, 160), 0, "{what}: ink to the left");
-            assert_eq!(inked(baked, 203, 0, 240, 160), 0, "{what}: ink to the right");
+            assert_eq!(
+                inked(baked, 203, 0, 240, 160),
+                0,
+                "{what}: ink to the right"
+            );
         }
         // The drawn one's apex is the top of the caret, in the middle of the
         // box's top edge — the unit box really is mapped onto the rectangle.
-        assert!(inked(&drawn, 110, 60, 130, 68) > 0, "the apex is not at the top");
+        assert!(
+            inked(&drawn, 110, 60, 130, 68) > 0,
+            "the apex is not at the top"
+        );
 
         // …and a signature with nothing in it is a slip of the hand, not an op.
         assert!(AnnotOp::Signature {
@@ -972,8 +1009,16 @@ mod tests {
         // A wide, short box in the middle of a square canvas. Turned a quarter
         // turn it becomes a tall, narrow one about the same centre, so the two
         // orientations swap which pixels they cover.
-        let rect = Rect { x0: 20.0, y0: 45.0, x1: 80.0, y1: 55.0 };
-        let style = Style { color: PALETTE[0].1, width: 3.0 };
+        let rect = Rect {
+            x0: 20.0,
+            y0: 45.0,
+            x1: 80.0,
+            y1: 55.0,
+        };
+        let style = Style {
+            color: PALETTE[0].1,
+            width: 3.0,
+        };
         let bake_at = |angle: f32| {
             let doc = EditDoc {
                 annots: vec![AnnotOp::Rect { rect, style, angle }.into()],
@@ -1006,13 +1051,19 @@ mod tests {
                 src.extend_from_slice(&[v, v, v, 255]);
             }
         }
-        let rect = Rect { x0: 30.0, y0: 30.0, x1: 70.0, y1: 70.0 };
+        let rect = Rect {
+            x0: 30.0,
+            y0: 30.0,
+            x1: 70.0,
+            y1: 70.0,
+        };
         let doc = EditDoc {
             annots: vec![AnnotOp::Pixelate {
                 rect,
                 block: 8.0,
                 angle: FRAC_PI_4,
-            }.into()],
+            }
+            .into()],
             ..Default::default()
         };
         let baked = bake(100, 100, &src, Orientation::Normal, &doc).unwrap();
@@ -1092,14 +1143,17 @@ mod tests {
     #[test]
     fn an_arrow_renders_non_blank_at_its_coordinates() {
         let mut edit = EditDoc::default();
-        edit.annots.push(AnnotOp::Arrow {
-            from: Point::new(10.0, 50.0),
-            to: Point::new(90.0, 50.0),
-            style: Style {
-                color: PALETTE[0].1, // red
-                width: 6.0,
-            },
-        }.into());
+        edit.annots.push(
+            AnnotOp::Arrow {
+                from: Point::new(10.0, 50.0),
+                to: Point::new(90.0, 50.0),
+                style: Style {
+                    color: PALETTE[0].1, // red
+                    width: 6.0,
+                },
+            }
+            .into(),
+        );
         let baked = bake(100, 100, &canvas(100, 100, 130), Orientation::Normal, &edit).unwrap();
 
         // The shaft, at its midpoint.
@@ -1121,22 +1175,41 @@ mod tests {
     #[test]
     fn a_box_is_an_outline_and_a_highlight_is_a_wash() {
         let mut edit = EditDoc::default();
-        edit.annots.push(AnnotOp::Rect {
-            rect: Rect { x0: 20.0, y0: 20.0, x1: 80.0, y1: 60.0 },
-            style: Style { color: [0, 0, 255, 255], width: 4.0 },
-            angle: 0.0,
-        }.into());
+        edit.annots.push(
+            AnnotOp::Rect {
+                rect: Rect {
+                    x0: 20.0,
+                    y0: 20.0,
+                    x1: 80.0,
+                    y1: 60.0,
+                },
+                style: Style {
+                    color: [0, 0, 255, 255],
+                    width: 4.0,
+                },
+                angle: 0.0,
+            }
+            .into(),
+        );
         let baked = bake(100, 100, &canvas(100, 100, 130), Orientation::Normal, &edit).unwrap();
         // On the edge: blue. Inside: untouched.
         assert!(px(&baked, 50, 20)[2] > 200, "{:?}", px(&baked, 50, 20));
         assert_eq!(px(&baked, 50, 40), [130, 130, 130, 255]);
 
         let mut edit = EditDoc::default();
-        edit.annots.push(AnnotOp::Highlight {
-            rect: Rect { x0: 20.0, y0: 20.0, x1: 80.0, y1: 60.0 },
-            color: [255, 255, 0, 255],
-            angle: 0.0,
-        }.into());
+        edit.annots.push(
+            AnnotOp::Highlight {
+                rect: Rect {
+                    x0: 20.0,
+                    y0: 20.0,
+                    x1: 80.0,
+                    y1: 60.0,
+                },
+                color: [255, 255, 0, 255],
+                angle: 0.0,
+            }
+            .into(),
+        );
         let baked = bake(100, 100, &canvas(100, 100, 130), Orientation::Normal, &edit).unwrap();
         let inside = px(&baked, 50, 40);
         // Tinted, but the picture still shows through.
@@ -1154,11 +1227,19 @@ mod tests {
             }
         }
         let mut edit = EditDoc::default();
-        edit.annots.push(AnnotOp::Pixelate {
-            rect: Rect { x0: 8.0, y0: 8.0, x1: 24.0, y1: 24.0 },
-            block: 8.0,
-            angle: 0.0,
-        }.into());
+        edit.annots.push(
+            AnnotOp::Pixelate {
+                rect: Rect {
+                    x0: 8.0,
+                    y0: 8.0,
+                    x1: 24.0,
+                    y1: 24.0,
+                },
+                block: 8.0,
+                angle: 0.0,
+            }
+            .into(),
+        );
         let baked = bake(40, 40, &src, Orientation::Normal, &edit).unwrap();
         // Inside one block, every pixel is the same.
         let a = px(&baked, 9, 9);
@@ -1179,7 +1260,12 @@ mod tests {
             }
         }
         let edit = EditDoc {
-            crop: Some(Rect { x0: 5.0, y0: 4.0, x1: 15.0, y1: 12.0 }),
+            crop: Some(Rect {
+                x0: 5.0,
+                y0: 4.0,
+                x1: 15.0,
+                y1: 12.0,
+            }),
             ..Default::default()
         };
         let baked = bake(20, 20, &src, Orientation::Normal, &edit).unwrap();
@@ -1194,11 +1280,22 @@ mod tests {
     fn a_crop_trims_annotations_rather_than_moving_them() {
         let edit = EditDoc {
             annots: vec![AnnotOp::Highlight {
-                rect: Rect { x0: 0.0, y0: 0.0, x1: 60.0, y1: 100.0 },
+                rect: Rect {
+                    x0: 0.0,
+                    y0: 0.0,
+                    x1: 60.0,
+                    y1: 100.0,
+                },
                 color: [255, 0, 0, 255],
                 angle: 0.0,
-            }.into()],
-            crop: Some(Rect { x0: 40.0, y0: 0.0, x1: 100.0, y1: 100.0 }),
+            }
+            .into()],
+            crop: Some(Rect {
+                x0: 40.0,
+                y0: 0.0,
+                x1: 100.0,
+                y1: 100.0,
+            }),
             ..Default::default()
         };
         let baked = bake(100, 100, &canvas(100, 100, 130), Orientation::Normal, &edit).unwrap();
@@ -1227,6 +1324,78 @@ mod tests {
         assert_eq!(px(&baked, 1, 0), [0, 0, 7, 255]);
         // Source (3,0) lands bottom-right.
         assert_eq!(px(&baked, 1, 3), [180, 0, 7, 255]);
+    }
+
+    /// §6 M15: the **user's** rotation is the same kind of thing as the file's
+    /// tag, so a rotate on top of a rotated file is one composed transform —
+    /// and the bake is the only place that composition happens for a still.
+    #[test]
+    fn the_edits_rotation_composes_with_the_files_own() {
+        let mut src = Vec::new();
+        for y in 0..2u32 {
+            for x in 0..4u32 {
+                src.extend_from_slice(&[(x * 60) as u8, (y * 120) as u8, 7, 255]);
+            }
+        }
+        let turned = EditDoc {
+            orient: Orientation::Rotate90,
+            ..EditDoc::default()
+        };
+        // A file already tagged 90° cw, turned another 90° by hand: a half turn,
+        // which does not swap the axes.
+        let baked = bake(4, 2, &src, Orientation::Rotate90, &turned).unwrap();
+        assert_eq!((baked.width, baked.height), (4, 2));
+        let half = bake(4, 2, &src, Orientation::Rotate180, &EditDoc::default()).unwrap();
+        assert_eq!(baked.rgba, half.rgba, "90° + 90° is not a half turn");
+        // …and a hand rotation on an untagged file is the tag's own answer.
+        let plain = bake(4, 2, &src, Orientation::Normal, &turned).unwrap();
+        let tagged = bake(4, 2, &src, Orientation::Rotate90, &EditDoc::default()).unwrap();
+        assert_eq!(plain.rgba, tagged.rgba);
+        assert_eq!((plain.width, plain.height), (2, 4));
+    }
+
+    /// **What you see is what you crop** (§6 M15). The crop rectangle is in the
+    /// grid on screen — the *rotated* one — so a crop of a turned picture has
+    /// to bake the pixels the screen was showing inside that rectangle, which
+    /// is the same thing as turning the picture and then cutting the rectangle
+    /// out of it.
+    #[test]
+    fn a_crop_of_a_rotated_picture_bakes_what_the_screen_showed() {
+        // 6×4, every pixel identifiable.
+        let (w, h) = (6u32, 4u32);
+        let mut src = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                src.extend_from_slice(&[(x * 40) as u8, (y * 60) as u8, 9, 255]);
+            }
+        }
+        // The picture on screen is 4×6 after the turn; the crop is a 2×3 box
+        // inside it, off the origin so a swapped axis cannot pass by accident.
+        let crop = Rect {
+            x0: 1.0,
+            y0: 2.0,
+            x1: 3.0,
+            y1: 5.0,
+        };
+        let edit = EditDoc {
+            orient: Orientation::Rotate90,
+            crop: Some(crop),
+            ..EditDoc::default()
+        };
+        let baked = bake(w, h, &src, Orientation::Normal, &edit).unwrap();
+        assert_eq!((baked.width, baked.height), (2, 3));
+        // The reference: turn the whole thing, *then* cut — the two operations
+        // in the order the screen does them.
+        let turned = bake(w, h, &src, Orientation::Rotate90, &EditDoc::default()).unwrap();
+        for y in 0..3u32 {
+            for x in 0..2u32 {
+                assert_eq!(
+                    px(&baked, x, y),
+                    px(&turned, x + 1, y + 2),
+                    "({x}, {y}) is not the pixel that was on screen"
+                );
+            }
+        }
     }
 
     /// The orientation pass is walked destination-first and in bands; both are
@@ -1295,12 +1464,25 @@ mod tests {
             },
             ..Default::default()
         };
-        edit.annots.push(AnnotOp::Highlight {
-            rect: Rect { x0: 0.0, y0: 0.0, x1: 20.0, y1: 20.0 },
-            color: [0, 0, 255, 255],
-            angle: 0.0,
-        }.into());
-        edit.crop = Some(Rect { x0: 0.0, y0: 0.0, x1: 30.0, y1: 25.0 });
+        edit.annots.push(
+            AnnotOp::Highlight {
+                rect: Rect {
+                    x0: 0.0,
+                    y0: 0.0,
+                    x1: 20.0,
+                    y1: 20.0,
+                },
+                color: [0, 0, 255, 255],
+                angle: 0.0,
+            }
+            .into(),
+        );
+        edit.crop = Some(Rect {
+            x0: 0.0,
+            y0: 0.0,
+            x1: 30.0,
+            y1: 25.0,
+        });
 
         let size = save(
             &dest,
@@ -1317,7 +1499,11 @@ mod tests {
         let img = image::open(&dest).unwrap().to_rgba8();
         assert_eq!(img.dimensions(), (30, 25));
         // Exposure +1 brightened everything.
-        assert!(img.get_pixel(25, 22)[0] > 130, "{:?}", img.get_pixel(25, 22));
+        assert!(
+            img.get_pixel(25, 22)[0] > 130,
+            "{:?}",
+            img.get_pixel(25, 22)
+        );
         // The highlight is in the corner.
         assert!(img.get_pixel(5, 5)[2] > img.get_pixel(25, 22)[2]);
         // No temp file left behind.
@@ -1423,4 +1609,3 @@ mod tests {
         assert_eq!(escape_xml("a<b&c\"d"), "a&lt;b&amp;c&quot;d");
     }
 }
-

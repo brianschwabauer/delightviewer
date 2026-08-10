@@ -329,6 +329,15 @@ pub struct Plan {
     pub segments: Vec<Range>,
     pub duration_us: i64,
     pub crop: Option<Rect>,
+    /// The rotation and flips the edit asks for (§6 M15).
+    ///
+    /// **Not an ffmpeg filter.** `transpose`/`hflip` on the encoder's side would
+    /// turn the frames *after* the walk had drawn the annotations into them, and
+    /// the annotations are stored in the grid that was on screen — the turned
+    /// one — so they would come out mirrored and sideways on a picture that was
+    /// upright. It is applied where the still bake applies it instead: to the
+    /// pixels, before anything is drawn on them (`walk`).
+    pub orient: dlv_doc::Orientation,
     pub grade: GradeParams,
     /// The annotations, each with the stretch of **source** time it is on
     /// screen for. The walk draws the ones whose window covers each decoded
@@ -360,9 +369,18 @@ pub struct Plan {
 }
 
 impl Plan {
-    /// The integer pixel rect the crop selects, or the whole frame.
-    pub fn crop_pixels(&self) -> (u32, u32, u32, u32) {
+    /// The frame's size **as it is on screen** — the source through the edit's
+    /// rotation. This is the grid the crop rectangle and every annotation are
+    /// measured in, so it is the grid all the arithmetic below starts from.
+    pub fn display_size(&self) -> (u32, u32) {
         let (w, h) = self.source_size;
+        self.orient.apply_to_size(w.max(1), h.max(1))
+    }
+
+    /// The integer pixel rect the crop selects out of the **display** grid, or
+    /// the whole frame.
+    pub fn crop_pixels(&self) -> (u32, u32, u32, u32) {
+        let (w, h) = self.display_size();
         match self.crop {
             Some(r) => r.to_pixels(w, h),
             None => (0, 0, w, h),
@@ -377,20 +395,39 @@ impl Plan {
         (w.max(2) & !1, h.max(2) & !1)
     }
 
+    /// The size the **shader** renders, which is [`Plan::output_size`] before the
+    /// turn: a quarter turn swaps the axes, and the rotation happens on the way
+    /// out of the shader rather than inside it. Even in both axes for the same
+    /// reason the output is, because it is the same two numbers.
+    pub fn render_size(&self) -> (u32, u32) {
+        let (w, h) = self.output_size();
+        match self.orient.swaps_axes() {
+            true => (h, w),
+            false => (w, h),
+        }
+    }
+
     /// The source-UV window the frame shader samples — `set_window`'s
-    /// `[off_x, off_y, scale_x, scale_y]`, straight off the crop rect. This
-    /// is the one line M4's handoff predicted, and it is why the exported
-    /// frame is the previewed frame.
+    /// `[off_x, off_y, scale_x, scale_y]`. This is the one line M4's handoff
+    /// predicted, and it is why the exported frame is the previewed frame.
+    ///
+    /// The crop is in display space and the shader samples the *source*, so the
+    /// rectangle is taken back through the rotation here — two corners through
+    /// `Orientation::source_uv`, min-first, which is exact because a quarter
+    /// turn maps a box to a box. Cropping the source and then turning it lands
+    /// the same pixels as turning it and then cropping, which is what makes the
+    /// order the walk uses invisible.
     pub fn window(&self) -> [f32; 4] {
-        let (sw, sh) = self.source_size;
+        let (dw, dh) = self.display_size();
         let (x, y, _, _) = self.crop_pixels();
         let (w, h) = self.output_size();
-        [
-            x as f32 / sw.max(1) as f32,
-            y as f32 / sh.max(1) as f32,
-            w as f32 / sw.max(1) as f32,
-            h as f32 / sh.max(1) as f32,
-        ]
+        let corner = |cx: u32, cy: u32| {
+            self.orient
+                .source_uv(cx as f32 / dw.max(1) as f32, cy as f32 / dh.max(1) as f32)
+        };
+        let (u0, v0) = corner(x, y);
+        let (u1, v1) = corner(x + w, y + h);
+        [u0.min(u1), v0.min(v1), (u1 - u0).abs(), (v1 - v0).abs()]
     }
 
     /// The annotations on screen at `pts_us`, in drawing order.
@@ -749,7 +786,10 @@ fn run_exact(
     let (Some(device), Some(queue)) = (device, queue) else {
         return Err("no GPU device for the frame walk".into());
     };
-    let (w, h) = plan.output_size();
+    // The *shader's* size, which is the output's before the turn: what ffmpeg
+    // was told to expect is `output_size`, and the walk rotates each frame into
+    // it (§6 M15).
+    let (w, h) = plan.render_size();
     let mut renderer = render::FrameRenderer::new(device, queue, w, h)?;
 
     let mut stdin = child.get().stdin.take().ok_or("ffmpeg stdin")?;
@@ -789,6 +829,7 @@ fn walk(
     let window = plan.window();
     let (ox, oy, _, _) = plan.crop_pixels();
     let (w, h) = plan.output_size();
+    let (rw, rh) = plan.render_size();
     let expected = plan.expected_frames().max(1);
     let mut written = 0u64;
     let mut last_reported = -1.0f32;
@@ -811,11 +852,26 @@ fn walk(
                 break;
             }
             let rgba = renderer.render(&frame, window, &plan.grade)?;
+            // **The turn, between the shader and the annotations** (§6 M15) —
+            // the same place the still bake puts it, and the reason it cannot be
+            // an ffmpeg filter: everything drawn from here on is in the grid that
+            // was on screen, which is the turned one. `save::orient` is the
+            // still path's own pass, so a rotated clip and a rotated photograph
+            // are the same permutation.
+            let turned;
+            let rgba: &[u8] = match plan.orient {
+                dlv_doc::Orientation::Normal => rgba,
+                orient => {
+                    turned = dlv_doc::save::orient(rw, rh, rgba, orient).2;
+                    &turned
+                }
+            };
             // The annotations go on last, on the CPU, through the still bake's
             // own rasterizer — the same tiny-skia path a screenshot and a gif
             // take, so an arrow on a clip is the same arrow. The shader has
             // already cropped, so they are drawn into the crop's own frame
-            // (`annotate_region`).
+            // (`annotate_region`) — in *display* pixels, which is what the
+            // offset off `crop_pixels` is now measured in.
             let ops = plan.annots_at(frame.pts_us);
             let annotated;
             let rgba: &[u8] = if ops.is_empty() {
@@ -1038,6 +1094,7 @@ mod tests {
             segments: vec![(500_000, 2_500_000)],
             duration_us: 3_000_000,
             crop: None,
+            orient: dlv_doc::Orientation::Normal,
             grade: GradeParams::default(),
             annots: Vec::new(),
             source_size: (320, 240),
@@ -1319,6 +1376,58 @@ mod tests {
         assert!((w[3] - 0.5).abs() < 1e-6);
     }
 
+    /// §6 M15: the crop is in the grid on screen, so on a turned clip the shader
+    /// still has to be handed a *source* window — and the size ffmpeg is told to
+    /// expect is the turned one.
+    #[test]
+    fn a_rotated_clip_crops_in_display_space_and_renders_in_source_space() {
+        let mut p = plan();
+        p.orient = dlv_doc::Orientation::Rotate90;
+        // 320×240 on its side is 240×320.
+        assert_eq!(p.display_size(), (240, 320));
+        assert_eq!(p.output_size(), (240, 320));
+        // The shader still draws a landscape frame; the walk turns it.
+        assert_eq!(p.render_size(), (320, 240));
+        assert_eq!(p.window(), [0.0, 0.0, 1.0, 1.0]);
+        // What ffmpeg is told to expect is what is piped: the turned size.
+        let s = joined(&exact_args(&p, Path::new("/f/out.part")));
+        assert!(s.contains("-s 240x320"), "{s}");
+
+        // A crop of the top-left quarter of the *turned* picture: a quarter turn
+        // clockwise puts the source's left edge along the top, so the pixels
+        // behind that corner are the source's **bottom-left** quarter — and that
+        // is the window the shader has to be given.
+        p.crop = Some(Rect {
+            x0: 0.0,
+            y0: 0.0,
+            x1: 120.0,
+            y1: 160.0,
+        });
+        assert_eq!(p.crop_pixels(), (0, 0, 120, 160));
+        assert_eq!(p.output_size(), (120, 160));
+        assert_eq!(p.render_size(), (160, 120));
+        let w = p.window();
+        assert!((w[0] - 0.0).abs() < 1e-6, "{w:?}");
+        assert!((w[1] - 0.5).abs() < 1e-6, "{w:?}");
+        assert!((w[2] - 0.5).abs() < 1e-6, "{w:?}");
+        assert!((w[3] - 0.5).abs() < 1e-6, "{w:?}");
+
+        // A flip does not swap the axes, and its window is the mirrored half.
+        let mut f = plan();
+        f.orient = dlv_doc::Orientation::FlipH;
+        f.crop = Some(Rect {
+            x0: 0.0,
+            y0: 0.0,
+            x1: 160.0,
+            y1: 240.0,
+        });
+        assert_eq!(f.output_size(), (160, 240));
+        assert_eq!(f.render_size(), (160, 240));
+        let w = f.window();
+        assert!((w[0] - 0.5).abs() < 1e-6, "{w:?}");
+        assert!((w[2] - 0.5).abs() < 1e-6, "{w:?}");
+    }
+
     #[test]
     fn no_crop_is_the_whole_frame_and_the_identity_window() {
         let p = plan();
@@ -1554,6 +1663,7 @@ mod tests {
             segments,
             duration_us: 3_000_000,
             crop: None,
+            orient: dlv_doc::Orientation::Normal,
             grade: GradeParams::default(),
             annots: Vec::new(),
             source_size: (320, 240),

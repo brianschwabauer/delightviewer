@@ -276,6 +276,28 @@ impl Media {
         !matches!(self, Media::Audio | Media::Model)
     }
 
+    /// Is there a **rotation and a flip** to offer (§6 M15) — the rows behind
+    /// the crop slot's caret, and so whether it wears one at all?
+    ///
+    /// **A picture in a raster, and only that.** A still, an animated still and
+    /// a clip are pixels in a rectangle, and turning that rectangle is the
+    /// oldest thing anybody does to a photograph held the wrong way up. The
+    /// other four are each a *no* with its own reason:
+    ///
+    /// - A **page** and a **drawing** have a rotation already, and it belongs to
+    ///   the document: a PDF says which way up it is (`/Rotate`), an SVG has a
+    ///   `viewBox` and a transform, and turning either one is editing the
+    ///   document's own geometry rather than putting an edit on top of it. The
+    ///   viewer would have to write that rotation into the file, which is a
+    ///   different feature in a different milestone.
+    /// - A **model** is not held the wrong way up, it is *orbited* — the camera
+    ///   is the rotation, and a second one over the top of it would be a
+    ///   picture turned sideways inside a window you can already turn.
+    /// - A **sound file** has no rectangle.
+    pub fn has_orient(self) -> bool {
+        matches!(self, Media::Still | Media::Animated | Media::Video)
+    }
+
     /// The toolbar's slots, in order, with the shape slot standing in for
     /// whichever of [`Tool::SHAPES`] is in hand.
     ///
@@ -448,6 +470,10 @@ pub struct EditState {
     /// Is the shape slot's dropdown showing? Opened by the caret, or by
     /// pressing and holding the slot itself.
     pub shape_menu_open: bool,
+    /// Is the **crop** slot's dropdown showing — the crop, the four rotations
+    /// and the two flips (§6 M15)? Opened the same two ways, and only on a
+    /// document that has a rotation to offer ([`Media::has_orient`]).
+    pub crop_menu_open: bool,
     /// The signatures that have been adopted (§6 M9), oldest first — a copy of
     /// the app's own list, taken when the session opened and appended to when
     /// one is adopted while it is open.
@@ -579,6 +605,7 @@ impl EditState {
             },
             shape: media.shape_or_first(Tool::Arrow),
             shape_menu_open: false,
+            crop_menu_open: false,
             signatures: Vec::new(),
             signature: None,
             signature_menu_open: false,
@@ -843,6 +870,7 @@ impl EditState {
     /// would be closing the thing being clicked.
     pub fn close_other_menus(&mut self) {
         self.shape_menu_open = false;
+        self.crop_menu_open = false;
         self.signature_menu_open = false;
         self.save_menu_open = false;
     }
@@ -885,6 +913,7 @@ impl EditState {
         }
         if self.stroke_menu_open
             || self.shape_menu_open
+            || self.crop_menu_open
             || self.signature_menu_open
             || self.save_menu_open
         {
@@ -1016,18 +1045,13 @@ pub struct Pointer {
 /// display space, so its corners have to be mapped one at a time — this is
 /// that map, and a unit test asserts it reproduces the table exactly at the
 /// four corners for all eight orientations.
+/// It lives on [`Orientation`] itself now (`dlv_doc::Orientation::source_uv`),
+/// because the *composition* of two orientations is defined in terms of it —
+/// see `Orientation::then`, which is what a user rotation on top of an EXIF tag
+/// goes through. This is the name the app calls it by, kept because it is the
+/// one that says which direction the map runs.
 pub fn display_uv_to_source(u: f32, v: f32, orientation: Orientation) -> (f32, f32) {
-    use Orientation as O;
-    match orientation {
-        O::Normal => (u, v),
-        O::FlipH => (1.0 - u, v),
-        O::Rotate180 => (1.0 - u, 1.0 - v),
-        O::FlipV => (u, 1.0 - v),
-        O::Transpose => (v, u),
-        O::Rotate90 => (v, 1.0 - u),
-        O::Transverse => (1.0 - v, 1.0 - u),
-        O::Rotate270 => (1.0 - v, u),
-    }
+    orientation.source_uv(u, v)
 }
 
 #[cfg(test)]

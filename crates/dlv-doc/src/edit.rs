@@ -15,6 +15,7 @@
 //! it is also the grid of the file that comes out.
 
 use crate::grade::GradeParams;
+use crate::still::Orientation;
 
 /// A point in display-oriented source pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -106,6 +107,80 @@ impl Rect {
     }
 }
 
+/// One turn-or-flip of the annotation grid, ready to apply to a mark.
+///
+/// Built once per [`EditDoc::reorient`] and handed to every op, because the
+/// arithmetic is the same for all of them and the numbers it needs — the grid
+/// before, the grid after, and the inverse of the transform between them — are
+/// three things nobody wants recomputed per point.
+///
+/// The map itself goes through UV: a point is divided by the old grid, taken
+/// backwards through the transform ([`Orientation::inverse`], since
+/// [`Orientation::source_uv`] runs display→source and this needs the other
+/// way), and multiplied by the new grid. Both grids come from the same
+/// `apply_to_size` the drawn quad uses, so a mark cannot land somewhere the
+/// picture is not.
+pub struct Reorient {
+    delta: Orientation,
+    /// The grid the marks are in now, and the one they are going to.
+    from: (f32, f32),
+    to: (f32, f32),
+}
+
+impl Reorient {
+    pub fn new(delta: Orientation, w: f32, h: f32) -> Reorient {
+        let to = match delta.swaps_axes() {
+            true => (h, w),
+            false => (w, h),
+        };
+        Reorient {
+            delta,
+            from: (w.max(1.0), h.max(1.0)),
+            to,
+        }
+    }
+
+    pub fn point(&self, p: Point) -> Point {
+        let (u, v) = self
+            .delta
+            .inverse()
+            .source_uv(p.x / self.from.0, p.y / self.from.1);
+        Point::new(u * self.to.0, v * self.to.1)
+    }
+
+    /// A rectangle, by its corners. Axis-aligned in, axis-aligned out — a
+    /// quarter turn and a mirror are the two transforms that keep a box a box,
+    /// which is the whole reason the crop and the four rectangle ops need no
+    /// more than this.
+    pub fn rect(&self, r: Rect) -> Rect {
+        Rect::from_corners(
+            self.point(Point::new(r.x0, r.y0)),
+            self.point(Point::new(r.x1, r.y1)),
+        )
+    }
+
+    /// How far a shape's own rotation turns with the grid, in radians. The
+    /// quarter turn adds; a mirror reverses the direction the angle is measured
+    /// in, which is why it negates rather than adds.
+    ///
+    /// Wrapped back into a single turn, so four rotations of a box leave it at
+    /// the angle it started at rather than at 2π — the same shape either way,
+    /// but only one of them compares equal to where it came from, and the undo
+    /// stack compares documents.
+    pub fn angle(&self, a: f32) -> f32 {
+        let turned = a + (self.delta.rotation_degrees() as f32).to_radians();
+        let turned = match self.delta.mirrored() {
+            true => -turned,
+            false => turned,
+        };
+        let full = std::f32::consts::TAU;
+        match turned.abs() >= full {
+            true => turned % full,
+            false => turned,
+        }
+    }
+}
+
 /// Straight (non-premultiplied) RGBA.
 pub type Color = [u8; 4];
 
@@ -167,7 +242,8 @@ pub enum StrokeSize {
 }
 
 impl StrokeSize {
-    pub const ALL: &'static [StrokeSize] = &[StrokeSize::Small, StrokeSize::Medium, StrokeSize::Large];
+    pub const ALL: &'static [StrokeSize] =
+        &[StrokeSize::Small, StrokeSize::Medium, StrokeSize::Large];
 
     /// The one-letter label the toolbar wears.
     pub fn label(self) -> &'static str {
@@ -208,10 +284,7 @@ impl StrokeSize {
     /// One step along the ladder, saturating at both ends — there is no wrap,
     /// because pressing `-` at "small" should leave you at small.
     pub fn step(self, delta: i32) -> StrokeSize {
-        let i = StrokeSize::ALL
-            .iter()
-            .position(|s| *s == self)
-            .unwrap_or(1) as i32;
+        let i = StrokeSize::ALL.iter().position(|s| *s == self).unwrap_or(1) as i32;
         let i = (i + delta).clamp(0, StrokeSize::ALL.len() as i32 - 1) as usize;
         StrokeSize::ALL[i]
     }
@@ -506,6 +579,40 @@ impl AnnotOp {
         }
     }
 
+    /// Carry this mark into a turned or flipped grid — see [`Reorient`], and
+    /// [`EditDoc::reorient`] for why the marks move at all.
+    ///
+    /// Every op's *geometry* goes through the map. What does not is anything
+    /// measured in one axis alone and drawn upright: a stroke width, a type
+    /// size, a mosaic cell. The grid is only ever rotated by a quarter turn or
+    /// mirrored, so no length changes and there is nothing to scale.
+    pub fn reorient(&mut self, map: &Reorient) {
+        match self {
+            AnnotOp::Arrow { from, to, .. } => {
+                *from = map.point(*from);
+                *to = map.point(*to);
+            }
+            // The four rectangle ops, plus the signature: the box maps, and the
+            // angle it is turned by turns with it.
+            AnnotOp::Rect { rect, angle, .. }
+            | AnnotOp::Ellipse { rect, angle, .. }
+            | AnnotOp::Highlight { rect, angle, .. }
+            | AnnotOp::Pixelate { rect, angle, .. }
+            | AnnotOp::Signature { rect, angle, .. } => {
+                *rect = map.rect(*rect);
+                *angle = map.angle(*angle);
+            }
+            AnnotOp::Freehand { points, .. } => {
+                for p in points {
+                    *p = map.point(*p);
+                }
+            }
+            // The anchor moves; the type stays upright, which is
+            // `EditDoc::reorient`'s one deliberate exception.
+            AnnotOp::Text { at, .. } => *at = map.point(*at),
+        }
+    }
+
     /// Is this op too small to be anything but a slip of the hand? A click
     /// that was meant as a click should not leave a one-pixel box behind.
     pub fn is_degenerate(&self) -> bool {
@@ -597,10 +704,7 @@ pub fn arrow_geometry(from: Point, to: Point, width: f32) -> ArrowGeometry {
     let base = Point::new(to.x - ux * head_len, to.y - uy * head_len);
     // The shaft stops just inside the head so an anti-aliased join cannot show
     // a notch at the base of the triangle.
-    let shaft_end = Point::new(
-        to.x - ux * head_len * 0.75,
-        to.y - uy * head_len * 0.75,
-    );
+    let shaft_end = Point::new(to.x - ux * head_len * 0.75, to.y - uy * head_len * 0.75);
     ArrowGeometry {
         shaft_end,
         head: [
@@ -833,9 +937,14 @@ pub enum FillValue {
     /// A checkbox set or cleared, or a radio button pressed. `false` on a radio
     /// button is never written: see `crate::form::press`.
     Toggle(bool),
-    /// A combo box, by the index of the option in the author's own list —
-    /// two options may carry the same label, so the label is not a name.
+    /// A combo box, or a single-select list box, by the index of the option in
+    /// the author's own list — two options may carry the same label, so the
+    /// label is not a name.
     Choice(usize),
+    /// A multi-select list box, by the indices of every option that is on. The
+    /// one answer in a form that is a *set*: empty is an answer too — it is a
+    /// list somebody cleared — which is why this is not `Choice` repeated.
+    Choices(Vec<usize>),
 }
 
 impl Fill {
@@ -846,6 +955,14 @@ impl Fill {
             FillValue::Toggle(true) => "on".into(),
             FillValue::Toggle(false) => "off".into(),
             FillValue::Choice(i) => format!("option {i}"),
+            FillValue::Choices(list) if list.is_empty() => "nothing".into(),
+            FillValue::Choices(list) => format!(
+                "options {}",
+                list.iter()
+                    .map(usize::to_string)
+                    .collect::<Vec<String>>()
+                    .join(", ")
+            ),
         }
     }
 }
@@ -865,6 +982,21 @@ pub struct EditDoc {
     pub fills: Vec<Fill>,
     /// In display-oriented source pixels. `None` = the whole picture.
     pub crop: Option<Rect>,
+    /// The rotation and flips **the user asked for** (§6 M15), on top of
+    /// whatever the file's own EXIF tag already said.
+    ///
+    /// The same eight-member group as the tag, for the reason
+    /// [`Orientation::then`] gives: rotate-and-flip *is* the EXIF group, so this
+    /// composes with the tag into one transform and every stage that already
+    /// handled the tag — the drawn quad, the gesture map, the save's bake —
+    /// handles this for free. [`Orientation::Normal`] is upright, and is what
+    /// makes the whole feature cost nothing when nobody uses it.
+    ///
+    /// **It is the coordinate space, not a layer on top of it.** The annots and
+    /// the crop above are in *this* grid — what is on screen — which is why
+    /// applying a rotation rewrites them ([`EditDoc::reorient`]) rather than
+    /// leaving them where they were.
+    pub orient: Orientation,
     pub grade: GradeParams,
     /// In/out points in source microseconds (§6 M5's `i`/`o`). `None` = the
     /// whole clip. Stored as marked, not normalized: `crate::trim` sorts and
@@ -886,6 +1018,7 @@ impl EditDoc {
         self.annots.is_empty()
             && self.fills.is_empty()
             && self.crop.is_none()
+            && self.orient == Orientation::Normal
             && self.grade.is_identity()
             && self.trim.is_none()
             && self.cuts.is_empty()
@@ -932,6 +1065,32 @@ impl EditDoc {
         out
     }
 
+    /// Turn or flip the picture by `delta` (§6 M15), the marks going with it.
+    ///
+    /// `w`/`h` are the display size **before** the change — the grid the annots
+    /// and the crop are in right now. Every mark is carried into the new grid,
+    /// so a rotation turns the picture *and the arrow you drew on it* rather
+    /// than sliding the arrow off the subject it was pointing at; that is also
+    /// what keeps the crop rectangle over the same pixels it was over.
+    ///
+    /// The one thing that does not turn is **type**: a text annotation keeps its
+    /// anchor and stays upright, because a label rotated 90° is a label nobody
+    /// can read, and the reason to rotate a photograph of a receipt is to read
+    /// what is on it.
+    pub fn reorient(&mut self, delta: Orientation, w: f32, h: f32) {
+        if delta == Orientation::Normal {
+            return;
+        }
+        let map = Reorient::new(delta, w, h);
+        self.orient = self.orient.then(delta);
+        for annot in &mut self.annots {
+            annot.op.reorient(&map);
+        }
+        if let Some(crop) = &mut self.crop {
+            *crop = map.rect(*crop);
+        }
+    }
+
     /// The gain as a linear multiplier — what a mixer wants, and what ffmpeg's
     /// `volume` filter takes when it is not given a `dB` suffix.
     pub fn gain_factor(&self) -> f32 {
@@ -953,6 +1112,14 @@ impl EditDoc {
         }
         if self.crop.is_some() {
             parts.push("crop".to_string());
+        }
+        // Named the way the toolbar names it, and the way anybody would say it
+        // out loud: a turn, a mirror, or both.
+        match (self.orient.rotation_degrees(), self.orient.mirrored()) {
+            (0, false) => {}
+            (0, true) => parts.push("flip".to_string()),
+            (deg, false) => parts.push(format!("{deg}° rotation")),
+            (deg, true) => parts.push(format!("{deg}° rotation, flip")),
         }
         if !self.grade.is_identity() {
             parts.push("grade".to_string());
@@ -1217,7 +1384,15 @@ mod tests {
     #[test]
     fn rect_from_corners_is_always_min_first() {
         let r = Rect::from_corners(Point::new(30.0, 40.0), Point::new(10.0, 5.0));
-        assert_eq!(r, Rect { x0: 10.0, y0: 5.0, x1: 30.0, y1: 40.0 });
+        assert_eq!(
+            r,
+            Rect {
+                x0: 10.0,
+                y0: 5.0,
+                x1: 30.0,
+                y1: 40.0
+            }
+        );
         assert_eq!(r.width(), 20.0);
         assert_eq!(r.height(), 35.0);
     }
@@ -1225,15 +1400,30 @@ mod tests {
     #[test]
     fn crop_pixels_are_clamped_and_never_empty() {
         // Off the left/top edge and past the right/bottom one.
-        let r = Rect { x0: -20.0, y0: -5.0, x1: 500.0, y1: 500.0 };
+        let r = Rect {
+            x0: -20.0,
+            y0: -5.0,
+            x1: 500.0,
+            y1: 500.0,
+        };
         assert_eq!(r.to_pixels(100, 80), (0, 0, 100, 80));
         // A zero-area rect still selects one pixel rather than nothing.
-        let r = Rect { x0: 10.4, y0: 10.4, x1: 10.4, y1: 10.4 };
+        let r = Rect {
+            x0: 10.4,
+            y0: 10.4,
+            x1: 10.4,
+            y1: 10.4,
+        };
         let (x, y, w, h) = r.to_pixels(100, 80);
         assert_eq!((x, y), (10, 10));
         assert!(w >= 1 && h >= 1);
         // An ordinary crop rounds to the nearest pixel.
-        let r = Rect { x0: 10.4, y0: 20.6, x1: 60.4, y1: 70.6 };
+        let r = Rect {
+            x0: 10.4,
+            y0: 20.6,
+            x1: 60.4,
+            y1: 70.6,
+        };
         assert_eq!(r.to_pixels(100, 80), (10, 21, 50, 50));
         // An image claiming no pixels at all is one pixel, not a panic on the
         // way to a save — the answer has to be *some* rectangle whatever it is
@@ -1245,8 +1435,22 @@ mod tests {
     #[test]
     fn clamping_a_rect_keeps_it_inside() {
         let bounds = Rect::from_size(100.0, 100.0);
-        let r = Rect { x0: -10.0, y0: 50.0, x1: 140.0, y1: 90.0 }.clamped_to(bounds);
-        assert_eq!(r, Rect { x0: 0.0, y0: 50.0, x1: 100.0, y1: 90.0 });
+        let r = Rect {
+            x0: -10.0,
+            y0: 50.0,
+            x1: 140.0,
+            y1: 90.0,
+        }
+        .clamped_to(bounds);
+        assert_eq!(
+            r,
+            Rect {
+                x0: 0.0,
+                y0: 50.0,
+                x1: 100.0,
+                y1: 90.0
+            }
+        );
     }
 
     #[test]
@@ -1269,9 +1473,23 @@ mod tests {
 
     #[test]
     fn degenerate_ops_are_recognized() {
-        let tiny = Rect { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 };
-        assert!(AnnotOp::Rect { rect: tiny, style: style(), angle: 0.0 }.is_degenerate());
-        assert!(AnnotOp::Freehand { points: vec![Point::default()], style: style() }.is_degenerate());
+        let tiny = Rect {
+            x0: 0.0,
+            y0: 0.0,
+            x1: 1.0,
+            y1: 1.0,
+        };
+        assert!(AnnotOp::Rect {
+            rect: tiny,
+            style: style(),
+            angle: 0.0
+        }
+        .is_degenerate());
+        assert!(AnnotOp::Freehand {
+            points: vec![Point::default()],
+            style: style()
+        }
+        .is_degenerate());
         assert!(AnnotOp::Text {
             at: Point::default(),
             text: "  ".into(),
@@ -1279,25 +1497,56 @@ mod tests {
             size: 20.0,
         }
         .is_degenerate());
-        let real = Rect { x0: 0.0, y0: 0.0, x1: 40.0, y1: 30.0 };
-        assert!(!AnnotOp::Ellipse { rect: real, style: style(), angle: 0.0 }.is_degenerate());
+        let real = Rect {
+            x0: 0.0,
+            y0: 0.0,
+            x1: 40.0,
+            y1: 30.0,
+        };
+        assert!(!AnnotOp::Ellipse {
+            rect: real,
+            style: style(),
+            angle: 0.0
+        }
+        .is_degenerate());
     }
 
     /// Every op moves as one piece, whatever it is made of — that is what
     /// makes an annotation something you can pick up after you drew it.
     #[test]
     fn translating_an_op_moves_every_point_of_it() {
-        let r = Rect { x0: 10.0, y0: 20.0, x1: 40.0, y1: 60.0 };
+        let r = Rect {
+            x0: 10.0,
+            y0: 20.0,
+            x1: 40.0,
+            y1: 60.0,
+        };
         let mut ops = vec![
             AnnotOp::Arrow {
                 from: Point::new(0.0, 0.0),
                 to: Point::new(10.0, 5.0),
                 style: style(),
             },
-            AnnotOp::Rect { rect: r, style: style(), angle: 0.0 },
-            AnnotOp::Ellipse { rect: r, style: style(), angle: 0.0 },
-            AnnotOp::Highlight { rect: r, color: PALETTE[0].1, angle: 0.0 },
-            AnnotOp::Pixelate { rect: r, block: 8.0, angle: 0.0 },
+            AnnotOp::Rect {
+                rect: r,
+                style: style(),
+                angle: 0.0,
+            },
+            AnnotOp::Ellipse {
+                rect: r,
+                style: style(),
+                angle: 0.0,
+            },
+            AnnotOp::Highlight {
+                rect: r,
+                color: PALETTE[0].1,
+                angle: 0.0,
+            },
+            AnnotOp::Pixelate {
+                rect: r,
+                block: 8.0,
+                angle: 0.0,
+            },
             AnnotOp::Freehand {
                 points: vec![Point::new(1.0, 2.0), Point::new(3.0, 4.0)],
                 style: style(),
@@ -1603,6 +1852,13 @@ mod tests {
         // …and it says so alongside everything else an edit can be.
         doc.crop = Some(Rect::from_size(10.0, 10.0));
         assert_eq!(doc.summary(), "2 fields, crop");
+        // A list box's answer is a set, and an *empty* set is an answer too —
+        // it is a list somebody cleared, which is why it is still one fill.
+        doc.set_fill(0, 6, FillValue::Choices(vec![0, 2]));
+        assert_eq!(doc.fills[2].describe(), "options 0, 2");
+        doc.set_fill(0, 6, FillValue::Choices(Vec::new()));
+        assert_eq!(doc.fills.len(), 3);
+        assert_eq!(doc.fills[2].describe(), "nothing");
     }
 
     #[test]
@@ -1703,5 +1959,143 @@ mod tests {
         for (name, c) in PALETTE {
             assert_eq!(c[3], 255, "{name} is not opaque");
         }
+    }
+
+    /// §6 M15: a rotation carries the marks with it. The arrow that pointed at
+    /// the top-left corner of the picture has to point at the corner it *is*
+    /// after the turn, not at the pixels that used to be there.
+    #[test]
+    fn a_rotation_carries_every_mark_into_the_new_grid() {
+        let style = Style {
+            color: PALETTE[0].1,
+            width: 4.0,
+        };
+        let mut doc = EditDoc {
+            crop: Some(Rect {
+                x0: 0.0,
+                y0: 0.0,
+                x1: 40.0,
+                y1: 25.0,
+            }),
+            ..EditDoc::default()
+        };
+        doc.annots.push(Annot::always(AnnotOp::Arrow {
+            from: Point::new(0.0, 0.0),
+            to: Point::new(200.0, 100.0),
+            style,
+        }));
+        doc.annots.push(Annot::always(AnnotOp::Text {
+            at: Point::new(0.0, 100.0),
+            text: "corner".into(),
+            color: PALETTE[0].1,
+            size: 12.0,
+        }));
+        // A quarter turn clockwise of a 200×100 picture: the grid becomes
+        // 100×200, the top-left corner goes to the top-right, and the
+        // bottom-left corner becomes the top-left.
+        doc.reorient(Orientation::Rotate90, 200.0, 100.0);
+        assert_eq!(doc.orient, Orientation::Rotate90);
+        let AnnotOp::Arrow { from, to, .. } = &doc.annots[0].op else {
+            panic!("not an arrow");
+        };
+        assert_eq!(*from, Point::new(100.0, 0.0));
+        assert_eq!(*to, Point::new(0.0, 200.0));
+        let AnnotOp::Text { at, size, .. } = &doc.annots[1].op else {
+            panic!("not text");
+        };
+        assert_eq!(*at, Point::new(0.0, 0.0));
+        // Type does not grow or shrink on a turn — no length does.
+        assert_eq!(*size, 12.0);
+        // The crop is still min-first, and still over the same pixels: the
+        // 40×25 box in the corner is a 25×40 box in the corner it turned into.
+        let crop = doc.crop.expect("crop");
+        assert_eq!(
+            (crop.x0, crop.y0, crop.x1, crop.y1),
+            (75.0, 0.0, 100.0, 40.0)
+        );
+    }
+
+    /// Four turns is no turn, and the marks have to come back to exactly where
+    /// they started — `r r r r` is a keystroke anybody will try.
+    #[test]
+    fn four_quarter_turns_put_every_mark_back() {
+        let style = Style {
+            color: PALETTE[4].1,
+            width: 3.0,
+        };
+        let mut doc = EditDoc::default();
+        doc.annots.push(Annot::always(AnnotOp::Rect {
+            rect: Rect {
+                x0: 13.0,
+                y0: 29.0,
+                x1: 91.0,
+                y1: 47.0,
+            },
+            style,
+            angle: 0.0,
+        }));
+        doc.crop = Some(Rect {
+            x0: 5.0,
+            y0: 7.0,
+            x1: 300.0,
+            y1: 150.0,
+        });
+        let before = doc.clone();
+        let (mut w, mut h) = (320.0f32, 200.0f32);
+        for _ in 0..4 {
+            doc.reorient(Orientation::Rotate90, w, h);
+            (w, h) = (h, w);
+        }
+        assert_eq!(doc.orient, Orientation::Normal);
+        // To within the rounding four divisions and four multiplications cost:
+        // the map is exact in the *grid*, not in f32.
+        let AnnotOp::Rect { rect, angle, .. } = &doc.annots[0].op else {
+            panic!("not a box");
+        };
+        let AnnotOp::Rect { rect: was, .. } = &before.annots[0].op else {
+            panic!("not a box");
+        };
+        for (got, want) in [
+            (rect.x0, was.x0),
+            (rect.y0, was.y0),
+            (rect.x1, was.x1),
+            (rect.y1, was.y1),
+        ] {
+            assert!((got - want).abs() < 0.01, "{got} vs {want}");
+        }
+        assert!(angle.abs() < 1e-4, "four turns left the box at {angle} rad");
+        let (crop, was) = (doc.crop.expect("crop"), before.crop.expect("crop"));
+        assert!((crop.x0 - was.x0).abs() < 0.01 && (crop.y1 - was.y1).abs() < 0.01);
+    }
+
+    /// A flip twice is a flip undone, and a flip of a rotation is one member of
+    /// the group rather than two transforms stacked up.
+    #[test]
+    fn flipping_twice_is_the_identity_and_composes_with_a_turn() {
+        let mut doc = EditDoc::default();
+        doc.reorient(Orientation::FlipH, 100.0, 50.0);
+        assert_eq!(doc.orient, Orientation::FlipH);
+        assert!(!doc.is_clean());
+        doc.reorient(Orientation::FlipH, 100.0, 50.0);
+        assert_eq!(doc.orient, Orientation::Normal);
+        assert!(
+            doc.is_clean(),
+            "a flip and its undo is not a clean document"
+        );
+        doc.reorient(Orientation::Rotate90, 100.0, 50.0);
+        doc.reorient(Orientation::FlipH, 50.0, 100.0);
+        assert_eq!(doc.orient, Orientation::Rotate90.then(Orientation::FlipH));
+        assert!(doc.orient.mirrored() && doc.orient.swaps_axes());
+    }
+
+    /// The unsaved-edits toast has to mention it, or a rotation is an edit the
+    /// navigation guard warns about without saying what it is.
+    #[test]
+    fn a_rotation_is_named_in_the_summary() {
+        let mut doc = EditDoc::default();
+        doc.reorient(Orientation::Rotate90, 10.0, 10.0);
+        assert_eq!(doc.summary(), "90° rotation");
+        doc.reorient(Orientation::FlipH, 10.0, 10.0);
+        assert!(doc.summary().contains("flip"), "{}", doc.summary());
     }
 }

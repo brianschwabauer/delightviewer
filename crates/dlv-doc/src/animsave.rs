@@ -69,7 +69,10 @@ pub enum AnimFormat {
     Webp,
     /// libaom-av1 into the `avif` muxer. `crf` is quality (lower is better),
     /// `speed` is libaom's `-cpu-used`.
-    Avif { crf: u8, speed: u8 },
+    Avif {
+        crf: u8,
+        speed: u8,
+    },
 }
 
 /// crf 32 is a touch cleaner than the still default (35): an animation is
@@ -131,6 +134,9 @@ impl AnimFormat {
 /// its orientation, then through the crop. `save.rs` computes the same two
 /// steps in the same order; a test pins them together.
 pub fn output_size(anim: &Animation, orientation: Orientation, edit: &EditDoc) -> (u32, u32) {
+    // The same composition `save::bake` makes, for the same reason: the edit's
+    // own rotation (§6 M15) is part of the transform, so it is part of the size.
+    let orientation = orientation.then(edit.orient);
     let (w, h) = orientation.apply_to_size(anim.width.max(1), anim.height.max(1));
     match edit.crop {
         Some(crop) => {
@@ -466,7 +472,10 @@ fn write_ffmpeg(
         use std::io::{BufRead, BufReader};
         let mut lines: Vec<String> = Vec::new();
         if let Some(err) = stderr {
-            for line in BufReader::new(err).lines().map_while(std::result::Result::ok) {
+            for line in BufReader::new(err)
+                .lines()
+                .map_while(std::result::Result::ok)
+            {
                 lines.push(line);
                 if lines.len() > 8 {
                     lines.remove(0);
@@ -620,7 +629,12 @@ mod tests {
         ] {
             for crop in [
                 None,
-                Some(Rect { x0: 2.0, y0: 3.0, x1: 20.0, y1: 18.0 }),
+                Some(Rect {
+                    x0: 2.0,
+                    y0: 3.0,
+                    x1: 20.0,
+                    y1: 18.0,
+                }),
             ] {
                 let edit = EditDoc {
                     crop,
@@ -698,13 +712,19 @@ mod tests {
         }
         let edit = EditDoc {
             annots: vec![AnnotOp::Rect {
-                rect: Rect { x0: 4.0, y0: 4.0, x1: 20.0, y1: 16.0 },
+                rect: Rect {
+                    x0: 4.0,
+                    y0: 4.0,
+                    x1: 20.0,
+                    y1: 16.0,
+                },
                 style: Style {
                     color: PALETTE[4].1,
                     width: 3.0,
                 },
                 angle: 0.0,
-            }.into()],
+            }
+            .into()],
             ..Default::default()
         };
         let mut edge: Option<[u8; 4]> = None;
@@ -736,14 +756,25 @@ mod tests {
                 ..Default::default()
             },
             annots: vec![AnnotOp::Rect {
-                rect: Rect { x0: 24.0, y0: 20.0, x1: 96.0, y1: 68.0 },
+                rect: Rect {
+                    x0: 24.0,
+                    y0: 20.0,
+                    x1: 96.0,
+                    y1: 68.0,
+                },
                 style: Style {
                     color: PALETTE[0].1, // red
                     width: 6.0,
                 },
                 angle: 0.0,
-            }.into()],
-            crop: Some(Rect { x0: 10.0, y0: 8.0, x1: 130.0, y1: 100.0 }),
+            }
+            .into()],
+            crop: Some(Rect {
+                x0: 10.0,
+                y0: 8.0,
+                x1: 130.0,
+                y1: 100.0,
+            }),
             ..Default::default()
         }
     }
@@ -769,10 +800,7 @@ mod tests {
         assert_eq!(source.frames.len(), 10);
         let edit = round_trip_edit();
 
-        for (format, name) in [
-            (AnimFormat::Gif, "out.gif"),
-            (AnimFormat::Apng, "out.png"),
-        ] {
+        for (format, name) in [(AnimFormat::Gif, "out.gif"), (AnimFormat::Apng, "out.png")] {
             let dest = dir.path().join(name);
             let mut seen = Vec::new();
             let bytes = save_animation(
@@ -799,7 +827,12 @@ mod tests {
             // Delays within ±10 % of the source's, frame by frame.
             for (i, (a, b)) in source.frames.iter().zip(&out.frames).enumerate() {
                 let drift = (b.delay_us - a.delay_us).abs() as f64 / a.delay_us as f64;
-                assert!(drift <= 0.10, "{name} frame {i}: {} vs {}", b.delay_us, a.delay_us);
+                assert!(
+                    drift <= 0.10,
+                    "{name} frame {i}: {} vs {}",
+                    b.delay_us,
+                    a.delay_us
+                );
             }
             // The box's top edge is red on the first, middle and last frame.
             // In crop space the annotation's (24, 20) is at (14, 12).
@@ -833,19 +866,28 @@ mod tests {
         let source = read_back(&fixture("f-anim-10f.gif"));
         let edit = EditDoc {
             annots: vec![AnnotOp::Rect {
-                rect: Rect { x0: 30.0, y0: 24.0, x1: 130.0, y1: 96.0 },
+                rect: Rect {
+                    x0: 30.0,
+                    y0: 24.0,
+                    x1: 130.0,
+                    y1: 96.0,
+                },
                 style: Style {
                     color: PALETTE[0].1, // red
                     width: 7.0,
                 },
                 angle: 0.0,
-            }.into()],
+            }
+            .into()],
             ..Default::default()
         };
         // The premise: this is a document with nothing else in it.
         assert!(edit.grade.is_identity());
         assert!(edit.crop.is_none());
-        assert!(!edit.is_clean(), "an annotation alone is not a clean document");
+        assert!(
+            !edit.is_clean(),
+            "an annotation alone is not a clean document"
+        );
 
         for (format, name) in [(AnimFormat::Gif, "a.gif"), (AnimFormat::Apng, "a.png")] {
             let dest = dir.path().join(name);
@@ -919,7 +961,11 @@ mod tests {
         assert_eq!(a.frames.len(), b.frames.len());
         for i in 0..a.frames.len() {
             let mean = |anim: &Animation, i: usize| -> f64 {
-                anim.frames[i].rgba.chunks_exact(4).map(|p| p[0] as f64).sum::<f64>()
+                anim.frames[i]
+                    .rgba
+                    .chunks_exact(4)
+                    .map(|p| p[0] as f64)
+                    .sum::<f64>()
                     / (anim.width * anim.height) as f64
             };
             assert!(
@@ -961,7 +1007,11 @@ mod tests {
             for i in [0usize, 3, 5] {
                 assert_eq!(probe(&out, i, 5, 40)[3], 0, "{name} frame {i} lost alpha");
                 // …and the opaque part is still opaque.
-                assert_eq!(probe(&out, i, 80, 40)[3], 255, "{name} frame {i} went clear");
+                assert_eq!(
+                    probe(&out, i, 80, 40)[3],
+                    255,
+                    "{name} frame {i} went clear"
+                );
             }
         }
     }
@@ -1010,18 +1060,10 @@ mod tests {
             .windows(4)
             .position(|w| w == b"acTL")
             .expect("no acTL chunk — this is not an APNG");
-        let frames = u32::from_be_bytes([
-            bytes[at + 4],
-            bytes[at + 5],
-            bytes[at + 6],
-            bytes[at + 7],
-        ]);
-        let plays = u32::from_be_bytes([
-            bytes[at + 8],
-            bytes[at + 9],
-            bytes[at + 10],
-            bytes[at + 11],
-        ]);
+        let frames =
+            u32::from_be_bytes([bytes[at + 4], bytes[at + 5], bytes[at + 6], bytes[at + 7]]);
+        let plays =
+            u32::from_be_bytes([bytes[at + 8], bytes[at + 9], bytes[at + 10], bytes[at + 11]]);
         assert_eq!(frames, 5);
         assert_eq!(plays, 0, "num_plays is not infinite");
     }
@@ -1170,10 +1212,13 @@ mod tests {
         .expect("avif save");
         let out = read_back(&dest);
         let px = probe(&out, 2, 5, 40);
-        assert_eq!(px[3], 255, "avif came back with alpha after all — update the docs");
-        assert!(px[0] > 220 && px[1] > 220 && px[2] > 220, "not white: {px:?}");
+        assert_eq!(
+            px[3], 255,
+            "avif came back with alpha after all — update the docs"
+        );
+        assert!(
+            px[0] > 220 && px[1] > 220 && px[2] > 220,
+            "not white: {px:?}"
+        );
     }
 }
-
-
-

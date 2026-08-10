@@ -45,6 +45,7 @@
 use egui::{Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Stroke, StrokeKind, Vec2};
 
 use dlv_doc::edit::{StrokeSize, PALETTE};
+use dlv_doc::Orientation;
 
 use crate::edit::{EditState, Media, Tool};
 
@@ -189,6 +190,104 @@ pub enum Action {
     Grade,
 }
 
+/// A row of the **crop slot's** dropdown (§6 M15): the four rotations and the
+/// two flips.
+///
+/// **The one dropdown on the strip that is not a list of the slot's own
+/// alternatives.** The shape list is seven tools any of which the slot could
+/// wear and the save list is eight commands the button could have run; this is
+/// six things you do *to the picture the crop is about*, none of which the
+/// button in front of them would ever do. The crop is not among them — it is
+/// the button, and clicking the button is how you get it, the same as every
+/// other tool on the strip. What the caret adds is *which way up*, which shares
+/// the slot because it is the same question asked of the same rectangle:
+/// rotating is the thing everybody reaches for while cropping a photograph held
+/// sideways, and it had no home on a strip whose every other button arms a drag.
+///
+/// The rotations are **absolute** and the flips are **toggles**, which is what
+/// each of the two is in the group they compose in: "Rotate 180°" is a state
+/// the picture can be in and the list lights the one it is in, and there is no
+/// such thing as being "in" a flip you can only be on one side of. Since the
+/// crop left the list, the accent in it never means anything but the turn the
+/// picture is at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CropItem {
+    /// Clockwise degrees, one of 0/90/180/270. Zero is "put it back upright",
+    /// which is why it is a row and not an omission.
+    Rotate(u32),
+    FlipV,
+    FlipH,
+}
+
+impl CropItem {
+    /// The list, in the order the dropdown shows it: the four turns in the
+    /// order a dial goes round, then the two mirrors.
+    pub const ALL: &'static [CropItem] = &[
+        CropItem::Rotate(0),
+        CropItem::Rotate(90),
+        CropItem::Rotate(180),
+        CropItem::Rotate(270),
+        CropItem::FlipV,
+        CropItem::FlipH,
+    ];
+
+    pub fn label(self) -> String {
+        match self {
+            CropItem::Rotate(deg) => format!("Rotate {deg}°"),
+            CropItem::FlipV => "Flip vertical".to_string(),
+            CropItem::FlipH => "Flip horizontal".to_string(),
+        }
+    }
+
+    /// Is this row the state the picture is already in? Only the rotations can
+    /// be — see the type's own docs on why a flip cannot. So this is also the
+    /// whole of what an accent in the list means.
+    pub fn active(self, orient: Orientation) -> bool {
+        matches!(self, CropItem::Rotate(deg) if deg == orient.rotation_degrees())
+    }
+
+    /// The key that **reaches** this row from where the picture is now.
+    ///
+    /// Dynamic, and that is the point: `r` is a quarter turn from wherever you
+    /// are, so printing it against "Rotate 90°" would be a lie the moment the
+    /// picture was already at 90°. The row that `r` lands on wears `r`, the row
+    /// `R` lands on wears `R`, and the one two presses away says so. On an
+    /// upright picture — which is nearly always — that comes out as exactly the
+    /// labels anybody would have written by hand.
+    pub fn key(self, orient: Orientation) -> &'static str {
+        let from = orient.rotation_degrees();
+        match self {
+            CropItem::FlipH => "H",
+            CropItem::FlipV => "V",
+            CropItem::Rotate(deg) => match (deg + 360 - from) % 360 {
+                90 => "r",
+                180 => "r r",
+                270 => "R",
+                // The row the picture is already on: nothing gets you there.
+                _ => "",
+            },
+        }
+    }
+
+    /// The transform this row asks for, given where the picture is now — the
+    /// *delta*, because that is what `EditDoc::reorient` composes.
+    ///
+    /// An absolute rotation becomes a relative one here and nowhere else: the
+    /// difference between where the picture is and where the row says it should
+    /// be, with the mirror left exactly as it was. A flip is already relative.
+    pub fn delta(self, orient: Orientation) -> Option<Orientation> {
+        let want = match self {
+            CropItem::FlipH => return Some(Orientation::FlipH),
+            CropItem::FlipV => return Some(Orientation::FlipV),
+            CropItem::Rotate(deg) => Orientation::from_parts(orient.mirrored(), deg),
+        };
+        match orient.inverse().then(want) {
+            Orientation::Normal => None,
+            delta => Some(delta),
+        }
+    }
+}
+
 /// A row of the save menu. Every one of these is a command the keyboard already
 /// has; the menu is where you find out that, and what its key is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -321,6 +420,10 @@ pub enum Hit {
     ShapeMenu,
     /// A row of that list.
     Shape(Tool),
+    /// The **crop** slot's caret — open or close the rotate-and-flip list.
+    CropMenu,
+    /// A row of *that* list (§6 M15).
+    Crop(CropItem),
     /// The signature slot's caret — open or close the list of adopted
     /// signatures.
     SignatureMenu,
@@ -380,6 +483,12 @@ pub struct Layout {
     pub shape: Option<(usize, Rect)>,
     pub shape_menu: Vec<(Tool, Rect)>,
     pub shape_menu_rect: Option<Rect>,
+    /// Which of `tools` is the crop slot, and the caret half beside it. `None`
+    /// on a document with no rotation to offer, where the crop is a plain
+    /// button with no list behind it.
+    pub crop: Option<(usize, Rect)>,
+    pub crop_menu: Vec<(CropItem, Rect)>,
+    pub crop_menu_rect: Option<Rect>,
     /// Which of `tools` is the signature slot, and the caret half beside it.
     pub signature: Option<(usize, Rect)>,
     pub signature_menu: Vec<(SignatureRow, Rect)>,
@@ -520,7 +629,13 @@ pub fn layout(area: Rect, state: &EditState, painter: &Painter) -> Layout {
         0 => 0.0,
         n => n as f32 * slot + (n - 1) as f32 * GAP,
     };
-    let wears_caret = |i: usize, tool: Tool| Some(i) == shape_slot || tool == Tool::Signature;
+    // Three slots have a list behind them now: the shape, the signature, and —
+    // since §6 M15 — the crop, whose list is the rotate and the flips.
+    let wears_caret = |i: usize, tool: Tool| {
+        Some(i) == shape_slot
+            || tool == Tool::Signature
+            || (tool == Tool::Crop && state.media.has_orient())
+    };
     let slot_w = |i: usize, tool: Tool| match wears_caret(i, tool) {
         true => MENU_SLOT_W,
         false => SLOT_W,
@@ -604,12 +719,14 @@ pub fn layout(area: Rect, state: &EditState, painter: &Painter) -> Layout {
     let mut tools = Vec::with_capacity(tool_list.len());
     let mut shape = None;
     let mut signature = None;
+    let mut crop = None;
     let mut place_tool = |x: &mut f32, i: usize, tool: Tool, tools: &mut Vec<(Tool, Rect)>| {
         let r = slot(*x, SLOT_W);
         if wears_caret(i, tool) {
             let caret = slot(*x + SLOT_W + SPLIT_GAP, CARET_SLOT_W);
             match tool {
                 Tool::Signature => signature = Some((i, caret)),
+                Tool::Crop => crop = Some((i, caret)),
                 _ => shape = Some((i, caret)),
             }
         }
@@ -769,6 +886,35 @@ pub fn layout(area: Rect, state: &EditState, painter: &Painter) -> Layout {
         }
     }
 
+    // The crop slot's own list (§6 M15). Same plate, same rows, same geometry
+    // as the shape list — it is the third of them, not a new kind of thing —
+    // and its labels and keys are built against the rotation the picture is
+    // *currently* at (`CropItem::key`).
+    let mut crop_menu = Vec::new();
+    let mut crop_menu_rect = None;
+    if state.crop_menu_open {
+        if let Some((i, caret)) = crop {
+            let items = CropItem::ALL;
+            let labels: Vec<String> = items.iter().map(|it| it.label()).collect();
+            let rows: Vec<(&str, &str)> = items
+                .iter()
+                .zip(&labels)
+                .map(|(it, label)| (label.as_str(), it.key(state.doc.orient)))
+                .collect();
+            let plate = dropdown(
+                area,
+                tools[i].1.union(caret),
+                rect,
+                rows_width(painter, &rows),
+                items.len(),
+            );
+            for (n, &item) in items.iter().enumerate() {
+                crop_menu.push((item, row_rect(plate, n)));
+            }
+            crop_menu_rect = Some(plate);
+        }
+    }
+
     // The `×` at the right end of an adopted signature's row: the full width
     // the row keeps clear for it, so the target is a comfortable one rather
     // than a 13 px glyph.
@@ -844,6 +990,9 @@ pub fn layout(area: Rect, state: &EditState, painter: &Painter) -> Layout {
         shape,
         shape_menu,
         shape_menu_rect,
+        crop,
+        crop_menu,
+        crop_menu_rect,
         signature,
         signature_menu,
         signature_menu_rect,
@@ -901,6 +1050,14 @@ pub fn hit(layout: &Layout, pos: Pos2) -> Option<Hit> {
     if layout.shape_menu_rect.is_some_and(|m| m.contains(pos)) {
         return Some(Hit::ShapeMenu);
     }
+    for (item, r) in &layout.crop_menu {
+        if r.contains(pos) {
+            return Some(Hit::Crop(*item));
+        }
+    }
+    if layout.crop_menu_rect.is_some_and(|m| m.contains(pos)) {
+        return Some(Hit::CropMenu);
+    }
     // The `×` before the row it sits on: it is *inside* that row, and a click
     // that both removed a signature and selected it would be two answers to
     // one press.
@@ -931,6 +1088,11 @@ pub fn hit(layout: &Layout, pos: Pos2) -> Option<Hit> {
     if let Some((_, caret)) = layout.shape {
         if caret.contains(pos) {
             return Some(Hit::ShapeMenu);
+        }
+    }
+    if let Some((_, caret)) = layout.crop {
+        if caret.contains(pos) {
+            return Some(Hit::CropMenu);
         }
     }
     if let Some((_, caret)) = layout.signature {
@@ -973,6 +1135,7 @@ pub fn covers(layout: &Layout, pos: Pos2) -> bool {
     layout.rect.contains(pos)
         || layout.stroke_menu_rect.is_some_and(|m| m.contains(pos))
         || layout.shape_menu_rect.is_some_and(|m| m.contains(pos))
+        || layout.crop_menu_rect.is_some_and(|m| m.contains(pos))
         || layout.signature_menu_rect.is_some_and(|m| m.contains(pos))
         || layout.save_menu_rect.is_some_and(|m| m.contains(pos))
 }
@@ -1018,10 +1181,15 @@ pub fn draw(painter: &Painter, layout: &Layout, state: &EditState, hovers: &Hove
 
     // Tools: the picture and the key, boxed when active.
     for (i, (tool, r)) in layout.tools.iter().enumerate() {
-        let menu = match (layout.shape, layout.signature) {
-            (Some((s, caret)), _) if s == i => Some((caret, Hit::ShapeMenu, state.shape_menu_open)),
-            (_, Some((s, caret))) if s == i => {
+        let menu = match (layout.shape, layout.signature, layout.crop) {
+            (Some((s, caret)), _, _) if s == i => {
+                Some((caret, Hit::ShapeMenu, state.shape_menu_open))
+            }
+            (_, Some((s, caret)), _) if s == i => {
                 Some((caret, Hit::SignatureMenu, state.signature_menu_open))
+            }
+            (_, _, Some((s, caret))) if s == i => {
+                Some((caret, Hit::CropMenu, state.crop_menu_open))
             }
             _ => None,
         };
@@ -1146,6 +1314,7 @@ pub fn draw(painter: &Painter, layout: &Layout, state: &EditState, hovers: &Hove
     // same place this would land.
     let menu_open = state.stroke_menu_open
         || state.shape_menu_open
+        || state.crop_menu_open
         || state.signature_menu_open
         || state.save_menu_open;
     let tip = match menu_open {
@@ -1320,6 +1489,25 @@ pub fn draw(painter: &Painter, layout: &Layout, state: &EditState, hovers: &Hove
         }
     }
 
+    if let Some(plate_rect) = layout.crop_menu_rect {
+        card(painter, plate_rect);
+        for (item, r) in &layout.crop_menu {
+            let target = Hit::Crop(*item);
+            menu_row(
+                painter,
+                *r,
+                // Only ever the turn the picture is at: the crop is the button,
+                // not a row.
+                item.active(state.doc.orient),
+                hovers.hover(target),
+                hovers.press(target),
+                &item.label(),
+                item.key(state.doc.orient),
+                |p, at, ink| crop_item_icon(p, *item, at, ink),
+            );
+        }
+    }
+
     if let Some(plate_rect) = layout.signature_menu_rect {
         card(painter, plate_rect);
         for (row, r) in &layout.signature_menu {
@@ -1438,6 +1626,10 @@ fn tip_for(hit: Hit, state: &EditState) -> Option<(String, &'static str)> {
         ),
         Hit::Tool(tool) => (tool.label().to_string(), tool.key()),
         Hit::ShapeMenu => ("shapes".to_string(), "hold"),
+        // Named for what is *behind* it rather than for the crop in front of
+        // it: the button already says crop, and what the caret adds is the
+        // turn — which is the half nobody would guess is there.
+        Hit::CropMenu => ("rotate & flip".to_string(), "hold"),
         Hit::SignatureMenu => ("signatures".to_string(), "hold"),
         // The one place these names and keys are written down, now that the
         // buttons no longer wear their letters.
@@ -1482,6 +1674,7 @@ fn tip_for(hit: Hit, state: &EditState) -> Option<(String, &'static str)> {
         // The page number carries its own tooltip, above itself, because it
         // is nowhere near this strip (`ui::pagejump::tooltip`).
         Hit::Color(_)
+        | Hit::Crop(_)
         | Hit::Shape(_)
         | Hit::Signature(_)
         | Hit::SaveAction(_)
@@ -1508,6 +1701,7 @@ fn anchor_of(layout: &Layout, hit: Hit) -> Option<Rect> {
         Hit::SignatureMenu => layout
             .signature
             .map(|(i, caret)| layout.tools[i].1.union(caret)),
+        Hit::CropMenu => layout.crop.map(|(i, caret)| layout.tools[i].1.union(caret)),
         Hit::Action(action) => layout
             .actions
             .iter()
@@ -1857,7 +2051,12 @@ fn caret(painter: &Painter, at: Pos2, open: bool) {
 
 /// A pen for one icon: its box, already optically scaled, and a stroke sized to
 /// it. Coordinates are 0…1 in both axes.
-struct Nib<'a> {
+///
+/// `pub(crate)` because the transport strip draws its mute and loop glyphs with
+/// the same pen (`ui::transport`): two badges painted by a second set of
+/// helpers would be two stroke weights, and the point of the nib is that every
+/// drawn glyph in the app is the same drawing.
+pub(crate) struct Nib<'a> {
     p: &'a Painter,
     r: Rect,
     s: Stroke,
@@ -1867,7 +2066,7 @@ struct Nib<'a> {
 impl<'a> Nib<'a> {
     /// `weight` is the optical correction — 1.0 fills the box, less shrinks it
     /// about its centre.
-    fn new(p: &'a Painter, box_: Rect, weight: f32, ink: Color32) -> Nib<'a> {
+    pub(crate) fn new(p: &'a Painter, box_: Rect, weight: f32, ink: Color32) -> Nib<'a> {
         let r = Rect::from_center_size(box_.center(), box_.size() * weight);
         Nib {
             p,
@@ -1878,26 +2077,26 @@ impl<'a> Nib<'a> {
         }
     }
 
-    fn at(&self, x: f32, y: f32) -> Pos2 {
+    pub(crate) fn at(&self, x: f32, y: f32) -> Pos2 {
         egui::pos2(
             self.r.left() + x * self.r.width(),
             self.r.top() + y * self.r.height(),
         )
     }
 
-    fn line(&self, a: (f32, f32), b: (f32, f32)) {
+    pub(crate) fn line(&self, a: (f32, f32), b: (f32, f32)) {
         self.p
             .line_segment([self.at(a.0, a.1), self.at(b.0, b.1)], self.s);
     }
 
     /// An open path through every point.
-    fn path(&self, pts: &[(f32, f32)]) {
+    pub(crate) fn path(&self, pts: &[(f32, f32)]) {
         let pts: Vec<Pos2> = pts.iter().map(|(x, y)| self.at(*x, *y)).collect();
         self.p.add(egui::Shape::line(pts, self.s));
     }
 
     /// A closed outline, or a solid shape when `fill`.
-    fn poly(&self, pts: &[(f32, f32)], fill: bool) {
+    pub(crate) fn poly(&self, pts: &[(f32, f32)], fill: bool) {
         let pts: Vec<Pos2> = pts.iter().map(|(x, y)| self.at(*x, *y)).collect();
         let (fill_c, stroke) = match fill {
             true => (self.ink, Stroke::NONE),
@@ -1906,7 +2105,7 @@ impl<'a> Nib<'a> {
         self.p.add(egui::Shape::convex_polygon(pts, fill_c, stroke));
     }
 
-    fn rect(&self, a: (f32, f32), b: (f32, f32), fill: bool) {
+    pub(crate) fn rect(&self, a: (f32, f32), b: (f32, f32), fill: bool) {
         let r = Rect::from_two_pos(self.at(a.0, a.1), self.at(b.0, b.1));
         match fill {
             true => {
@@ -1920,7 +2119,7 @@ impl<'a> Nib<'a> {
     }
 
     /// A circle of `radius` in units of the box's width.
-    fn circle(&self, c: (f32, f32), radius: f32, fill: bool) {
+    pub(crate) fn circle(&self, c: (f32, f32), radius: f32, fill: bool) {
         let at = self.at(c.0, c.1);
         let radius = radius * self.r.width();
         match fill {
@@ -1930,7 +2129,7 @@ impl<'a> Nib<'a> {
     }
 
     /// An arc, as a polyline, `from`→`to` radians about `c`.
-    fn arc(&self, c: (f32, f32), radius: f32, from: f32, to: f32) -> Vec<(f32, f32)> {
+    pub(crate) fn arc(&self, c: (f32, f32), radius: f32, from: f32, to: f32) -> Vec<(f32, f32)> {
         (0..=16)
             .map(|i| {
                 let t = from + (to - from) * (i as f32 / 16.0);
@@ -2061,6 +2260,55 @@ pub fn icon(painter: &Painter, tool: Tool, r: Rect, ink: Color32) {
             let n = Nib::new(painter, r, 0.98, ink);
             n.path(&[(0.26, 0.0), (0.26, 0.74), (1.0, 0.74)]);
             n.path(&[(0.0, 0.26), (0.74, 0.26), (0.74, 1.0)]);
+        }
+    }
+}
+
+/// A row of the crop slot's dropdown, as a picture. Same rules as [`icon`].
+///
+/// The rotations and the flips are two families and are drawn as two: a turn is
+/// an **arc with an arrowhead on it**, which is how every rotate control anybody
+/// has used says so, and a flip is **two triangles nose to nose across a dashed
+/// axis** — the mirror line being the whole of what a flip is, and the pair
+/// either side of it being the picture and its reflection.
+pub fn crop_item_icon(painter: &Painter, item: CropItem, r: Rect, ink: Color32) {
+    match item {
+        // Every angle wears the same arc — the row's *label* is the angle, and
+        // four pictures differing by a quarter of a circle would be four
+        // scribbles nobody could tell apart at 14 px. Zero is the odd one out
+        // and says so: no arrowhead, because it is the turn undone.
+        CropItem::Rotate(deg) => {
+            let n = Nib::new(painter, r, 0.96, ink);
+            // Three quarters of a circle, opening at the top right, so the gap
+            // is where the arrowhead goes.
+            let sweep = n.arc((0.5, 0.52), 0.42, -1.15, std::f32::consts::PI * 1.5);
+            n.path(&sweep);
+            if deg != 0 {
+                // The head, as two barbs off the arc's end — the arrow icon's
+                // own answer to a filled triangle being a smudge this small.
+                let tip = sweep[sweep.len() - 1];
+                n.line(tip, (tip.0 - 0.22, tip.1 - 0.06));
+                n.line(tip, (tip.0 - 0.04, tip.1 - 0.26));
+            }
+        }
+        // Drawn once and transposed for the other one, so the pair cannot drift
+        // apart: `p` maps the vertical flip's coordinates to whichever axis this
+        // row is about.
+        CropItem::FlipV | CropItem::FlipH => {
+            let n = Nib::new(painter, r, 1.0, ink);
+            let vertical = item == CropItem::FlipV;
+            let p = |a: f32, b: f32| match vertical {
+                true => (a, b),
+                false => (b, a),
+            };
+            // The mirror line, dashed — a solid rule through the middle would
+            // read as part of the shapes.
+            for (from, to) in [(0.0f32, 0.22f32), (0.36, 0.64), (0.78, 1.0)] {
+                n.line(p(from, 0.5), p(to, 0.5));
+            }
+            // The picture, and its reflection: the filled one is the original.
+            n.poly(&[p(0.08, 0.40), p(0.92, 0.40), p(0.08, 0.06)], true);
+            n.poly(&[p(0.08, 0.60), p(0.92, 0.60), p(0.08, 0.94)], false);
         }
     }
 }
@@ -2608,8 +2856,15 @@ mod tests {
                 layout.tools.iter().find(|(t, _)| *t == Tool::Crop),
                 layout.actions.iter().find(|(a, _)| *a == Action::Grade),
             ) {
-                assert!(grade.1.left() > crop.1.right());
-                assert!(grade.1.left() - crop.1.right() < GROUP_GAP);
+                // The *whole* crop control, caret included since §6 M15: what
+                // has to be true is that no divider stands between the pair,
+                // and the caret is part of the button on this side of it.
+                let whole = match layout.crop {
+                    Some((_, caret)) => crop.1.union(caret),
+                    None => crop.1,
+                };
+                assert!(grade.1.left() > whole.right());
+                assert!(grade.1.left() - whole.right() < GROUP_GAP);
             }
             for (tool, r) in &layout.tools {
                 assert_eq!(hit(&layout, r.center()), Some(Hit::Tool(*tool)), "{tool:?}");
@@ -2726,7 +2981,11 @@ mod tests {
                 let mut state = EditState::new(Path::new("/tmp/x"), media);
                 state.stroke_menu_open = true;
                 state.shape_menu_open = true;
+                state.crop_menu_open = true;
                 state.save_menu_open = true;
+                // …and with the picture already turned, so the rotate rows draw
+                // in their lit state and with the keys they wear from there.
+                state.doc.orient = Orientation::Rotate90.then(Orientation::FlipH);
                 let area = Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(875.0, 600.0));
                 let layout = super::layout(area, &state, ui.painter());
                 draw(ui.painter(), &layout, &state, &Hovers::new());
@@ -2841,5 +3100,117 @@ mod tests {
         for junk in ["", "   ", "s", "1x2", "abc", "1 2", "nan", "inf"] {
             assert_eq!(parse_duration(junk), None, "{junk:?} parsed");
         }
+    }
+
+    /// §6 M15: the crop slot is a split button on the three media that can be
+    /// turned, a plain one everywhere else, and its list is the four turns and
+    /// the two mirrors — the crop being the button, not a row.
+    #[test]
+    fn the_crop_slot_carries_the_rotate_list_where_there_is_one() {
+        let mut state = EditState::new(Path::new("/tmp/x.png"), Media::Still);
+        let shut = laid_out(&state);
+        let (i, caret) = shut.crop.expect("a crop slot");
+        assert_eq!(shut.tools[i].0, Tool::Crop);
+        // Two targets: the icon half is the crop, the caret half is the list.
+        assert_eq!(hit(&shut, caret.center()), Some(Hit::CropMenu));
+        assert_eq!(
+            hit(&shut, shut.tools[i].1.left_center() + Vec2::new(6.0, 0.0)),
+            Some(Hit::Tool(Tool::Crop))
+        );
+        assert!(shut.crop_menu.is_empty());
+
+        state.crop_menu_open = true;
+        let open = laid_out(&state);
+        assert_eq!(
+            open.crop_menu.iter().map(|(it, _)| *it).collect::<Vec<_>>(),
+            CropItem::ALL.to_vec()
+        );
+        // The crop is reached by the button in front of the list and nowhere
+        // else: no row of it is the crop.
+        assert!(
+            !open
+                .crop_menu
+                .iter()
+                .any(|(it, _)| it.label().contains("Crop")),
+            "the crop must not be a row of its own dropdown"
+        );
+        // Every row is clickable, the plate hangs under the strip, and a press
+        // on its dead space is swallowed rather than missing.
+        for (item, r) in &open.crop_menu {
+            assert_eq!(hit(&open, r.center()), Some(Hit::Crop(*item)), "{item:?}");
+        }
+        let plate = open.crop_menu_rect.expect("a plate");
+        assert!(plate.top() > open.rect.bottom());
+        assert!(covers(&open, plate.center()));
+
+        // A page has a crop and no rotation: one target, no caret, no list.
+        let mut page = EditState::new(Path::new("/tmp/x.pdf"), Media::Document);
+        page.crop_menu_open = true;
+        let doc = laid_out(&page);
+        assert!(doc.crop.is_none(), "a page must not wear a rotate caret");
+        assert!(doc.crop_menu.is_empty());
+        let (_, r) = doc
+            .tools
+            .iter()
+            .find(|(t, _)| *t == Tool::Crop)
+            .expect("a crop button");
+        assert_eq!(hit(&doc, r.center()), Some(Hit::Tool(Tool::Crop)));
+    }
+
+    /// The rows are absolute and the keys are relative, so the key column has to
+    /// be computed against wherever the picture already is — and the delta a row
+    /// asks for has to land the picture exactly on that row.
+    #[test]
+    fn the_rotate_rows_name_the_key_that_reaches_them() {
+        // Upright: the labels anybody would have written by hand.
+        let up = Orientation::Normal;
+        assert_eq!(CropItem::Rotate(0).key(up), "");
+        assert_eq!(CropItem::Rotate(90).key(up), "r");
+        assert_eq!(CropItem::Rotate(180).key(up), "r r");
+        assert_eq!(CropItem::Rotate(270).key(up), "R");
+        assert!(CropItem::Rotate(0).active(up));
+        // …and at 90°, the same three keys point at the three other rows.
+        let at90 = Orientation::Rotate90;
+        assert_eq!(CropItem::Rotate(90).key(at90), "");
+        assert_eq!(CropItem::Rotate(180).key(at90), "r");
+        assert_eq!(CropItem::Rotate(270).key(at90), "r r");
+        assert_eq!(CropItem::Rotate(0).key(at90), "R");
+        assert!(CropItem::Rotate(90).active(at90) && !CropItem::Rotate(0).active(at90));
+
+        // Every row, from every state: the delta lands on the row, and the row
+        // the picture is on asks for nothing.
+        for from in Orientation::ALL {
+            for &item in CropItem::ALL {
+                let CropItem::Rotate(deg) = item else {
+                    continue;
+                };
+                match item.delta(from) {
+                    None => assert_eq!(deg, from.rotation_degrees(), "{from:?} {deg}"),
+                    Some(delta) => {
+                        let to = from.then(delta);
+                        assert_eq!(to.rotation_degrees(), deg, "{from:?} → {deg}");
+                        // A turn never flips: the mirror is the flip rows' job.
+                        assert_eq!(to.mirrored(), from.mirrored(), "{from:?} → {deg}");
+                    }
+                }
+            }
+            // The flips are toggles, and are never "where you already are".
+            assert_eq!(CropItem::FlipH.delta(from), Some(Orientation::FlipH));
+            assert_eq!(CropItem::FlipV.delta(from), Some(Orientation::FlipV));
+            assert!(!CropItem::FlipH.active(from) && !CropItem::FlipV.active(from));
+        }
+    }
+
+    /// Every row of the crop list has a picture that draws without panicking,
+    /// at the size the menu gives it.
+    #[test]
+    fn every_crop_row_has_a_picture() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            let at = Rect::from_min_size(egui::pos2(10.0, 10.0), Vec2::splat(ROW_ICON));
+            for &item in CropItem::ALL {
+                crop_item_icon(ui.painter(), item, at, TEXT);
+            }
+        });
     }
 }
