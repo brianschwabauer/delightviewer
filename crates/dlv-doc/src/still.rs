@@ -2,6 +2,9 @@
 //! avif/heif through ffmpeg (dav1d — no libavif dependency), and EXIF
 //! orientation read with `kamadak-exif`.
 //!
+//! The float formats — exr and hdr — get a **tone map** on the way down to
+//! 8-bit rather than a clip; `tone_map` below is the curve.
+//!
 //! **Orientation is never baked into the pixels.** [`Still::orientation`] is
 //! reported to the app layer, which applies it as a display transform (a UV
 //! permutation on the quad it draws). Rotating a 60-megapixel buffer on the
@@ -100,7 +103,9 @@ impl Orientation {
         )
     }
 
-    /// Clockwise rotation in degrees, applied *after* any mirroring.
+    /// Clockwise rotation in degrees, with any mirroring applied *after* it —
+    /// the pairing [`Orientation::from_parts`] puts back together, and the one
+    /// a unit test holds the two accessors to.
     pub fn rotation_degrees(self) -> u32 {
         match self {
             Orientation::Normal | Orientation::FlipH => 0,
@@ -116,6 +121,103 @@ impl Orientation {
             (h, w)
         } else {
             (w, h)
+        }
+    }
+
+    /// All eight, in EXIF order — the whole group, for the sweeps below and for
+    /// anything that has to search it.
+    pub const ALL: [Orientation; 8] = [
+        Orientation::Normal,
+        Orientation::FlipH,
+        Orientation::Rotate180,
+        Orientation::FlipV,
+        Orientation::Transpose,
+        Orientation::Rotate90,
+        Orientation::Transverse,
+        Orientation::Rotate270,
+    ];
+
+    /// The **source** UV a display UV samples under this orientation — the
+    /// transform itself, written backwards, which is the direction a texture
+    /// lookup and a coordinate map both want.
+    ///
+    /// This is the definition every other method here is derived from: the
+    /// eight lines below are the group, and [`Orientation::then`] finds a
+    /// composition by matching against them rather than by carrying a
+    /// hand-written 8×8 table nobody could check.
+    pub fn source_uv(self, u: f32, v: f32) -> (f32, f32) {
+        match self {
+            Orientation::Normal => (u, v),
+            Orientation::FlipH => (1.0 - u, v),
+            Orientation::Rotate180 => (1.0 - u, 1.0 - v),
+            Orientation::FlipV => (u, 1.0 - v),
+            Orientation::Transpose => (v, u),
+            Orientation::Rotate90 => (v, 1.0 - u),
+            Orientation::Transverse => (1.0 - v, 1.0 - u),
+            Orientation::Rotate270 => (1.0 - v, u),
+        }
+    }
+
+    /// This orientation, and then `next` on top of it (§6 M15).
+    ///
+    /// **The eight EXIF orientations are the whole dihedral group** — every
+    /// rotation by a quarter turn, with or without a mirror — so a user's
+    /// rotate/flip and a file's own EXIF tag are the same kind of thing and
+    /// compose into a third member of the same set. That is what lets the edit
+    /// layer's rotation ride the machinery §4.2 already has for the tag
+    /// instead of standing up a second transform beside it.
+    ///
+    /// Found by search over [`Orientation::source_uv`], at the two corners that
+    /// pin a member down: the composed map takes a display point through
+    /// `next`'s inverse and then through `self`'s, so the arithmetic is exact
+    /// (every coordinate is 0 or 1) and cannot disagree with what is drawn.
+    pub fn then(self, next: Orientation) -> Orientation {
+        Orientation::ALL
+            .into_iter()
+            .find(|candidate| {
+                [(0.0f32, 0.0f32), (1.0, 0.0)].into_iter().all(|(u, v)| {
+                    let (nu, nv) = next.source_uv(u, v);
+                    candidate.source_uv(u, v) == self.source_uv(nu, nv)
+                })
+            })
+            // Unreachable: the group is closed, so the composition is in it.
+            .unwrap_or(Orientation::Normal)
+    }
+
+    /// The orientation that undoes this one — `o.then(o.inverse())` is
+    /// [`Orientation::Normal`]. The four mirrors and the half turn are their
+    /// own inverses; the two quarter turns are each other's.
+    pub fn inverse(self) -> Orientation {
+        Orientation::ALL
+            .into_iter()
+            .find(|candidate| self.then(*candidate) == Orientation::Normal)
+            .unwrap_or(Orientation::Normal)
+    }
+
+    /// Rebuild one from the two numbers a *control* thinks in: is it mirrored,
+    /// and how far round is it — the inverse of [`Orientation::mirrored`] and
+    /// [`Orientation::rotation_degrees`] taken together.
+    ///
+    /// The edit toolbar's rotate rows are absolute ("Rotate 180°") and its flip
+    /// rows are toggles, so it needs to be able to change one half of an
+    /// orientation while leaving the other alone. Degrees are taken modulo a
+    /// full turn and snapped to the nearest quarter, because a control that
+    /// asks for 45° is asking for something this group does not have.
+    ///
+    /// The pairing is **turn, then mirror left-to-right**, which is the reading
+    /// [`Orientation::rotation_degrees`] and [`Orientation::mirrored`] already
+    /// took the enum apart under.
+    pub fn from_parts(mirrored: bool, degrees: u32) -> Orientation {
+        let quarter = (degrees / 90) % 4;
+        match (mirrored, quarter) {
+            (false, 0) => Orientation::Normal,
+            (false, 1) => Orientation::Rotate90,
+            (false, 2) => Orientation::Rotate180,
+            (false, _) => Orientation::Rotate270,
+            (true, 0) => Orientation::FlipH,
+            (true, 1) => Orientation::Transpose,
+            (true, 2) => Orientation::FlipV,
+            (true, _) => Orientation::Transverse,
         }
     }
 }
@@ -136,7 +238,8 @@ pub fn decode_still(path: &Path) -> Result<Still> {
         }
         // Everything ffmpeg decodes for us: avif/heif through dav1d, and
         // M10's three additions — jxl through libjxl, exr and hdr through
-        // ffmpeg's own decoders. One frame, swscaled to RGBA.
+        // ffmpeg's own decoders. One frame, swscaled to RGBA — or tone-mapped
+        // to it, for the two that decode to float.
         Family::Avif | Family::Jxl | Family::Exr | Family::Hdr => {
             with(decode_with_ffmpeg(path)?, read_orientation(path))
         }
@@ -183,9 +286,7 @@ fn with(
 pub fn read_orientation(path: &Path) -> Option<Orientation> {
     let file = std::fs::File::open(path).ok()?;
     let mut reader = std::io::BufReader::new(file);
-    let exif = exif::Reader::new()
-        .read_from_container(&mut reader)
-        .ok()?;
+    let exif = exif::Reader::new().read_from_container(&mut reader).ok()?;
     let field = exif.get_field(exif::Tag::Orientation, exif::In::PRIMARY)?;
     let value = field.value.get_uint(0)?;
     Some(Orientation::from_exif(value as u16))
@@ -253,6 +354,17 @@ fn decode_with_ffmpeg(path: &Path) -> Result<(u32, u32, Vec<u8>)> {
     }
 
     let (w, h) = (decoded.width().max(1), decoded.height().max(1));
+
+    // The one fork in this function: a frame that came back as float carries
+    // more range than a screen has, and swscale's answer to that is a clip
+    // (worse, `swscale` clips float→float too, so there is no widening its way
+    // out of it). Read the planes and map the range ourselves. The test is the
+    // *pixel format*, not the family, so an exr that decodes to integer takes
+    // the ordinary path and a future float decoder takes this one for free.
+    if let Some(layout) = FloatLayout::of(decoded.format()) {
+        return Ok((w, h, tone_map_frame(&decoded, layout, w, h)));
+    }
+
     let mut scaler = Scaler::get(
         decoded.format(),
         w,
@@ -289,6 +401,270 @@ fn decode_with_ffmpeg(path: &Path) -> Result<(u32, u32, Vec<u8>)> {
     Ok((w, h, out))
 }
 
+/// How a float frame's planes are laid out. ffmpeg's exr and Radiance decoders
+/// both land on planar float in **G, B, R** order (the `GBRP` family), with a
+/// fourth plane when the file carries alpha, and in whichever endianness the
+/// decoder was built for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FloatLayout {
+    alpha: bool,
+    big_endian: bool,
+}
+
+impl FloatLayout {
+    /// `Some` for the float pixel formats this path handles, `None` for every
+    /// integer format — which is every other still ffmpeg decodes here.
+    fn of(format: dv_media::ffmpeg::format::Pixel) -> Option<FloatLayout> {
+        use dv_media::ffmpeg::format::Pixel;
+        let (alpha, big_endian) = match format {
+            Pixel::GBRPF32LE => (false, false),
+            Pixel::GBRPF32BE => (false, true),
+            Pixel::GBRAPF32LE => (true, false),
+            Pixel::GBRAPF32BE => (true, true),
+            _ => return None,
+        };
+        Some(FloatLayout { alpha, big_endian })
+    }
+
+    fn read(self, bytes: &[u8]) -> f32 {
+        let b = [bytes[0], bytes[1], bytes[2], bytes[3]];
+        if self.big_endian {
+            f32::from_be_bytes(b)
+        } else {
+            f32::from_le_bytes(b)
+        }
+    }
+}
+
+/// A float frame's planes, put back into **R, G, B** order and addressable by
+/// pixel — the one place that knows `GBRP` spells its planes green first.
+///
+/// Nothing is copied. An interleaved `f32` staging buffer would be 16 bytes a
+/// pixel, which on the 60-megapixel exr the rest of this file is written for is
+/// most of a gigabyte on top of the frame ffmpeg already handed us.
+struct FloatPlanes<'a> {
+    layout: FloatLayout,
+    /// `(bytes, stride)` per channel, R first.
+    rgb: [(&'a [u8], usize); 3],
+    alpha: Option<(&'a [u8], usize)>,
+}
+
+impl<'a> FloatPlanes<'a> {
+    fn of(
+        frame: &'a dv_media::ffmpeg::util::frame::video::Video,
+        layout: FloatLayout,
+    ) -> FloatPlanes<'a> {
+        let plane = |i: usize| (frame.data(i), frame.stride(i));
+        FloatPlanes {
+            layout,
+            rgb: [plane(2), plane(0), plane(1)],
+            alpha: layout.alpha.then(|| plane(3)),
+        }
+    }
+
+    /// Linear RGBA at `(x, y)`. A missing alpha plane reads as opaque, and a
+    /// plane shorter than the stride it declared reads as zero — the black the
+    /// RGBA path above also chooses over a panic.
+    fn at(&self, x: usize, y: usize) -> [f32; 4] {
+        let read = |(bytes, stride): (&[u8], usize)| {
+            let i = y * stride + x * 4;
+            bytes
+                .get(i..i + 4)
+                .map(|b| self.layout.read(b))
+                .unwrap_or(0.0)
+        };
+        [
+            read(self.rgb[0]),
+            read(self.rgb[1]),
+            read(self.rgb[2]),
+            self.alpha.map(read).unwrap_or(1.0),
+        ]
+    }
+}
+
+/// Rec. 709 luminance weights, the same triple `grade` uses.
+const LUMA: [f32; 3] = [0.2126, 0.7152, 0.0722];
+
+/// Mid-gray in linear light: what auto-exposure aims the image's average at.
+const KEY: f32 = 0.18;
+
+/// How many stops over the white point a highlight has to be before it has
+/// given up all of its colour.
+const BLEACH_STOPS: f32 = 3.0;
+
+/// A float frame, tone-mapped to tightly packed RGBA8.
+///
+/// Two passes, because the curve needs to know something about the whole
+/// picture before it can shape any pixel of it: [`analyze`] reduces the frame
+/// to an exposure and a white point, then the per-pixel map runs in bands.
+///
+/// Both formats are **linear light** by specification — exr is scene-linear and
+/// Radiance stores radiance — so the last step out is an sRGB encode. swscale's
+/// float→integer conversion is a bare multiply by 255, which skips that and is
+/// the second half of what this replaces.
+fn tone_map_frame(
+    frame: &dv_media::ffmpeg::util::frame::video::Video,
+    layout: FloatLayout,
+    w: u32,
+    h: u32,
+) -> Vec<u8> {
+    let (wu, hu) = (w as usize, h as usize);
+    let pixels = wu * hu;
+    let planes = FloatPlanes::of(frame, layout);
+    let (exposure, white) = analyze(&planes, wu, hu);
+
+    let mut out = vec![0u8; pixels * 4];
+    // A band is whole rows, because that is the unit a plane's stride indexes.
+    // Per pixel and nothing else once `analyze` has spoken, so the bands cannot
+    // change a byte of the answer (§2.6, `par`).
+    crate::par::for_bands(&mut out, wu * 4, pixels, |start, band| {
+        for (y, row) in band.chunks_exact_mut(wu * 4).enumerate() {
+            for (x, px) in row.chunks_exact_mut(4).enumerate() {
+                let src = planes.at(x, start + y);
+                let rgb = tone_map([src[0], src[1], src[2]], exposure, white);
+                for (byte, c) in px.iter_mut().zip(rgb) {
+                    *byte = encode(crate::grade::linear_to_srgb(c));
+                }
+                // Alpha is coverage, not light: no exposure, no curve, no
+                // transfer function — just the range it was always promised in.
+                px[3] = encode(sane(src[3]).clamp(0.0, 1.0));
+            }
+        }
+    });
+    out
+}
+
+/// The whole-image measurements the curve is built from: how much exposure to
+/// add, and what scene value should land on white.
+///
+/// A reduction, so it stays on one thread (`par` says why). One `log2` per
+/// pixel serves both answers — the geometric mean *is* the log-average, and the
+/// histogram it fills is in the same units.
+///
+/// Only *lit* pixels count. A rendering with a black background would otherwise
+/// drag the log-average to the floor and answer with six stops of exposure that
+/// the subject never asked for.
+fn analyze(planes: &FloatPlanes, w: usize, h: usize) -> (f32, f32) {
+    /// Quarter-stop bins across 2^LOG_MIN..2^LOG_MAX — 24 stops, which is more
+    /// range than any real scene-linear file carries.
+    const BINS: usize = 96;
+    const LOG_MIN: f32 = -12.0;
+    const LOG_MAX: f32 = 12.0;
+    /// Below this a pixel is not lit, it is background.
+    const FLOOR: f32 = 1e-6;
+    /// The brightest half-percent may compress; everything under it must not.
+    /// A single fireflied pixel therefore cannot darken the picture.
+    const CLIP_FRACTION: f32 = 0.005;
+
+    let mut hist = [0u32; BINS];
+    let mut log_sum = 0f64;
+    let mut lit = 0u32;
+    for y in 0..h {
+        for x in 0..w {
+            let px = planes.at(x, y);
+            let lum = sane(px[0]) * LUMA[0] + sane(px[1]) * LUMA[1] + sane(px[2]) * LUMA[2];
+            if lum < FLOOR {
+                continue;
+            }
+            let log = lum.log2();
+            log_sum += log as f64;
+            lit += 1;
+            let bin = ((log - LOG_MIN) / (LOG_MAX - LOG_MIN) * BINS as f32) as isize;
+            hist[bin.clamp(0, BINS as isize - 1) as usize] += 1;
+        }
+    }
+    if lit == 0 {
+        return (1.0, 1.0);
+    }
+
+    // Auto-exposure: put the log-average on mid-gray. A float still is
+    // scene-referred — there is no exposure already baked in to respect — so
+    // this is the only thing that keeps a dark render off the floor and a
+    // bright one off the ceiling. Six stops each way is the limit; past that
+    // the file is telling us something we should not argue with.
+    let log_avg = ((log_sum / lit as f64) as f32).exp2();
+    let mut exposure = (KEY / log_avg).clamp(0.015_625, 64.0);
+
+    // The white point: the lower edge of the top CLIP_FRACTION, so the shoulder
+    // has somewhere to roll off *into* and only that half-percent may flatten.
+    let allowed = (lit as f32 * CLIP_FRACTION) as u32;
+    let mut above = 0u32;
+    let mut top = BINS - 1;
+    for (i, n) in hist.iter().enumerate().rev() {
+        top = i;
+        above += n;
+        if above > allowed {
+            break;
+        }
+    }
+    let step = (LOG_MAX - LOG_MIN) / BINS as f32;
+    let peak = (LOG_MIN + top as f32 * step).exp2();
+
+    // A file that already fits the display is display-referred: somebody chose
+    // its exposure, and pulling it down again only argues with them. It may
+    // still be *lifted* — that is the case auto-exposure exists for. A file
+    // with range over 1.0 has no such choice baked into it and gets the
+    // correction both ways, because it has to come down regardless.
+    if peak <= 1.0 {
+        exposure = exposure.max(1.0);
+    }
+
+    // Clamped at 1.0 because a white point of 1.0 makes the curve below the
+    // *identity*: past the exposure, a float file that fits in 0..1 is handed
+    // through untouched.
+    let white = (peak * exposure).clamp(1.0, 1e4);
+    (exposure, white)
+}
+
+/// One linear-light RGB triple, exposed and mapped into 0..=1.
+///
+/// **Extended Reinhard on the brightest channel.** `m*(1 + m/white²)/(1 + m)`
+/// has unit slope at the origin — blacks and midtones come through as
+/// themselves, no lifted shadows — and reaches exactly 1.0 at `white`, so
+/// nothing below the image's own peak clips. Driving it with the max component
+/// and scaling all three by the same factor is what keeps hue and channel
+/// ratios exact; per-channel Reinhard would instead pull every bright colour
+/// toward yellow as its strongest channel saturated first.
+///
+/// The cost of that fidelity is that a light a hundred times over white stays
+/// as *saturated* as it was, which reads as neon rather than as bright. So the
+/// last step bleaches toward neutral — but keyed on how far the pixel is over
+/// the white point, not on how bright it came out, because a picture the curve
+/// did not have to compress must keep every colour it arrived with.
+fn tone_map(rgb: [f32; 3], exposure: f32, white: f32) -> [f32; 3] {
+    let c = [
+        sane(rgb[0]) * exposure,
+        sane(rgb[1]) * exposure,
+        sane(rgb[2]) * exposure,
+    ];
+    let m = c[0].max(c[1]).max(c[2]);
+    if m <= 0.0 {
+        return [0.0, 0.0, 0.0];
+    }
+    let t = (m * (1.0 + m / (white * white)) / (1.0 + m)).min(1.0);
+    let k = t / m;
+    let bleach = ((m / white).max(1.0).log2() / BLEACH_STOPS).clamp(0.0, 1.0);
+    let bleach = bleach * bleach;
+    let mut out = [c[0] * k, c[1] * k, c[2] * k];
+    for v in &mut out {
+        *v += (t - *v) * bleach;
+    }
+    out
+}
+
+/// EXR is a format people write NaN and −inf into. Neither is a colour.
+fn sane(v: f32) -> f32 {
+    if v.is_finite() {
+        v.max(0.0)
+    } else {
+        0.0
+    }
+}
+
+fn encode(unit: f32) -> u8 {
+    (unit * 255.0 + 0.5).clamp(0.0, 255.0) as u8
+}
+
 /// 512 bytes is enough for every magic number `sniff` looks at.
 fn read_head(path: &Path) -> Result<Vec<u8>> {
     use std::io::Read;
@@ -320,6 +696,115 @@ mod tests {
         }
     }
 
+    /// A grid of points, for comparing two transforms as *maps* rather than as
+    /// enum variants. Four corners and an off-centre point: enough to catch a
+    /// mirror that looks like a rotation on the diagonal.
+    fn probes() -> [(f32, f32); 5] {
+        [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0), (0.25, 0.75)]
+    }
+
+    fn same_map(a: Orientation, b: Orientation) -> bool {
+        probes()
+            .into_iter()
+            .all(|(u, v)| a.source_uv(u, v) == b.source_uv(u, v))
+    }
+
+    /// §6 M15: the composition is what makes a user rotation and a file's EXIF
+    /// tag one transform rather than two. It has to be a group law — closed,
+    /// associative, with an identity and inverses — or a rotate of a rotated
+    /// photograph would land somewhere nothing else agrees with.
+    #[test]
+    fn composing_two_orientations_is_the_group_law() {
+        for a in Orientation::ALL {
+            // Identity, both ways round.
+            assert_eq!(a.then(Orientation::Normal), a, "{a:?} then normal");
+            assert_eq!(Orientation::Normal.then(a), a, "normal then {a:?}");
+            assert_eq!(a.then(a.inverse()), Orientation::Normal, "{a:?} inverse");
+            assert_eq!(a.inverse().then(a), Orientation::Normal, "{a:?} inverse");
+            for b in Orientation::ALL {
+                // The composition *is* the composed map, which is the only
+                // claim the rest of the app relies on.
+                let c = a.then(b);
+                for (u, v) in probes() {
+                    let (bu, bv) = b.source_uv(u, v);
+                    assert_eq!(
+                        c.source_uv(u, v),
+                        a.source_uv(bu, bv),
+                        "{a:?} then {b:?} at ({u}, {v})"
+                    );
+                }
+                // A quarter turn either side of a mirror swaps the axes; two
+                // mirrors cancel. Both fall out of the map, and both are what
+                // `apply_to_size` downstream is counting on.
+                assert_eq!(
+                    c.swaps_axes(),
+                    a.swaps_axes() != b.swaps_axes(),
+                    "{a:?} then {b:?} axes"
+                );
+                assert_eq!(
+                    c.mirrored(),
+                    a.mirrored() != b.mirrored(),
+                    "{a:?} then {b:?} mirror"
+                );
+                for d in Orientation::ALL {
+                    assert_eq!(
+                        a.then(b).then(d),
+                        a.then(b.then(d)),
+                        "({a:?} {b:?}) {d:?} is not associative"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Four quarter turns is a full turn, and the same the other way — which is
+    /// what makes `r r` a half turn and `r r r r` nothing at all.
+    #[test]
+    fn four_quarter_turns_come_back_to_where_they_started() {
+        for step in [Orientation::Rotate90, Orientation::Rotate270] {
+            let mut o = Orientation::Normal;
+            for _ in 0..4 {
+                o = o.then(step);
+            }
+            assert_eq!(o, Orientation::Normal, "four × {step:?}");
+        }
+        assert_eq!(
+            Orientation::Rotate90.then(Orientation::Rotate90),
+            Orientation::Rotate180
+        );
+        // A flip twice is a flip undone: the toolbar's flip rows are toggles
+        // because the group says they are, not because the button remembers.
+        for flip in [Orientation::FlipH, Orientation::FlipV] {
+            assert_eq!(flip.then(flip), Orientation::Normal, "{flip:?} twice");
+        }
+    }
+
+    /// [`Orientation::from_parts`] has to be the inverse of the two accessors
+    /// that took a transform apart, *and* it has to mean what their doc
+    /// comments say it means: mirror first, then the rotation on top.
+    #[test]
+    fn a_transform_survives_being_taken_apart_and_put_back() {
+        for o in Orientation::ALL {
+            assert_eq!(
+                Orientation::from_parts(o.mirrored(), o.rotation_degrees()),
+                o,
+                "{o:?}"
+            );
+            let mirror = match o.mirrored() {
+                true => Orientation::FlipH,
+                false => Orientation::Normal,
+            };
+            let turn = Orientation::from_parts(false, o.rotation_degrees());
+            assert!(
+                same_map(turn.then(mirror), o),
+                "{o:?} is not its rotation then its mirror"
+            );
+        }
+        // Out-of-range degrees wrap rather than panic — 360° is 0°.
+        assert_eq!(Orientation::from_parts(false, 360), Orientation::Normal);
+        assert_eq!(Orientation::from_parts(false, 450), Orientation::Rotate90);
+    }
+
     /// 0 and 9 are the two out-of-range values seen in the wild; both must
     /// degrade to "show it as it is", never to a panic or a wrong rotation.
     #[test]
@@ -335,7 +820,10 @@ mod tests {
             let o = Orientation::from_exif(value);
             let swaps = matches!(value, 5..=8);
             assert_eq!(o.swaps_axes(), swaps, "exif {value}");
-            assert_eq!(o.apply_to_size(100, 50), if swaps { (50, 100) } else { (100, 50) });
+            assert_eq!(
+                o.apply_to_size(100, 50),
+                if swaps { (50, 100) } else { (100, 50) }
+            );
         }
     }
 
@@ -406,10 +894,12 @@ mod tests {
     /// risk 7 — a build's codec list is a fact about the machine).
     ///
     /// The two float formats are the point: `exr` and `hdr` carry more range
-    /// than a screen has, and what lands here is whatever swscale makes of
-    /// that. It is not a tone map and §6 says so — a proper one is a Future
-    /// idea — so what is asserted is that the picture arrives, is the right
-    /// size, and is not one flat colour.
+    /// than a screen has, so they come down through [`tone_map_frame`]. Both
+    /// fixtures happen to be display-ranged — `testsrc2` never exceeds 1.0 —
+    /// which is its own assertion: the curve is the identity there, so what is
+    /// checked is that the picture arrives, is the right size, and is not one
+    /// flat colour. The range that needs a curve is
+    /// `a_high_range_still_rolls_off_instead_of_clipping`.
     #[test]
     fn the_m10_still_fixtures_decode_through_ffmpeg() {
         let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
@@ -427,6 +917,170 @@ mod tests {
                 .collect::<std::collections::HashSet<_>>();
             assert!(distinct.len() > 8, "{name}: {} colours", distinct.len());
         }
+    }
+
+    /// The whole float path, end to end, over a ramp that runs to 32× white —
+    /// the thing a clip cannot survive. Every assertion here is a promise the
+    /// curve makes: black stays black, the ramp stays a ramp, and the top of it
+    /// arrives as a *rolloff* rather than as one flat plateau of 255.
+    #[test]
+    fn a_high_range_still_rolls_off_instead_of_clipping() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("ramp.hdr");
+        let (w, h) = (64usize, 8usize);
+        // Squared so the ramp spends most of its width in the shadows and
+        // midtones, which is where an auto-exposure gets its answer wrong.
+        std::fs::write(
+            &path,
+            radiance_gray_ramp(w, h, |x| (x / (w as f32 - 1.0)).powi(2) * 32.0),
+        )
+        .expect("write hdr");
+
+        let still = decode_still(&path).expect("decode");
+        assert_eq!((still.width, still.height), (w as u32, h as u32));
+        assert_eq!(still.rgba.len(), w * h * 4);
+        assert_eq!(still.orientation, Orientation::Normal);
+
+        let row: Vec<u8> = still.rgba[..w * 4].chunks_exact(4).map(|p| p[0]).collect();
+        // A Radiance file has no alpha plane, so the picture is opaque.
+        assert!(still.rgba.chunks_exact(4).all(|p| p[3] == 255));
+        // Gray in, gray out: the map scales all three channels by one factor.
+        assert!(
+            still
+                .rgba
+                .chunks_exact(4)
+                .all(|p| p[0] == p[1] && p[1] == p[2]),
+            "the map skewed a hue that was never coloured"
+        );
+
+        // Black is black, and the bottom of the ramp is near it.
+        assert_eq!(row[0], 0, "{row:?}");
+        assert!(row[1] <= 8, "the shadows were lifted: {row:?}");
+        // Monotone, because the curve is.
+        assert!(row.windows(2).all(|p| p[0] <= p[1]), "{row:?}");
+        // The top arrives lit — an auto-exposure that answered with nothing
+        // would satisfy every check above.
+        assert!(row[w - 1] >= 250, "{row:?}");
+
+        // The point of the whole exercise: the brightest eighth of the ramp is
+        // still a ramp. A clip would hand back 255 for all of it.
+        let top = &row[w - w / 8..];
+        let distinct = top.iter().collect::<std::collections::HashSet<_>>();
+        assert!(distinct.len() >= 4, "the highlights plateaued: {top:?}");
+        assert!(top[0] < 255, "the highlights plateaued: {top:?}");
+    }
+
+    /// The curve's own algebra, without a decoder in the way: what `white`
+    /// means, that hue survives it, and where the bleach takes over.
+    #[test]
+    fn the_curve_lands_white_on_white_and_keeps_hue_below_the_knee() {
+        // `white` maps to exactly 1.0 — that is what makes it the white point.
+        let out = tone_map([4.0, 4.0, 4.0], 1.0, 4.0);
+        assert!((out[0] - 1.0).abs() < 1e-5, "{out:?}");
+        // And the origin is a fixed point with unit slope, so shadows are the
+        // exposure and nothing else.
+        assert_eq!(tone_map([0.0, 0.0, 0.0], 3.0, 4.0), [0.0, 0.0, 0.0]);
+        let dark = tone_map([0.001, 0.001, 0.001], 1.0, 4.0);
+        assert!((dark[0] / 0.001 - 1.0).abs() < 0.01, "{dark:?}");
+
+        // Below the bleach knee the channel ratios are untouched: this is the
+        // hue skew a per-channel Reinhard would have introduced.
+        let out = tone_map([0.4, 0.2, 0.1], 1.0, 8.0);
+        assert!((out[1] / out[0] - 0.5).abs() < 1e-5, "{out:?}");
+        assert!((out[2] / out[0] - 0.25).abs() < 1e-5, "{out:?}");
+
+        // Far over white, everything ends up at neutral white rather than at a
+        // fully saturated 1.0 in one channel.
+        let out = tone_map([400.0, 200.0, 100.0], 1.0, 4.0);
+        for c in out {
+            assert!((c - 1.0).abs() < 1e-4, "{out:?}");
+        }
+
+        // At the white point itself nothing is bleached yet — the ratios are
+        // still exact, it is only the top that walks to neutral.
+        let out = tone_map([4.0, 2.0, 1.0], 1.0, 4.0);
+        assert!(
+            (out[1] - 0.5).abs() < 1e-5 && (out[2] - 0.25).abs() < 1e-5,
+            "{out:?}"
+        );
+
+        // A white point of 1.0 is the identity, which is what a display-ranged
+        // float file gets — including its colours. Keying the bleach on output
+        // brightness instead of on distance over white bleached those, and the
+        // exr fixture is bright and saturated enough to have shown it.
+        for v in [0.0f32, 0.05, 0.3, 0.77, 1.0] {
+            let out = tone_map([v, v, v], 1.0, 1.0);
+            assert!((out[0] - v).abs() < 1e-6, "{v} -> {out:?}");
+        }
+        let out = tone_map([0.4995, 0.0022, 0.9929], 1.0, 1.0);
+        assert!((out[0] - 0.4995).abs() < 1e-6, "{out:?}");
+        assert!((out[2] - 0.9929).abs() < 1e-6, "{out:?}");
+
+        // Monotone all the way up, and never over 1 — to within the last bit of
+        // an f32, which is all `m * (t / m)` can promise once it has saturated.
+        let mut last = -1.0f32;
+        for i in 0..2000 {
+            let v = i as f32 * 0.05;
+            let out = tone_map([v, v, v], 1.0, 4.0);
+            assert!(out[0] >= last - 1e-6 && out[0] <= 1.0, "{v} -> {out:?}");
+            last = out[0];
+        }
+    }
+
+    /// NaN and −inf are things people really do write into an EXR. Neither may
+    /// become a bright pixel, and neither may poison the exposure the rest of
+    /// the picture is graded with.
+    #[test]
+    fn nonfinite_floats_are_not_colours() {
+        let out = tone_map([f32::NAN, f32::INFINITY, f32::NEG_INFINITY], 1.0, 4.0);
+        assert_eq!(out, [0.0, 0.0, 0.0]);
+
+        // Sixteen mid-gray pixels with a NaN and an infinity among them: the
+        // exposure the other fourteen get must still be a number.
+        let mut plane: Vec<u8> = (0..16).flat_map(|_| 0.5f32.to_le_bytes()).collect();
+        plane[..4].copy_from_slice(&f32::NAN.to_le_bytes());
+        plane[8..12].copy_from_slice(&f32::INFINITY.to_le_bytes());
+        let layout = FloatLayout {
+            alpha: false,
+            big_endian: false,
+        };
+        let planes = FloatPlanes {
+            layout,
+            rgb: [(&plane, 64), (&plane, 64), (&plane, 64)],
+            alpha: None,
+        };
+        // `at` hands back what the file said, sanitized where it is used.
+        assert!(planes.at(0, 0)[0].is_nan());
+        assert_eq!(planes.at(1, 0), [0.5, 0.5, 0.5, 1.0]);
+        let (exposure, white) = analyze(&planes, 16, 1);
+        assert!(
+            exposure.is_finite() && white.is_finite(),
+            "{exposure} {white}"
+        );
+    }
+
+    /// A grayscale Radiance (`.hdr`) file, flat RGBE scanlines, `f(x)` giving
+    /// the linear value of column `x`. Hand-built for the same reason
+    /// `jpeg_with_exif_orientation` is: the range under test is the range no
+    /// generator will emit for us.
+    fn radiance_gray_ramp(w: usize, h: usize, f: impl Fn(f32) -> f32) -> Vec<u8> {
+        let mut out = b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n".to_vec();
+        out.extend_from_slice(format!("-Y {h} +X {w}\n").as_bytes());
+        for _ in 0..h {
+            for x in 0..w {
+                let v = f(x as f32);
+                // RGBE: a shared exponent, and mantissas in 128..=255 for the
+                // brightest channel — `v = mantissa * 2^(e - 136)`.
+                if v < 1e-32 {
+                    out.extend_from_slice(&[0, 0, 0, 0]);
+                    continue;
+                }
+                let e = v.log2().floor() as i32 + 1;
+                let m = (v * 256.0 / (e as f32).exp2()).min(255.0) as u8;
+                out.extend_from_slice(&[m, m, m, (e + 128) as u8]);
+            }
+        }
+        out
     }
 
     /// A camera RAW decodes to its **embedded preview**, at the preview's own
@@ -455,15 +1109,23 @@ mod tests {
         let path = dir.path().join("shot2.nef");
         std::fs::write(
             &path,
-            raw::tiff_raw(6, &raw::jpeg_with_orientation(120, 80, 1), &raw::jpeg(16, 12)),
+            raw::tiff_raw(
+                6,
+                &raw::jpeg_with_orientation(120, 80, 1),
+                &raw::jpeg(16, 12),
+            ),
         )
         .expect("write");
-        assert_eq!(decode_still(&path).expect("decode").orientation, Orientation::Normal);
+        assert_eq!(
+            decode_still(&path).expect("decode").orientation,
+            Orientation::Normal
+        );
 
         // And a RAW with nothing in it to show says so, rather than failing as
         // a decode of the sensor data.
         let path = dir.path().join("bare.dng");
-        std::fs::write(&path, b"II\x2a\x00\x08\x00\x00\x00\x00\x00\x00\x00\x00\x00").expect("write");
+        std::fs::write(&path, b"II\x2a\x00\x08\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+            .expect("write");
         let Err(err) = decode_still(&path) else {
             panic!("a RAW with no preview must be refused");
         };
