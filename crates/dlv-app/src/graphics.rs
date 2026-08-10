@@ -143,9 +143,13 @@ impl Gfx {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("egui"),
             });
-        let user_buffers =
-            self.renderer
-                .update_buffers(&self.device, &self.queue, &mut encoder, &primitives, &screen);
+        let user_buffers = self.renderer.update_buffers(
+            &self.device,
+            &self.queue,
+            &mut encoder,
+            &primitives,
+            &screen,
+        );
         {
             let rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("egui"),

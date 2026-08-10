@@ -44,10 +44,7 @@ pub fn draw(painter: &Painter, area: Rect, waveform: &Waveform, progress: f32) {
     // The zero line is always drawn: it is what an empty or silent file looks
     // like, and it is the thing the playhead crosses.
     painter.line_segment(
-        [
-            egui::pos2(rect.left(), mid),
-            egui::pos2(rect.right(), mid),
-        ],
+        [egui::pos2(rect.left(), mid), egui::pos2(rect.right(), mid)],
         egui::Stroke::new(1.0, Color32::from_rgb(46, 46, 56)),
     );
 
@@ -61,7 +58,9 @@ pub fn draw(painter: &Painter, area: Rect, waveform: &Waveform, progress: f32) {
             // Each column summarises the bucket range it covers, so zooming
             // the window never invents detail or drops a transient.
             let lo = c * peaks.len() / columns;
-            let hi = ((c + 1) * peaks.len() / columns).max(lo + 1).min(peaks.len());
+            let hi = ((c + 1) * peaks.len() / columns)
+                .max(lo + 1)
+                .min(peaks.len());
             let mut min = 0i32;
             let mut max = 0i32;
             for &(a, b) in &peaks[lo..hi] {
@@ -94,10 +93,7 @@ pub fn draw(painter: &Painter, area: Rect, waveform: &Waveform, progress: f32) {
         Color32::from_rgba_unmultiplied(ACCENT.r(), ACCENT.g(), ACCENT.b(), 26),
     );
     painter.line_segment(
-        [
-            egui::pos2(x, rect.top()),
-            egui::pos2(x, rect.bottom()),
-        ],
+        [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
         egui::Stroke::new(1.5, ACCENT),
     );
     painter.circle_filled(egui::pos2(x, rect.top()), 3.0, ACCENT);

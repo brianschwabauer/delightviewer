@@ -247,12 +247,7 @@ impl FrameRenderer {
         Ok(&self.rgba)
     }
 
-    fn upload(
-        &self,
-        f: &Nv12Frame,
-        window: [f32; 4],
-        grade: &GradeParams,
-    ) -> wgpu::BindGroup {
+    fn upload(&self, f: &Nv12Frame, window: [f32; 4], grade: &GradeParams) -> wgpu::BindGroup {
         let make = |label: &str, w: u32, h: u32, format: wgpu::TextureFormat| {
             self.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
@@ -269,7 +264,12 @@ impl FrameRenderer {
                 view_formats: &[],
             })
         };
-        let y_tex = make("dlv-export-y", f.width, f.height, wgpu::TextureFormat::R8Unorm);
+        let y_tex = make(
+            "dlv-export-y",
+            f.width,
+            f.height,
+            wgpu::TextureFormat::R8Unorm,
+        );
         let uv_tex = make(
             "dlv-export-uv",
             f.width / 2,

@@ -493,9 +493,11 @@ impl Player {
             self.published = Some(published);
             self.awaiting_until = None;
         }
-        Some(self.converter.convert(device, queue, renderer, &frame, grade))
+        Some(
+            self.converter
+                .convert(device, queue, renderer, &frame, grade),
+        )
     }
-
 
     // ── Transport commands ─────────────────────────────────────────────────
 
@@ -837,12 +839,7 @@ mod tests {
         p.update(0, t0, true, 1.0);
         p.update(40_000, t0 + Duration::from_millis(40), true, 1.0);
         // Half a frame later the handle is *between* the two, not on either.
-        let mid = p.update(
-            40_000,
-            t0 + Duration::from_millis(60),
-            true,
-            1.0,
-        );
+        let mid = p.update(40_000, t0 + Duration::from_millis(60), true, 1.0);
         assert!(mid > 40_000 && mid < 80_000, "{mid}");
         // …and it never runs more than one frame past what has been decoded,
         // however long the next one takes to arrive.

@@ -468,7 +468,9 @@ mod tests {
                 created: Some(std::time::SystemTime::UNIX_EPOCH),
                 ..Default::default()
             };
-            let hit = draw_bar(ui.painter(), area(), &meta, 2, 42).dates.expect("dates");
+            let hit = draw_bar(ui.painter(), area(), &meta, 2, 42)
+                .dates
+                .expect("dates");
             assert!(hit.right() <= area().right() - MARGIN + 0.01, "{hit:?}");
             assert!(hit.left() > area().center().x, "dates belong on the right");
             assert!(hit.top() >= area().top() && hit.bottom() <= area().top() + HEIGHT + 0.01);
@@ -492,7 +494,9 @@ mod tests {
             };
             // Narrow enough that the two groups genuinely compete.
             let narrow = Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(560.0, 400.0));
-            let hit = draw_bar(ui.painter(), narrow, &meta, 9, 250).dates.expect("dates");
+            let hit = draw_bar(ui.painter(), narrow, &meta, 9, 250)
+                .dates
+                .expect("dates");
             assert!(
                 hit.left() > narrow.left(),
                 "the dates were pushed off {hit:?}"
@@ -585,7 +589,9 @@ mod tests {
                 modified: Some(std::time::SystemTime::UNIX_EPOCH),
                 ..raw.clone()
             };
-            let hit = draw_bar(ui.painter(), area(), &meta, 0, 1).dates.expect("dates");
+            let hit = draw_bar(ui.painter(), area(), &meta, 0, 1)
+                .dates
+                .expect("dates");
             assert!(hit.right() <= area().right() - MARGIN + 0.01, "{hit:?}");
         });
     }
@@ -651,10 +657,16 @@ mod tests {
             petg_grams: Some(40.2),
             unit_assumed: true,
         });
-        assert_eq!(dimension_field(&meta).as_deref(), Some("120 × 80.4 × 45.3 mm"));
+        assert_eq!(
+            dimension_field(&meta).as_deref(),
+            Some("120 × 80.4 × 45.3 mm")
+        );
         let facts = meta.model.expect("facts");
         assert_eq!(facts.triangle_field(), "12\u{2009}480 triangles");
-        assert_eq!(facts.volume_field().as_deref(), Some("31.7 cm³ · 39.3 g PLA"));
+        assert_eq!(
+            facts.volume_field().as_deref(),
+            Some("31.7 cm³ · 39.3 g PLA")
+        );
 
         // …and it draws, which is what the glyph test above is protecting.
         let ctx = egui::Context::default();
@@ -681,7 +693,11 @@ mod tests {
             }),
             ..Meta::default()
         };
-        assert_eq!(dimension_field(&meta), None, "a sheet is not a picture's size");
+        assert_eq!(
+            dimension_field(&meta),
+            None,
+            "a sheet is not a picture's size"
+        );
         let facts = meta.font.clone().expect("facts");
         assert_eq!(facts.name_field(), "Caveat Regular");
         assert_eq!(facts.glyph_field(), "254 glyphs");

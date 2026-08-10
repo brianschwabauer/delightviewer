@@ -165,7 +165,10 @@ mod tests {
     /// key could not do — and on the marked frame it takes the mark back.
     #[test]
     fn the_start_mark_moves_and_toggles() {
-        assert_eq!(start_cut(Some(1_000_000), 2_000_000), CutPress::Mark(2_000_000));
+        assert_eq!(
+            start_cut(Some(1_000_000), 2_000_000),
+            CutPress::Mark(2_000_000)
+        );
         assert_eq!(start_cut(Some(1_000_000), 1_000_000), CutPress::Cancel);
         assert_eq!(start_cut(Some(1_000_000), 1_001_000), CutPress::Cancel);
     }
@@ -181,7 +184,6 @@ mod tests {
         ));
     }
 
-
     /// Every character the strip can print has to exist in egui's default
     /// font — a missing glyph is a tofu box, not a compile error.
     #[test]
@@ -191,10 +193,7 @@ mod tests {
             cuts: vec![(1_000_000, 1_500_000)],
             ..Default::default()
         };
-        for text in [
-            caption(&doc, D, None),
-            caption(&doc, D, Some(1_200_000)),
-        ] {
+        for text in [caption(&doc, D, None), caption(&doc, D, Some(1_200_000))] {
             for ch in text.chars() {
                 assert!(
                     ch.is_ascii() || ch == '·',
@@ -221,5 +220,4 @@ mod tests {
         // next keystroke is about.
         assert!(caption(&doc, D, Some(1_200_000)).starts_with("Cut from 0:01.2"));
     }
-
 }

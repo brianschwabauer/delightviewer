@@ -224,12 +224,7 @@ pub fn draw(painter: &Painter, area: Rect, menu: &Menu, keymap: &Keymap) {
             painter.rect_filled(
                 r,
                 CornerRadius::same(5),
-                Color32::from_rgba_unmultiplied(
-                    255,
-                    255,
-                    255,
-                    (18.0 * warm + 14.0 * press) as u8,
-                ),
+                Color32::from_rgba_unmultiplied(255, 255, 255, (18.0 * warm + 14.0 * press) as u8),
             );
         }
         let ink = if active {
@@ -246,7 +241,10 @@ pub fn draw(painter: &Painter, area: Rect, menu: &Menu, keymap: &Keymap) {
                 Stroke::new(1.6, ACCENT),
             );
             painter.line_segment(
-                [egui::pos2(c.x - 1.0, c.y + 3.0), egui::pos2(c.x + 4.0, c.y - 3.5)],
+                [
+                    egui::pos2(c.x - 1.0, c.y + 3.0),
+                    egui::pos2(c.x + 4.0, c.y - 3.5),
+                ],
                 Stroke::new(1.6, ACCENT),
             );
         }
@@ -293,7 +291,12 @@ mod tests {
         let ctx = egui::Context::default();
         let mut out = None;
         let _ = ctx.run_ui(Default::default(), |ui| {
-            out = Some(layout(ui.painter(), AREA, menu, &Keymap::default_bindings()));
+            out = Some(layout(
+                ui.painter(),
+                AREA,
+                menu,
+                &Keymap::default_bindings(),
+            ));
         });
         out.expect("layout")
     }
@@ -316,12 +319,19 @@ mod tests {
     fn every_row_is_a_target_and_the_rules_are_not() {
         let l = laid_out(&menu());
         assert_eq!(l.rows.len(), 3, "three commands, one rule");
-        assert_eq!(l.rows.iter().map(|(i, _)| *i).collect::<Vec<_>>(), vec![0, 2, 3]);
+        assert_eq!(
+            l.rows.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
+            vec![0, 2, 3]
+        );
         for (i, r) in &l.rows {
             assert!(l.plate.contains(r.center()), "row {i} is off the plate");
             assert_eq!(hit(&l, r.center()), Some(*i));
         }
-        assert_eq!(hit(&l, l.plate.left_top()), None, "the plate edge is not a row");
+        assert_eq!(
+            hit(&l, l.plate.left_top()),
+            None,
+            "the plate edge is not a row"
+        );
     }
 
     /// The rule the rest of the chrome follows, on the menu's rows too:
@@ -371,6 +381,10 @@ mod tests {
         let mut m = menu();
         m.at = egui::pos2(870.0, 596.0);
         let l = laid_out(&m);
-        assert!(AREA.contains_rect(l.plate), "{:?} escaped {AREA:?}", l.plate);
+        assert!(
+            AREA.contains_rect(l.plate),
+            "{:?} escaped {AREA:?}",
+            l.plate
+        );
     }
 }

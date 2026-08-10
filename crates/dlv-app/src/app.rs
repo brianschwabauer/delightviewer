@@ -511,9 +511,7 @@ fn parse_drag(arg: Option<&str>, hand: bool) -> Option<Step> {
         .filter_map(|s| s.trim().parse::<f32>().ok())
         .collect();
     match parts[..] {
-        [x1, y1, x2, y2] if hand => {
-            Some(Step::HandDrag(egui::pos2(x1, y1), egui::pos2(x2, y2)))
-        }
+        [x1, y1, x2, y2] if hand => Some(Step::HandDrag(egui::pos2(x1, y1), egui::pos2(x2, y2))),
         [x1, y1, x2, y2] => Some(Step::Drag(egui::pos2(x1, y1), egui::pos2(x2, y2))),
         _ => None,
     }
@@ -1573,6 +1571,14 @@ impl App {
                 }
                 Msg::Failed(path, e) => {
                     log::warn!("{}: {e}", path.display());
+                    // A page render that failed is a render the view is still
+                    // waiting for, and it waits for exactly one at a time: left
+                    // set, it takes zoom and page navigation down with it for
+                    // the rest of the document. The error is shown *and* the
+                    // wait is ended, so the next gesture can ask again.
+                    if let Some(view) = self.vector.as_mut().filter(|v| v.path == path) {
+                        view.failed();
+                    }
                     if path == current {
                         self.error = Some(e);
                     }
@@ -1689,7 +1695,8 @@ impl App {
                     }
                 });
                 let Some(gfx) = &self.gfx else { return };
-                let aspect = gfx.surface_config.width as f32 / gfx.surface_config.height.max(1) as f32;
+                let aspect =
+                    gfx.surface_config.width as f32 / gfx.surface_config.height.max(1) as f32;
                 self.model = Some(crate::mesh::ModelView::new(
                     &gfx.device,
                     path.clone(),
@@ -2407,10 +2414,8 @@ impl App {
                 let device = gfx.device.clone();
                 let flip = cmd == Command::FlipSection;
                 let Some(view) = &mut self.model else {
-                    self.toasts.notify(
-                        "Only a 3D model can be cut open".to_string(),
-                        false,
-                    );
+                    self.toasts
+                        .notify("Only a 3D model can be cut open".to_string(), false);
                     return;
                 };
                 let said = if flip {
@@ -2623,13 +2628,8 @@ impl App {
         let (Some(view), Some(gfx)) = (&mut self.model, &mut self.gfx) else {
             return;
         };
-        let Some(tex) = view.render(
-            &gfx.device,
-            &gfx.queue,
-            &mut gfx.renderer,
-            width,
-            height,
-        ) else {
+        let Some(tex) = view.render(&gfx.device, &gfx.queue, &mut gfx.renderer, width, height)
+        else {
             return;
         };
         self.image = Some(Texture {
@@ -2739,7 +2739,8 @@ impl App {
                 (_, true, _) => {
                     if let (Some(from), Some(to)) = (view.drag_from, p.pos) {
                         if p.shift {
-                            view.orbit.pan_by(to.x - from.x, to.y - from.y, viewport_height);
+                            view.orbit
+                                .pan_by(to.x - from.x, to.y - from.y, viewport_height);
                         } else {
                             view.orbit.orbit_by(to.x - from.x, to.y - from.y);
                         }
@@ -4698,7 +4699,9 @@ impl App {
     /// advanced one never disagree about the default: the source's own format,
     /// the versioned name, nothing muted.
     fn open_save_as(&mut self, image_tab: bool) {
-        let Some(mut d) = self.new_save_as() else { return };
+        let Some(mut d) = self.new_save_as() else {
+            return;
+        };
         // Blocked on the row the source would have opened on: step off it, or
         // the dialog opens on something Enter cannot do.
         if !d.row_enabled(d.row()) {
@@ -4862,8 +4865,7 @@ impl App {
                 state.tool = Tool::Pan;
             }
         }
-        self.toasts
-            .notify(format!("Removed {}", sig.label), false);
+        self.toasts.notify(format!("Removed {}", sig.label), false);
     }
 
     /// Open the modal. It is reachable from the dropdown's last row, from `n`
@@ -4928,7 +4930,9 @@ impl App {
         use ui::signature::Target;
 
         let Some(pos) = pointer.pos else { return true };
-        let Some(pad) = &self.sigpad else { return false };
+        let Some(pad) = &self.sigpad else {
+            return false;
+        };
         let target = ui::signature::hit(area, pad, pos);
         let covers = ui::signature::covers(area, pad, pos);
         let canvas = ui::signature::layout(area, pad).canvas;
@@ -4967,8 +4971,11 @@ impl App {
                     }
                 }
                 Some(t) => {
-                    self.bar_press =
-                        Some((ui::editbar::Hit::ExportRow(ui::signature::hover_id(t)), Instant::now(), false));
+                    self.bar_press = Some((
+                        ui::editbar::Hit::ExportRow(ui::signature::hover_id(t)),
+                        Instant::now(),
+                        false,
+                    ));
                 }
                 // A click outside the card closes it — the same thing clicking
                 // off any modal does, and nothing is lost that was not going to
@@ -5091,7 +5098,10 @@ impl App {
             Some(saver) => saver.peek_page_set(&path, ext, pages),
             None => {
                 let dir = path.parent().unwrap_or_else(|| Path::new("."));
-                let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("untitled");
+                let stem = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("untitled");
                 dlv_doc::naming::next_versioned_set(dir, stem, ext, pages, &[])
             }
         }
@@ -5258,7 +5268,9 @@ impl App {
             }
             return;
         }
-        let Some(mut d) = self.new_save_as() else { return };
+        let Some(mut d) = self.new_save_as() else {
+            return;
+        };
         if !d.select(name) {
             return;
         }
@@ -5793,8 +5805,7 @@ impl App {
         let Some(state) = &self.edit else { return };
         let path = state.path.clone();
         let Some(view) = &self.model else {
-            self.toasts
-                .notify("No model on screen".to_string(), true);
+            self.toasts.notify("No model on screen".to_string(), true);
             return;
         };
         let (size, scale) = crate::turntable::render_size(view.size, format);
@@ -5952,7 +5963,13 @@ impl App {
         let has_video = info.has_video && !matches!(container, Container::Audio(_));
         self.ensure_saver();
         let Some(saver) = &mut self.saver else { return };
-        let (dest, overwrite) = resolve(saver, &path, dest, container.ext(), self.screenshot.as_ref());
+        let (dest, overwrite) = resolve(
+            saver,
+            &path,
+            dest,
+            container.ext(),
+            self.screenshot.as_ref(),
+        );
         let name = dest
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -6130,6 +6147,21 @@ impl App {
                 // The page number is kept and handed to the new view.
                 self.restore_page = self.vector.as_ref().map(|v| v.page);
                 self.close_vector();
+                // The transport is keyed on the path, and an overwrite does not
+                // change the path: `Player::open` sees the file it already has
+                // open and returns, so the decoder, the duration and the frames
+                // would all still be the *old* file's until you navigated away
+                // and back. Closing first makes the reload a real reopen — for
+                // an audio-only document too, where there is no picture to give
+                // it away.
+                if let (Some(player), Some(gfx)) = (&mut self.player, &mut self.gfx) {
+                    player.close(&mut gfx.renderer);
+                    // Closing freed the converted frame's texture; nothing may
+                    // go on holding that id (the trap `close_vector` avoids).
+                    if self.outgoing.as_ref().is_some_and(|t| t._handle.is_none()) {
+                        self.outgoing = None;
+                    }
+                }
                 self.library.request(&dest);
                 self.image = None;
                 self.swapped_at = None;
@@ -6165,7 +6197,12 @@ impl App {
         fn canonical(p: &Path) -> PathBuf {
             p.canonicalize().unwrap_or_else(|_| p.to_path_buf())
         }
-        let Some(dir) = self.siblings.current().and_then(Path::parent).map(canonical) else {
+        let Some(dir) = self
+            .siblings
+            .current()
+            .and_then(Path::parent)
+            .map(canonical)
+        else {
             return;
         };
         let mut added = false;
@@ -6601,7 +6638,11 @@ impl App {
             ui::transport::timecode(print.state().duration_us),
             print.layer() + 1,
             print.layer_count(),
-            if print.is_playing() { "playing" } else { "paused" },
+            if print.is_playing() {
+                "playing"
+            } else {
+                "paused"
+            },
             print.state().rate
         );
     }
@@ -6684,7 +6725,11 @@ impl App {
                     // four rows below "box" reads as two unrelated groups.
                     if Some(tool) == state.media.shape_slot().map(|_| state.shape) {
                         tools.extend(
-                            state.media.shapes().into_iter().filter(|t| *t != state.shape),
+                            state
+                                .media
+                                .shapes()
+                                .into_iter()
+                                .filter(|t| *t != state.shape),
                         );
                     }
                 }
@@ -7793,8 +7838,7 @@ impl App {
                     *t += input.pointer_delta.x.abs() + input.pointer_delta.y.abs();
                 }
             }
-            input.secondary_released
-                && self.secondary_travel.take().is_some_and(|t| t < CLICK_SLOP)
+            input.secondary_released && self.secondary_travel.take().is_some_and(|t| t < CLICK_SLOP)
         } else {
             self.secondary_travel = None;
             input.secondary_pressed
@@ -8011,8 +8055,7 @@ impl App {
                         // field's in view mode (§6 M8). They are never both.
                         if let Some(pad) = &mut self.sigpad {
                             pad.name = text.clone();
-                        } else if let Some(entry) =
-                            self.edit.as_mut().and_then(|s| s.text.as_mut())
+                        } else if let Some(entry) = self.edit.as_mut().and_then(|s| s.text.as_mut())
                         {
                             entry.text = text.clone();
                         } else if let Some(entry) = &mut self.field_entry {
@@ -8462,10 +8505,18 @@ impl App {
         // still an answer, so it is committed rather than thrown away. Restated
         // every frame from the view, the rule `EditState::page` follows.
         let on_page = self.vector.as_ref().map(|v| v.page);
-        if self.field_entry.as_ref().is_some_and(|e| Some(e.page) != on_page) {
+        if self
+            .field_entry
+            .as_ref()
+            .is_some_and(|e| Some(e.page) != on_page)
+        {
             self.close_field(true);
         }
-        if self.field_choices.as_ref().is_some_and(|c| Some(c.page) != on_page) {
+        if self
+            .field_choices
+            .as_ref()
+            .is_some_and(|c| Some(c.page) != on_page)
+        {
             self.field_choices = None;
         }
         let pointer = scripted.unwrap_or(crate::edit::Pointer {
@@ -8484,7 +8535,9 @@ impl App {
             return false;
         };
         let (page, spots) = {
-            let Some(view) = &self.vector else { return false };
+            let Some(view) = &self.vector else {
+                return false;
+            };
             (
                 view.page,
                 ui::formfill::spots(&mapping, view.info.fields_on(view.page)),
@@ -8553,9 +8606,10 @@ impl App {
         if pointer.pressed {
             // A press away from the open editor lands what is in it, the same
             // way clicking off the page number and the annotation field do.
-            let elsewhere = self.field_entry.as_ref().is_some_and(|e| {
-                Some(e.index) != over.and_then(|i| spots.get(i)).map(|s| s.index)
-            });
+            let elsewhere = self
+                .field_entry
+                .as_ref()
+                .is_some_and(|e| Some(e.index) != over.and_then(|i| spots.get(i)).map(|s| s.index));
             if elsewhere {
                 self.close_field(true);
             }
@@ -8594,7 +8648,11 @@ impl App {
                 // Primed with whatever the field holds — the document's own
                 // answer if it has one, and the unsaved one over the top of it
                 // if somebody has already typed here.
-                let text = match self.edit.as_ref().and_then(|s| s.doc.fill_for(page, field.index)) {
+                let text = match self
+                    .edit
+                    .as_ref()
+                    .and_then(|s| s.doc.fill_for(page, field.index))
+                {
                     Some(FillValue::Text(t)) => t.clone(),
                     _ => field.value.clone(),
                 };
@@ -8642,7 +8700,11 @@ impl App {
     /// Is this button on right now — the unsaved answer if there is one, and
     /// the file's own state otherwise.
     fn field_state(&self, page: usize, field: &dlv_doc::form::Field) -> bool {
-        match self.edit.as_ref().and_then(|s| s.doc.fill_for(page, field.index)) {
+        match self
+            .edit
+            .as_ref()
+            .and_then(|s| s.doc.fill_for(page, field.index))
+        {
             Some(dlv_doc::edit::FillValue::Toggle(on)) => *on,
             _ => field.checked,
         }
@@ -8727,9 +8789,8 @@ impl App {
                 self.scrub = None;
                 return true;
             }
-            self.scrub = (strip_alpha > 0.01
-                && bar.expand2(egui::vec2(4.0, 10.0)).contains(pos))
-            .then_some(Scrub::Transport);
+            self.scrub = (strip_alpha > 0.01 && bar.expand2(egui::vec2(4.0, 10.0)).contains(pos))
+                .then_some(Scrub::Transport);
         }
         if self.scrub != Some(Scrub::Transport) {
             return false;
@@ -9174,9 +9235,10 @@ impl App {
                     Some(i) => (Some(i), self.field_hovers.hover(i)),
                     None => (None, 0.0),
                 };
-                let open = self.field_entry.as_ref().and_then(|entry| {
-                    placed.iter().position(|p| p.field.index == entry.index)
-                });
+                let open = self
+                    .field_entry
+                    .as_ref()
+                    .and_then(|entry| placed.iter().position(|p| p.field.index == entry.index));
                 ui::formfill::draw(
                     painter,
                     &placed,
@@ -9281,7 +9343,11 @@ impl App {
             let edit_mode = self.edit_mode;
             let looping = self.looping;
             if let Some(print) = self.model.as_ref().and_then(|v| v.print.as_ref()) {
-                let alpha = if edit_mode { 1.0 } else { print.strip_alpha(now) };
+                let alpha = if edit_mode {
+                    1.0
+                } else {
+                    print.strip_alpha(now)
+                };
                 let layers = print.layer_fractions();
                 let mut state = print.state();
                 state.looping = looping;
@@ -9583,9 +9649,8 @@ impl App {
             self.close_field(false);
             return;
         }
-        let landed = ui.input(|i| {
-            i.key_pressed(egui::Key::Enter) && (!multiline || i.modifiers.command)
-        });
+        let landed =
+            ui.input(|i| i.key_pressed(egui::Key::Enter) && (!multiline || i.modifiers.command));
         if landed {
             self.close_field(true);
             return;
@@ -9810,9 +9875,7 @@ impl App {
         if let Some((page, count)) = self.pages() {
             let warmth = self.hovers.hover(ui::editbar::Hit::Page);
             let typing = self.page_field.is_some();
-            if let Some(rect) =
-                ui::pagejump::draw(&painter, area, page, count, warmth, typing)
-            {
+            if let Some(rect) = ui::pagejump::draw(&painter, area, page, count, warmth, typing) {
                 if !typing {
                     ui::pagejump::tooltip(&painter, rect, count, warmth);
                 }
@@ -10415,7 +10478,13 @@ mod tests {
         // …and the source's own name is how Save-as spells "overwrite", now
         // that `S` opens the dialog instead of replacing the file outright.
         assert_eq!(
-            resolve(&mut saver, &source, Dest::Exact(source.clone()), "png", None),
+            resolve(
+                &mut saver,
+                &source,
+                Dest::Exact(source.clone()),
+                "png",
+                None
+            ),
             (source, true)
         );
     }
@@ -10546,13 +10615,24 @@ mod tests {
     fn a_file_stamp_moves_when_the_file_does() {
         let dir = tempfile::tempdir().expect("tmp");
         let path = dir.path().join("icon.svg");
-        assert_eq!(file_stamp(&path), None, "a file that is not there has no stamp");
+        assert_eq!(
+            file_stamp(&path),
+            None,
+            "a file that is not there has no stamp"
+        );
         std::fs::write(&path, "<svg/>").expect("write");
         let first = file_stamp(&path).expect("a stamp");
         std::fs::write(&path, "<svg></svg>").expect("rewrite");
         let second = file_stamp(&path).expect("a stamp");
-        assert_ne!(first, second, "a rewrite that changed the length was missed");
-        assert_eq!(second, file_stamp(&path).expect("a stamp"), "and it is stable");
+        assert_ne!(
+            first, second,
+            "a rewrite that changed the length was missed"
+        );
+        assert_eq!(
+            second,
+            file_stamp(&path).expect("a stamp"),
+            "and it is stable"
+        );
     }
 
     /// animated still goes to the **animated** bake and not to the clip walk,
@@ -10729,4 +10809,3 @@ mod tests {
         assert!(state.tick(&ctx, now, &doc, true).is_none());
     }
 }
-

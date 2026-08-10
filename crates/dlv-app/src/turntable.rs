@@ -233,8 +233,9 @@ impl Plan {
         match self.motion {
             Motion::Turntable => 0,
             // Never the whole file, however short the duration is asked to be.
-            Motion::Print => ((self.format.fps() as f32 * HOLD_S) as u32)
-                .min(self.frames().saturating_sub(1)),
+            Motion::Print => {
+                ((self.format.fps() as f32 * HOLD_S) as u32).min(self.frames().saturating_sub(1))
+            }
         }
     }
 
@@ -273,7 +274,11 @@ pub fn args(plan: &Plan, dest: &Path) -> Vec<String> {
         .map(|s| s.to_string())
         .collect();
     let (w, h) = plan.size;
-    a.extend(["-f", "rawvideo", "-pix_fmt", "rgba"].iter().map(|s| s.to_string()));
+    a.extend(
+        ["-f", "rawvideo", "-pix_fmt", "rgba"]
+            .iter()
+            .map(|s| s.to_string()),
+    );
     a.push("-s".into());
     a.push(format!("{w}x{h}"));
     a.push("-framerate".into());
@@ -305,9 +310,18 @@ pub fn args(plan: &Plan, dest: &Path) -> Vec<String> {
             a.extend(["-loop", "0"].iter().map(|s| s.to_string()));
         }
         TurnFormat::Webp => a.extend(
-            ["-c:v", "libwebp_anim", "-lossless", "0", "-q:v", "82", "-loop", "0"]
-                .iter()
-                .map(|s| s.to_string()),
+            [
+                "-c:v",
+                "libwebp_anim",
+                "-lossless",
+                "0",
+                "-q:v",
+                "82",
+                "-loop",
+                "0",
+            ]
+            .iter()
+            .map(|s| s.to_string()),
         ),
     }
     a.extend(["-f", plan.format.muxer()].iter().map(|s| s.to_string()));
@@ -384,8 +398,8 @@ pub fn run(
             let (orbit, reveal) = match plan.motion {
                 Motion::Turntable => {
                     let mut orbit = plan.orbit;
-                    orbit.azimuth = plan.orbit.azimuth
-                        + std::f32::consts::TAU * i as f32 / frames as f32;
+                    orbit.azimuth =
+                        plan.orbit.azimuth + std::f32::consts::TAU * i as f32 / frames as f32;
                     (orbit, plan.reveal)
                 }
                 Motion::Print => (plan.orbit, print_reveal(&plan.scene, plan, i)),
@@ -411,7 +425,9 @@ pub fn run(
         Ok(())
     })();
     drop(stdin);
-    let status = child.wait().map_err(|e| format!("waiting for ffmpeg: {e}"))?;
+    let status = child
+        .wait()
+        .map_err(|e| format!("waiting for ffmpeg: {e}"))?;
     let _ = drain.join();
     let last_error = errors.join().unwrap_or_default();
     if let Err(e) = walk {

@@ -12,7 +12,7 @@ members = [
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
-repository = "https://github.com/bschwabauer/delightviewer"
+repository = "https://github.com/brianschwabauer/delightviewer"
 
 [workspace.lints.rust]
 unsafe_code = "warn" # dv-media overrides: ffmpeg FFI lives there

@@ -167,7 +167,15 @@ pub fn draw(painter: &Painter, area: Rect, state: &EditState) {
             );
         }
         let knob = egui::pos2(t.left() + t.width() * f, t.center().y);
-        painter.circle_filled(knob, KNOB_R, if focused { TEXT } else { Color32::from_gray(190) });
+        painter.circle_filled(
+            knob,
+            KNOB_R,
+            if focused {
+                TEXT
+            } else {
+                Color32::from_gray(190)
+            },
+        );
         if focused {
             painter.circle_stroke(knob, KNOB_R + 2.0, Stroke::new(1.0, ACCENT));
         }
@@ -231,8 +239,8 @@ mod tests {
         for i in 0..SLIDERS.len() {
             let t = track(panel, i);
             for x in [
-                panel.left() + CARD_PADDING + 2.0, // the label
-                t.center().x,                      // the track
+                panel.left() + CARD_PADDING + 2.0,  // the label
+                t.center().x,                       // the track
                 panel.right() - CARD_PADDING - 2.0, // the value
             ] {
                 assert_eq!(
@@ -253,7 +261,10 @@ mod tests {
         let mut g = dlv_doc::grade::GradeParams::default();
         SLIDERS[0].nudge(&mut g, 20.0);
         SLIDERS[1].nudge(&mut g, 20.0);
-        assert!(SLIDERS[0].reset(&mut g), "a moved slider reports the change");
+        assert!(
+            SLIDERS[0].reset(&mut g),
+            "a moved slider reports the change"
+        );
         assert_eq!(SLIDERS[0].value(&g), SLIDERS[0].value(&Default::default()));
         assert_ne!(SLIDERS[1].value(&g), SLIDERS[1].value(&Default::default()));
         // An untouched slider is not a change, so it is not an undo step.

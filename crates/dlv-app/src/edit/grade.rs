@@ -641,7 +641,10 @@ mod tests {
             nudge(&mut state, 1.0);
         }
         assert!((state.doc.grade.exposure - 3.0).abs() < 1e-9);
-        assert!(!nudge(&mut state, 1.0), "a pinned slider still reports change");
+        assert!(
+            !nudge(&mut state, 1.0),
+            "a pinned slider still reports change"
+        );
     }
 
     #[test]
@@ -683,11 +686,8 @@ mod tests {
             eprintln!("cpu_matches_gpu: no wgpu adapter — skipped");
             return;
         };
-        let mut renderer = egui_wgpu::Renderer::new(
-            &device,
-            FORMAT,
-            egui_wgpu::RendererOptions::default(),
-        );
+        let mut renderer =
+            egui_wgpu::Renderer::new(&device, FORMAT, egui_wgpu::RendererOptions::default());
         let mut preview = GradePreview::new(&device);
         let (w, h, source) = gradient();
 
@@ -737,7 +737,13 @@ mod tests {
                     params,
                 )
                 .expect("a non-identity grade renders");
-            let gpu = read_back(&device, &queue, preview.target_texture().expect("target"), w, h);
+            let gpu = read_back(
+                &device,
+                &queue,
+                preview.target_texture().expect("target"),
+                w,
+                h,
+            );
 
             let mut cpu = source.clone();
             dlv_doc::grade::apply(&mut cpu, params);
@@ -759,19 +765,20 @@ mod tests {
                 }
             }
         }
-        eprintln!("cpu_matches_gpu: {} cases, worst delta {worst}/255", cases.len());
+        eprintln!(
+            "cpu_matches_gpu: {} cases, worst delta {worst}/255",
+            cases.len()
+        );
         assert!(worst <= 2, "grade drifted by {worst}/255 — {worst_case}");
     }
 
     /// A device with no surface. `None` when this machine has no adapter.
     fn headless() -> Option<(wgpu::Device, wgpu::Queue)> {
-        let instance = wgpu::Instance::new(
-            wgpu::InstanceDescriptor::new_without_display_handle_from_env(),
-        );
-        let adapter = pollster::block_on(
-            instance.request_adapter(&wgpu::RequestAdapterOptions::default()),
-        )
-        .ok()?;
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+                .ok()?;
         pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()
     }
 

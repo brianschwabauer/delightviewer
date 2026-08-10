@@ -530,13 +530,14 @@ fn marshal_options(out: &mut Vec<u8>, filter: &[&str]) {
         pad_to(out, 4);
         (out.len() + 4).next_multiple_of(8)
     };
-    let entry = |dict: &mut Vec<u8>, base: usize, key: &str, write: &dyn Fn(&mut Vec<u8>, usize)| {
-        while !(base + dict.len()).is_multiple_of(8) {
-            dict.push(0);
-        }
-        marshal_string_at(dict, base, key);
-        write(dict, base);
-    };
+    let entry =
+        |dict: &mut Vec<u8>, base: usize, key: &str, write: &dyn Fn(&mut Vec<u8>, usize)| {
+            while !(base + dict.len()).is_multiple_of(8) {
+                dict.push(0);
+            }
+            marshal_string_at(dict, base, key);
+            write(dict, base);
+        };
     entry(&mut dict, base, "handle_token", &|d, b| {
         marshal_signature(d, "s");
         // Unique per call: two pickers open at once must not share a request.
@@ -917,7 +918,12 @@ mod tests {
         let mut fields = Vec::new();
         push_field(&mut fields, F_PATH, 'o', "/org/freedesktop/portal/desktop");
         push_field(&mut fields, F_MEMBER, 's', "OpenFile");
-        push_field(&mut fields, F_INTERFACE, 's', "org.freedesktop.portal.FileChooser");
+        push_field(
+            &mut fields,
+            F_INTERFACE,
+            's',
+            "org.freedesktop.portal.FileChooser",
+        );
         push_signature_field(&mut fields, "ssa{sv}");
         let mut msg = Message::default();
         parse_header_fields(&fields, &mut msg).expect("parse");
@@ -956,10 +962,7 @@ mod tests {
 
         let mut r = Reader::new(&body);
         assert_eq!(r.u32(), Ok(0));
-        assert_eq!(
-            r.results_uris(),
-            Ok(vec!["file:///tmp/a.png".to_string()])
-        );
+        assert_eq!(r.results_uris(), Ok(vec!["file:///tmp/a.png".to_string()]));
     }
 
     /// A key this client does not care about must be stepped over, not choked

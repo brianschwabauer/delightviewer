@@ -291,6 +291,18 @@ fn frame_covers(cur_pts: i64, target: i64, frame_dur: i64, jitter: i64) -> bool 
     cur_pts != i64::MIN && target >= cur_pts.saturating_sub(jitter) && target < cur_pts + frame_dur
 }
 
+/// Clamp a seek target to the media.
+///
+/// `duration <= 0` means *unknown*, not a zero-length source: some containers
+/// report no duration in the header and no stream carries one either, and the
+/// decoder is opened all the same (see the `duration == 0` fallbacks on load).
+/// Clamping to it would pin every seek to 0 and leave the transport dead on
+/// files that otherwise play fine, so the requested target passes through and
+/// the decoder stops at EOF on its own.
+fn clamp_seek(us: i64, duration: i64) -> i64 {
+    if duration > 0 { us.clamp(0, duration) } else { us.max(0) }
+}
+
 /// How much decoded video a reverse shuttle may hold, in bytes.
 ///
 /// The whole trick of playing backwards is that a codec only decodes forwards:
@@ -1121,7 +1133,7 @@ fn controller_thread(
                     shared.duration_us.store(duration, Ordering::Relaxed);
                     {
                         let mut c = shared.clock.lock();
-                        c.set(start_us.min(duration.max(0)));
+                        c.set(clamp_seek(start_us, duration));
                         c.rate = 1.0;
                         c.playing = play;
                     }
@@ -1258,7 +1270,7 @@ fn controller_thread(
                 }
                 Cmd::Seek { us } => {
                     if let Some(a) = active.as_mut() {
-                        let us = us.min(a.duration.max(0));
+                        let us = clamp_seek(us, a.duration);
                         shared.clock.lock().set(us);
                         a.want = Some(us);
                         a.eof = false;
@@ -1345,7 +1357,7 @@ fn controller_thread(
                         let mut c = shared.clock.lock();
                         let pos = c.position();
                         c.playing = false;
-                        let target = (pos + frames * a.frame_dur).clamp(0, a.duration.max(0));
+                        let target = clamp_seek(pos + frames * a.frame_dur, a.duration);
                         c.set(target);
                         drop(c);
                         a.want = Some(target);
@@ -1591,8 +1603,9 @@ fn service_video(
             // Push back for the main loop by handling only Seek here.
             match cmd {
                 Cmd::Seek { us } => {
-                    shared.clock.lock().set(us.min(a.duration.max(0)));
-                    a.want = Some(us.min(a.duration.max(0)));
+                    let us = clamp_seek(us, a.duration);
+                    shared.clock.lock().set(us);
+                    a.want = Some(us);
                     *seek_born = Some(Instant::now());
                     let _ = atx.send(AudioCmd::Sync {
                         media_us: us.max(0),
@@ -2179,6 +2192,23 @@ mod tests {
         // Forward playback and explicit seeks are not keyframe-only, and land
         // exactly — the guard is not theirs.
         assert!(!reverse_holds(false, 9_000_000, 9_800_000));
+    }
+
+    /// **An unknown duration is not a zero-length source.** A container whose
+    /// header and streams both report nothing leaves `duration == 0`, and
+    /// clamping to that pinned every seek and step to 0 — the file played but
+    /// the transport was dead. Unknown means "no upper bound known": the target
+    /// goes through and EOF stops the decoder.
+    #[test]
+    fn seeks_are_only_clamped_when_the_duration_is_known() {
+        // Known duration: clamped at both ends.
+        assert_eq!(clamp_seek(5_000_000, 10_000_000), 5_000_000);
+        assert_eq!(clamp_seek(20_000_000, 10_000_000), 10_000_000);
+        assert_eq!(clamp_seek(-1, 10_000_000), 0);
+        // Unknown duration: the target survives, and 0 is still the floor.
+        assert_eq!(clamp_seek(20_000_000, 0), 20_000_000);
+        assert_eq!(clamp_seek(20_000_000, -1), 20_000_000);
+        assert_eq!(clamp_seek(-5, 0), 0);
     }
 
     /// A synthetic frame of `bytes` payload at `pts`.

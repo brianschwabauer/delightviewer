@@ -152,7 +152,11 @@ pub fn draw(
         // still has in it. Held **inside** the field's own border by a point,
         // because the border belongs to the author and painting it out would
         // make the box disappear the moment it was answered.
-        painter.rect_filled(p.rect.shrink((INSET_PT * scale * 0.5).max(0.5)), CornerRadius::ZERO, PAPER);
+        painter.rect_filled(
+            p.rect.shrink((INSET_PT * scale * 0.5).max(0.5)),
+            CornerRadius::ZERO,
+            PAPER,
+        );
         let size = type_size(p.field, scale);
         match value {
             FillValue::Text(text) => {
@@ -191,14 +195,7 @@ pub fn text_origin(rect: Rect, size: f32, multiline: bool, scale: f32) -> Pos2 {
     }
 }
 
-fn draw_text(
-    painter: &Painter,
-    rect: Rect,
-    text: &str,
-    size: f32,
-    scale: f32,
-    multiline: bool,
-) {
+fn draw_text(painter: &Painter, rect: Rect, text: &str, size: f32, scale: f32, multiline: bool) {
     let origin = text_origin(rect, size, multiline, scale);
     for (row, line) in text.split('\n').enumerate() {
         if !multiline && row > 0 {
@@ -406,7 +403,11 @@ mod tests {
             };
             let layout = choice_layout(ui.painter(), area, &menu);
             assert_eq!(layout.rows.len(), 3);
-            assert!(layout.plate.top() >= menu.anchor.bottom(), "{layout:?}", layout = layout.plate);
+            assert!(
+                layout.plate.top() >= menu.anchor.bottom(),
+                "{layout:?}",
+                layout = layout.plate
+            );
             // At least as wide as the box it belongs to, so it does not look
             // like a list for something else.
             assert!(layout.plate.width() >= menu.anchor.width());
@@ -416,7 +417,11 @@ mod tests {
             // Down at the bottom edge it opens upwards.
             menu.anchor = Rect::from_min_size(egui::pos2(100.0, 585.0), Vec2::new(90.0, 22.0));
             let flipped = choice_layout(ui.painter(), area, &menu);
-            assert!(flipped.plate.bottom() <= menu.anchor.top(), "{:?}", flipped.plate);
+            assert!(
+                flipped.plate.bottom() <= menu.anchor.top(),
+                "{:?}",
+                flipped.plate
+            );
             assert!(flipped.plate.top() >= area.top());
         });
     }

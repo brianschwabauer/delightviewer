@@ -611,7 +611,8 @@ impl Orbit {
     /// up vector never flips under the camera.
     pub fn orbit_by(&mut self, dx: f32, dy: f32) {
         self.azimuth -= dx * ORBIT_RATE;
-        self.elevation = (self.elevation + dy * ORBIT_RATE).clamp(-ELEVATION_LIMIT, ELEVATION_LIMIT);
+        self.elevation =
+            (self.elevation + dy * ORBIT_RATE).clamp(-ELEVATION_LIMIT, ELEVATION_LIMIT);
         // Wrapped rather than allowed to grow: a long spin should not lose
         // precision, and the angle is only ever read through sin and cos.
         if self.azimuth.abs() > std::f32::consts::TAU {
@@ -621,8 +622,8 @@ impl Orbit {
 
     /// The wheel, and `=`/`-`. Exponential, and never through the target.
     pub fn dolly(&mut self, amount: f32) {
-        self.distance =
-            (self.distance * (amount * DOLLY_RATE).exp()).clamp(self.fit_distance / 50.0, self.fit_distance * 20.0);
+        self.distance = (self.distance * (amount * DOLLY_RATE).exp())
+            .clamp(self.fit_distance / 50.0, self.fit_distance * 20.0);
     }
 
     /// One point of drag, in millimetres at the target's depth. The whole of
@@ -1189,51 +1190,52 @@ impl ModelRenderer {
         });
         // The toolpath and the cut are the plate's pipeline twice more: same
         // vertex shape, same topology, one different fragment each.
-        let line_pipeline = |label: &str, vs: &str, fs: &str, stride: u64, format, blend, depth_state| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some(vs),
-                    buffers: &[wgpu::VertexBufferLayout {
-                        array_stride: stride,
-                        step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &[
-                            wgpu::VertexAttribute {
-                                format: wgpu::VertexFormat::Float32x3,
-                                offset: 0,
-                                shader_location: 0,
-                            },
-                            wgpu::VertexAttribute {
-                                format,
-                                offset: 12,
-                                shader_location: 1,
-                            },
-                        ],
-                    }],
-                    compilation_options: Default::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some(fs),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: TARGET_FORMAT,
-                        blend,
-                        write_mask: wgpu::ColorWrites::COLOR,
-                    })],
-                    compilation_options: Default::default(),
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::LineList,
-                    ..Default::default()
-                },
-                depth_stencil: depth_state,
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
+        let line_pipeline =
+            |label: &str, vs: &str, fs: &str, stride: u64, format, blend, depth_state| {
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(&pipeline_layout),
+                    vertex: wgpu::VertexState {
+                        module: &shader,
+                        entry_point: Some(vs),
+                        buffers: &[wgpu::VertexBufferLayout {
+                            array_stride: stride,
+                            step_mode: wgpu::VertexStepMode::Vertex,
+                            attributes: &[
+                                wgpu::VertexAttribute {
+                                    format: wgpu::VertexFormat::Float32x3,
+                                    offset: 0,
+                                    shader_location: 0,
+                                },
+                                wgpu::VertexAttribute {
+                                    format,
+                                    offset: 12,
+                                    shader_location: 1,
+                                },
+                            ],
+                        }],
+                        compilation_options: Default::default(),
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &shader,
+                        entry_point: Some(fs),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: TARGET_FORMAT,
+                            blend,
+                            write_mask: wgpu::ColorWrites::COLOR,
+                        })],
+                        compilation_options: Default::default(),
+                    }),
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::LineList,
+                        ..Default::default()
+                    },
+                    depth_stencil: depth_state,
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview_mask: None,
+                    cache: None,
+                })
+            };
         let path_pipeline = line_pipeline(
             "dlv-path",
             "vs_path",
@@ -1324,7 +1326,12 @@ impl ModelRenderer {
                 let vertices = wire_vertices(mesh);
                 let count = (vertices.len() / 16) as u32;
                 self.wire = Some((
-                    buffer(device, "dlv-wire-vertices", &vertices, wgpu::BufferUsages::VERTEX),
+                    buffer(
+                        device,
+                        "dlv-wire-vertices",
+                        &vertices,
+                        wgpu::BufferUsages::VERTEX,
+                    ),
                     count,
                 ));
             }
@@ -1350,7 +1357,12 @@ impl ModelRenderer {
                 let vertices = crease_normals(mesh);
                 let count = (vertices.len() / 24) as u32;
                 self.buffers = Some((
-                    buffer(device, "dlv-mesh-vertices", &vertices, wgpu::BufferUsages::VERTEX),
+                    buffer(
+                        device,
+                        "dlv-mesh-vertices",
+                        &vertices,
+                        wgpu::BufferUsages::VERTEX,
+                    ),
                     count,
                 ));
                 self.path = None;
@@ -1364,7 +1376,12 @@ impl ModelRenderer {
                 let vertices = path_vertices(toolpath);
                 let count = (vertices.len() / 24) as u32;
                 self.path = Some((
-                    buffer(device, "dlv-path-vertices", &vertices, wgpu::BufferUsages::VERTEX),
+                    buffer(
+                        device,
+                        "dlv-path-vertices",
+                        &vertices,
+                        wgpu::BufferUsages::VERTEX,
+                    ),
                     count,
                 ));
                 self.buffers = None;
@@ -1500,7 +1517,15 @@ impl ModelRenderer {
         }
         let target = self.target.as_ref()?;
         self.pass(
-            device, queue, &target.view, &target.depth_view, orbit, plane, reveal, width, height,
+            device,
+            queue,
+            &target.view,
+            &target.depth_view,
+            orbit,
+            plane,
+            reveal,
+            width,
+            height,
         );
         self.drawn = Some((*orbit, plane_key(plane), width, height, Reveal::key(reveal)));
         Some(ViewTex {
@@ -1550,7 +1575,17 @@ impl ModelRenderer {
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let depth = depth_texture(device, width, height);
         let depth_view = depth.create_view(&wgpu::TextureViewDescriptor::default());
-        self.pass(device, queue, &view, &depth_view, orbit, plane, reveal, width, height);
+        self.pass(
+            device,
+            queue,
+            &view,
+            &depth_view,
+            orbit,
+            plane,
+            reveal,
+            width,
+            height,
+        );
 
         // `copy_texture_to_buffer` wants rows aligned to 256 bytes — the same
         // de-padding `graphics::capture_frame` does, for the same reason.
@@ -1701,7 +1736,8 @@ impl ModelRenderer {
                 }),
                 ..Default::default()
             });
-            if let Some((vertices, count)) = self.buffers.as_ref().filter(|_| self.mode.draws_surface())
+            if let Some((vertices, count)) =
+                self.buffers.as_ref().filter(|_| self.mode.draws_surface())
             {
                 pass.set_pipeline(&self.mesh_pipeline);
                 pass.set_bind_group(0, &bind_group, &[]);
@@ -1840,7 +1876,12 @@ fn depth_texture(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Textur
 
 /// wgpu has no `create_buffer_init` without the util feature, and this is the
 /// whole of what that would have been.
-fn buffer(device: &wgpu::Device, label: &str, bytes: &[u8], usage: wgpu::BufferUsages) -> wgpu::Buffer {
+fn buffer(
+    device: &wgpu::Device,
+    label: &str,
+    bytes: &[u8],
+    usage: wgpu::BufferUsages,
+) -> wgpu::Buffer {
     // A zero-length buffer is not a thing wgpu will make, and an empty mesh is
     // a thing a file can contain; the size must also be a multiple of four to
     // be mapped at creation.
@@ -1854,7 +1895,10 @@ fn buffer(device: &wgpu::Device, label: &str, bytes: &[u8], usage: wgpu::BufferU
         usage,
         mapped_at_creation: true,
     });
-    buffer.slice(..).get_mapped_range_mut().copy_from_slice(&data);
+    buffer
+        .slice(..)
+        .get_mapped_range_mut()
+        .copy_from_slice(&data);
     buffer.unmap();
     buffer
 }
@@ -2314,9 +2358,10 @@ mod tests {
         for aspect in [875.0 / 600.0, 0.5, 3.0] {
             let orbit = Orbit::fit(&mesh, aspect);
             let (lo, hi) = mesh.bounds().expect("bounds");
-            let radius = ((hi[0] - lo[0]).powi(2) + (hi[1] - lo[1]).powi(2) + (hi[2] - lo[2]).powi(2))
-                .sqrt()
-                / 2.0;
+            let radius =
+                ((hi[0] - lo[0]).powi(2) + (hi[1] - lo[1]).powi(2) + (hi[2] - lo[2]).powi(2))
+                    .sqrt()
+                    / 2.0;
             // The half-angle the sphere subtends from the eye must fit inside
             // the narrower of the two half-fields.
             let subtended = (radius / orbit.distance).asin();
@@ -2407,7 +2452,10 @@ mod tests {
         let moved_near = dot(sub(near.target, before), sub(near.target, before)).sqrt();
         let moved_far = dot(sub(far.target, before), sub(far.target, before)).sqrt();
         assert!(moved_near > 0.0);
-        assert!((moved_far / moved_near - 3.0).abs() < 0.01, "{moved_far} {moved_near}");
+        assert!(
+            (moved_far / moved_near - 3.0).abs() < 0.01,
+            "{moved_far} {moved_near}"
+        );
     }
 
     /// The projection is wgpu's, not OpenGL's: a point at the near plane lands
@@ -2450,14 +2498,29 @@ mod tests {
             .plane(bounds);
             assert_eq!(mid[index], 1.0, "the normal is the axis");
             assert!((mid[3] - (lo + hi) / 2.0).abs() < 1e-4, "{mid:?}");
-            let all = Section { axis: Some(axis), t: 1.0, flipped: false }.plane(bounds);
+            let all = Section {
+                axis: Some(axis),
+                t: 1.0,
+                flipped: false,
+            }
+            .plane(bounds);
             assert!((all[3] - hi).abs() < 1e-4);
-            let none = Section { axis: Some(axis), t: 0.0, flipped: false }.plane(bounds);
+            let none = Section {
+                axis: Some(axis),
+                t: 0.0,
+                flipped: false,
+            }
+            .plane(bounds);
             assert!((none[3] - lo).abs() < 1e-4);
         }
         // Out of range is clamped rather than wrapped: there is nothing past
         // the end of a part to look at.
-        let past = Section { axis: Some(Axis::X), t: 4.0, flipped: false }.plane(bounds);
+        let past = Section {
+            axis: Some(Axis::X),
+            t: 4.0,
+            flipped: false,
+        }
+        .plane(bounds);
         assert!((past[3] - 30.0).abs() < 1e-4);
     }
 
@@ -2582,9 +2645,7 @@ mod tests {
             flipped: false,
         }
         .plane(bounds);
-        let kept = |p: [f32; 3]| {
-            plane[0] * p[0] + plane[1] * p[1] + plane[2] * p[2] <= plane[3]
-        };
+        let kept = |p: [f32; 3]| plane[0] * p[0] + plane[1] * p[1] + plane[2] * p[2] <= plane[3];
         assert!(kept([4.0, 10.0, 10.0]), "in front of the plane");
         assert!(!kept([16.0, 10.0, 10.0]), "behind it");
         // And with no plane at all the predicate is never even asked — a zero
@@ -2599,7 +2660,14 @@ mod tests {
     #[test]
     fn a_flip_keeps_the_other_half_of_the_very_same_plane() {
         let bounds = ([0.0, 0.0, 0.0], [20.0, 20.0, 20.0]);
-        let at = |flipped| Section { axis: Some(Axis::X), t: 0.35, flipped }.plane(bounds);
+        let at = |flipped| {
+            Section {
+                axis: Some(Axis::X),
+                t: 0.35,
+                flipped,
+            }
+            .plane(bounds)
+        };
         let (front, back) = (at(false), at(true));
         let kept = |plane: [f32; 4], p: [f32; 3]| {
             plane[0] * p[0] + plane[1] * p[1] + plane[2] * p[2] <= plane[3]
@@ -2611,10 +2679,18 @@ mod tests {
         // vector, so the surface `dot(n, p) == offset` is the same surface —
         // and `position` (which the amber outline is drawn at) never moves.
         assert_eq!(back, [-front[0], -front[1], -front[2], -front[3]]);
-        let s = Section { axis: Some(Axis::X), t: 0.35, flipped: true };
+        let s = Section {
+            axis: Some(Axis::X),
+            t: 0.35,
+            flipped: true,
+        };
         assert_eq!(
             s.position(bounds),
-            Section { flipped: false, ..s }.position(bounds)
+            Section {
+                flipped: false,
+                ..s
+            }
+            .position(bounds)
         );
         assert!((s.position(bounds).expect("a cut is somewhere") - 7.0).abs() < 1e-4);
         assert_eq!(Section::default().position(bounds), None, "nothing is cut");
@@ -2639,18 +2715,39 @@ mod tests {
         // `W` from nothing starts a cut on the first axis, flipped — the key is
         // never a key that does nothing.
         flip(&mut s);
-        assert_eq!(s, Section { axis: Some(Axis::X), t: 0.5, flipped: true });
+        assert_eq!(
+            s,
+            Section {
+                axis: Some(Axis::X),
+                t: 0.5,
+                flipped: true
+            }
+        );
         // …and again puts it back, without touching the axis or the position.
         s.t = 0.8;
         flip(&mut s);
-        assert_eq!(s, Section { axis: Some(Axis::X), t: 0.8, flipped: false });
+        assert_eq!(
+            s,
+            Section {
+                axis: Some(Axis::X),
+                t: 0.8,
+                flipped: false
+            }
+        );
         flip(&mut s);
         assert!(s.flipped);
 
         // `w` walks the axes and **keeps the side**: otherwise it would
         // silently undo the `W` just pressed.
         cycle(&mut s);
-        assert_eq!(s, Section { axis: Some(Axis::Y), t: 0.5, flipped: true });
+        assert_eq!(
+            s,
+            Section {
+                axis: Some(Axis::Y),
+                t: 0.5,
+                flipped: true
+            }
+        );
         cycle(&mut s);
         assert_eq!(s.axis, Some(Axis::Z));
         assert!(s.flipped, "still looking from the same side");
@@ -2660,7 +2757,14 @@ mod tests {
         assert_eq!(s.axis, None, "nothing is cut");
         assert!(!s.flipped, "and no side is remembered");
         cycle(&mut s);
-        assert_eq!(s, Section { axis: Some(Axis::X), t: 0.5, flipped: false });
+        assert_eq!(
+            s,
+            Section {
+                axis: Some(Axis::X),
+                t: 0.5,
+                flipped: false
+            }
+        );
     }
 
     /// §6 M14's ramp: the bottom of a print is dark and the top is bright, the
@@ -2692,9 +2796,8 @@ mod tests {
     /// colours, which is the gradient being a gradient.
     #[test]
     fn a_toolpath_uploads_two_coloured_vertices_per_extrusion() {
-        let toolpath = dlv_doc::gcode::parse(
-            "M83\nG90\nG1 Z0.2\nG1 X10 E1\nG1 Y10 E1\nG1 Z0.4\nG1 X0 E1\n",
-        );
+        let toolpath =
+            dlv_doc::gcode::parse("M83\nG90\nG1 Z0.2\nG1 X10 E1\nG1 Y10 E1\nG1 Z0.4\nG1 X0 E1\n");
         assert_eq!(toolpath.extrusions.len(), 3);
         let bytes = path_vertices(&toolpath);
         assert_eq!(bytes.len(), 3 * 2 * 24, "two 24-byte vertices a segment");
@@ -2873,7 +2976,10 @@ G1 X20 Y0 E1 F1200
 
         // And a file with nonsense in its bounds does not ask for a hundred
         // thousand lines.
-        assert_eq!(plate_half(([0.0; 3], [1e9, 1e9, 1e9]), (0.0, 0.0)), MAX_PLATE_MM / 2.0);
+        assert_eq!(
+            plate_half(([0.0; 3], [1e9, 1e9, 1e9]), (0.0, 0.0)),
+            MAX_PLATE_MM / 2.0
+        );
         assert_eq!(
             plate_half(([f32::NAN; 3], [f32::NAN; 3]), (0.0, 0.0)),
             PLATE_MM / 2.0

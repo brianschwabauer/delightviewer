@@ -60,12 +60,24 @@ pub fn is_openable(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// What [`compare_names`] actually compares: the folded name, then the raw one
+/// as the tiebreak. Materialising it lets a sort fold each name **once** rather
+/// than twice per comparison — `to_lowercase` is a Unicode case mapping and an
+/// allocation, and a 20k-file folder is ~300k comparisons on the cold-start
+/// path. Ordering is identical either way; `(String, String)` compares
+/// lexicographically, which is the same two-step the comparator spells out.
+fn sort_key(name: &str) -> (String, String) {
+    (name.to_lowercase(), name.to_owned())
+}
+
 /// Yazi's default order: case-folded name compare, with the raw bytes as a
 /// tiebreak so `A.png` and `a.png` get a stable (and reproducible) order
 /// instead of whichever `read_dir` happened to yield first.
+///
+/// Sorting a whole listing goes through [`sort_key`] instead — same order, one
+/// fold per name. A test below pins the two together.
 pub fn compare_names(a: &str, b: &str) -> Ordering {
-    let fold = |s: &str| s.to_lowercase();
-    match fold(a).cmp(&fold(b)) {
+    match a.to_lowercase().cmp(&b.to_lowercase()) {
         Ordering::Equal => a.cmp(b),
         other => other,
     }
@@ -98,12 +110,9 @@ fn is_hidden(path: &Path) -> bool {
 }
 
 fn sort(paths: &mut [PathBuf]) {
-    paths.sort_by(|a, b| {
-        compare_names(
-            &a.file_name().unwrap_or_default().to_string_lossy(),
-            &b.file_name().unwrap_or_default().to_string_lossy(),
-        )
-    });
+    // Cached key, not a comparator: the comparator would fold both names on
+    // every one of the O(n log n) comparisons, where this folds each name once.
+    paths.sort_by_cached_key(|p| sort_key(&p.file_name().unwrap_or_default().to_string_lossy()));
 }
 
 /// The opened file plus everything the viewer can move to from it.
@@ -308,6 +317,50 @@ mod tests {
         assert_eq!(
             names(&list(dir.path())),
             vec!["A.png", "a.png", "b.png", "C.png"]
+        );
+    }
+
+    /// The sort no longer goes through `compare_names` — it sorts by the key
+    /// `compare_names` is *made of*, so the two have to be pinned together or
+    /// the documented order and the delivered order can drift apart. Includes
+    /// the case tiebreak (`A` before `a`, which byte order gives and case
+    /// folding does not) and names whose lowercase is a different length in
+    /// bytes than the original (`İ` folds to two code points, `ẞ` to one that
+    /// is shorter), where a naive fold-and-truncate would disagree.
+    #[test]
+    fn the_cached_sort_key_orders_exactly_as_compare_names_does() {
+        let names = [
+            "A.png", "a.png", "B.png", "b.png", "Ärger.png", "ärger.png", "Zebra.png", "zebra.png",
+            "İstanbul.png", "istanbul.png", "STRASSE.png", "STRAẞE.png", "straße.png", "img10.png",
+            "img9.png", "", "_.png", "0.png",
+        ];
+        for a in names {
+            for b in names {
+                assert_eq!(
+                    sort_key(a).cmp(&sort_key(b)),
+                    compare_names(a, b),
+                    "{a:?} vs {b:?}"
+                );
+            }
+        }
+    }
+
+    /// Case-insensitive first, raw bytes only as the tiebreak: `B` sorts after
+    /// `a` (folding wins over ASCII byte order), and `A` before `a` (the
+    /// tiebreak, since folding calls them equal).
+    #[test]
+    fn case_folding_wins_and_raw_bytes_break_the_tie() {
+        let dir = dir_with(&["a.png", "A.png", "B.png", "b.png"]);
+        assert_eq!(
+            names(&list(dir.path())),
+            vec!["A.png", "a.png", "B.png", "b.png"]
+        );
+        // Unicode folds too — `Ärger` and `ärger` land adjacent, in raw-byte
+        // order, after the ASCII letters their folded form sorts behind.
+        let dir = dir_with(&["ärger.png", "Ärger.png", "z.png", "b.png"]);
+        assert_eq!(
+            names(&list(dir.path())),
+            vec!["b.png", "z.png", "Ärger.png", "ärger.png"]
         );
     }
 

@@ -210,8 +210,9 @@ impl Pad {
         match self.mode {
             Mode::Draw => Signature::drawn(&today(), &self.strokes)
                 .ok_or_else(|| "draw a signature first".to_string()),
-            Mode::Type => Signature::typed(&self.name)
-                .ok_or_else(|| "type a name first".to_string()),
+            Mode::Type => {
+                Signature::typed(&self.name).ok_or_else(|| "type a name first".to_string())
+            }
         }
     }
 }
@@ -526,7 +527,14 @@ pub fn draw(painter: &Painter, area: Rect, pad: &Pad, hovers: &Hovers) -> Layout
     }
 
     button(painter, l.cancel, "Cancel", false, hovers, Target::Cancel);
-    button(painter, l.adopt, "Adopt", pad.has_ink(), hovers, Target::Adopt);
+    button(
+        painter,
+        l.adopt,
+        "Adopt",
+        pad.has_ink(),
+        hovers,
+        Target::Adopt,
+    );
 
     painter.rect_stroke(
         l.panel,

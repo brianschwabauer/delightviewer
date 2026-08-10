@@ -219,6 +219,10 @@ pub struct VectorView {
     current: Option<RenderKey>,
     /// A render the worker has been asked for and has not answered.
     pending: Option<RenderKey>,
+    /// The last render that came back as an error. Remembered so the debounce
+    /// does not ask for the same broken raster four times a second; see
+    /// [`VectorView::failed`].
+    failed: Option<RenderKey>,
     /// When the debounce started; `None` means nothing is wanted.
     dirty_since: Option<Instant>,
     /// The scale the last frame was evaluated at, so a zoom *change* can reset
@@ -242,6 +246,7 @@ impl VectorView {
             cache: PageCache::new(),
             current: None,
             pending: None,
+            failed: None,
             dirty_since: None,
             last_scale: 1.0,
             switching: None,
@@ -331,7 +336,29 @@ impl VectorView {
             return None;
         }
         let want = next_neighbour(self.page, self.page_count(), |p| self.cache.has(p))?;
-        Some(self.wanted(viewport, scale, want))
+        let key = self.wanted(viewport, scale, want);
+        // A neighbour that failed is not worth asking for every frame; it will
+        // be asked for again the moment it is actually turned to.
+        (Some(key) != self.failed).then_some(key)
+    }
+
+    /// A render this view asked for came back as an error.
+    ///
+    /// The answer never arrives, so without this `pending` stays set for good
+    /// and [`VectorView::tick`] refuses to dispatch anything while it is: one
+    /// failed rasterize — a file rewritten under the view, a page the back end
+    /// chokes on — would kill every zoom and every page turn for the rest of
+    /// the document. A page turn waiting on that render is dropped too, since
+    /// the texture it was waiting for is not coming.
+    ///
+    /// The key is *remembered* rather than simply forgotten, because `tick`
+    /// would otherwise re-arm the debounce on the very next frame and ask for
+    /// the same broken raster four times a second. It is not poisoned: a zoom,
+    /// a page turn, or a reload all ask again.
+    pub fn failed(&mut self) {
+        self.failed = self.pending.take();
+        self.switching = None;
+        self.dirty_since = None;
     }
 
     /// Note a render this view asked for outside [`VectorView::tick`] — the
@@ -365,8 +392,17 @@ impl VectorView {
         let zoom_changed = (scale - self.last_scale).abs() > 1e-4;
         self.last_scale = scale;
 
-        if Some(wanted) == self.current || Some(wanted) == self.pending {
-            // Already showing it, or already asked for it.
+        // Wanting something else again clears the failure: what is remembered
+        // is one broken render, not a document that may never render.
+        if self.failed.is_some() && self.failed != Some(wanted) {
+            self.failed = None;
+        }
+
+        if Some(wanted) == self.current
+            || Some(wanted) == self.pending
+            || Some(wanted) == self.failed
+        {
+            // Already showing it, already asked for it, or just watched it fail.
             self.dirty_since = None;
         } else if zoom_changed || self.dirty_since.is_none() {
             // Every zoom event restarts the timer, so a continuous gesture
@@ -418,6 +454,11 @@ impl VectorView {
         if self.pending == Some(key) {
             return PageStep::Waiting;
         }
+        // Turning to a page that failed before is a fresh ask, not a repeat of
+        // the debounce's: the hand wants it now.
+        if self.failed == Some(key) {
+            self.failed = None;
+        }
         self.pending = Some(key);
         PageStep::Render(key)
     }
@@ -452,6 +493,9 @@ impl VectorView {
         if self.pending == Some(key) {
             self.pending = None;
         }
+        if self.failed == Some(key) {
+            self.failed = None;
+        }
         let protect = [self.page, raster.page];
         self.cache
             .insert(device, queue, renderer, key, raster, &protect);
@@ -476,6 +520,7 @@ impl VectorView {
         self.cache.clear(renderer);
         self.current = None;
         self.pending = None;
+        self.failed = None;
         self.switching = None;
     }
 }
@@ -552,7 +597,9 @@ mod tests {
         }
         // Let go: 220 ms later, exactly one render, at ceil(scale) capped at 4.
         let settled = t0 + Duration::from_millis(16 * 59) + DEBOUNCE;
-        let key = v.tick(VIEWPORT, scale, settled).expect("render after the pause");
+        let key = v
+            .tick(VIEWPORT, scale, settled)
+            .expect("render after the pause");
         assert_eq!(key.width, first.width * 4, "density should be the 4x cap");
         assert_eq!(key.height, first.height * 4);
         // And it does not fire again while it is in flight.
@@ -614,6 +661,52 @@ mod tests {
         // A single-page document never pages at all.
         let mut one = letter(1);
         assert_eq!(one.step_page(1, VIEWPORT, 1.0), PageStep::None);
+    }
+
+    /// A render that fails must not take the document with it: the answer
+    /// never comes, and the wait for it is what every zoom and every page turn
+    /// is queued behind.
+    #[test]
+    fn a_failed_render_does_not_soft_lock_the_document() {
+        let mut v = letter(3);
+        let t0 = Instant::now();
+        assert!(v.tick(VIEWPORT, 1.0, t0).is_none());
+        let key = v.tick(VIEWPORT, 1.0, t0 + DEBOUNCE).expect("first render");
+
+        // It comes back as an error rather than a raster.
+        v.failed();
+        assert_eq!(v.pending, None, "still waiting on a render that failed");
+
+        // The same broken render is not asked for again every debounce — that
+        // is four requests a second at a file that cannot be read.
+        let mut at = t0 + DEBOUNCE;
+        for _ in 0..10 {
+            at += DEBOUNCE;
+            assert_eq!(v.tick(VIEWPORT, 1.0, at), None, "retried the same render");
+        }
+
+        // But a page turn still goes through, and asks for its own raster.
+        match v.step_page(1, VIEWPORT, 1.0) {
+            PageStep::Render(k) => assert_eq!(k.page, 1),
+            other => panic!("{other:?}"),
+        }
+        v.failed();
+        assert_eq!(v.switching, None, "a page turn left waiting on a failure");
+
+        // And so does a zoom — a different size is a different render.
+        let zoomed = v
+            .tick(VIEWPORT, 2.0, at + DEBOUNCE)
+            .or_else(|| v.tick(VIEWPORT, 2.0, at + DEBOUNCE * 2))
+            .expect("zooming after a failure asks again");
+        assert_ne!(zoomed, key);
+
+        // Coming back to the size that failed asks again too: one broken
+        // render is remembered, not a document that may never render.
+        v.failed();
+        assert!(v
+            .tick(VIEWPORT, 1.0, at + DEBOUNCE * 3)
+            .or_else(|| v.tick(VIEWPORT, 1.0, at + DEBOUNCE * 4))
+            .is_some());
     }
 
     /// The neighbours are drawn **before** they are wanted, and only out of an

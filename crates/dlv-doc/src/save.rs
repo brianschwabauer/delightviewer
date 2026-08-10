@@ -342,13 +342,17 @@ fn encode_avif(baked: &Baked, dest: &Path, crf: u8, speed: u8) -> Result<()> {
 }
 
 fn flatten_on_white(baked: &Baked) -> Vec<u8> {
-    let mut rgb = Vec::with_capacity(baked.width as usize * baked.height as usize * 3);
-    for px in baked.rgba.chunks_exact(4) {
-        let a = px[3] as u32;
-        for c in &px[..3] {
-            rgb.push(((*c as u32 * a + 255 * (255 - a)) / 255) as u8);
+    let pixels = baked.rgba.len() / 4;
+    let mut rgb = vec![0u8; pixels * 3];
+    crate::par::for_bands(&mut rgb, 3, pixels, |start, band| {
+        for (i, out) in band.chunks_exact_mut(3).enumerate() {
+            let px = &baked.rgba[(start + i) * 4..(start + i) * 4 + 4];
+            let a = px[3] as u32;
+            for (c, o) in px[..3].iter().zip(out.iter_mut()) {
+                *o = ((*c as u32 * a + 255 * (255 - a)) / 255) as u8;
+            }
         }
-    }
+    });
     rgb
 }
 
@@ -377,34 +381,48 @@ pub(crate) fn temp_sibling(dest: &Path) -> PathBuf {
 
 /// Apply an EXIF orientation to the pixels, returning the display-oriented
 /// buffer and its size.
+///
+/// Walked from the **destination** side — for every output pixel, where it
+/// came from — rather than scattering the source into it. The two are the same
+/// permutation written the other way round and land the same bytes, but only
+/// this direction gives each thread a contiguous, disjoint slice of what it
+/// writes: a source row of a transposed image is a destination *column*, which
+/// no band of `chunks_mut` can own.
 fn orient(w: u32, h: u32, rgba: &[u8], orientation: Orientation) -> (u32, u32, Vec<u8>) {
     use Orientation as O;
     if orientation == O::Normal {
         return (w, h, rgba.to_vec());
     }
     let (dw, dh) = orientation.apply_to_size(w, h);
-    let mut out = vec![0u8; dw as usize * dh as usize * 4];
-    let (wu, hu) = (w as usize, h as usize);
-    for y in 0..hu {
-        for x in 0..wu {
-            // Where source (x, y) lands in the display image. Same table as
-            // `dlv-app/fileops.rs::orient_pixels` — the clipboard's copy of
-            // this problem — and as `app.rs`'s UV permutation.
-            let (dx, dy) = match orientation {
-                O::Normal => (x, y),
-                O::FlipH => (wu - 1 - x, y),
-                O::Rotate180 => (wu - 1 - x, hu - 1 - y),
-                O::FlipV => (x, hu - 1 - y),
-                O::Transpose => (y, x),
-                O::Rotate90 => (hu - 1 - y, x),
-                O::Transverse => (hu - 1 - y, wu - 1 - x),
-                O::Rotate270 => (y, wu - 1 - x),
-            };
-            let src = (y * wu + x) * 4;
-            let dst = (dy * dw as usize + dx) * 4;
-            out[dst..dst + 4].copy_from_slice(&rgba[src..src + 4]);
-        }
+    let (dwu, dhu) = (dw as usize, dh as usize);
+    let mut out = vec![0u8; dwu * dhu * 4];
+    if out.is_empty() {
+        return (dw, dh, out);
     }
+    let (wu, hu) = (w as usize, h as usize);
+    // The band unit is one destination row, so `start` is its row index.
+    crate::par::for_bands(&mut out, dwu * 4, dwu * dhu, |start, band| {
+        for (row, line) in band.chunks_mut(dwu * 4).enumerate() {
+            let dy = start + row;
+            for (dx, px) in line.chunks_exact_mut(4).enumerate() {
+                // Where display (dx, dy) came from — the inverse of the table
+                // in `dlv-app/fileops.rs::orient_pixels`, the clipboard's copy
+                // of this problem, and of `app.rs`'s UV permutation.
+                let (x, y) = match orientation {
+                    O::Normal => (dx, dy),
+                    O::FlipH => (wu - 1 - dx, dy),
+                    O::Rotate180 => (wu - 1 - dx, hu - 1 - dy),
+                    O::FlipV => (dx, hu - 1 - dy),
+                    O::Transpose => (dy, dx),
+                    O::Rotate90 => (dy, hu - 1 - dx),
+                    O::Transverse => (wu - 1 - dy, hu - 1 - dx),
+                    O::Rotate270 => (wu - 1 - dy, dx),
+                };
+                let src = (y * wu + x) * 4;
+                px.copy_from_slice(&rgba[src..src + 4]);
+            }
+        }
+    });
     (dw, dh, out)
 }
 
@@ -458,18 +476,31 @@ pub fn annotate_region(
 fn to_pixmap(w: u32, h: u32, rgba: &[u8]) -> Result<tiny_skia::Pixmap> {
     let mut pixmap = tiny_skia::Pixmap::new(w.max(1), h.max(1))
         .ok_or_else(|| DocError::Decode(format!("bake: cannot allocate {w}x{h}")))?;
-    for (dst, src) in pixmap.pixels_mut().iter_mut().zip(rgba.chunks_exact(4)) {
-        *dst = tiny_skia::ColorU8::from_rgba(src[0], src[1], src[2], src[3]).premultiply();
-    }
+    let dst = pixmap.pixels_mut();
+    let n = dst.len();
+    // `get` rather than an index: the pixmap is `max(1)`-sized, so a degenerate
+    // picture leaves pixels with no source byte behind them — as the `zip` this
+    // replaces did, they stay the transparent black they were allocated as.
+    crate::par::for_bands(dst, 1, n, |start, band| {
+        for (i, out) in band.iter_mut().enumerate() {
+            let o = (start + i) * 4;
+            if let Some(src) = rgba.get(o..o + 4) {
+                *out = tiny_skia::ColorU8::from_rgba(src[0], src[1], src[2], src[3]).premultiply();
+            }
+        }
+    });
     Ok(pixmap)
 }
 
 fn from_pixmap(pixmap: &tiny_skia::Pixmap) -> Vec<u8> {
-    let mut out = Vec::with_capacity(pixmap.width() as usize * pixmap.height() as usize * 4);
-    for px in pixmap.pixels() {
-        let c = px.demultiply();
-        out.extend_from_slice(&[c.red(), c.green(), c.blue(), c.alpha()]);
-    }
+    let src = pixmap.pixels();
+    let mut out = vec![0u8; src.len() * 4];
+    crate::par::for_bands(&mut out, 4, src.len(), |start, band| {
+        for (i, px) in band.chunks_exact_mut(4).enumerate() {
+            let c = src[start + i].demultiply();
+            px.copy_from_slice(&[c.red(), c.green(), c.blue(), c.alpha()]);
+        }
+    });
     out
 }
 
@@ -1196,6 +1227,60 @@ mod tests {
         assert_eq!(px(&baked, 1, 0), [0, 0, 7, 255]);
         // Source (3,0) lands bottom-right.
         assert_eq!(px(&baked, 1, 3), [180, 0, 7, 255]);
+    }
+
+    /// The orientation pass is walked destination-first and in bands; both are
+    /// rewrites of the same permutation, so it has to land byte for byte what
+    /// the plain source-first scatter lands — for every one of the eight, on a
+    /// picture big enough to actually be split across threads.
+    #[test]
+    fn orienting_in_bands_matches_the_source_first_scatter() {
+        use Orientation as O;
+        // Over a megapixel, and neither side a multiple of the band count.
+        let (w, h) = (1290u32, 816u32);
+        let (wu, hu) = (w as usize, h as usize);
+        let mut src = vec![0u8; wu * hu * 4];
+        let mut s = 0x9E37_79B9_7F4A_7C15u64;
+        for px in src.chunks_exact_mut(4) {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            px.copy_from_slice(&s.to_le_bytes()[..4]);
+        }
+
+        for orientation in [
+            O::Normal,
+            O::FlipH,
+            O::FlipV,
+            O::Rotate90,
+            O::Rotate180,
+            O::Rotate270,
+            O::Transpose,
+            O::Transverse,
+        ] {
+            let (dw, dh) = orientation.apply_to_size(w, h);
+            let mut want = vec![0u8; dw as usize * dh as usize * 4];
+            for y in 0..hu {
+                for x in 0..wu {
+                    let (dx, dy) = match orientation {
+                        O::Normal => (x, y),
+                        O::FlipH => (wu - 1 - x, y),
+                        O::Rotate180 => (wu - 1 - x, hu - 1 - y),
+                        O::FlipV => (x, hu - 1 - y),
+                        O::Transpose => (y, x),
+                        O::Rotate90 => (hu - 1 - y, x),
+                        O::Transverse => (hu - 1 - y, wu - 1 - x),
+                        O::Rotate270 => (y, wu - 1 - x),
+                    };
+                    let from = (y * wu + x) * 4;
+                    let to = (dy * dw as usize + dx) * 4;
+                    want[to..to + 4].copy_from_slice(&src[from..from + 4]);
+                }
+            }
+            let (gw, gh, got) = orient(w, h, &src, orientation);
+            assert_eq!((gw, gh), (dw, dh), "{orientation:?}");
+            assert!(got == want, "{orientation:?} does not match the scatter");
+        }
     }
 
     /// The full pipeline through a real file, read back off disk.

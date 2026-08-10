@@ -271,10 +271,15 @@ pub enum Done {
         snap_us: Option<i64>,
     },
     /// A long job reporting in: 0..=1 through the file it is writing.
-    Progress { name: String, fraction: f32 },
+    Progress {
+        name: String,
+        fraction: f32,
+    },
     /// Stopped on request. Not a failure — every writer here is
     /// temp-then-rename, so nothing was left behind and nothing was replaced.
-    Cancelled { name: String },
+    Cancelled {
+        name: String,
+    },
     Failed(String),
 }
 
@@ -467,11 +472,9 @@ impl Saver {
                         .map(|_| None)
                         .map_err(|e| e.to_string())
                     }
-                    Job::Pdf(j) => {
-                        dlv_doc::pdfsave::save_with(&j.src, &j.dest, &j.edit, j.options)
-                            .map(|_| None)
-                            .map_err(|e| e.to_string())
-                    }
+                    Job::Pdf(j) => dlv_doc::pdfsave::save_with(&j.src, &j.dest, &j.edit, j.options)
+                        .map(|_| None)
+                        .map_err(|e| e.to_string()),
                     Job::Svg(j) => dlv_doc::svgsave::save(&j.src, &j.dest, &j.edit)
                         .map(|_| None)
                         .map_err(|e| e.to_string()),
@@ -518,29 +521,26 @@ impl Saver {
                         .map(|_| None)
                         .map_err(|e| e.to_string())
                     }
-                    Job::VideoFrame(j) => crate::videoexport::grab_frame(
-                        &j.src,
-                        j.at_us,
-                        &j.device,
-                        &j.queue,
-                    )
-                    .and_then(|(w, h, rgba)| {
-                        save::save_cancellable(
-                            &j.dest,
-                            j.format,
-                            w,
-                            h,
-                            &rgba,
-                            // A decoded video frame is upright: rotation
-                            // metadata in a container is M5's problem, and the
-                            // preview does not apply one either.
-                            dlv_doc::Orientation::Normal,
-                            &j.edit,
-                            &|| stop.is_cancelled(seq),
-                        )
-                        .map_err(|e| e.to_string())
-                    })
-                    .map(|_| None),
+                    Job::VideoFrame(j) => {
+                        crate::videoexport::grab_frame(&j.src, j.at_us, &j.device, &j.queue)
+                            .and_then(|(w, h, rgba)| {
+                                save::save_cancellable(
+                                    &j.dest,
+                                    j.format,
+                                    w,
+                                    h,
+                                    &rgba,
+                                    // A decoded video frame is upright: rotation
+                                    // metadata in a container is M5's problem, and the
+                                    // preview does not apply one either.
+                                    dlv_doc::Orientation::Normal,
+                                    &j.edit,
+                                    &|| stop.is_cancelled(seq),
+                                )
+                                .map_err(|e| e.to_string())
+                            })
+                            .map(|_| None)
+                    }
                     Job::Turntable(j) => {
                         // A turn is a hundred renders and an encode, so it
                         // counts itself out loud like every other long job.
@@ -708,7 +708,11 @@ impl Saver {
         // to release.
         let dests = job.dests();
         let seq = self.submitted;
-        match self.pending.iter_mut().find(|r| r.seq.is_none() && r.dests == dests) {
+        match self
+            .pending
+            .iter_mut()
+            .find(|r| r.seq.is_none() && r.dests == dests)
+        {
             Some(reservation) => reservation.seq = Some(seq),
             None => self.pending.push(Reservation {
                 seq: Some(seq),
@@ -946,7 +950,10 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert_eq!(results.len(), 1, "the set answered once");
-        assert!(!set.iter().any(|p| p.exists()), "a cancelled set wrote a file");
+        assert!(
+            !set.iter().any(|p| p.exists()),
+            "a cancelled set wrote a file"
+        );
         // All three names are free again — the next export is `-v1`, not `-v2`.
         assert_eq!(
             saver.peek_page_set(&doc, "png", 3),
@@ -958,7 +965,10 @@ mod tests {
         );
         // …and the running save's name is **still** reserved, which is the
         // half that used to hand two workers the same file.
-        assert_eq!(saver.peek_ext(&shot, "avif"), dir.path().join("shot-v2.avif"));
+        assert_eq!(
+            saver.peek_ext(&shot, "avif"),
+            dir.path().join("shot-v2.avif")
+        );
         assert!(saver.is_busy(), "the avif is still going");
         saver.cancel_all();
     }
@@ -1017,8 +1027,14 @@ mod tests {
         assert_eq!(first, dir.path().join("shot-v1.png"));
         assert_eq!(second, dir.path().join("shot-v2.png"));
         // Peeking does not consume one.
-        assert_eq!(saver.peek_ext(&source, "png"), dir.path().join("shot-v3.png"));
-        assert_eq!(saver.peek_ext(&source, "png"), dir.path().join("shot-v3.png"));
+        assert_eq!(
+            saver.peek_ext(&source, "png"),
+            dir.path().join("shot-v3.png")
+        );
+        assert_eq!(
+            saver.peek_ext(&source, "png"),
+            dir.path().join("shot-v3.png")
+        );
     }
 
     /// The end-to-end path: a real job, through the real worker, onto disk.
@@ -1034,7 +1050,12 @@ mod tests {
         let mut edit = EditDoc::default();
         edit.annots.push(
             AnnotOp::Rect {
-                rect: Rect { x0: 4.0, y0: 4.0, x1: 28.0, y1: 20.0 },
+                rect: Rect {
+                    x0: 4.0,
+                    y0: 4.0,
+                    x1: 28.0,
+                    y1: 20.0,
+                },
                 style: Style::default(),
                 angle: 0.0,
             }

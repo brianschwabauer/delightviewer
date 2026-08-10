@@ -546,10 +546,8 @@ pub fn draw(
                     let (top, bottom) = (mid - BAND_H / 2.0, mid + BAND_H / 2.0);
                     painter.line_segment([egui::pos2(x, top), egui::pos2(x, bottom)], stroke);
                     for y in [top + 1.0, bottom - 1.0] {
-                        painter.line_segment(
-                            [egui::pos2(x, y), egui::pos2(x + dir * 5.0, y)],
-                            stroke,
-                        );
+                        painter
+                            .line_segment([egui::pos2(x, y), egui::pos2(x + dir * 5.0, y)], stroke);
                     }
                 }
             }
@@ -737,7 +735,10 @@ mod tests {
         assert!(lane_mid - LANE_H / 2.0 >= BAND_H / 2.0, "{lane_mid}");
         // …and the count badge, which is the tall part, still fits between the
         // band's bottom edge and the strip's.
-        assert!(lane_mid - COUNT_H / 2.0 >= BAND_H / 2.0 - 0.01, "{lane_mid}");
+        assert!(
+            lane_mid - COUNT_H / 2.0 >= BAND_H / 2.0 - 0.01,
+            "{lane_mid}"
+        );
         assert!(lane_mid + COUNT_H / 2.0 <= half_strip + 0.01, "{lane_mid}");
         // The lane is a hairline beside the band, not a second band.
         const { assert!(LANE_H < BAND_H / 4.0) };

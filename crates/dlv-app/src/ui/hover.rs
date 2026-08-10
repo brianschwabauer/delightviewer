@@ -181,7 +181,10 @@ mod tests {
         assert!(h.animating());
         h.tick(None, None, t0 + Duration::from_millis(16 + 400));
         assert_eq!(h.hover(hit), 0.0);
-        assert!(!h.animating(), "a finished fade must stop the repaint clock");
+        assert!(
+            !h.animating(),
+            "a finished fade must stop the repaint clock"
+        );
     }
 
     /// A press outlives the click that made it, or it would never be seen.

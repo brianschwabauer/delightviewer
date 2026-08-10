@@ -114,11 +114,7 @@ pub fn draw(
     if typing {
         // The look the text annotation and the duration number both wear while
         // they are being typed into: a dark plate and an accent border.
-        painter.rect_filled(
-            rect,
-            CornerRadius::same(5),
-            super::FIELD_PLATE,
-        );
+        painter.rect_filled(rect, CornerRadius::same(5), super::FIELD_PLATE);
         painter.rect_stroke(
             rect,
             CornerRadius::same(5),
@@ -315,7 +311,12 @@ mod tests {
     }
 
     /// One frame of the field, driven the way the app drives it.
-    fn frame(ctx: &egui::Context, events: Vec<egui::Event>, text: &mut String, fresh: &mut bool) -> Typed {
+    fn frame(
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+        text: &mut String,
+        fresh: &mut bool,
+    ) -> Typed {
         let rect = Rect::from_min_size(egui::pos2(20.0, 560.0), Vec2::new(90.0, HEIGHT));
         let input = egui::RawInput {
             events,
@@ -355,11 +356,21 @@ mod tests {
         // A digit replaces the selected number, and a second one follows it
         // rather than replacing it in turn.
         assert_eq!(
-            frame(&ctx, vec![egui::Event::Text("1".into())], &mut text, &mut fresh),
+            frame(
+                &ctx,
+                vec![egui::Event::Text("1".into())],
+                &mut text,
+                &mut fresh
+            ),
             Typed::Open
         );
         assert_eq!(
-            frame(&ctx, vec![egui::Event::Text("7".into())], &mut text, &mut fresh),
+            frame(
+                &ctx,
+                vec![egui::Event::Text("7".into())],
+                &mut text,
+                &mut fresh
+            ),
             Typed::Open
         );
         assert_eq!(text, "17");
@@ -386,7 +397,12 @@ mod tests {
         assert_eq!(frame(&ctx, vec![], &mut text, &mut fresh), Typed::Open);
         assert_eq!(frame(&ctx, vec![], &mut text, &mut fresh), Typed::Open);
         assert_eq!(
-            frame(&ctx, vec![key(egui::Key::Escape, true)], &mut text, &mut fresh),
+            frame(
+                &ctx,
+                vec![key(egui::Key::Escape, true)],
+                &mut text,
+                &mut fresh
+            ),
             Typed::Cancel
         );
     }

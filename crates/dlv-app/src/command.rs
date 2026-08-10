@@ -240,8 +240,7 @@ mod tests {
             // Digits are allowed — `color-1` is a name, not a typo — but
             // nothing else beyond lowercase and hyphens.
             assert!(
-                name
-                    .chars()
+                name.chars()
                     .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'),
                 "{name} is not kebab-case"
             );

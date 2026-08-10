@@ -491,8 +491,8 @@ fn spawn_worker(
                     continue;
                 }
             };
-            let wants_waveform = matches!(kind, DocKind::Audio)
-                && matches!(msg, Msg::Loaded(_, Doc::Temporal(_)));
+            let wants_waveform =
+                matches!(kind, DocKind::Audio) && matches!(msg, Msg::Loaded(_, Doc::Temporal(_)));
             if tx.send(msg).is_err() {
                 return; // the app is gone
             }
@@ -586,10 +586,7 @@ fn spawn_vector_worker(
                     };
                     let first = info.page_size(0);
                     if tx
-                        .send(Msg::Loaded(
-                            path.clone(),
-                            Doc::Vector(Arc::new(info)),
-                        ))
+                        .send(Msg::Loaded(path.clone(), Doc::Vector(Arc::new(info))))
                         .is_err()
                     {
                         return;

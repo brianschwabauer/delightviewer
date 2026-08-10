@@ -880,8 +880,14 @@ impl Gestures {
         self.anim.is_some()
             || self.slide.map(|s| !s.finished(now)).unwrap_or(false)
             || self.page_slide.map(|s| !s.finished(now)).unwrap_or(false)
-            || self.handoff_settle.map(|s| !s.finished(now)).unwrap_or(false)
-            || self.dismiss_settle.map(|s| !s.finished(now)).unwrap_or(false)
+            || self
+                .handoff_settle
+                .map(|s| !s.finished(now))
+                .unwrap_or(false)
+            || self
+                .dismiss_settle
+                .map(|s| !s.finished(now))
+                .unwrap_or(false)
             || self.page_settle.map(|s| !s.finished(now)).unwrap_or(false)
             || self.spring_at.is_some()
             || self.handoff != 0.0
@@ -890,7 +896,12 @@ impl Gestures {
     }
 
     /// Reset for a newly opened file, keeping any slide in flight.
-    pub fn reset_for_new_item(&mut self, direction: Option<i32>, now: Instant, viewport_width: f32) {
+    pub fn reset_for_new_item(
+        &mut self,
+        direction: Option<i32>,
+        now: Instant,
+        viewport_width: f32,
+    ) {
         self.view = View::FIT;
         self.anim = None;
         self.phase = Phase::Idle;
@@ -1413,7 +1424,6 @@ impl Gestures {
     pub fn is_zoomed(&self) -> bool {
         self.view.scale > 1.0 + FIT_EPSILON
     }
-
 }
 
 #[cfg(test)]
@@ -1440,7 +1450,10 @@ mod tests {
     fn out_quint_is_front_loaded() {
         let a = Easing::OutQuint.apply(0.25);
         let b = Easing::OutQuint.apply(0.5);
-        assert!(a > 0.6, "quarter of the time should cover most of it, got {a}");
+        assert!(
+            a > 0.6,
+            "quarter of the time should cover most of it, got {a}"
+        );
         assert!(b > 0.9, "half the time should be nearly done, got {b}");
         // Monotonic — no wobble on the way.
         let mut prev = 0.0;
@@ -1546,13 +1559,28 @@ mod tests {
     #[test]
     fn wheel_normalization_scales_lines_and_clamps_the_tick() {
         // Points pass through, up to the clamp.
-        assert_eq!(normalize_wheel(Vec2::new(0.0, 10.0), WheelUnit::Point).y, 10.0);
-        assert_eq!(normalize_wheel(Vec2::new(0.0, 400.0), WheelUnit::Point).y, 24.0);
-        assert_eq!(normalize_wheel(Vec2::new(0.0, -400.0), WheelUnit::Point).y, -24.0);
+        assert_eq!(
+            normalize_wheel(Vec2::new(0.0, 10.0), WheelUnit::Point).y,
+            10.0
+        );
+        assert_eq!(
+            normalize_wheel(Vec2::new(0.0, 400.0), WheelUnit::Point).y,
+            24.0
+        );
+        assert_eq!(
+            normalize_wheel(Vec2::new(0.0, -400.0), WheelUnit::Point).y,
+            -24.0
+        );
         // One line is 8 points; three lines saturate the 24-point clamp.
         assert_eq!(normalize_wheel(Vec2::new(0.0, 1.0), WheelUnit::Line).y, 8.0);
-        assert_eq!(normalize_wheel(Vec2::new(0.0, 9.0), WheelUnit::Line).y, 24.0);
-        assert_eq!(normalize_wheel(Vec2::new(0.0, 1.0), WheelUnit::Page).y, 24.0);
+        assert_eq!(
+            normalize_wheel(Vec2::new(0.0, 9.0), WheelUnit::Line).y,
+            24.0
+        );
+        assert_eq!(
+            normalize_wheel(Vec2::new(0.0, 1.0), WheelUnit::Page).y,
+            24.0
+        );
     }
 
     /// Both sides of the by-feel flag, so flipping the const cannot silently
@@ -1614,8 +1642,14 @@ mod tests {
     #[test]
     fn the_dismiss_distance_is_a_quarter_of_the_window_within_bounds() {
         assert!((dismiss_distance(Vec2::new(875.0, 600.0)) - 150.0).abs() < 0.01);
-        assert_eq!(dismiss_distance(Vec2::new(875.0, 200.0)), DISMISS_DISTANCE_MIN);
-        assert_eq!(dismiss_distance(Vec2::new(2560.0, 1440.0)), DISMISS_DISTANCE_MAX);
+        assert_eq!(
+            dismiss_distance(Vec2::new(875.0, 200.0)),
+            DISMISS_DISTANCE_MIN
+        );
+        assert_eq!(
+            dismiss_distance(Vec2::new(2560.0, 1440.0)),
+            DISMISS_DISTANCE_MAX
+        );
     }
 
     #[test]
@@ -1777,14 +1811,21 @@ mod tests {
         i.pointer_delta = Vec2::new(0.0, -300.0); // dragged up → next page
         g.update(&i);
         assert_eq!(g.phase(), Phase::PanYDismiss);
-        assert!(g.page_offset(i.now) < 0.0, "the page should follow the drag");
+        assert!(
+            g.page_offset(i.now) < 0.0,
+            "the page should follow the drag"
+        );
 
         let mut i = input(t0 + Duration::from_millis(60));
         i.pointer_released = true;
         assert_eq!(g.update(&i), vec![GestureEvent::PageStep(1)]);
         // The pages are still where the drag left them: the release seeds what
         // happens next *from* the drop, and does not put them back first.
-        assert!((g.page_offset(i.now) + 300.0).abs() < 0.5, "{}", g.page_offset(i.now));
+        assert!(
+            (g.page_offset(i.now) + 300.0).abs() < 0.5,
+            "{}",
+            g.page_offset(i.now)
+        );
         // The app answers the event by turning the page, which is what takes
         // the finished gesture's offset off the table.
         g.set_pages(Some((2, 3)));
@@ -1868,7 +1909,10 @@ mod tests {
         let mut i = input(t0 + Duration::from_millis(600));
         i.pointer_released = true;
         assert_eq!(g.update(&i), vec![], "40 px is not a page turn");
-        assert!((g.page_offset(i.now) + 40.0).abs() < 0.5, "it snapped instead of springing");
+        assert!(
+            (g.page_offset(i.now) + 40.0).abs() < 0.5,
+            "it snapped instead of springing"
+        );
         assert!(g.page_offset(i.now + Duration::from_millis(150)).abs() < 40.0);
         assert_eq!(g.page_offset(i.now + Duration::from_millis(400)), 0.0);
     }
@@ -1886,15 +1930,26 @@ mod tests {
         let mut swiped = Gestures::new();
         swiped.set_pages(Some((1, 3)));
         swiped.start_page_slide(1, &i, t0);
-        assert!(swiped.is_animating(t0), "a committed swipe has a slide to run");
-        assert_eq!(swiped.page_offset(t0), i.viewport.y, "it starts a page away");
+        assert!(
+            swiped.is_animating(t0),
+            "a committed swipe has a slide to run"
+        );
+        assert_eq!(
+            swiped.page_offset(t0),
+            i.viewport.y,
+            "it starts a page away"
+        );
         assert!(swiped.page_offset(t0 + PAGE_SLIDE_DURATION / 2) < i.viewport.y);
         assert_eq!(swiped.page_offset(t0 + PAGE_SLIDE_DURATION), 0.0);
 
         let mut keyed = Gestures::new();
         keyed.set_pages(Some((1, 3)));
         keyed.land_on_page(1, &i);
-        assert_eq!(keyed.page_offset(t0), 0.0, "a key has nowhere to travel from");
+        assert_eq!(
+            keyed.page_offset(t0),
+            0.0,
+            "a key has nowhere to travel from"
+        );
         assert!(!keyed.is_animating(t0), "and nothing to animate");
 
         // Either way the live handoff a drag left behind is cleared, so a page
@@ -2192,7 +2247,11 @@ mod tests {
         click(&mut g, t0 + Duration::from_millis(850));
         let i = input(t0 + Duration::from_millis(1400));
         g.update(&i);
-        assert!((g.view().scale - 1.0).abs() < 0.01, "got {}", g.view().scale);
+        assert!(
+            (g.view().scale - 1.0).abs() < 0.01,
+            "got {}",
+            g.view().scale
+        );
     }
 
     /// Two clicks a long way apart in time are two clicks, not a double.
@@ -2243,7 +2302,11 @@ mod tests {
         g.update(&i);
         // Mid-blend: giving way, smoothly.
         g.update(&input(t0 + Duration::from_millis(150)));
-        assert!(g.view().scale < 1.0, "the band must give: {}", g.view().scale);
+        assert!(
+            g.view().scale < 1.0,
+            "the band must give: {}",
+            g.view().scale
+        );
         // A second tick keeps pushing the spring out; still under fit well
         // after the first tick's blend would have ended.
         let mut i = input(t0 + Duration::from_millis(200));
@@ -2254,7 +2317,11 @@ mod tests {
         // Quiet: the blend ends at 500 ms, the 400 ms spring follows.
         g.update(&input(t0 + Duration::from_millis(600)));
         g.update(&input(t0 + Duration::from_millis(1100)));
-        assert!((g.view().scale - 1.0).abs() < 1e-3, "got {}", g.view().scale);
+        assert!(
+            (g.view().scale - 1.0).abs() < 1e-3,
+            "got {}",
+            g.view().scale
+        );
     }
 
     /// The dismiss depth: no drop is full size, a full 300 px drop is a third.
@@ -2306,11 +2373,19 @@ mod tests {
         let i = input(t0);
         g.command(Command::ZoomActual, &i);
         g.update(&input(t0 + Duration::from_millis(300)));
-        assert!((g.view().scale - 2.0).abs() < 0.01, "got {}", g.view().scale);
+        assert!(
+            (g.view().scale - 2.0).abs() < 0.01,
+            "got {}",
+            g.view().scale
+        );
 
         g.command(Command::ZoomDouble, &input(t0 + Duration::from_millis(300)));
         g.update(&input(t0 + Duration::from_millis(700)));
-        assert!((g.view().scale - 4.0).abs() < 0.01, "got {}", g.view().scale);
+        assert!(
+            (g.view().scale - 4.0).abs() < 0.01,
+            "got {}",
+            g.view().scale
+        );
     }
 
     /// An image already smaller than the window is at 100% when fitted, so `1`
@@ -2325,6 +2400,10 @@ mod tests {
         let mut i2 = input(t0 + Duration::from_millis(300));
         i2.content = Vec2::new(100.0, 100.0);
         g.update(&i2);
-        assert!((g.view().scale - 1.0).abs() < 1e-3, "got {}", g.view().scale);
+        assert!(
+            (g.view().scale - 1.0).abs() < 1e-3,
+            "got {}",
+            g.view().scale
+        );
     }
 }

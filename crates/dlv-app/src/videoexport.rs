@@ -483,7 +483,10 @@ fn push(a: &mut Vec<String>, parts: &[&str]) {
 /// frame walk), the source file as a second input for the sound.
 pub fn exact_args(plan: &Plan, dest: &Path) -> Vec<String> {
     let mut a: Vec<String> = Vec::new();
-    push(&mut a, &["-y", "-v", "error", "-nostats", "-progress", "pipe:1"]);
+    push(
+        &mut a,
+        &["-y", "-v", "error", "-nostats", "-progress", "pipe:1"],
+    );
 
     let audio_input = if plan.has_video {
         let (w, h) = plan.output_size();
@@ -531,7 +534,8 @@ pub fn exact_args(plan: &Plan, dest: &Path) -> Vec<String> {
     if plan.has_audio {
         a.extend(plan.container.audio_codec_args(plan.audio_q));
     }
-    if plan.container == Container::Mp4 || matches!(plan.container, Container::Audio(AudioOnly::M4a))
+    if plan.container == Container::Mp4
+        || matches!(plan.container, Container::Audio(AudioOnly::M4a))
     {
         push(&mut a, &["-movflags", "+faststart"]);
     }
@@ -549,7 +553,10 @@ pub fn exact_args(plan: &Plan, dest: &Path) -> Vec<String> {
 /// path exactly as it is on the slow one.
 pub fn copy_args(src: &Path, range: Range, dest: &Path, muxer: &str, audio: bool) -> Vec<String> {
     let mut a: Vec<String> = Vec::new();
-    push(&mut a, &["-y", "-v", "error", "-nostats", "-progress", "pipe:1"]);
+    push(
+        &mut a,
+        &["-y", "-v", "error", "-nostats", "-progress", "pipe:1"],
+    );
     a.push("-ss".into());
     a.push(secs(range.0));
     a.push("-to".into());
@@ -569,7 +576,10 @@ pub fn copy_args(src: &Path, range: Range, dest: &Path, muxer: &str, audio: bool
 /// re-encoding. `list` is the `.txt` written beside them.
 pub fn concat_args(list: &Path, dest: &Path, muxer: &str) -> Vec<String> {
     let mut a: Vec<String> = Vec::new();
-    push(&mut a, &["-y", "-v", "error", "-nostats", "-progress", "pipe:1"]);
+    push(
+        &mut a,
+        &["-y", "-v", "error", "-nostats", "-progress", "pipe:1"],
+    );
     push(&mut a, &["-f", "concat", "-safe", "0", "-i"]);
     a.push(list.to_string_lossy().into_owned());
     push(&mut a, &["-c", "copy"]);
@@ -628,10 +638,9 @@ impl Scratch {
     }
 
     fn piece(&mut self, n: usize, ext: &str) -> PathBuf {
-        let p = self.dir.join(format!(
-            ".dlv-copy-{}-{n}.{ext}",
-            std::process::id()
-        ));
+        let p = self
+            .dir
+            .join(format!(".dlv-copy-{}-{n}.{ext}", std::process::id()));
         self.pieces.push(p.clone());
         p
     }
@@ -667,8 +676,8 @@ pub fn grab_frame(
     device: &egui_wgpu::wgpu::Device,
     queue: &egui_wgpu::wgpu::Queue,
 ) -> Result<(u32, u32, Vec<u8>), String> {
-    let mut dec = dv_media::VideoDecoder::open(src)
-        .map_err(|e| format!("opening {}: {e}", src.display()))?;
+    let mut dec =
+        dv_media::VideoDecoder::open(src).map_err(|e| format!("opening {}: {e}", src.display()))?;
     dec.seek(at_us.max(0))
         .map_err(|e| format!("seeking to {at_us} µs: {e}"))?;
     let mut held: Option<dv_media::Nv12Frame> = None;
@@ -862,7 +871,13 @@ fn run_stream_copy(
     let ext = plan.container.ext();
 
     if snapped.len() == 1 {
-        let args = copy_args(&plan.src, snapped[0].range, &scratch.part, muxer, plan.has_audio);
+        let args = copy_args(
+            &plan.src,
+            snapped[0].range,
+            &scratch.part,
+            muxer,
+            plan.has_audio,
+        );
         log::info!("export: ffmpeg {}", args.join(" "));
         let child = spawn(&args, false)?;
         wait_with_progress(child, plan.kept_us(), progress)?;
@@ -888,7 +903,9 @@ fn run_stream_copy(
             piece.to_string_lossy().replace('\'', "'\\''")
         ));
     }
-    let list = scratch.dir.join(format!(".dlv-copy-{}.txt", std::process::id()));
+    let list = scratch
+        .dir
+        .join(format!(".dlv-copy-{}.txt", std::process::id()));
     std::fs::write(&list, lines).map_err(|e| format!("writing the concat list: {e}"))?;
     scratch.list = Some(list.clone());
     let args = concat_args(&list, &scratch.part, muxer);
@@ -967,7 +984,10 @@ fn wait_with_progress(mut child: Reaped, total_us: i64, progress: Progress) -> R
     let mut cancelled = false;
     if let Some(out) = child.get().stdout.take() {
         for line in BufReader::new(out).lines().map_while(Result::ok) {
-            if let Some(us) = line.strip_prefix("out_time_us=").and_then(|v| v.trim().parse::<i64>().ok()) {
+            if let Some(us) = line
+                .strip_prefix("out_time_us=")
+                .and_then(|v| v.trim().parse::<i64>().ok())
+            {
                 if !progress((us as f32 / total_us.max(1) as f32).clamp(0.0, 1.0)) {
                     // Stop the encoder rather than merely stop watching it: an
                     // abandoned ffmpeg would go on writing the `.part` file
@@ -1056,8 +1076,7 @@ mod tests {
 
     #[test]
     fn several_kept_ranges_concat_in_order() {
-        let f =
-            audio_filter(&[(0, 1_000_000), (2_000_000, 3_000_000)], 1, 0.0).expect("filter");
+        let f = audio_filter(&[(0, 1_000_000), (2_000_000, 3_000_000)], 1, 0.0).expect("filter");
         assert!(f.contains("[1:a]atrim=start=0.000000:end=1.000000,asetpts=N/SR/TB[a0]"));
         assert!(f.contains("[1:a]atrim=start=2.000000:end=3.000000,asetpts=N/SR/TB[a1]"));
         assert!(f.ends_with("[a0][a1]concat=n=2:v=0:a=1[aout]"));
@@ -1367,16 +1386,21 @@ mod tests {
         };
         let mut p = plan();
         // Trimmed to 0.5–2.5 s with 1.2–1.6 s cut out of the middle.
-        p.segments = trim::kept_segments(3_000_000, Some((500_000, 2_500_000)), &[(
-            1_200_000, 1_600_000,
-        )]);
-        assert_eq!(p.segments, vec![(500_000, 1_200_000), (1_600_000, 2_500_000)]);
+        p.segments = trim::kept_segments(
+            3_000_000,
+            Some((500_000, 2_500_000)),
+            &[(1_200_000, 1_600_000)],
+        );
+        assert_eq!(
+            p.segments,
+            vec![(500_000, 1_200_000), (1_600_000, 2_500_000)]
+        );
         p.annots = vec![
-            mark(0, 400_000),                 // before the in point
-            mark(600_000, 1_100_000),         // inside the first kept span
-            mark(1_250_000, 1_500_000),       // wholly inside the cut
-            mark(1_500_000, 1_800_000),       // straddling the cut's far edge
-            mark(2_600_000, 2_900_000),       // after the out point
+            mark(0, 400_000),           // before the in point
+            mark(600_000, 1_100_000),   // inside the first kept span
+            mark(1_250_000, 1_500_000), // wholly inside the cut
+            mark(1_500_000, 1_800_000), // straddling the cut's far edge
+            mark(2_600_000, 2_900_000), // after the out point
         ];
 
         // What the walk would draw, frame by frame, over the frames it keeps.
@@ -1431,9 +1455,8 @@ mod tests {
 
     fn headless() -> Option<(egui_wgpu::wgpu::Device, egui_wgpu::wgpu::Queue)> {
         use egui_wgpu::wgpu;
-        let instance = wgpu::Instance::new(
-            wgpu::InstanceDescriptor::new_without_display_handle_from_env(),
-        );
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let adapter =
             pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
                 .ok()?;
@@ -1445,11 +1468,29 @@ mod tests {
         let dest = dir.join("clip.mp4");
         let ok = Command::new("ffmpeg")
             .args([
-                "-hide_banner", "-v", "error", "-y",
-                "-f", "lavfi", "-i", "color=c=0x909090:size=320x240:rate=25:duration=3",
-                "-f", "lavfi", "-i", "sine=frequency=440:duration=3",
-                "-c:v", "libx264", "-crf", "12", "-pix_fmt", "yuv420p", "-g", "25",
-                "-c:a", "aac", "-shortest",
+                "-hide_banner",
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=0x909090:size=320x240:rate=25:duration=3",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=3",
+                "-c:v",
+                "libx264",
+                "-crf",
+                "12",
+                "-pix_fmt",
+                "yuv420p",
+                "-g",
+                "25",
+                "-c:a",
+                "aac",
+                "-shortest",
             ])
             .arg(&dest)
             .status()
@@ -1461,7 +1502,14 @@ mod tests {
 
     fn probe(path: &Path, entries: &str) -> String {
         let out = Command::new("ffprobe")
-            .args(["-v", "error", "-show_entries", entries, "-of", "default=nw=1"])
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                entries,
+                "-of",
+                "default=nw=1",
+            ])
             .arg(path)
             .output()
             .expect("ffprobe");
@@ -1544,7 +1592,7 @@ mod tests {
             seen = seen.max(p);
             true
         })
-            .expect("the exact export");
+        .expect("the exact export");
         assert!(dest.exists());
         assert!(seen > 0.9, "progress only reached {seen}");
 
@@ -1553,7 +1601,10 @@ mod tests {
         assert_eq!(field(&info, "height="), 240.0);
         // One second at 25 fps, ±1 frame.
         let frames = field(&info, "nb_frames=");
-        assert!((frames - 25.0).abs() <= 1.0, "{frames} frames, wanted 25 ±1");
+        assert!(
+            (frames - 25.0).abs() <= 1.0,
+            "{frames} frames, wanted 25 ±1"
+        );
         let dur = field(&info, "duration=");
         assert!((dur - 1.0).abs() <= 0.04, "{dur} s, wanted 1.0 ±1 frame");
 
@@ -1619,7 +1670,10 @@ mod tests {
         };
         let early = mean_red(&frame_rgb(&dest, 0.2, dir.path()));
         let late = mean_red(&frame_rgb(&dest, 0.8, dir.path()));
-        assert!(early > 200.0, "the mark is not on the early frame: {early:.1}");
+        assert!(
+            early > 200.0,
+            "the mark is not on the early frame: {early:.1}"
+        );
         assert!(
             (late - 144.0).abs() < 6.0,
             "the mark outlived its window: {late:.1}"

@@ -36,7 +36,7 @@ pub mod trim;
 use std::path::{Path, PathBuf};
 
 use dlv_doc::edit::{
-    Annot, AnnotOp, EditDoc, History, Point, Rect, Span, Style, StrokeSize, Viewing,
+    Annot, AnnotOp, EditDoc, History, Point, Rect, Span, StrokeSize, Style, Viewing,
     ANNOT_DURATION_DEFAULT_US, ANNOT_DURATION_MAX_US, ANNOT_DURATION_MIN_US, PALETTE,
 };
 use dlv_doc::Orientation;
@@ -1045,7 +1045,12 @@ mod tests {
                 scale,
                 pan: Vec2::new(37.0, -12.0),
             };
-            let m = Mapping::new(area(), Rect::from_size(1200.0, 900.0), view, egui::Vec2::ZERO);
+            let m = Mapping::new(
+                area(),
+                Rect::from_size(1200.0, 900.0),
+                view,
+                egui::Vec2::ZERO,
+            );
             for p in [
                 Point::new(0.0, 0.0),
                 Point::new(1200.0, 900.0),
@@ -1198,7 +1203,9 @@ mod tests {
     #[test]
     fn only_a_document_can_be_signed() {
         assert!(Media::Document.has_signature());
-        assert!(Media::Document.toolbar(Tool::Arrow).contains(&Tool::Signature));
+        assert!(Media::Document
+            .toolbar(Tool::Arrow)
+            .contains(&Tool::Signature));
         for media in [
             Media::Still,
             Media::Animated,
@@ -1334,7 +1341,9 @@ mod tests {
         let mut s = clip(2_000_000);
         assert_eq!(s.annot_duration_us, ANNOT_DURATION_DEFAULT_US);
         s.push(a_box());
-        let span = s.doc.annots[0].shown.expect("a clip's mark carries a window");
+        let span = s.doc.annots[0]
+            .shown
+            .expect("a clip's mark carries a window");
         assert_eq!((span.start_us, span.end_us), (2_000_000, 7_000_000));
 
         // The same push on a still is timeless — the image paths do not know
@@ -1357,7 +1366,10 @@ mod tests {
             end_us: 10_000_000,
         });
         s.push(a_box());
-        assert_eq!(s.doc.annots[0].shown.expect("first").duration_us(), 5_000_000);
+        assert_eq!(
+            s.doc.annots[0].shown.expect("first").duration_us(),
+            5_000_000
+        );
         assert_eq!(
             s.doc.annots[1].shown.expect("second").duration_us(),
             9_000_000, // clamped to the clip's end, not the twelve asked for
@@ -1404,10 +1416,7 @@ mod tests {
         assert!(s.undo());
         assert!(s.doc.annots.is_empty());
         assert!(s.redo());
-        assert_eq!(
-            s.doc.annots[0].shown.expect("window").start_us,
-            3_000_000
-        );
+        assert_eq!(s.doc.annots[0].shown.expect("window").start_us, 3_000_000);
     }
 
     /// Clicking the number opens it primed with what it already says; Enter
@@ -1459,7 +1468,10 @@ mod tests {
         s.duration_field.as_mut().expect("open").text = "20".into();
         assert!(s.cancel());
         assert!(s.duration_field.is_none());
-        assert_eq!(s.annot_duration_us, ANNOT_DURATION_DEFAULT_US, "Esc kept it");
+        assert_eq!(
+            s.annot_duration_us, ANNOT_DURATION_DEFAULT_US,
+            "Esc kept it"
+        );
         // …and the things under it are still there for the next press.
         assert!(s.grade_open);
     }
@@ -1537,7 +1549,13 @@ mod tests {
         assert!(!Media::Drawing.is_paged());
         // And every other kind with pixels keeps the redaction it can make
         // truthfully.
-        for media in [Media::Still, Media::Animated, Media::Video, Media::Document, Media::Model] {
+        for media in [
+            Media::Still,
+            Media::Animated,
+            Media::Video,
+            Media::Document,
+            Media::Model,
+        ] {
             assert!(media.has_pixelate(), "{media:?}");
         }
     }

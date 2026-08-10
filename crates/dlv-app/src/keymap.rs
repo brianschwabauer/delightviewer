@@ -37,7 +37,6 @@ impl Context {
             _ => return None,
         })
     }
-
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -422,15 +421,31 @@ impl Keymap {
         // is the mute, and this is the mute's twin — a switch that belongs to
         // the sitting rather than to the file.
         reg(Global, vec![Chord::shift(Key::L)], Command::ToggleLoop);
-        reg(Global, vec![Chord::plain(Key::OpenBracket)], Command::PrevEdge);
-        reg(Global, vec![Chord::plain(Key::CloseBracket)], Command::NextEdge);
+        reg(
+            Global,
+            vec![Chord::plain(Key::OpenBracket)],
+            Command::PrevEdge,
+        );
+        reg(
+            Global,
+            vec![Chord::plain(Key::CloseBracket)],
+            Command::NextEdge,
+        );
         // **Space plays what plays and changes how everything else is shown**
         // — one key whose meaning the router decides, the way `Esc` is layered
         // (`App::execute`). `k` stays the play key that is only ever the play
         // key, which is what makes the two readings safe to give one bar.
-        reg(Global, vec![Chord::plain(Key::Space)], Command::CycleDisplay);
+        reg(
+            Global,
+            vec![Chord::plain(Key::Space)],
+            Command::CycleDisplay,
+        );
         reg(Global, vec![Chord::plain(Key::Comma)], Command::StepBack);
-        reg(Global, vec![Chord::plain(Key::Period)], Command::StepForward);
+        reg(
+            Global,
+            vec![Chord::plain(Key::Period)],
+            Command::StepForward,
+        );
         // **The skip is the step's bigger sibling**, and it says so by being
         // the same key with Shift on it — the `d`/`D`, `r`/`R`, `w`/`W`
         // grammar the rest of this table follows. It cost `J`/`L`, which were
@@ -438,20 +453,40 @@ impl Keymap {
         // keys": a skip is not a rung of that ladder and never behaved like
         // one. `,`/`.` are not reserved, so these are ordinary Global rows.
         reg(Global, vec![Chord::shift(Key::Comma)], Command::SkipBack);
-        reg(Global, vec![Chord::shift(Key::Period)], Command::SkipForward);
+        reg(
+            Global,
+            vec![Chord::shift(Key::Period)],
+            Command::SkipForward,
+        );
         reg(Global, vec![Chord::plain(Key::M)], Command::Mute);
         reg(Global, vec![Chord::shift(Key::ArrowUp)], Command::VolumeUp);
-        reg(Global, vec![Chord::shift(Key::ArrowDown)], Command::VolumeDown);
+        reg(
+            Global,
+            vec![Chord::shift(Key::ArrowDown)],
+            Command::VolumeDown,
+        );
 
         // ── View (§5) ───────────────────────────────────────────────────────
-        reg(View, vec![Chord::plain(Key::ArrowLeft)], Command::PrevSibling);
-        reg(View, vec![Chord::plain(Key::ArrowRight)], Command::NextSibling);
+        reg(
+            View,
+            vec![Chord::plain(Key::ArrowLeft)],
+            Command::PrevSibling,
+        );
+        reg(
+            View,
+            vec![Chord::plain(Key::ArrowRight)],
+            Command::NextSibling,
+        );
         // Left/right walks the folder, so up/down is the volume — the pairing
         // every media player on the machine already has, and the axis was
         // unbound. `Shift`+ the same arrows stays bound globally, for the
         // contexts (a PDF's pages) where the plain ones are spoken for.
         reg(View, vec![Chord::plain(Key::ArrowUp)], Command::VolumeUp);
-        reg(View, vec![Chord::plain(Key::ArrowDown)], Command::VolumeDown);
+        reg(
+            View,
+            vec![Chord::plain(Key::ArrowDown)],
+            Command::VolumeDown,
+        );
         // `g` opens the grade panel from view mode, the same way `c` opens the
         // crop from view mode — reaching for a control *is* the request to
         // edit, and having to press Tab first is a step that carries no
@@ -467,7 +502,11 @@ impl Keymap {
         // on the machine takes for those keys. A PDF steals them back for its
         // own pages, which is the same trade Home/End already make.
         reg(View, vec![Chord::plain(Key::PageUp)], Command::JumpBack);
-        reg(View, vec![Chord::plain(Key::PageDown)], Command::JumpForward);
+        reg(
+            View,
+            vec![Chord::plain(Key::PageDown)],
+            Command::JumpForward,
+        );
         reg(View, vec![Chord::plain(Key::Equals)], Command::ZoomIn);
         // `+` is Shift+= on every layout this runs on, and pressing Shift to
         // reach it must not be a different command.
@@ -519,7 +558,14 @@ impl Keymap {
         reg(View, vec![Chord::plain(Key::Delete)], Command::Trash);
         reg(
             View,
-            vec![Chord { mods: Mods { ctrl: true, shift: false, alt: false }, key: Key::Delete }],
+            vec![Chord {
+                mods: Mods {
+                    ctrl: true,
+                    shift: false,
+                    alt: false,
+                },
+                key: Key::Delete,
+            }],
             Command::Delete,
         );
         // The shifted twin of the shifted-is-more-of-the-same pattern the rest
@@ -535,14 +581,69 @@ impl Keymap {
         // rival conventions, and honouring only one means being wrong for half
         // of everybody. Global, so they work identically in every context;
         // `Ctrl+r` is registered first so the help sheet teaches it.
-        reg(Global, vec![Chord { mods: Mods { ctrl: true, shift: false, alt: false }, key: Key::R }], Command::Redo);
-        reg(Global, vec![Chord { mods: Mods { ctrl: true, shift: false, alt: false }, key: Key::Z }], Command::Undo);
+        reg(
+            Global,
+            vec![Chord {
+                mods: Mods {
+                    ctrl: true,
+                    shift: false,
+                    alt: false,
+                },
+                key: Key::R,
+            }],
+            Command::Redo,
+        );
+        reg(
+            Global,
+            vec![Chord {
+                mods: Mods {
+                    ctrl: true,
+                    shift: false,
+                    alt: false,
+                },
+                key: Key::Z,
+            }],
+            Command::Undo,
+        );
         // Global rather than View so it also fires from edit mode mid-
         // annotation — the satty `Ctrl`+`c`: copy the result, close, paste.
         // Inert outside a stdin screenshot session, like Enter.
-        reg(Global, vec![Chord { mods: Mods { ctrl: true, shift: false, alt: false }, key: Key::C }], Command::CopyQuit);
-        reg(Global, vec![Chord { mods: Mods { ctrl: true, shift: true, alt: false }, key: Key::Z }], Command::Redo);
-        reg(Global, vec![Chord { mods: Mods { ctrl: true, shift: false, alt: false }, key: Key::Y }], Command::Redo);
+        reg(
+            Global,
+            vec![Chord {
+                mods: Mods {
+                    ctrl: true,
+                    shift: false,
+                    alt: false,
+                },
+                key: Key::C,
+            }],
+            Command::CopyQuit,
+        );
+        reg(
+            Global,
+            vec![Chord {
+                mods: Mods {
+                    ctrl: true,
+                    shift: true,
+                    alt: false,
+                },
+                key: Key::Z,
+            }],
+            Command::Redo,
+        );
+        reg(
+            Global,
+            vec![Chord {
+                mods: Mods {
+                    ctrl: true,
+                    shift: false,
+                    alt: false,
+                },
+                key: Key::Y,
+            }],
+            Command::Redo,
+        );
 
         // The annotation tools also live in View, and picking one from there is
         // what turns edit mode *on* — `Tab` is the toggle, not the only door.
@@ -565,13 +666,46 @@ impl Keymap {
         // questions) and **shift opens the settings** for the same save.
         // `Alt` swaps "the document" for "the frame I am looking at".
         reg(View, vec![Chord::shift(Key::S)], Command::SaveAs);
-        reg(View, vec![Chord { mods: Mods { ctrl: false, shift: false, alt: true }, key: Key::S }], Command::SaveFrame);
-        reg(View, vec![Chord { mods: Mods { ctrl: false, shift: true, alt: true }, key: Key::S }], Command::SaveFrameAs);
+        reg(
+            View,
+            vec![Chord {
+                mods: Mods {
+                    ctrl: false,
+                    shift: false,
+                    alt: true,
+                },
+                key: Key::S,
+            }],
+            Command::SaveFrame,
+        );
+        reg(
+            View,
+            vec![Chord {
+                mods: Mods {
+                    ctrl: false,
+                    shift: true,
+                    alt: true,
+                },
+                key: Key::S,
+            }],
+            Command::SaveFrameAs,
+        );
         // Overwriting in place lost `S` to the dialog, and `Ctrl`+`s` is what
         // every other application on the machine means by "write it over the
         // file I opened". Typing the source's own name into Save-as does the
         // same thing; this is the one-key form.
-        reg(View, vec![Chord { mods: Mods { ctrl: true, shift: false, alt: false }, key: Key::S }], Command::SaveOverwrite);
+        reg(
+            View,
+            vec![Chord {
+                mods: Mods {
+                    ctrl: true,
+                    shift: false,
+                    alt: false,
+                },
+                key: Key::S,
+            }],
+            Command::SaveOverwrite,
+        );
 
         // ── Edit, stacked on View (§5, §6 M4) ───────────────────────────────
         // Pushed only while edit mode is on, so every one of these shadows a
@@ -633,13 +767,21 @@ impl Keymap {
         // bypasses the keymap entirely while it is open, so Backspace still
         // erases a character.)
         reg(Edit, vec![Chord::plain(Key::Delete)], Command::DeleteAnnot);
-        reg(Edit, vec![Chord::plain(Key::Backspace)], Command::DeleteAnnot);
+        reg(
+            Edit,
+            vec![Chord::plain(Key::Backspace)],
+            Command::DeleteAnnot,
+        );
         // The arrows drive the grade panel while it is open and fall through
         // to their View meanings when it is not (the router decides).
         reg(Edit, vec![Chord::plain(Key::ArrowUp)], Command::GradePrev);
         reg(Edit, vec![Chord::plain(Key::ArrowDown)], Command::GradeNext);
         reg(Edit, vec![Chord::plain(Key::ArrowLeft)], Command::GradeLess);
-        reg(Edit, vec![Chord::plain(Key::ArrowRight)], Command::GradeMore);
+        reg(
+            Edit,
+            vec![Chord::plain(Key::ArrowRight)],
+            Command::GradeMore,
+        );
         // Crop by keyboard, delightvideo's frame mode verbatim (§7.3 there):
         // an arrow cuts that edge, `Alt` grows it back out, `Shift` makes the
         // step 1 px and `Ctrl` 100 px. The plain arrows carry the 10 px step
@@ -654,11 +796,31 @@ impl Keymap {
             (Key::ArrowRight, Command::CropRight),
         ] {
             for mods in [
-                Mods { ctrl: false, shift: true, alt: false },
-                Mods { ctrl: true, shift: false, alt: false },
-                Mods { ctrl: false, shift: false, alt: true },
-                Mods { ctrl: false, shift: true, alt: true },
-                Mods { ctrl: true, shift: false, alt: true },
+                Mods {
+                    ctrl: false,
+                    shift: true,
+                    alt: false,
+                },
+                Mods {
+                    ctrl: true,
+                    shift: false,
+                    alt: false,
+                },
+                Mods {
+                    ctrl: false,
+                    shift: false,
+                    alt: true,
+                },
+                Mods {
+                    ctrl: false,
+                    shift: true,
+                    alt: true,
+                },
+                Mods {
+                    ctrl: true,
+                    shift: false,
+                    alt: true,
+                },
             ] {
                 reg(Edit, vec![Chord { mods, key }], cmd);
             }
@@ -682,17 +844,38 @@ impl Keymap {
         reg(Edit, vec![Chord::shift(Key::S)], Command::SaveAs);
         reg(
             Edit,
-            vec![Chord { mods: Mods { ctrl: false, shift: false, alt: true }, key: Key::S }],
+            vec![Chord {
+                mods: Mods {
+                    ctrl: false,
+                    shift: false,
+                    alt: true,
+                },
+                key: Key::S,
+            }],
             Command::SaveFrame,
         );
         reg(
             Edit,
-            vec![Chord { mods: Mods { ctrl: false, shift: true, alt: true }, key: Key::S }],
+            vec![Chord {
+                mods: Mods {
+                    ctrl: false,
+                    shift: true,
+                    alt: true,
+                },
+                key: Key::S,
+            }],
             Command::SaveFrameAs,
         );
         reg(
             Edit,
-            vec![Chord { mods: Mods { ctrl: true, shift: false, alt: false }, key: Key::S }],
+            vec![Chord {
+                mods: Mods {
+                    ctrl: true,
+                    shift: false,
+                    alt: false,
+                },
+                key: Key::S,
+            }],
             Command::SaveOverwrite,
         );
 
@@ -701,10 +884,18 @@ impl Keymap {
         // are as visible in preview mode as in edit mode.
         for context in [View, Edit] {
             for (key, cmd) in SAVE_CHORDS {
-                reg(context, vec![Chord::plain(Key::S), Chord::plain(*key)], *cmd);
+                reg(
+                    context,
+                    vec![Chord::plain(Key::S), Chord::plain(*key)],
+                    *cmd,
+                );
             }
             for (key, cmd) in SAVE_CHORDS_SHIFTED {
-                reg(context, vec![Chord::plain(Key::S), Chord::shift(*key)], *cmd);
+                reg(
+                    context,
+                    vec![Chord::plain(Key::S), Chord::shift(*key)],
+                    *cmd,
+                );
             }
         }
 
@@ -726,7 +917,9 @@ impl Keymap {
     pub fn user_overrides_path() -> Option<std::path::PathBuf> {
         let base = std::env::var_os("XDG_CONFIG_HOME")
             .map(std::path::PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")))?;
+            .or_else(|| {
+                std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config"))
+            })?;
         Some(base.join("delightviewer").join("keymap.toml"))
     }
 
@@ -797,7 +990,9 @@ fn parse_toml_tables(text: &str) -> Result<TomlTables, String> {
         let Some(idx) = current else {
             return Err(format!("line {}: binding outside any [context]", n + 1));
         };
-        out[idx].1.push((unquote(key.trim()), unquote(value.trim())));
+        out[idx]
+            .1
+            .push((unquote(key.trim()), unquote(value.trim())));
     }
     Ok(out)
 }
@@ -817,9 +1012,7 @@ fn strip_comment(line: &str) -> &str {
 }
 
 fn unquote(s: &str) -> String {
-    s.trim()
-        .trim_matches(|c| c == '"' || c == '\'')
-        .to_string()
+    s.trim().trim_matches(|c| c == '"' || c == '\'').to_string()
 }
 
 /// Parse "ctrl+s" / "g g" style chord sequences.
@@ -972,8 +1165,12 @@ mod tests {
                 .expect("a continuation is not a transport press");
             }
             // Global is the one place they are allowed.
-            km.register(Context::Global, vec![Chord::plain(*key)], Command::PlayPause)
-                .expect("global transport binding must be allowed");
+            km.register(
+                Context::Global,
+                vec![Chord::plain(*key)],
+                Command::PlayPause,
+            )
+            .expect("global transport binding must be allowed");
         }
     }
 
@@ -998,7 +1195,10 @@ mod tests {
             .expect("register");
         let ctxs = [Context::View, Context::Global];
         assert_eq!(km.lookup(&ctxs, &[], g), Lookup::Prefix);
-        assert_eq!(km.lookup(&ctxs, &[g], g), Lookup::Match(Command::FirstSibling));
+        assert_eq!(
+            km.lookup(&ctxs, &[g], g),
+            Lookup::Match(Command::FirstSibling)
+        );
         assert_eq!(km.lookup(&ctxs, &[g], Chord::plain(Key::Q)), Lookup::None);
     }
 
@@ -1062,7 +1262,10 @@ mod tests {
         );
         // …and the help sheet is where a key nobody has heard of is learned,
         // so both rows have to be on it.
-        assert_eq!(km.binding_label(Command::SectionPlane).as_deref(), Some("w"));
+        assert_eq!(
+            km.binding_label(Command::SectionPlane).as_deref(),
+            Some("w")
+        );
         assert_eq!(km.binding_label(Command::FlipSection).as_deref(), Some("W"));
     }
 
@@ -1111,7 +1314,14 @@ mod tests {
             km.lookup(
                 &edit,
                 &[],
-                Chord { mods: Mods { ctrl: false, shift: false, alt: true }, key: Key::ArrowRight }
+                Chord {
+                    mods: Mods {
+                        ctrl: false,
+                        shift: false,
+                        alt: true
+                    },
+                    key: Key::ArrowRight
+                }
             ),
             Lookup::Match(Command::CropRight)
         );
@@ -1127,8 +1337,12 @@ mod tests {
         let mut km = Keymap::default();
         km.register(Context::Global, vec![Chord::plain(Key::I)], Command::Quit)
             .expect("register");
-        km.register(Context::View, vec![Chord::plain(Key::I)], Command::ToggleInfo)
-            .expect("register");
+        km.register(
+            Context::View,
+            vec![Chord::plain(Key::I)],
+            Command::ToggleInfo,
+        )
+        .expect("register");
         assert_eq!(
             km.lookup(&[Context::View, Context::Global], &[], Chord::plain(Key::I)),
             Lookup::Match(Command::ToggleInfo)
@@ -1180,8 +1394,12 @@ mod tests {
 
     #[test]
     fn comments_and_quoting_survive_the_toml_reader() {
-        let doc = parse_toml_tables("# top\n[view]\n\"i\" = \"rename\" # why not\n").expect("parse");
-        assert_eq!(doc, vec![("view".into(), vec![("i".into(), "rename".into())])]);
+        let doc =
+            parse_toml_tables("# top\n[view]\n\"i\" = \"rename\" # why not\n").expect("parse");
+        assert_eq!(
+            doc,
+            vec![("view".into(), vec![("i".into(), "rename".into())])]
+        );
         assert!(parse_toml_tables("[view\n").is_err());
         assert!(parse_toml_tables("\"i\" = \"rename\"\n").is_err());
     }
@@ -1189,7 +1407,10 @@ mod tests {
     #[test]
     fn chord_labels() {
         assert_eq!(Chord::shift(Key::Slash).label(), "?");
-        assert_eq!(parse_sequence("ctrl+k").expect("parse")[0].label(), "Ctrl+k");
+        assert_eq!(
+            parse_sequence("ctrl+k").expect("parse")[0].label(),
+            "Ctrl+k"
+        );
         assert_eq!(Chord::plain(Key::ArrowLeft).label(), "⏴");
         assert_eq!(Chord::plain(Key::Escape).label(), "Esc");
     }
@@ -1200,10 +1421,7 @@ mod tests {
     fn letters_are_labelled_in_the_case_they_are_typed() {
         assert_eq!(Chord::plain(Key::S).label(), "s");
         assert_eq!(Chord::shift(Key::S).label(), "S");
-        assert_eq!(
-            parse_sequence("alt+s").expect("parse")[0].label(),
-            "Alt+s"
-        );
+        assert_eq!(parse_sequence("alt+s").expect("parse")[0].label(), "Alt+s");
         // Named keys keep their names — `Tab` is not a letter.
         assert_eq!(Chord::plain(Key::Tab).label(), "Tab");
         assert_eq!(Chord::shift(Key::Tab).label(), "Shift+Tab");
@@ -1214,7 +1432,10 @@ mod tests {
         // settings for the same save, and Alt swaps the document for the frame.
         assert_eq!(km.binding_label(Command::Save).as_deref(), Some("s s"));
         assert_eq!(km.binding_label(Command::SaveAs).as_deref(), Some("S"));
-        assert_eq!(km.binding_label(Command::SaveFrame).as_deref(), Some("Alt+s"));
+        assert_eq!(
+            km.binding_label(Command::SaveFrame).as_deref(),
+            Some("Alt+s")
+        );
         assert_eq!(
             km.binding_label(Command::SaveFrameAs).as_deref(),
             Some("Alt+S")
@@ -1381,7 +1602,10 @@ mod tests {
         );
         // The modifier saves are exactly as they were.
         assert_eq!(km.binding_label(Command::SaveAs).as_deref(), Some("S"));
-        assert_eq!(km.binding_label(Command::SaveFrame).as_deref(), Some("Alt+s"));
+        assert_eq!(
+            km.binding_label(Command::SaveFrame).as_deref(),
+            Some("Alt+s")
+        );
         assert_eq!(km.binding_label(Command::ExportPng).as_deref(), Some("s p"));
     }
 
@@ -1411,7 +1635,11 @@ mod tests {
             Lookup::Match(Command::Trash)
         );
         let ctrl_delete = Chord {
-            mods: Mods { ctrl: true, shift: false, alt: false },
+            mods: Mods {
+                ctrl: true,
+                shift: false,
+                alt: false,
+            },
             key: Key::Delete,
         };
         assert_eq!(
@@ -1477,12 +1705,31 @@ mod tests {
             km.lookup(&edit, &[], Chord::plain(Key::Quote)),
             Lookup::Match(Command::CutEnd)
         );
-        let ctrl = |shift, key| Chord { mods: Mods { ctrl: true, shift, alt: false }, key };
+        let ctrl = |shift, key| Chord {
+            mods: Mods {
+                ctrl: true,
+                shift,
+                alt: false,
+            },
+            key,
+        };
         for ctxs in [view.as_slice(), edit.as_slice()] {
-            assert_eq!(km.lookup(ctxs, &[], ctrl(false, Key::Z)), Lookup::Match(Command::Undo));
-            assert_eq!(km.lookup(ctxs, &[], ctrl(true, Key::Z)), Lookup::Match(Command::Redo));
-            assert_eq!(km.lookup(ctxs, &[], ctrl(false, Key::Y)), Lookup::Match(Command::Redo));
-            assert_eq!(km.lookup(ctxs, &[], ctrl(false, Key::R)), Lookup::Match(Command::Redo));
+            assert_eq!(
+                km.lookup(ctxs, &[], ctrl(false, Key::Z)),
+                Lookup::Match(Command::Undo)
+            );
+            assert_eq!(
+                km.lookup(ctxs, &[], ctrl(true, Key::Z)),
+                Lookup::Match(Command::Redo)
+            );
+            assert_eq!(
+                km.lookup(ctxs, &[], ctrl(false, Key::Y)),
+                Lookup::Match(Command::Redo)
+            );
+            assert_eq!(
+                km.lookup(ctxs, &[], ctrl(false, Key::R)),
+                Lookup::Match(Command::Redo)
+            );
         }
         // …and the help sheet teaches Ctrl+r, not one of the aliases.
         assert_eq!(km.binding_label(Command::Redo).as_deref(), Some("Ctrl+r"));

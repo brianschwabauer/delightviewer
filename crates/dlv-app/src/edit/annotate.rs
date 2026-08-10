@@ -268,7 +268,13 @@ fn select(
         // precisely so they can be grabbed without hitting it.
         if let Some((index, handle)) = grab_handle(ctx, state, m, pos) {
             state.select_only(index);
-            state.grab = Some(Grab::start(index, &state.doc.annots[index], handle, at, ctx));
+            state.grab = Some(Grab::start(
+                index,
+                &state.doc.annots[index],
+                handle,
+                at,
+                ctx,
+            ));
             return true;
         }
         match hit_test(ctx, state, m, pos) {
@@ -330,10 +336,7 @@ fn select(
             // **Touched, not enclosed.** A rectangle that only takes what it
             // wholly contains is one you have to draw carefully, and the whole
             // point of dragging a box over six arrows is not having to.
-            if !picked.contains(&i)
-                && a.shows(viewing)
-                && overlaps(op_bounds(ctx, a), rect)
-            {
+            if !picked.contains(&i) && a.shows(viewing) && overlaps(op_bounds(ctx, a), rect) {
                 picked.push(i);
             }
         }
@@ -518,11 +521,7 @@ fn grab_handle(
         .filter(|(_, p)| (*p - pos).length() <= HANDLE_HIT)
         // Nearest wins, so two handles that overlap on a small shape are still
         // two handles rather than whichever came first in the list.
-        .min_by(|a, b| {
-            (a.1 - pos)
-                .length()
-                .total_cmp(&(b.1 - pos).length())
-        })
+        .min_by(|a, b| (a.1 - pos).length().total_cmp(&(b.1 - pos).length()))
         .map(|(h, _)| (index, *h))
 }
 
@@ -746,7 +745,10 @@ impl Grab {
             // Text is scaled, not stretched: its size is one number, and a
             // stretched letter is not a letter the bake could reproduce.
             Op::Text {
-                at, text, color, size,
+                at,
+                text,
+                color,
+                size,
             } => {
                 // How far along the original diagonal the pointer is.
                 let d0 = Point::new(
@@ -795,7 +797,10 @@ impl Grab {
                 }
             }
             _ => {
-                let (hw, hh) = ((v.x.abs() / 2.0).max(MIN_SIZE), (v.y.abs() / 2.0).max(MIN_SIZE));
+                let (hw, hh) = (
+                    (v.x.abs() / 2.0).max(MIN_SIZE),
+                    (v.y.abs() / 2.0).max(MIN_SIZE),
+                );
                 // The dragged corner ends up under the pointer, so the centre
                 // is half a diagonal back from the anchor.
                 let o = rotate_vec(Point::new(v.x.signum() * hw, v.y.signum() * hh), angle);
@@ -805,7 +810,10 @@ impl Grab {
                 // is not — and a thick stroke on a small box must not turn the
                 // rectangle inside out.
                 let pad = self.frame_padding();
-                let (iw, ih) = ((hw - pad).max(MIN_SIZE / 2.0), (hh - pad).max(MIN_SIZE / 2.0));
+                let (iw, ih) = (
+                    (hw - pad).max(MIN_SIZE / 2.0),
+                    (hh - pad).max(MIN_SIZE / 2.0),
+                );
                 op.set_rect(Rect {
                     x0: c.x - iw,
                     y0: c.y - ih,
@@ -878,7 +886,11 @@ impl Grab {
 /// The signed distance from the anchor to the dragged corner along one axis of
 /// the original frame — the denominator a freehand's scale factor divides by.
 fn signed_extent(corner: usize, size: f32, horizontal: bool) -> f32 {
-    let positive = if horizontal { !corner.is_multiple_of(3) } else { corner >= 2 };
+    let positive = if horizontal {
+        !corner.is_multiple_of(3)
+    } else {
+        corner >= 2
+    };
     if positive {
         size
     } else {
@@ -1045,10 +1057,7 @@ pub fn text_extent(ctx: Option<&egui::Context>, text: &str, size: f32) -> (f32, 
             let k = size / MEASURE_AT;
             (galley.rect.width() * k, galley.rect.height() * k)
         }
-        None => (
-            text.chars().count() as f32 * size * 0.55,
-            size * 1.25,
-        ),
+        None => (text.chars().count() as f32 * size * 0.55, size * 1.25),
     }
 }
 
@@ -1075,7 +1084,11 @@ pub fn text_ink(ctx: Option<&egui::Context>, text: &str, size: f32) -> Rect {
         };
     };
     let galley = ctx.fonts_mut(|f| {
-        f.layout_no_wrap(text.to_string(), text_font(MEASURE_AT), egui::Color32::WHITE)
+        f.layout_no_wrap(
+            text.to_string(),
+            text_font(MEASURE_AT),
+            egui::Color32::WHITE,
+        )
     });
     let mut ink: Option<Rect> = None;
     for row in &galley.rows {
@@ -1272,9 +1285,7 @@ pub fn install_fonts(ctx: &egui::Context) {
         }
         fonts.font_data.insert(
             HAND.to_string(),
-            std::sync::Arc::new(egui::FontData::from_static(
-                dlv_doc::signature::HAND_FONT,
-            )),
+            std::sync::Arc::new(egui::FontData::from_static(dlv_doc::signature::HAND_FONT)),
         );
         fonts
             .families
@@ -1349,7 +1360,10 @@ pub fn draw(painter: &egui::Painter, state: &EditState, mapping: &Mapping) {
         // is a single letter in it.
         let field = egui::Rect::from_min_size(
             field.min,
-            egui::vec2(field.width().max(size * 0.4), field.height().max(size * 0.7)),
+            egui::vec2(
+                field.width().max(size * 0.4),
+                field.height().max(size * 0.7),
+            ),
         )
         .expand(6.0);
         painter.rect_filled(field, 5.0, egui::Color32::from_black_alpha(130));
@@ -1402,12 +1416,7 @@ fn draw_selection(painter: &egui::Painter, op: &AnnotOp, m: &Mapping) {
             _ => HANDLE_R,
         };
         painter.circle_filled(*p, r + 1.5, halo);
-        painter.circle(
-            *p,
-            r,
-            egui::Color32::WHITE,
-            egui::Stroke::new(1.5, accent),
-        );
+        painter.circle(*p, r, egui::Color32::WHITE, egui::Stroke::new(1.5, accent));
     }
 }
 
@@ -1453,12 +1462,18 @@ fn draw_set_bounds(painter: &egui::Painter, state: &EditState, m: &Mapping) {
         });
     }
     let Some(u) = union else { return };
-    let r = egui::Rect::from_min_max(m.to_screen(Point::new(u.x0, u.y0)), m.to_screen(Point::new(u.x1, u.y1)))
-        .expand(6.0);
+    let r = egui::Rect::from_min_max(
+        m.to_screen(Point::new(u.x0, u.y0)),
+        m.to_screen(Point::new(u.x1, u.y1)),
+    )
+    .expand(6.0);
     painter.rect_stroke(
         r,
         egui::CornerRadius::same(3),
-        egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 70)),
+        egui::Stroke::new(
+            1.0,
+            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 70),
+        ),
         egui::StrokeKind::Middle,
     );
 }
@@ -1630,12 +1645,7 @@ pub fn draw_op(painter: &egui::Painter, op: &AnnotOp, m: &Mapping) {
         AnnotOp::Rect { rect, style, angle } => {
             let stroke = egui::Stroke::new((style.width * k).max(1.0), color32(style.color));
             if *angle == 0.0 {
-                painter.rect_stroke(
-                    m.rect_to_screen(*rect),
-                    0,
-                    stroke,
-                    egui::StrokeKind::Middle,
-                );
+                painter.rect_stroke(m.rect_to_screen(*rect), 0, stroke, egui::StrokeKind::Middle);
             } else {
                 painter.add(egui::Shape::closed_line(
                     quad_of(*rect, *angle, rect.center(), m),
@@ -1735,7 +1745,8 @@ pub fn draw_op(painter: &egui::Painter, op: &AnnotOp, m: &Mapping) {
         // the eye only needs to be told the shape of.
         AnnotOp::Pixelate { rect, block, angle } => {
             let shade = egui::Color32::from_rgba_unmultiplied(20, 20, 24, 190);
-            let grid = egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(90, 90, 100, 140));
+            let grid =
+                egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(90, 90, 100, 140));
             let step = (block * k).max(4.0);
             let pivot = rect.center();
             painter.add(egui::Shape::convex_polygon(
@@ -1898,7 +1909,13 @@ mod tests {
         let m = mapping();
         let bounds = m.content;
         update(s, &m, &press(from.0, from.1), bounds, None);
-        update(s, &m, &hold((from.0 + to.0) / 2.0, (from.1 + to.1) / 2.0), bounds, None);
+        update(
+            s,
+            &m,
+            &hold((from.0 + to.0) / 2.0, (from.1 + to.1) / 2.0),
+            bounds,
+            None,
+        );
         update(s, &m, &release(to.0, to.1), bounds, None);
     }
 
@@ -1936,8 +1953,14 @@ mod tests {
         // Anchored where the drag started, at the signature's own shape rather
         // than at the box the pointer described.
         assert_eq!((rect.x0, rect.y0), (20.0, 30.0));
-        assert!((rect.width() / rect.height() - 4.0).abs() < 1e-3, "{rect:?}");
-        assert!(rect.width() <= 200.0 + 1e-3 && rect.height() <= 60.0 + 1e-3, "{rect:?}");
+        assert!(
+            (rect.width() / rect.height() - 4.0).abs() < 1e-3,
+            "{rect:?}"
+        );
+        assert!(
+            rect.width() <= 200.0 + 1e-3 && rect.height() <= 60.0 + 1e-3,
+            "{rect:?}"
+        );
 
         // A click — a press that never travelled — places one at the default
         // height rather than nothing at all.
@@ -1960,7 +1983,10 @@ mod tests {
         assert!(op.rect().is_some() && op.pivot().is_some());
         let (frame, angle, _) = frame_of(None, &op);
         assert_eq!(angle, 0.0);
-        assert!(hits(None, &op, frame.center(), 0.0), "the middle is not on it");
+        assert!(
+            hits(None, &op, frame.center(), 0.0),
+            "the middle is not on it"
+        );
         assert!(!hits(None, &op, Point::new(10.0, 10.0), 0.0));
     }
 
@@ -1977,8 +2003,7 @@ mod tests {
                 // preset — a pointer has to carry.
                 assert_eq!(
                     style.width,
-                    StrokeSize::Medium.width_for(400.0, 300.0)
-                        * dlv_doc::edit::ARROW_WIDTH_SCALE
+                    StrokeSize::Medium.width_for(400.0, 300.0) * dlv_doc::edit::ARROW_WIDTH_SCALE
                 );
             }
             other => panic!("{other:?}"),
@@ -2011,7 +2036,15 @@ mod tests {
         drag(&mut s, (200.0, 150.0), (40.0, 20.0));
         match &s.doc.annots[0].op {
             AnnotOp::Rect { rect, .. } => {
-                assert_eq!(*rect, Rect { x0: 40.0, y0: 20.0, x1: 200.0, y1: 150.0 })
+                assert_eq!(
+                    *rect,
+                    Rect {
+                        x0: 40.0,
+                        y0: 20.0,
+                        x1: 200.0,
+                        y1: 150.0
+                    }
+                )
             }
             other => panic!("{other:?}"),
         }
@@ -2037,7 +2070,13 @@ mod tests {
         update(&mut s, &m, &press(10.0, 10.0), b, None);
         for i in 0..20 {
             // Half of these are sub-threshold repeats of the previous point.
-            update(&mut s, &m, &hold(10.0 + (i / 2) as f32 * 4.0, 10.0), b, None);
+            update(
+                &mut s,
+                &m,
+                &hold(10.0 + (i / 2) as f32 * 4.0, 10.0),
+                b,
+                None,
+            );
         }
         update(&mut s, &m, &release(50.0, 10.0), b, None);
         match &s.doc.annots[0].op {
@@ -2153,7 +2192,15 @@ mod tests {
         assert!(update(&mut s, &m, &release(140.0, 160.0), m.content, None));
         match &s.doc.annots[0].op {
             AnnotOp::Rect { rect, .. } => {
-                assert_eq!(*rect, Rect { x0: 140.0, y0: 120.0, x1: 240.0, y1: 200.0 })
+                assert_eq!(
+                    *rect,
+                    Rect {
+                        x0: 140.0,
+                        y0: 120.0,
+                        x1: 240.0,
+                        y1: 200.0
+                    }
+                )
             }
             other => panic!("{other:?}"),
         }
@@ -2228,7 +2275,13 @@ mod tests {
         drag(&mut s, (200.0, 200.0), (260.0, 250.0));
         s.tool = Tool::Pan;
 
-        assert!(update(&mut s, &m, &double_click(45.0, 45.0), m.content, None));
+        assert!(update(
+            &mut s,
+            &m,
+            &double_click(45.0, 45.0),
+            m.content,
+            None
+        ));
         let entry = s.text.as_mut().expect("reopened");
         assert_eq!(entry.editing, Some(0));
         assert_eq!(entry.text, "helo");
@@ -2343,7 +2396,12 @@ mod tests {
             color: dlv_doc::edit::PALETTE[0].1,
             width: 4.0,
         };
-        let rect = Rect { x0: 100.0, y0: 100.0, x1: 200.0, y1: 180.0 };
+        let rect = Rect {
+            x0: 100.0,
+            y0: 100.0,
+            x1: 200.0,
+            y1: 180.0,
+        };
         for (op, on, off) in [
             (
                 AnnotOp::Arrow {
@@ -2354,20 +2412,40 @@ mod tests {
                 (150.0, 101.0),
                 (150.0, 160.0),
             ),
-            (AnnotOp::Rect { rect, style, angle: 0.0 }, (100.0, 140.0), (150.0, 140.0)),
             (
-                AnnotOp::Ellipse { rect, style, angle: 0.0 },
+                AnnotOp::Rect {
+                    rect,
+                    style,
+                    angle: 0.0,
+                },
+                (100.0, 140.0),
+                (150.0, 140.0),
+            ),
+            (
+                AnnotOp::Ellipse {
+                    rect,
+                    style,
+                    angle: 0.0,
+                },
                 (150.0, 100.0),
                 (150.0, 140.0),
             ),
             (
-                AnnotOp::Highlight { rect, color: style.color, angle: 0.0 },
+                AnnotOp::Highlight {
+                    rect,
+                    color: style.color,
+                    angle: 0.0,
+                },
                 // Filled, so anywhere inside it is on it.
                 (150.0, 140.0),
                 (250.0, 250.0),
             ),
             (
-                AnnotOp::Pixelate { rect, block: 12.0, angle: 0.0 },
+                AnnotOp::Pixelate {
+                    rect,
+                    block: 12.0,
+                    angle: 0.0,
+                },
                 (150.0, 140.0),
                 (250.0, 250.0),
             ),
@@ -2479,13 +2557,41 @@ mod tests {
         // two diagonals alternate — and a wide box is no different from a tall
         // one.
         for rect in [
-            Rect { x0: 40.0, y0: 40.0, x1: 340.0, y1: 120.0 }, // wide and short
-            Rect { x0: 40.0, y0: 40.0, x1: 90.0, y1: 280.0 },  // tall and thin
-            Rect { x0: 40.0, y0: 40.0, x1: 140.0, y1: 140.0 }, // square
+            Rect {
+                x0: 40.0,
+                y0: 40.0,
+                x1: 340.0,
+                y1: 120.0,
+            }, // wide and short
+            Rect {
+                x0: 40.0,
+                y0: 40.0,
+                x1: 90.0,
+                y1: 280.0,
+            }, // tall and thin
+            Rect {
+                x0: 40.0,
+                y0: 40.0,
+                x1: 140.0,
+                y1: 140.0,
+            }, // square
         ] {
-            let op = AnnotOp::Rect { rect, style, angle: 0.0 };
-            for (i, want) in [(0, ResizeNwSe), (1, ResizeNeSw), (2, ResizeNwSe), (3, ResizeNeSw)] {
-                assert_eq!(cursor_of(&op, Handle::Corner(i)), want, "corner {i} of {rect:?}");
+            let op = AnnotOp::Rect {
+                rect,
+                style,
+                angle: 0.0,
+            };
+            for (i, want) in [
+                (0, ResizeNwSe),
+                (1, ResizeNeSw),
+                (2, ResizeNwSe),
+                (3, ResizeNeSw),
+            ] {
+                assert_eq!(
+                    cursor_of(&op, Handle::Corner(i)),
+                    want,
+                    "corner {i} of {rect:?}"
+                );
             }
             // The knob and the body keep what they always wore.
             assert_eq!(cursor_of(&op, Handle::Rotate), Grab);
@@ -2495,12 +2601,26 @@ mod tests {
         // that reads north-west — which is what taking the direction off the
         // screen position buys, and what a nominal corner could never say.
         let turned = AnnotOp::Rect {
-            rect: Rect { x0: 40.0, y0: 40.0, x1: 340.0, y1: 120.0 },
+            rect: Rect {
+                x0: 40.0,
+                y0: 40.0,
+                x1: 340.0,
+                y1: 120.0,
+            },
             style,
             angle: std::f32::consts::FRAC_PI_2,
         };
-        for (i, want) in [(0, ResizeNeSw), (1, ResizeNwSe), (2, ResizeNeSw), (3, ResizeNwSe)] {
-            assert_eq!(cursor_of(&turned, Handle::Corner(i)), want, "turned corner {i}");
+        for (i, want) in [
+            (0, ResizeNeSw),
+            (1, ResizeNwSe),
+            (2, ResizeNeSw),
+            (3, ResizeNwSe),
+        ] {
+            assert_eq!(
+                cursor_of(&turned, Handle::Corner(i)),
+                want,
+                "turned corner {i}"
+            );
         }
         // An arrow's two ends read as the shaft they are on: one diagonal
         // pointing down-right, the other pointing up-right.
@@ -2508,14 +2628,27 @@ mod tests {
             (Point::new(300.0, 200.0), ResizeNwSe),
             (Point::new(300.0, 20.0), ResizeNeSw),
         ] {
-            let arrow = AnnotOp::Arrow { from: Point::new(100.0, 100.0), to, style };
+            let arrow = AnnotOp::Arrow {
+                from: Point::new(100.0, 100.0),
+                to,
+                style,
+            };
             assert_eq!(cursor_of(&arrow, Handle::End(0)), want);
-            assert_eq!(cursor_of(&arrow, Handle::End(1)), want, "both ends, one shaft");
+            assert_eq!(
+                cursor_of(&arrow, Handle::End(1)),
+                want,
+                "both ends, one shaft"
+            );
         }
         // Nothing anywhere on a selection asks for the sideways arrows any
         // more: a corner moves in both axes, always.
         let op = AnnotOp::Rect {
-            rect: Rect { x0: 40.0, y0: 40.0, x1: 340.0, y1: 120.0 },
+            rect: Rect {
+                x0: 40.0,
+                y0: 40.0,
+                x1: 340.0,
+                y1: 120.0,
+            },
             style,
             angle: 0.3,
         };
@@ -2562,7 +2695,13 @@ mod tests {
         let before = rect_of(&s);
         let aspect = before.width() / before.height();
         let corner = corner_at(&s, 2);
-        update(&mut s, &m, &shift_press(corner.x, corner.y), m.content, None);
+        update(
+            &mut s,
+            &m,
+            &shift_press(corner.x, corner.y),
+            m.content,
+            None,
+        );
         // Far more x than y: without the constraint this would be a much wider
         // box than it is tall.
         update(&mut s, &m, &shift_hold(340.0, 200.0), m.content, None);
@@ -2598,7 +2737,13 @@ mod tests {
             let aspect = before.width() / before.height();
             assert!((aspect - 4.0).abs() < 1e-3, "{before:?}");
             s.tool = Tool::Pan;
-            update(&mut s, &m, &press(before.center().x, before.center().y), m.content, None);
+            update(
+                &mut s,
+                &m,
+                &press(before.center().x, before.center().y),
+                m.content,
+                None,
+            );
             let corner = corner_at(&s, 2);
             type At = fn(f32, f32) -> Pointer;
             let (down, moved): (At, At) = match held {
@@ -2710,7 +2855,11 @@ mod tests {
             rect_of(&s).center(),
         )[0];
         let corner = corner_at(&s, 2);
-        handle_drag(&mut s, (corner.x, corner.y), (corner.x + 40.0, corner.y + 25.0));
+        handle_drag(
+            &mut s,
+            (corner.x, corner.y),
+            (corner.x + 40.0, corner.y + 25.0),
+        );
         let after = &s.doc.annots[0];
         let pivot = after.pivot().expect("a rectangle has a pivot");
         let anchor_after =
@@ -2782,8 +2931,14 @@ mod tests {
         // the document stores sits a little above and left of the letters, and
         // that offset scales with the type like everything else.
         let frame_after = frame_of(None, &s.doc.annots[0]).0;
-        assert!((frame_after.x0 - frame_before.x0).abs() < 0.5, "{frame_after:?}");
-        assert!((frame_after.y0 - frame_before.y0).abs() < 0.5, "{frame_after:?}");
+        assert!(
+            (frame_after.x0 - frame_before.x0).abs() < 0.5,
+            "{frame_after:?}"
+        );
+        assert!(
+            (frame_after.y0 - frame_before.y0).abs() < 0.5,
+            "{frame_after:?}"
+        );
     }
 
     /// A squiggle has no rectangle and no angle of its own, so both gestures
@@ -2794,7 +2949,13 @@ mod tests {
         let m = mapping();
         update(&mut s, &m, &press(100.0, 100.0), m.content, None);
         for i in 1..=10 {
-            update(&mut s, &m, &hold(100.0 + i as f32 * 8.0, 100.0 + i as f32 * 4.0), m.content, None);
+            update(
+                &mut s,
+                &m,
+                &hold(100.0 + i as f32 * 8.0, 100.0 + i as f32 * 4.0),
+                m.content,
+                None,
+            );
         }
         update(&mut s, &m, &release(180.0, 140.0), m.content, None);
         s.tool = Tool::Pan;
@@ -2879,7 +3040,12 @@ mod tests {
         let mut s = with_a_box();
         let m = mapping();
         // A wide, short box, turned a quarter turn about its middle.
-        s.doc.annots[0].set_rect(Rect { x0: 100.0, y0: 140.0, x1: 220.0, y1: 160.0 });
+        s.doc.annots[0].set_rect(Rect {
+            x0: 100.0,
+            y0: 140.0,
+            x1: 220.0,
+            y1: 160.0,
+        });
         s.doc.annots[0].set_angle(std::f32::consts::FRAC_PI_2);
         // The left edge of the upright box is no longer under the pointer…
         assert!(!update(&mut s, &m, &press(100.0, 150.0), m.content, None));
@@ -3037,7 +3203,10 @@ mod tests {
         marquee(&mut s, &m, &hold(30.0, 55.0), m.content);
         marquee(&mut s, &m, &release(30.0, 55.0), m.content);
         for i in [0, 1] {
-            let (a, b) = (op_bounds(None, &before[i]), op_bounds(None, &s.doc.annots[i]));
+            let (a, b) = (
+                op_bounds(None, &before[i]),
+                op_bounds(None, &s.doc.annots[i]),
+            );
             assert!(
                 (b.x0 - a.x0 - 20.0).abs() < 0.01 && (b.y0 - a.y0 - 20.0).abs() < 0.01,
                 "annotation {i} did not travel with the set"
@@ -3188,7 +3357,12 @@ mod tests {
         assert_eq!(s.doc.annots.len(), 2);
         let m = mapping();
         let ctx = egui::Context::default();
-        for (now, want) in [(0i64, 1usize), (4_999_999, 1), (6_000_000, 0), (12_000_000, 1)] {
+        for (now, want) in [
+            (0i64, 1usize),
+            (4_999_999, 1),
+            (6_000_000, 0),
+            (12_000_000, 1),
+        ] {
             s.clock = Some(crate::edit::Clock {
                 now_us: now,
                 end_us: 30_000_000,
@@ -3210,7 +3384,10 @@ mod tests {
     /// other — the same rule, through the same one question.
     #[test]
     fn a_page_shows_only_its_own_marks() {
-        let mut s = EditState::new(std::path::Path::new("/tmp/x.pdf"), crate::edit::Media::Document);
+        let mut s = EditState::new(
+            std::path::Path::new("/tmp/x.pdf"),
+            crate::edit::Media::Document,
+        );
         s.tool = Tool::Box;
         s.set_page(Some(0));
         drag(&mut s, (20.0, 20.0), (120.0, 100.0));
@@ -3232,7 +3409,11 @@ mod tests {
                 "page {page} cannot be clicked"
             );
             // …and never the other page's, wherever it is.
-            let other = if page == 0 { (200.0, 60.0) } else { (20.0, 60.0) };
+            let other = if page == 0 {
+                (200.0, 60.0)
+            } else {
+                (20.0, 60.0)
+            };
             assert!(
                 hit_test(None, &s, &m, egui::pos2(other.0, other.1)).is_none(),
                 "page {page} answered for another page's mark"

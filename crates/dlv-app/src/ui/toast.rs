@@ -155,7 +155,12 @@ impl Toasts {
             sticky: false,
             buttons: buttons
                 .iter()
-                .map(|&(label, action, danger)| Button { label, action, danger, rect: None })
+                .map(|&(label, action, danger)| Button {
+                    label,
+                    action,
+                    danger,
+                    rect: None,
+                })
                 .collect(),
         });
     }
@@ -211,9 +216,11 @@ impl Toasts {
 
     /// The button `pos` lands on, as the buttons were last drawn.
     pub fn button_hit(&self, pos: egui::Pos2) -> Option<ToastAction> {
-        self.current.as_ref()?.buttons.iter().find_map(|b| {
-            b.rect.filter(|r| r.contains(pos)).map(|_| b.action)
-        })
+        self.current
+            .as_ref()?
+            .buttons
+            .iter()
+            .find_map(|b| b.rect.filter(|r| r.contains(pos)).map(|_| b.action))
     }
 
     /// When the next repaint is needed, so a toast fades and expires on time
@@ -264,7 +271,10 @@ impl Toasts {
             .sum();
         let width = text_w + buttons_w + CARD_PADDING * 2.0;
         let rect = Rect::from_center_size(
-            egui::pos2(area.center().x, area.bottom() - MARGIN - HEIGHT / 2.0 - lift),
+            egui::pos2(
+                area.center().x,
+                area.bottom() - MARGIN - HEIGHT / 2.0 - lift,
+            ),
             Vec2::new(width, HEIGHT),
         );
 
@@ -342,7 +352,10 @@ mod tests {
             let area = Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(875.0, 600.0));
             toasts.draw(ui.painter(), area, long_after, 0.0);
         });
-        assert!(toasts.is_showing(), "a sticky toast must survive its own draw");
+        assert!(
+            toasts.is_showing(),
+            "a sticky toast must survive its own draw"
+        );
 
         // …and the state ending takes it down.
         assert!(toasts.clear_sticky());

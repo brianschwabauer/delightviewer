@@ -58,6 +58,16 @@ pub struct FrameConverter {
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
+    /// One 96-byte uniform buffer for the life of the converter — the packing
+    /// is fixed size, so a grade or a new frame is a `write_buffer`, never an
+    /// allocation.
+    uniforms: wgpu::Buffer,
+    /// The bind group and the frame it names. dv-playback uploads each decoded
+    /// frame into *new* Y/UV textures, so the plane views really do change per
+    /// frame and the group has to be rebuilt then — but a re-convert of the
+    /// same frame (a grade change, §M5) reuses it, because the uniform buffer
+    /// it points at is the one being rewritten.
+    bind: Option<((i64, u64), wgpu::BindGroup)>,
     target: Option<Target>,
     /// pts + serial of the frame already in `target`, so a redraw that the
     /// decoder has not overtaken costs nothing.
@@ -148,10 +158,19 @@ impl FrameConverter {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+        let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("dlv-frame-uniforms"),
+            // Asked of the packing itself, so the size cannot drift from it.
+            size: FrameUniforms::new(false, 1.0, false).to_bytes().len() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         FrameConverter {
             pipeline,
             layout,
             sampler,
+            uniforms,
+            bind: None,
             target: None,
             current: None,
             current_grade: GradeParams::default(),
@@ -206,36 +225,33 @@ impl FrameConverter {
             matches!(frame.matrix, dv_playback::ColorMatrix::Bt709),
         );
         uniforms.set_grade(grade);
-        let bytes = uniforms.to_bytes();
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("dlv-frame-uniforms"),
-            size: bytes.len() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        queue.write_buffer(&buffer, 0, &bytes);
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("dlv-frame-bind"),
-            layout: &self.layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&frame.y),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&frame.uv),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
-                },
-            ],
-        });
+        queue.write_buffer(&self.uniforms, 0, &uniforms.to_bytes());
+        if self.bind.as_ref().is_none_or(|(k, _)| *k != key) {
+            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("dlv-frame-bind"),
+                layout: &self.layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.uniforms.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&frame.y),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&frame.uv),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    },
+                ],
+            });
+            self.bind = Some((key, bind_group));
+        }
+        let bind_group = &self.bind.as_ref().expect("just set").1;
 
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("dlv-frame-convert"),
@@ -256,7 +272,7 @@ impl FrameConverter {
                 ..Default::default()
             });
             pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
+            pass.set_bind_group(0, bind_group, &[]);
             pass.draw(0..3, 0..1);
         }
         queue.submit([encoder.finish()]);
@@ -277,6 +293,8 @@ impl FrameConverter {
             renderer.free_texture(&t.id);
         }
         self.current = None;
+        // Holding the group would hold the last frame's Y/UV textures with it.
+        self.bind = None;
     }
 
     fn ensure_target(

@@ -180,7 +180,10 @@ mod tests {
         assert!((end.y - 100.0).abs() < 0.5, "{end:?}");
         let full = arc(c, 20.0, 1.0, true);
         let end = *full.last().expect("points");
-        assert!((end.x - c.x).abs() < 0.5 && (end.y - (c.y - 20.0)).abs() < 0.5, "{end:?}");
+        assert!(
+            (end.x - c.x).abs() < 0.5 && (end.y - (c.y - 20.0)).abs() < 0.5,
+            "{end:?}"
+        );
         // An upward drag starts from the bottom instead.
         let up = arc(c, 20.0, 0.25, false);
         assert!((up[0].y - 120.0).abs() < 0.5, "{:?}", up[0]);

@@ -236,9 +236,7 @@ impl PrintTransport {
             "Printing at {}× — {} in {}",
             self.base_rate as i64,
             crate::ui::transport::timecode(self.duration_us),
-            crate::ui::transport::timecode(
-                (self.duration_us as f64 / self.base_rate) as i64
-            )
+            crate::ui::transport::timecode((self.duration_us as f64 / self.base_rate) as i64)
         ))
     }
 
@@ -416,14 +414,17 @@ mod tests {
         // …and past it, the nearest power of two.
         assert_eq!(fit_rate(143_000_000), 8.0); // the M14 fixture: 2m 23s
         assert_eq!(fit_rate(1_200_000_000), 64.0); // 20 minutes
-        // A four-hour print gets the ladder's ceiling and no more.
+                                                   // A four-hour print gets the ladder's ceiling and no more.
         assert_eq!(fit_rate(14_400_000_000), SHUTTLE_MAX);
         assert_eq!(fit_rate(0), 1.0);
         // Every answer is a rung of the shuttle ladder, which is what makes
         // `2×` on the strip mean something next to it.
         for us in [1, 30_000_000, 500_000_000, 9_000_000_000] {
             let r = fit_rate(us);
-            assert!((1.0..=SHUTTLE_MAX).contains(&r) && r.log2().fract() == 0.0, "{r}");
+            assert!(
+                (1.0..=SHUTTLE_MAX).contains(&r) && r.log2().fract() == 0.0,
+                "{r}"
+            );
         }
     }
 
@@ -610,7 +611,11 @@ mod tests {
         assert_eq!(ticks, toolpath.layer_fractions(), "the toolpath's own");
         t.seek_fraction(0.5, now);
         t.play_pause(now);
-        assert_eq!(t.layer_fractions(), ticks, "and scrubbing does not move them");
+        assert_eq!(
+            t.layer_fractions(),
+            ticks,
+            "and scrubbing does not move them"
+        );
         t.step_layer(-999, now);
         for want in 0..30 {
             assert_eq!(t.layer(), want);

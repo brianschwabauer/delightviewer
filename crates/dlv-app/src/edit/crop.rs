@@ -64,7 +64,10 @@ impl Handle {
         matches!(self, Handle::TopLeft | Handle::Top | Handle::TopRight)
     }
     fn moves_y1(self) -> bool {
-        matches!(self, Handle::BottomLeft | Handle::Bottom | Handle::BottomRight)
+        matches!(
+            self,
+            Handle::BottomLeft | Handle::Bottom | Handle::BottomRight
+        )
     }
 
     pub fn cursor(self) -> egui::CursorIcon {
@@ -360,8 +363,14 @@ pub fn draw(painter: &egui::Painter, state: &EditState, mapping: &Mapping) {
     for band in [
         egui::Rect::from_min_max(outer.left_top(), egui::pos2(outer.right(), r.top())),
         egui::Rect::from_min_max(egui::pos2(outer.left(), r.bottom()), outer.right_bottom()),
-        egui::Rect::from_min_max(egui::pos2(outer.left(), r.top()), egui::pos2(r.left(), r.bottom())),
-        egui::Rect::from_min_max(egui::pos2(r.right(), r.top()), egui::pos2(outer.right(), r.bottom())),
+        egui::Rect::from_min_max(
+            egui::pos2(outer.left(), r.top()),
+            egui::pos2(r.left(), r.bottom()),
+        ),
+        egui::Rect::from_min_max(
+            egui::pos2(r.right(), r.top()),
+            egui::pos2(outer.right(), r.bottom()),
+        ),
     ] {
         if band.is_positive() {
             painter.rect_filled(band, 0, SCRIM);
@@ -379,12 +388,7 @@ pub fn draw(painter: &egui::Painter, state: &EditState, mapping: &Mapping) {
         }
     }
 
-    painter.rect_stroke(
-        r,
-        0,
-        egui::Stroke::new(1.0, LINE),
-        egui::StrokeKind::Middle,
-    );
+    painter.rect_stroke(r, 0, egui::Stroke::new(1.0, LINE), egui::StrokeKind::Middle);
 
     // Handles: bars along the edges rather than dots, because a bar says which
     // way it moves and a dot does not.
@@ -396,9 +400,17 @@ pub fn draw(painter: &egui::Painter, state: &EditState, mapping: &Mapping) {
     // Brian photographed. One path per handle gives the corner a real join, and
     // painting every casing before any light bar makes the dark a **border**
     // around the whole set rather than something interleaved with it.
-    let len = HANDLE_LEN.min(r.width() / 3.0).min(r.height() / 3.0).max(8.0);
+    let len = HANDLE_LEN
+        .min(r.width() / 3.0)
+        .min(r.height() / 3.0)
+        .max(8.0);
     let mut handles: Vec<Vec<egui::Pos2>> = Vec::with_capacity(8);
-    for corner in [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()] {
+    for corner in [
+        r.left_top(),
+        r.right_top(),
+        r.right_bottom(),
+        r.left_bottom(),
+    ] {
         let sx = if corner.x <= r.center().x { 1.0 } else { -1.0 };
         let sy = if corner.y <= r.center().y { 1.0 } else { -1.0 };
         handles.push(vec![
@@ -479,13 +491,34 @@ mod tests {
     }
 
     fn press(x: f32, y: f32) -> Pointer {
-        Pointer { pos: Some(egui::pos2(x, y)), down: true, pressed: true, released: false, double: false, shift: false }
+        Pointer {
+            pos: Some(egui::pos2(x, y)),
+            down: true,
+            pressed: true,
+            released: false,
+            double: false,
+            shift: false,
+        }
     }
     fn hold(x: f32, y: f32) -> Pointer {
-        Pointer { pos: Some(egui::pos2(x, y)), down: true, pressed: false, released: false, double: false, shift: false }
+        Pointer {
+            pos: Some(egui::pos2(x, y)),
+            down: true,
+            pressed: false,
+            released: false,
+            double: false,
+            shift: false,
+        }
     }
     fn release(x: f32, y: f32) -> Pointer {
-        Pointer { pos: Some(egui::pos2(x, y)), down: false, pressed: false, released: true, double: false, shift: false }
+        Pointer {
+            pos: Some(egui::pos2(x, y)),
+            down: false,
+            pressed: false,
+            released: true,
+            double: false,
+            shift: false,
+        }
     }
 
     #[test]
@@ -503,7 +536,12 @@ mod tests {
         update(&mut s, &m, &release(100.0, 60.0), bounds());
         assert_eq!(
             s.crop.as_ref().expect("crop").rect,
-            Rect { x0: 100.0, y0: 60.0, x1: 400.0, y1: 300.0 }
+            Rect {
+                x0: 100.0,
+                y0: 60.0,
+                x1: 400.0,
+                y1: 300.0
+            }
         );
     }
 
@@ -515,7 +553,15 @@ mod tests {
         update(&mut s, &m, &press(400.0, 150.0), bounds());
         update(&mut s, &m, &release(250.0, 40.0), bounds());
         let r = s.crop.as_ref().expect("crop").rect;
-        assert_eq!(r, Rect { x0: 0.0, y0: 0.0, x1: 250.0, y1: 300.0 });
+        assert_eq!(
+            r,
+            Rect {
+                x0: 0.0,
+                y0: 0.0,
+                x1: 250.0,
+                y1: 300.0
+            }
+        );
     }
 
     #[test]
@@ -532,7 +578,12 @@ mod tests {
         update(&mut s, &m, &release(380.0, 120.0), bounds());
         assert_eq!(
             s.crop.as_ref().expect("crop").rect,
-            Rect { x0: 210.0, y0: 30.0, x1: 380.0, y1: 120.0 }
+            Rect {
+                x0: 210.0,
+                y0: 30.0,
+                x1: 380.0,
+                y1: 120.0
+            }
         );
     }
 
@@ -548,7 +599,12 @@ mod tests {
         update(&mut s, &m, &release(300.0, 220.0), bounds());
         assert_eq!(
             s.crop.as_ref().expect("crop").rect,
-            Rect { x0: 120.0, y0: 100.0, x1: 300.0, y1: 220.0 }
+            Rect {
+                x0: 120.0,
+                y0: 100.0,
+                x1: 300.0,
+                y1: 220.0
+            }
         );
         // …and once there *is* a crop, the middle moves it again.
         let centre = s.crop.as_ref().expect("crop").rect.center();
@@ -663,7 +719,12 @@ mod tests {
         assert!(apply(&mut s, bounds()));
         assert_eq!(
             s.doc.crop,
-            Some(Rect { x0: 40.0, y0: 30.0, x1: 400.0, y1: 300.0 })
+            Some(Rect {
+                x0: 40.0,
+                y0: 30.0,
+                x1: 400.0,
+                y1: 300.0
+            })
         );
         assert!(s.crop.is_none());
         assert!(s.undo());
@@ -718,7 +779,12 @@ mod tests {
         assert_eq!(hit(r, &m, egui::pos2(200.0, 4.0)), Some(Handle::Top));
         assert_eq!(hit(r, &m, egui::pos2(200.0, 150.0)), Some(Handle::Inside));
         // A shrunken rect leaves genuine outside.
-        let small = Rect { x0: 100.0, y0: 100.0, x1: 200.0, y1: 200.0 };
+        let small = Rect {
+            x0: 100.0,
+            y0: 100.0,
+            x1: 200.0,
+            y1: 200.0,
+        };
         assert_eq!(hit(small, &m, egui::pos2(20.0, 20.0)), None);
     }
 }

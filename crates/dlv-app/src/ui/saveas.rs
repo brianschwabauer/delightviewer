@@ -304,10 +304,7 @@ pub enum What {
     },
     /// A picture of a model's view, rendered at `scale` times the window and
     /// baked with the annotations (§6 M11).
-    Model {
-        format: Format,
-        scale: u32,
-    },
+    Model { format: Format, scale: u32 },
     /// One full turn of a model, rendered offscreen frame by frame (§6 M14).
     Turntable {
         format: crate::turntable::TurnFormat,
@@ -319,10 +316,7 @@ pub enum What {
     Drawing,
     /// A picture of a drawing, rendered at `scale` times its own size and
     /// baked with the annotations (§6 M12).
-    Raster {
-        format: Format,
-        scale: u32,
-    },
+    Raster { format: Format, scale: u32 },
     /// A clip or a sound file.
     Clip {
         container: Container,
@@ -372,7 +366,9 @@ impl Tween {
     }
 
     pub fn value(&self, now: Instant) -> f32 {
-        let Some(start) = self.start else { return self.to };
+        let Some(start) = self.start else {
+            return self.to;
+        };
         let t = now.saturating_duration_since(start).as_secs_f32() / ANIM.as_secs_f32();
         if t >= 1.0 {
             return self.to;
@@ -891,10 +887,8 @@ impl SaveAs {
 
     /// Does this save have to say how big a raster of a vector page is?
     pub fn has_resolution(&self) -> bool {
-        matches!(
-            self.media,
-            Media::Document | Media::Drawing | Media::Model
-        ) && self.tab == Tab::Image
+        matches!(self.media, Media::Document | Media::Drawing | Media::Model)
+            && self.tab == Tab::Image
     }
 
     /// Is there a turn to time? Only a model, and only on its turntable tab
@@ -1229,8 +1223,7 @@ impl SaveAs {
     }
 
     fn is_anim_avif(&self) -> bool {
-        self.media == Media::Animated
-            && matches!(self.anim_format(), Some(AnimFormat::Avif { .. }))
+        self.media == Media::Animated && matches!(self.anim_format(), Some(AnimFormat::Avif { .. }))
     }
 
     fn step_knob(&mut self, delta: i32) {
@@ -1276,8 +1269,7 @@ impl SaveAs {
         }
         if let Some((_, (worst, best, _))) = self.audio_quality() {
             let row = self.row();
-            self.audio_q[row] =
-                (worst as f32 + t * (best as f32 - worst as f32)).round() as u8;
+            self.audio_q[row] = (worst as f32 + t * (best as f32 - worst as f32)).round() as u8;
             return;
         }
         if self.knob().is_some() {
@@ -1649,8 +1641,14 @@ impl SaveAs {
             },
             now,
         );
-        self.warn_h
-            .set(if self.warning().is_some() { WARN_H } else { 0.0 }, now);
+        self.warn_h.set(
+            if self.warning().is_some() {
+                WARN_H
+            } else {
+                0.0
+            },
+            now,
+        );
     }
 
     /// Snap every band to where it belongs *now*, with no animation. The
@@ -1982,7 +1980,11 @@ pub fn layout(area: Rect, d: &SaveAs, now: Instant) -> Layout {
 
     // Every row's band height: the animated ones from their tweens, the fixed
     // ones from their own contents.
-    let tabs_h = if d.media.has_tabs() { TABS_H + ROW_GAP } else { 0.0 };
+    let tabs_h = if d.media.has_tabs() {
+        TABS_H + ROW_GAP
+    } else {
+        0.0
+    };
     let audio_h = d.audio_h.value(now);
     let motion_h = d.motion_h.value(now);
     let pages_h = d.pages_h.value(now);
@@ -2031,7 +2033,8 @@ pub fn layout(area: Rect, d: &SaveAs, now: Instant) -> Layout {
         r
     };
 
-    let tabs = (tabs_h > 0.0).then(|| Seg::new(top_of(band(Stop::Tabs, tabs_h, &mut y), 0.0, TABS_H), 2));
+    let tabs =
+        (tabs_h > 0.0).then(|| Seg::new(top_of(band(Stop::Tabs, tabs_h, &mut y), 0.0, TABS_H), 2));
     let motion_band = band(Stop::Motion, motion_h, &mut y);
     let motion = (motion_h > 0.0).then(|| Seg::new(top_of(motion_band, LABEL_H, SEG_H), 2));
     let audio_band = band(Stop::Audio, audio_h, &mut y);
@@ -2148,8 +2151,7 @@ pub fn hit(area: Rect, d: &SaveAs, pos: egui::Pos2, now: Instant) -> Option<Targ
         }
     }
     if let Some(track) = l.duration {
-        if l.open(Stop::Duration, SLIDER_LEAD + LABEL_H + SLIDER_H + ROW_GAP)
-            && track.contains(pos)
+        if l.open(Stop::Duration, SLIDER_LEAD + LABEL_H + SLIDER_H + ROW_GAP) && track.contains(pos)
         {
             return Some(Target::Duration(track_t(track, pos.x)));
         }
@@ -2157,7 +2159,8 @@ pub fn hit(area: Rect, d: &SaveAs, pos: egui::Pos2, now: Instant) -> Option<Targ
     // Generous vertically: a 26 pt band is a comfortable grab for a line that
     // is 4 pt thick.
     if let Some(track) = l.quality {
-        if l.open(Stop::Quality, SLIDER_LEAD + LABEL_H + SLIDER_H + ROW_GAP) && track.contains(pos) {
+        if l.open(Stop::Quality, SLIDER_LEAD + LABEL_H + SLIDER_H + ROW_GAP) && track.contains(pos)
+        {
             return Some(Target::Quality(track_t(track, pos.x)));
         }
     }
@@ -2551,11 +2554,17 @@ fn draw_slider(painter: &Painter, track: Rect, knob: &Knob, focused: bool, hover
     for i in 1..words.len() {
         let start = i as f32 * step;
         painter.line_segment(
-            [egui::pos2(at(start), y - 4.0), egui::pos2(at(start), y + 4.0)],
+            [
+                egui::pos2(at(start), y - 4.0),
+                egui::pos2(at(start), y + 4.0),
+            ],
             Stroke::new(1.0, Color32::from_rgb(52, 52, 62)),
         );
     }
-    painter.line_segment([egui::pos2(a, y), egui::pos2(b, y)], Stroke::new(4.0, PLATE));
+    painter.line_segment(
+        [egui::pos2(a, y), egui::pos2(b, y)],
+        Stroke::new(4.0, PLATE),
+    );
     painter.line_segment(
         [egui::pos2(a, y), egui::pos2(x, y)],
         Stroke::new(
@@ -2599,7 +2608,11 @@ fn draw_slider(painter: &Painter, track: Rect, knob: &Knob, focused: bool, hover
     painter.circle_filled(
         egui::pos2(x, y),
         r,
-        if focused { ACCENT } else { mix(TEXT_DIM, TEXT, hover) },
+        if focused {
+            ACCENT
+        } else {
+            mix(TEXT_DIM, TEXT, hover)
+        },
     );
     painter.circle_filled(egui::pos2(x, y), r - 2.5, Color32::from_rgb(16, 16, 20));
 }
@@ -3013,7 +3026,10 @@ mod tests {
         assert_eq!(d.what(), What::Animation(AnimFormat::Gif));
         assert!(!d.has_quality(), "gif takes its settings from the picture");
         d.set_row(0);
-        assert!(d.has_quality(), "avif is the one animated format with a knob");
+        assert!(
+            d.has_quality(),
+            "avif is the one animated format with a knob"
+        );
         d.set_tab(Tab::Image);
         assert_eq!(d.what(), What::Frame(Format::Png));
         assert_eq!(d.ext(), "png");
@@ -3068,7 +3084,10 @@ mod tests {
         d.suggest_name("shot-v1.png");
         d.focus_name();
         assert_eq!(d.focus, Stop::Name);
-        assert!(d.field_fresh, "the caret has to be placed on the next frame");
+        assert!(
+            d.field_fresh,
+            "the caret has to be placed on the next frame"
+        );
         assert_eq!(d.caret, 7, "just before the dot — the edit people make");
 
         d.clear_name();
@@ -3111,7 +3130,10 @@ mod tests {
         d.name = "a/b.png".into();
         assert!(d.checked_name().is_err());
         d.name = ".png".into();
-        assert!(d.checked_name().is_err(), "that is a hidden file, not a name");
+        assert!(
+            d.checked_name().is_err(),
+            "that is a hidden file, not a name"
+        );
         d.name = "shot.png".into();
         assert_eq!(d.checked_name(), Ok("shot.png"));
         assert!(!d.ext_mismatch());
@@ -3255,7 +3277,9 @@ mod tests {
         assert!(clip.panel.height() > plain.panel.height());
         for l in [&plain, &with_knob, &clip] {
             assert!(l.panel.contains(l.close.center()));
-            assert!(l.panel.contains(l.format.as_ref().expect("a format row").strip.center()));
+            assert!(l
+                .panel
+                .contains(l.format.as_ref().expect("a format row").strip.center()));
             assert!(l.panel.contains(l.name.center()));
             assert!(l.panel.contains(l.save.center()));
             // One continuous band of padding round the button, on all four
@@ -3278,7 +3302,10 @@ mod tests {
             assert!((l.header_y - l.panel.top() - PAD - TITLE_LINE / 2.0).abs() < 0.01);
             // …and the warning line has air under it rather than resting on
             // the button it is warning about.
-            assert!(l.save.top() - l.warn.y > 20.0, "the warning is crowding the button");
+            assert!(
+                l.save.top() - l.warn.y > 20.0,
+                "the warning is crowding the button"
+            );
         }
         // A five-format list still divides its own strip.
         let mut audio = SaveAs::clip(Media::Audio, Container::Audio(AudioOnly::Wav), true);
@@ -3424,7 +3451,10 @@ mod tests {
         }
         d.flatten = true;
         assert_eq!(d.what(), What::Document { flatten: true });
-        assert!(d.format_note().is_none(), "no format row, no note beside it");
+        assert!(
+            d.format_note().is_none(),
+            "no format row, no note beside it"
+        );
         // No form, no row: an absent control is a clearer statement than a
         // disabled one.
         let plain = SaveAs::document(3, 0, false);
@@ -3675,7 +3705,13 @@ mod tests {
         assert_eq!(d.tab, Tab::Image, "and the picture is where `s` would go");
         assert_eq!(
             d.stops(),
-            vec![Stop::Tabs, Stop::Format, Stop::Resolution, Stop::Name, Stop::Save]
+            vec![
+                Stop::Tabs,
+                Stop::Format,
+                Stop::Resolution,
+                Stop::Name,
+                Stop::Save
+            ]
         );
         assert_eq!(d.kinds(), STILL_KINDS);
         // png has no quality, so the knob comes and goes with the format —
@@ -3689,7 +3725,13 @@ mod tests {
         assert_eq!(d.scale(), 2);
         assert_eq!(knob.word(), "default", "2× is where it opens");
         assert!(knob.value.contains("2×"));
-        assert_eq!(d.what(), What::Model { format: Format::Png, scale: 2 });
+        assert_eq!(
+            d.what(),
+            What::Model {
+                format: Format::Png,
+                scale: 2
+            }
+        );
         assert_eq!(d.ext(), "png");
 
         // The ladder is three rungs and it clamps rather than wrapping.
@@ -3705,7 +3747,13 @@ mod tests {
         let mut d = SaveAs::model(false);
         assert!(d.select("jpeg"));
         assert!(d.has_quality());
-        assert_eq!(d.what(), What::Model { format: Format::Jpeg(JPEG_DEFAULT_QUALITY), scale: 2 });
+        assert_eq!(
+            d.what(),
+            What::Model {
+                format: Format::Jpeg(JPEG_DEFAULT_QUALITY),
+                scale: 2
+            }
+        );
         assert_eq!(d.ext(), "jpg");
         assert!(d.select("avif"));
         assert_eq!(d.ext(), "avif");
@@ -3731,7 +3779,13 @@ mod tests {
         assert_eq!(d.kinds(), TURN_KINDS);
         assert_eq!(
             d.stops(),
-            vec![Stop::Tabs, Stop::Format, Stop::Duration, Stop::Name, Stop::Save]
+            vec![
+                Stop::Tabs,
+                Stop::Format,
+                Stop::Duration,
+                Stop::Name,
+                Stop::Save
+            ]
         );
         // No quality and no scale: the encoder's settings are the container's
         // own, and a turn is rendered at the view's size (§6 M14).
@@ -3768,9 +3822,16 @@ mod tests {
         d.step_value(-1);
         assert_eq!(d.seconds(), 1, "clamped at the bottom");
         d.set_duration_t(1.0);
-        assert_eq!(d.seconds(), 30, "and the top of the ladder is half a minute");
+        assert_eq!(
+            d.seconds(),
+            30,
+            "and the top of the ladder is half a minute"
+        );
         assert!(
-            d.duration_knob().expect("knob").value.contains("900 frames"),
+            d.duration_knob()
+                .expect("knob")
+                .value
+                .contains("900 frames"),
             "the note tells the truth about a long turn"
         );
 
@@ -3811,7 +3872,13 @@ mod tests {
         // where the still formats live (`select` walks both tabs).
         assert!(d.select("png"));
         assert_eq!(d.tab, Tab::Image);
-        assert_eq!(d.what(), What::Model { format: Format::Png, scale: 2 });
+        assert_eq!(
+            d.what(),
+            What::Model {
+                format: Format::Png,
+                scale: 2
+            }
+        );
 
         // `0` puts the card back on the tab it opened on — the picture.
         let mut d = SaveAs::model(false);
@@ -3899,7 +3966,13 @@ mod tests {
         assert!(!mesh.stops().contains(&Stop::Motion));
         assert_eq!(
             mesh.stops(),
-            vec![Stop::Tabs, Stop::Format, Stop::Duration, Stop::Name, Stop::Save]
+            vec![
+                Stop::Tabs,
+                Stop::Format,
+                Stop::Duration,
+                Stop::Name,
+                Stop::Save
+            ]
         );
     }
 
@@ -3924,7 +3997,10 @@ mod tests {
         // A press anywhere on it moves the keyboard there too.
         assert_eq!(Target::Motion(true).stop(), Some(Stop::Motion));
         // The two segments are two hover targets, not one.
-        assert_ne!(hover_id(Target::Motion(true)), hover_id(Target::Motion(false)));
+        assert_ne!(
+            hover_id(Target::Motion(true)),
+            hover_id(Target::Motion(false))
+        );
 
         // …and `save-as=print` reaches it from a script, since the row has no
         // key of its own (§8).
@@ -3973,16 +4049,40 @@ mod tests {
         assert_eq!(d.kinds(), STILL_KINDS);
         assert_eq!(
             d.stops(),
-            vec![Stop::Tabs, Stop::Format, Stop::Resolution, Stop::Name, Stop::Save]
+            vec![
+                Stop::Tabs,
+                Stop::Format,
+                Stop::Resolution,
+                Stop::Name,
+                Stop::Save
+            ]
         );
         let knob = d.resolution_knob().expect("a scale ladder");
         assert_eq!(knob.words, &SVG_SCALE_WORDS[..]);
         assert_eq!(knob.words.len(), 4, "a drawing reaches 8×");
-        assert_eq!(d.scale(), 2, "and opens on 2×, like every other picture of a document");
+        assert_eq!(
+            d.scale(),
+            2,
+            "and opens on 2×, like every other picture of a document"
+        );
         assert_eq!(knob.word(), "default");
-        assert!(knob.value.contains("2×"), "a drawing counts in its own units: {}", knob.value);
-        assert!(!knob.value.contains("dpi"), "a drawing has no dots per inch: {}", knob.value);
-        assert_eq!(d.what(), What::Raster { format: Format::Png, scale: 2 });
+        assert!(
+            knob.value.contains("2×"),
+            "a drawing counts in its own units: {}",
+            knob.value
+        );
+        assert!(
+            !knob.value.contains("dpi"),
+            "a drawing has no dots per inch: {}",
+            knob.value
+        );
+        assert_eq!(
+            d.what(),
+            What::Raster {
+                format: Format::Png,
+                scale: 2
+            }
+        );
         assert_eq!(d.ext(), "png");
 
         // The ladder clamps at both ends, and the top one is the new rung.

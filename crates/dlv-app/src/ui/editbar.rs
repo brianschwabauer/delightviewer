@@ -587,7 +587,10 @@ pub fn layout(area: Rect, state: &EditState, painter: &Painter) -> Layout {
     x += chip_w;
 
     let slot = |x: f32, w: f32| {
-        Rect::from_center_size(egui::pos2(x + w / 2.0, rect.center().y), Vec2::new(w, SLOT_H))
+        Rect::from_center_size(
+            egui::pos2(x + w / 2.0, rect.center().y),
+            Vec2::new(w, SLOT_H),
+        )
     };
     let mut dividers = Vec::with_capacity(4);
     let mut divider = |x: &mut f32| {
@@ -682,7 +685,11 @@ pub fn layout(area: Rect, state: &EditState, painter: &Painter) -> Layout {
             + SECTION_GAP * 2.0
             + 1.0
             + SECTION_H
-            + if timed { SECTION_GAP * 2.0 + 1.0 + SECTION_H } else { 0.0 };
+            + if timed {
+                SECTION_GAP * 2.0 + 1.0 + SECTION_H
+            } else {
+                0.0
+            };
         let mut left = button.center().x - width / 2.0;
         left = left.clamp(
             area.left() + MARGIN,
@@ -800,7 +807,10 @@ pub fn layout(area: Rect, state: &EditState, painter: &Painter) -> Layout {
             );
             let row_at = |n: usize| {
                 Rect::from_min_size(
-                    egui::pos2(plate.left() + MENU_PAD, plate.top() + MENU_PAD + n as f32 * SIG_ROW_H),
+                    egui::pos2(
+                        plate.left() + MENU_PAD,
+                        plate.top() + MENU_PAD + n as f32 * SIG_ROW_H,
+                    ),
                     Vec2::new(plate.width() - MENU_PAD * 2.0, SIG_ROW_H),
                 )
             };
@@ -853,7 +863,10 @@ pub fn layout(area: Rect, state: &EditState, painter: &Painter) -> Layout {
 
 fn row_rect(plate: Rect, n: usize) -> Rect {
     Rect::from_min_size(
-        egui::pos2(plate.left() + MENU_PAD, plate.top() + MENU_PAD + n as f32 * ROW_H),
+        egui::pos2(
+            plate.left() + MENU_PAD,
+            plate.top() + MENU_PAD + n as f32 * ROW_H,
+        ),
         Vec2::new(plate.width() - MENU_PAD * 2.0, ROW_H),
     )
 }
@@ -1031,7 +1044,11 @@ pub fn draw(painter: &Painter, layout: &Layout, state: &EditState, hovers: &Hove
         split_slot(
             painter,
             (*r, hovers.hover(target), hovers.press(target)),
-            (caret_r, hovers.hover(caret_target), hovers.press(caret_target)),
+            (
+                caret_r,
+                hovers.hover(caret_target),
+                hovers.press(caret_target),
+            ),
             active,
             open,
             |p, at, ink| icon(p, *tool, at, ink),
@@ -1104,7 +1121,11 @@ pub fn draw(painter: &Painter, layout: &Layout, state: &EditState, hovers: &Hove
             hovers.press(Hit::Save),
             left,
             |p, r, ink| {
-                save_icon(p, Rect::from_center_size(r.center(), Vec2::splat(ICON)), ink)
+                save_icon(
+                    p,
+                    Rect::from_center_size(r.center(), Vec2::splat(ICON)),
+                    ink,
+                )
             },
         );
         let face = split_half(
@@ -1218,7 +1239,12 @@ pub fn draw(painter: &Painter, layout: &Layout, state: &EditState, hovers: &Hove
             let active = *size == state.size;
             let target = Hit::Size(*size);
             let r = pressed_rect(*r, hovers.press(target));
-            plate(painter, r.shrink2(Vec2::new(1.0, 2.0)), active, hovers.hover(target));
+            plate(
+                painter,
+                r.shrink2(Vec2::new(1.0, 2.0)),
+                active,
+                hovers.hover(target),
+            );
             stroke_sample(
                 painter,
                 Rect::from_center_size(r.center(), Vec2::new(r.width() - 10.0, r.height())),
@@ -1302,20 +1328,31 @@ pub fn draw(painter: &Painter, layout: &Layout, state: &EditState, hovers: &Hove
             let r = pressed_rect(*r, press);
             match row {
                 SignatureRow::Pick(i) => {
-                    let Some(sig) = state.signatures.get(*i) else { continue };
+                    let Some(sig) = state.signatures.get(*i) else {
+                        continue;
+                    };
                     let active = state.signature == Some(*i);
                     plate(painter, r, active, hover);
                     let box_ = Rect::from_min_size(
                         egui::pos2(r.left() + ROW_PAD, r.top() + 5.0),
                         Vec2::new(SIG_PREVIEW_W, r.height() - 10.0),
                     );
-                    super::signature::preview(painter, sig, box_, if active { ACCENT } else { TEXT });
+                    super::signature::preview(
+                        painter,
+                        sig,
+                        box_,
+                        if active { ACCENT } else { TEXT },
+                    );
                     painter.text(
                         egui::pos2(box_.right() + ROW_PAD, r.center().y),
                         Align2::LEFT_CENTER,
                         &sig.label,
                         FontId::proportional(ROW_FONT),
-                        if active { ACCENT } else { mix(TEXT_DIM, TEXT, hover) },
+                        if active {
+                            ACCENT
+                        } else {
+                            mix(TEXT_DIM, TEXT, hover)
+                        },
                     );
                 }
                 // The `×`, drawn over the row it belongs to and warming on its
@@ -1457,12 +1494,20 @@ fn tip_for(hit: Hit, state: &EditState) -> Option<(String, &'static str)> {
 /// The rect a tooltip should point at.
 fn anchor_of(layout: &Layout, hit: Hit) -> Option<Rect> {
     match hit {
-        Hit::Tool(tool) => layout.tools.iter().find(|(t, _)| *t == tool).map(|(_, r)| *r),
+        Hit::Tool(tool) => layout
+            .tools
+            .iter()
+            .find(|(t, _)| *t == tool)
+            .map(|(_, r)| *r),
         // A split slot's tip points at the *whole* control: the name it gives
         // is the tool's, and hanging it off the 18 px caret alone would leave
         // it visibly off-centre from the thing it names.
-        Hit::ShapeMenu => layout.shape.map(|(i, caret)| layout.tools[i].1.union(caret)),
-        Hit::SignatureMenu => layout.signature.map(|(i, caret)| layout.tools[i].1.union(caret)),
+        Hit::ShapeMenu => layout
+            .shape
+            .map(|(i, caret)| layout.tools[i].1.union(caret)),
+        Hit::SignatureMenu => layout
+            .signature
+            .map(|(i, caret)| layout.tools[i].1.union(caret)),
         Hit::Action(action) => layout
             .actions
             .iter()
@@ -1470,7 +1515,11 @@ fn anchor_of(layout: &Layout, hit: Hit) -> Option<Rect> {
             .map(|(_, r)| *r),
         Hit::Chip => Some(layout.chip),
         Hit::Stroke => layout.stroke,
-        Hit::Size(size) => layout.sizes.iter().find(|(s, _)| *s == size).map(|(_, r)| *r),
+        Hit::Size(size) => layout
+            .sizes
+            .iter()
+            .find(|(s, _)| *s == size)
+            .map(|(_, r)| *r),
         Hit::Duration => layout.duration,
         Hit::Save => layout.save.map(|(r, _)| r),
         Hit::SaveMenu => layout.save.map(|(_, r)| r),
@@ -1570,11 +1619,7 @@ fn split_half(
     draw: impl FnOnce(&Painter, Rect, Color32),
 ) -> Rect {
     let r = pressed_rect(r, press);
-    painter.rect_filled(
-        r,
-        round,
-        Color32::from_rgba_unmultiplied(255, 255, 255, 14),
-    );
+    painter.rect_filled(r, round, Color32::from_rgba_unmultiplied(255, 255, 255, 14));
     plate_rounded(painter, r, false, hover, round);
     draw(painter, r, mix(TEXT_DIM, TEXT, hover));
     r
@@ -1607,8 +1652,18 @@ fn split_slot(
 ) {
     let (icon_r, icon_hover, icon_press) = icon;
     let (caret_r, caret_hover, caret_press) = caret_half;
-    let left = CornerRadius { nw: PLATE_ROUND, sw: PLATE_ROUND, ne: 0, se: 0 };
-    let right = CornerRadius { nw: 0, sw: 0, ne: PLATE_ROUND, se: PLATE_ROUND };
+    let left = CornerRadius {
+        nw: PLATE_ROUND,
+        sw: PLATE_ROUND,
+        ne: 0,
+        se: 0,
+    };
+    let right = CornerRadius {
+        nw: 0,
+        sw: 0,
+        ne: PLATE_ROUND,
+        se: PLATE_ROUND,
+    };
     let near = icon_hover.max(caret_hover);
     let icon_r = pressed_rect(icon_r, icon_press);
     let caret_r = pressed_rect(caret_r, caret_press);
@@ -1627,7 +1682,11 @@ fn split_slot(
     }
     plate_rounded(painter, icon_r, active, icon_hover, left);
     plate_rounded(painter, caret_r, false, caret_hover, right);
-    let ink = if active { ACCENT } else { mix(TEXT_DIM, TEXT, icon_hover) };
+    let ink = if active {
+        ACCENT
+    } else {
+        mix(TEXT_DIM, TEXT, icon_hover)
+    };
     draw_icon(
         painter,
         Rect::from_center_size(icon_r.center(), Vec2::splat(ICON)),
@@ -1646,7 +1705,11 @@ fn split_slot(
         ],
         Stroke::new(
             1.0,
-            mix(Color32::from_rgb(58, 58, 68), Color32::from_rgb(96, 96, 110), near),
+            mix(
+                Color32::from_rgb(58, 58, 68),
+                Color32::from_rgb(96, 96, 110),
+                near,
+            ),
         ),
     );
 }
@@ -1731,7 +1794,11 @@ fn menu_row(
 ) {
     let r = pressed_rect(r, press);
     plate(painter, r, active, hover);
-    let ink = if active { ACCENT } else { mix(TEXT_DIM, TEXT, hover) };
+    let ink = if active {
+        ACCENT
+    } else {
+        mix(TEXT_DIM, TEXT, hover)
+    };
     let icon_at = Rect::from_center_size(
         egui::pos2(r.left() + ROW_PAD + ROW_ICON / 2.0, r.center().y),
         Vec2::splat(ROW_ICON),
@@ -1742,7 +1809,11 @@ fn menu_row(
         Align2::LEFT_CENTER,
         label,
         FontId::proportional(ROW_FONT),
-        if active { ACCENT } else { mix(TEXT, TEXT, hover) },
+        if active {
+            ACCENT
+        } else {
+            mix(TEXT, TEXT, hover)
+        },
     );
     painter.text(
         egui::pos2(r.right() - ROW_PAD, r.center().y),
@@ -1832,8 +1903,7 @@ impl<'a> Nib<'a> {
             true => (self.ink, Stroke::NONE),
             false => (Color32::TRANSPARENT, self.s),
         };
-        self.p
-            .add(egui::Shape::convex_polygon(pts, fill_c, stroke));
+        self.p.add(egui::Shape::convex_polygon(pts, fill_c, stroke));
     }
 
     fn rect(&self, a: (f32, f32), b: (f32, f32), fill: bool) {
@@ -1979,7 +2049,10 @@ pub fn icon(painter: &Painter, tool: Tool, r: Rect, ink: Color32) {
             let n = Nib::new(painter, r, 1.0, ink);
             n.line((0.0, 0.98), (1.0, 0.98));
             // The barrel, leaning up to the right…
-            n.poly(&[(0.28, 0.62), (0.72, 0.06), (0.92, 0.22), (0.48, 0.78)], false);
+            n.poly(
+                &[(0.28, 0.62), (0.72, 0.06), (0.92, 0.22), (0.48, 0.78)],
+                false,
+            );
             // …and the nib, solid, coming down to the paper.
             n.poly(&[(0.28, 0.62), (0.48, 0.78), (0.22, 0.84)], true);
         }
@@ -2002,7 +2075,12 @@ pub fn action_icon(painter: &Painter, action: Action, r: Rect, ink: Color32) {
             // Drawn as the in point and mirrored for the out one, so the pair
             // cannot drift apart.
             let m = |x: f32| if action == Action::SetIn { x } else { 1.0 - x };
-            n.path(&[(m(0.34), 0.0), (m(0.05), 0.0), (m(0.05), 1.0), (m(0.34), 1.0)]);
+            n.path(&[
+                (m(0.34), 0.0),
+                (m(0.05), 0.0),
+                (m(0.05), 1.0),
+                (m(0.34), 1.0),
+            ]);
             n.rect((m(0.05), 0.40), (m(0.72), 0.60), true);
         }
         // A cut: the two blades of a pair of scissors crossing.
@@ -2018,7 +2096,12 @@ pub fn action_icon(painter: &Painter, action: Action, r: Rect, ink: Color32) {
         Action::Grade => {
             let n = Nib::new(painter, r, 0.94, ink);
             n.circle((0.5, 0.5), 0.5, false);
-            let mut half = n.arc((0.5, 0.5), 0.5, -std::f32::consts::FRAC_PI_2, std::f32::consts::FRAC_PI_2);
+            let mut half = n.arc(
+                (0.5, 0.5),
+                0.5,
+                -std::f32::consts::FRAC_PI_2,
+                std::f32::consts::FRAC_PI_2,
+            );
             half.push((0.5, 1.0));
             n.poly(&half, true);
         }
@@ -2142,7 +2225,11 @@ mod tests {
             }
         }
         for (action, r) in &layout.actions {
-            assert_eq!(hit(&layout, r.center()), Some(Hit::Action(*action)), "{action:?}");
+            assert_eq!(
+                hit(&layout, r.center()),
+                Some(Hit::Action(*action)),
+                "{action:?}"
+            );
         }
         let stroke = layout.stroke.expect("stroke button");
         assert_eq!(hit(&layout, stroke.center()), Some(Hit::Stroke));
@@ -2317,7 +2404,11 @@ mod tests {
         state.signature_menu_open = true;
         let empty = laid_out(&state);
         assert_eq!(
-            empty.signature_menu.iter().map(|(r, _)| *r).collect::<Vec<_>>(),
+            empty
+                .signature_menu
+                .iter()
+                .map(|(r, _)| *r)
+                .collect::<Vec<_>>(),
             vec![SignatureRow::Adopt]
         );
 
@@ -2337,7 +2428,10 @@ mod tests {
         );
         let open = laid_out(&state);
         assert_eq!(
-            open.signature_menu.iter().map(|(r, _)| *r).collect::<Vec<_>>(),
+            open.signature_menu
+                .iter()
+                .map(|(r, _)| *r)
+                .collect::<Vec<_>>(),
             vec![
                 SignatureRow::Pick(0),
                 SignatureRow::Remove(0),
@@ -2347,7 +2441,10 @@ mod tests {
             ]
         );
         let plate = open.signature_menu_rect.expect("plate");
-        assert!(plate.top() >= open.rect.bottom(), "the list overlaps the strip");
+        assert!(
+            plate.top() >= open.rect.bottom(),
+            "the list overlaps the strip"
+        );
         for (row, r) in &open.signature_menu {
             assert_eq!(hit(&open, r.center()), Some(Hit::Signature(*row)));
             assert!(covers(&open, r.center()));
@@ -2365,8 +2462,10 @@ mod tests {
             );
             // The name still has room beside it: the row keeps the `×`'s
             // width clear rather than letting a long one run underneath.
-            assert!(hit(&open, row.left_center() + Vec2::new(6.0, 0.0))
-                == Some(Hit::Signature(SignatureRow::Pick(k))));
+            assert!(
+                hit(&open, row.left_center() + Vec2::new(6.0, 0.0))
+                    == Some(Hit::Signature(SignatureRow::Pick(k)))
+            );
         }
         // The adopt row has no `×`: there is nothing there yet to remove.
         let adopt = row_rect_of(&open, SignatureRow::Adopt);
@@ -2454,10 +2553,17 @@ mod tests {
         // Attached, not merely adjacent — a gap you could park a pointer in
         // would be a dead strip between two halves of one control.
         assert!((caret.left() - save.right() - SPLIT_GAP).abs() < 0.01);
-        assert!(caret.width() < save.width(), "the menu half is the smaller one");
+        assert!(
+            caret.width() < save.width(),
+            "the menu half is the smaller one"
+        );
         for (r, want) in [(save, Hit::Save), (caret, Hit::SaveMenu)] {
             for x in [r.left() + 1.0, r.center().x, r.right() - 1.0] {
-                assert_eq!(hit(&layout, egui::pos2(x, r.center().y)), Some(want), "{want:?}");
+                assert_eq!(
+                    hit(&layout, egui::pos2(x, r.center().y)),
+                    Some(want),
+                    "{want:?}"
+                );
             }
         }
         // Each half's tooltip points at itself, so the label lands under the
@@ -2646,7 +2752,10 @@ mod tests {
             assert!(laid_out(&state).duration.is_none(), "{media:?}");
         }
         let mut state = EditState::new(Path::new("/tmp/x.mp4"), Media::Video);
-        assert!(laid_out(&state).duration.is_none(), "shut, it is not on show");
+        assert!(
+            laid_out(&state).duration.is_none(),
+            "shut, it is not on show"
+        );
         state.stroke_menu_open = true;
         let layout = laid_out(&state);
         let control = layout.duration.expect("a clip has the number");
@@ -2657,7 +2766,11 @@ mod tests {
             .contains_rect(control));
         // Compact: the number and its padding, not a track. The old slider was
         // 104 px wide and this is the whole point of replacing it.
-        assert!(control.width() < 46.0, "{} px is not compact", control.width());
+        assert!(
+            control.width() < 46.0,
+            "{} px is not compact",
+            control.width()
+        );
         // …and it does not resize as the value changes, or the plate would
         // shift sideways under the pointer mid-scrub.
         let mut wide = EditState::new(Path::new("/tmp/x.mp4"), Media::Video);

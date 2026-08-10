@@ -64,6 +64,7 @@ pub mod grade;
 pub mod meta;
 pub mod model;
 pub mod naming;
+pub(crate) mod par;
 pub mod pdfsave;
 pub mod raw;
 pub mod save;

@@ -41,17 +41,22 @@ pub fn apply(rgba: &mut [u8], params: &GradeParams) {
     for (i, v) in lut.iter_mut().enumerate() {
         *v = srgb_to_linear(i as f32 / 255.0);
     }
-    for px in rgba.chunks_exact_mut(4) {
-        let lin = [
-            lut[px[0] as usize],
-            lut[px[1] as usize],
-            lut[px[2] as usize],
-        ];
-        let out = g.apply_linear(lin);
-        px[0] = encode(out[0]);
-        px[1] = encode(out[1]);
-        px[2] = encode(out[2]);
-    }
+    // Per pixel and nothing else — no neighbour, no running state — so the
+    // bands below cannot change a byte of the answer, only the wall clock.
+    let pixels = rgba.len() / 4;
+    crate::par::for_bands(rgba, 4, pixels, |_, band| {
+        for px in band.chunks_exact_mut(4) {
+            let lin = [
+                lut[px[0] as usize],
+                lut[px[1] as usize],
+                lut[px[2] as usize],
+            ];
+            let out = g.apply_linear(lin);
+            px[0] = encode(out[0]);
+            px[1] = encode(out[1]);
+            px[2] = encode(out[2]);
+        }
+    });
 }
 
 /// The grade applied to one **linear-light** RGB triple. Public so the
@@ -275,6 +280,91 @@ mod tests {
         let out = apply_linear([0.2, 0.2, 0.2], &p);
         assert!(out[0] > out[1], "{out:?}");
         assert!(out[2] < out[1], "{out:?}");
+    }
+
+    /// The banded walk is an optimization and nothing else: on a buffer big
+    /// enough to be split across threads it has to agree with the plain
+    /// per-pixel loop **byte for byte**, or a save would depend on how many
+    /// cores the machine has.
+    #[test]
+    fn the_banded_walk_matches_the_sequential_one_byte_for_byte() {
+        let mut p = params();
+        p.exposure = 0.7;
+        p.contrast = 1.3;
+        p.saturation = 1.4;
+        p.temperature = -0.35;
+        p.tint = 0.2;
+        p.highlights = -0.5;
+        p.shadows = 0.6;
+        p.vibrance = 0.45;
+
+        // A cheap deterministic scramble — a real photograph's point is only
+        // that neighbouring pixels differ, and this differs everywhere.
+        let n = (1usize << 20) + 777;
+        let mut rgba = Vec::with_capacity(n * 4);
+        let mut s = 0x2545_F491_4F6C_DD1Du64;
+        for _ in 0..n {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            rgba.extend_from_slice(&s.to_le_bytes()[..4]);
+        }
+
+        let sequential: Vec<u8> = rgba
+            .chunks_exact(4)
+            .flat_map(|px| {
+                let lin = [
+                    srgb_to_linear(px[0] as f32 / 255.0),
+                    srgb_to_linear(px[1] as f32 / 255.0),
+                    srgb_to_linear(px[2] as f32 / 255.0),
+                ];
+                let out = apply_linear(lin, &p);
+                [encode(out[0]), encode(out[1]), encode(out[2]), px[3]]
+            })
+            .collect();
+
+        apply(&mut rgba, &p);
+        assert_eq!(rgba, sequential);
+    }
+
+    /// What the bands are *for*, on a 50 MP photograph — the size §4.5's save
+    /// path actually meets. Ignored: it is a stopwatch, not an assertion.
+    /// `cargo test -p dlv-doc -- --ignored --nocapture grade_speedup`
+    #[test]
+    #[ignore]
+    fn grade_speedup() {
+        let mut p = params();
+        p.exposure = 0.7;
+        p.saturation = 1.4;
+        p.vibrance = 0.45;
+        let g = Coeffs::new(&p);
+        let mut lut = [0f32; 256];
+        for (i, v) in lut.iter_mut().enumerate() {
+            *v = srgb_to_linear(i as f32 / 255.0);
+        }
+        let mut rgba = vec![137u8; 50_000_000 * 4];
+
+        let t = std::time::Instant::now();
+        for px in rgba.chunks_exact_mut(4) {
+            let lin = [
+                lut[px[0] as usize],
+                lut[px[1] as usize],
+                lut[px[2] as usize],
+            ];
+            let out = g.apply_linear(lin);
+            px[0] = encode(out[0]);
+            px[1] = encode(out[1]);
+            px[2] = encode(out[2]);
+        }
+        let sequential = t.elapsed();
+
+        let t = std::time::Instant::now();
+        apply(&mut rgba, &p);
+        let parallel = t.elapsed();
+        println!(
+            "50 MP grade: {sequential:?} sequential, {parallel:?} banded — {:.2}x",
+            sequential.as_secs_f64() / parallel.as_secs_f64()
+        );
     }
 
     #[test]
