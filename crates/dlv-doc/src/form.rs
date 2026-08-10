@@ -45,6 +45,18 @@
 //! Route 2 is what this module takes, for every field type, so that one
 //! mechanism answers for all of them.
 //!
+//! ## The list box, which is a combo box with more than one answer
+//!
+//! `FORM_SetIndexSelected` is pdfium's own door for both kinds of choice
+//! field, and its contract says the difference out loud: a combo box holds one
+//! value that cannot be deselected, a single-select list box deselects
+//! whatever was chosen before, and a **multi-select** list box takes each row
+//! independently. So a list box needs nothing new from the library — it needs
+//! the answer to be a *set* rather than a single index, which is what
+//! [`FillValue::Choices`] is, and it needs the rows that are already on to be
+//! read first, which is what `FORM_IsIndexSelected` is for: writing a set is
+//! turning each row that disagrees with it, and turning nothing else.
+//!
 //! ## Why there is `unsafe` here, and nowhere else in the tree
 //!
 //! pdfium-render 0.9.3 reads forms and does not fill them. `PdfForm` exists but
@@ -73,8 +85,8 @@ use std::path::Path;
 
 use pdfium_render::prelude::{
     FPDF_ANNOTATION, FPDF_DOCUMENT, FPDF_FILEWRITE, FPDF_FORMFILLINFO, FPDF_FORMHANDLE, FPDF_PAGE,
-    FPDF_WIDESTRING, FS_RECTF, PdfDocument, PdfFormFieldCommon, PdfFormFieldType, PdfFormType,
-    PdfPageAnnotationCommon,
+    FPDF_WIDESTRING, FS_RECTF, PdfDocument, PdfFormFieldCommon, PdfFormFieldOptions,
+    PdfFormFieldType, PdfFormType, PdfPageAnnotationCommon,
     PdfiumLibraryBindings, PdfiumLibraryBindingsAccessor,
 };
 
@@ -95,8 +107,9 @@ pub enum FieldKind {
     Radio,
     /// A drop-down: choose one of the author's options.
     Combo,
-    /// A list box. Read and rendered like a combo; **not** offered for filling
-    /// — see the module's per-type notes in §10's log.
+    /// A list box: the author's options, shown in place rather than dropped
+    /// down, and answered by one of them or — where the author allowed it — by
+    /// several at once.
     List,
     /// A push button, a signature, or something pdfium could not name.
     Other,
@@ -109,7 +122,11 @@ impl FieldKind {
     pub fn is_fillable(self) -> bool {
         matches!(
             self,
-            FieldKind::Text | FieldKind::Checkbox | FieldKind::Radio | FieldKind::Combo
+            FieldKind::Text
+                | FieldKind::Checkbox
+                | FieldKind::Radio
+                | FieldKind::Combo
+                | FieldKind::List
         )
     }
 
@@ -149,6 +166,13 @@ pub struct Field {
     pub checked: bool,
     /// A combo's or a list's options, in the author's order.
     pub options: Vec<String>,
+    /// Which of those options a **list box** is holding, by index. A list box
+    /// is the one field that can be answered more than once at a time, so its
+    /// answer is a set and not a value; a combo's single answer is its
+    /// [`Field::value`], which names the option that carries that label.
+    pub selected: Vec<usize>,
+    /// The author let this list box hold more than one answer at once.
+    pub multiselect: bool,
     /// Does this text field take more than one line?
     pub multiline: bool,
     /// The author said this one is not to be answered.
@@ -225,7 +249,7 @@ pub fn read(document: &PdfDocument) -> Vec<Field> {
                     (
                         combo.and_then(|f| f.value()).unwrap_or_default(),
                         false,
-                        combo.map(labels).unwrap_or_default(),
+                        combo.map(|f| labels(f.options())).unwrap_or_default(),
                         false,
                     )
                 }
@@ -234,11 +258,18 @@ pub fn read(document: &PdfDocument) -> Vec<Field> {
                     (
                         list.and_then(|f| f.value()).unwrap_or_default(),
                         false,
-                        Vec::new(),
+                        list.map(|f| labels(f.options())).unwrap_or_default(),
                         false,
                     )
                 }
                 FieldKind::Other => (String::new(), false, Vec::new(), false),
+            };
+            // A list box's answer, which is the one answer in a form that can
+            // be several things at once — read separately from the value above
+            // because the value is only ever the first of them.
+            let (selected, multiselect) = match (&kind, field.as_list_box_field()) {
+                (FieldKind::List, Some(list)) => (chosen(list.options()), list.is_multiselect()),
+                _ => (Vec::new(), false),
             };
             out.push(Field {
                 page: page_index as usize,
@@ -249,6 +280,8 @@ pub fn read(document: &PdfDocument) -> Vec<Field> {
                 value,
                 checked,
                 options,
+                selected,
+                multiselect,
                 multiline,
                 read_only: field.is_read_only(),
             });
@@ -290,11 +323,22 @@ fn is_on(field: &pdfium_render::prelude::PdfFormField) -> bool {
     }
 }
 
-fn labels(combo: &pdfium_render::prelude::PdfFormComboBoxField) -> Vec<String> {
-    combo
-        .options()
+/// The author's options, in the author's order — a combo's and a list's are
+/// the same collection and are read the same way.
+fn labels(options: &PdfFormFieldOptions) -> Vec<String> {
+    options
         .iter()
         .map(|o| o.label().cloned().unwrap_or_default())
+        .collect()
+}
+
+/// Which of them are on, by index. Indices rather than labels for the reason
+/// [`choose`] gives: two options may carry the same words.
+fn chosen(options: &PdfFormFieldOptions) -> Vec<usize> {
+    options
+        .iter()
+        .filter(|o| o.is_set())
+        .map(|o| o.index())
         .collect()
 }
 
@@ -407,6 +451,7 @@ fn one(
         FillValue::Text(text) => set_text(bindings, form, page, annot, text),
         FillValue::Toggle(on) => press(bindings, form, page, annot, *on),
         FillValue::Choice(choice) => choose(bindings, form, page, annot, *choice),
+        FillValue::Choices(choices) => choose_set(bindings, form, page, annot, choices),
     };
     unsafe { bindings.FPDFPage_CloseAnnot(annot) };
     result
@@ -502,6 +547,46 @@ fn choose(
         bindings.FORM_SetIndexSelected(form, page, index, 1);
         bindings.FORM_ForceToKillFocus(form);
     }
+    Ok(())
+}
+
+/// Choose in a list box, where the answer is a **set** of the author's option
+/// indices — empty for a list nobody has answered, one for a single-select
+/// list, and as many as the author allowed for a multi-select one.
+///
+/// Each row is turned only if it disagrees with the answer, which is the same
+/// discipline [`press`] keeps and for the same reason: `FORM_SetIndexSelected`
+/// is a *set*, not a toggle, but deselecting a row that is already off asks
+/// pdfium to rebuild an appearance stream that was already right. Reading with
+/// `FORM_IsIndexSelected` first is what keeps a fill idempotent.
+///
+/// Both calls answer for the *focused* annotation, so the focus is set once and
+/// killed at the end — and the kill is what commits the field, exactly as it
+/// does for typed text.
+#[allow(unsafe_code)]
+fn choose_set(
+    bindings: &dyn PdfiumLibraryBindings,
+    form: FPDF_FORMHANDLE,
+    page: FPDF_PAGE,
+    annot: FPDF_ANNOTATION,
+    choices: &[usize],
+) -> Result<()> {
+    let count = unsafe { bindings.FPDFAnnot_GetOptionCount(form, annot) };
+    if count < 1 {
+        return Err(DocError::Decode("the field offers no options".into()));
+    }
+    if let Some(past) = choices.iter().find(|c| **c >= count as usize) {
+        return Err(DocError::Decode(format!("no option {past}")));
+    }
+    unsafe { bindings.FORM_SetFocusedAnnot(form, annot) };
+    for index in 0..count {
+        let want = choices.contains(&(index as usize));
+        let on = bindings.is_true(unsafe { bindings.FORM_IsIndexSelected(form, page, index) });
+        if on != want {
+            unsafe { bindings.FORM_SetIndexSelected(form, page, index, c_int::from(want)) };
+        }
+    }
+    unsafe { bindings.FORM_ForceToKillFocus(form) };
     Ok(())
 }
 
@@ -717,9 +802,12 @@ mod tests {
         };
 
         // ── The questions, as the file asks them ────────────────────────────
-        assert_eq!(before.len(), 6, "{before:#?}");
+        assert_eq!(before.len(), 8, "{before:#?}");
         let names: Vec<&str> = before.iter().map(|f| f.name.as_str()).collect();
-        assert_eq!(names, ["name", "notes", "agree", "plan", "plan", "colour"]);
+        assert_eq!(
+            names,
+            ["name", "notes", "agree", "plan", "plan", "colour", "topics", "size"]
+        );
         let kinds: Vec<FieldKind> = before.iter().map(|f| f.kind).collect();
         assert_eq!(
             kinds,
@@ -729,11 +817,23 @@ mod tests {
                 FieldKind::Checkbox,
                 FieldKind::Radio,
                 FieldKind::Radio,
-                FieldKind::Combo
+                FieldKind::Combo,
+                FieldKind::List,
+                FieldKind::List
             ]
         );
         assert!(!before[0].multiline && before[1].multiline, "{before:#?}");
         assert_eq!(before[5].options, ["Red", "Green", "Blue"]);
+        // A list box's options are read the same way a combo's are, and the
+        // author's multi-select flag is the one thing that tells the two lists
+        // apart. Neither has been answered, so neither has a row on.
+        assert_eq!(before[6].options, ["Alpha", "Beta", "Gamma"]);
+        assert_eq!(before[7].options, ["Small", "Large"]);
+        assert!(before[6].multiselect && !before[7].multiselect, "{before:#?}");
+        assert!(
+            before.iter().all(|f| f.selected.is_empty()),
+            "a blank form came back with a row already chosen: {before:#?}"
+        );
         assert!(
             before.iter().all(|f| !f.checked),
             "a blank form came back with something already answered: {before:#?}"
@@ -778,6 +878,19 @@ mod tests {
                     index: 5,
                     value: FillValue::Choice(1),
                 },
+                // Two rows of the multi-select list, and one of the list that
+                // only holds one — the set and the single answer through the
+                // same pass.
+                Fill {
+                    page: 0,
+                    index: 6,
+                    value: FillValue::Choices(vec![0, 2]),
+                },
+                Fill {
+                    page: 0,
+                    index: 7,
+                    value: FillValue::Choice(1),
+                },
             ],
             // An annotation as well, on the same page: the fill and the mark
             // are two passes over one file (`pdfsave::save`) and this is what
@@ -804,13 +917,21 @@ mod tests {
 
         // ── The answers, read back out of the file ──────────────────────────
         let after = fields_of(&dest).expect("reopen the saved form");
-        assert_eq!(after.len(), 6, "a save must not lose a field");
+        assert_eq!(after.len(), 8, "a save must not lose a field");
         assert_eq!(after[0].value, "Brian Schwabauer");
         assert_eq!(after[1].value, "line one\nline two", "the newline was lost");
         assert!(after[2].checked, "the checkbox did not stay ticked");
         // The group answered exactly once, and on the button that was pressed.
         assert!(!after[3].checked && after[4].checked, "{after:#?}");
         assert_eq!(after[5].value, "Green");
+        // The set landed whole and in the author's order, and the row that was
+        // between the two chosen ones is still off. `value` is the first of
+        // them, which is all a single value can say about a set.
+        assert_eq!(after[6].selected, [0, 2], "{after:#?}");
+        assert_eq!(after[6].value, "Alpha");
+        // A single-select list holds exactly the one row it was given.
+        assert_eq!(after[7].selected, [1], "{after:#?}");
+        assert_eq!(after[7].value, "Large");
 
         // …and the answers are really **drawn**, which is the whole point of
         // the route this takes (see the module docs). pdfium's own text
@@ -894,6 +1015,15 @@ mod tests {
         assert!(
             flat_objects[0].0 > plain[0].0,
             "a flattened page has less on it than a blank one: {plain:?} -> {flat_objects:?}"
+        );
+        // A list box's answer is a *highlight* rather than a word, so text
+        // extraction cannot see it and the picture is the only witness: the
+        // chosen rows are darker on the flattened page than on the blank one,
+        // which is the selection having become ordinary ink.
+        let flat_page = render_page(&flat).expect("render the flattened form");
+        assert!(
+            ink_in(&flat_page, after[6].rect) > ink_in(&blank, before[6].rect),
+            "flattening lost the list box's selection"
         );
         match std::process::Command::new("pdftotext")
             .arg("-layout")

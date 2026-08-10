@@ -1,13 +1,13 @@
 %PDF-1.7
 %‚„œ”
 1 0 obj
-<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [7 0 R 8 0 R 9 0 R 10 0 R 13 0 R] /DA (/Helv 0 Tf 0 g) /DR << /Font << /Helv 4 0 R /ZaDb 5 0 R >> >> >> >>
+<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [7 0 R 8 0 R 9 0 R 10 0 R 13 0 R 18 0 R 19 0 R] /DA (/Helv 0 Tf 0 g) /DR << /Font << /Helv 4 0 R /ZaDb 5 0 R >> >> >> >>
 endobj
 2 0 obj
 << /Type /Pages /Kids [3 0 R] /Count 1 >>
 endobj
 3 0 obj
-<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 6 0 R /Resources << /Font << /Helv 4 0 R /ZaDb 5 0 R >> >> /Annots [7 0 R 8 0 R 9 0 R 11 0 R 12 0 R 13 0 R] >>
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 6 0 R /Resources << /Font << /Helv 4 0 R /ZaDb 5 0 R >> >> /Annots [7 0 R 8 0 R 9 0 R 11 0 R 12 0 R 13 0 R 18 0 R 19 0 R] >>
 endobj
 4 0 obj
 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>
@@ -16,7 +16,7 @@ endobj
 << /Type /Font /Subtype /Type1 /BaseFont /ZapfDingbats >>
 endobj
 6 0 obj
-<<  /Length 548 >>
+<<  /Length 692 >>
 stream
 BT /Helv 22 Tf 1 0 0 1 60 780 Tm 0 g (FORM FIXTURE) Tj ET
 BT /Helv 12 Tf 1 0 0 1 60 706 Tm 0 g (Name:) Tj ET
@@ -26,6 +26,8 @@ BT /Helv 12 Tf 1 0 0 1 60 503 Tm 0 g (Plan:) Tj ET
 BT /Helv 12 Tf 1 0 0 1 205 503 Tm 0 g (Basic) Tj ET
 BT /Helv 12 Tf 1 0 0 1 325 503 Tm 0 g (Pro) Tj ET
 BT /Helv 12 Tf 1 0 0 1 60 446 Tm 0 g (Colour:) Tj ET
+BT /Helv 12 Tf 1 0 0 1 60 410 Tm 0 g (Topics:) Tj ET
+BT /Helv 12 Tf 1 0 0 1 60 320 Tm 0 g (Size:) Tj ET
 0.5 w 0.4 G
 180 698 320 26 re S
 180 600 320 80 re S
@@ -33,6 +35,8 @@ BT /Helv 12 Tf 1 0 0 1 60 446 Tm 0 g (Colour:) Tj ET
 180 496 18 18 re S
 300 496 18 18 re S
 180 438 160 22 re S
+180 356 160 68 re S
+180 286 160 46 re S
 
 endstream
 endobj
@@ -81,28 +85,36 @@ stream
 q 0 g BT /ZaDb 14 Tf 4 4 Td (l) Tj ET Q
 endstream
 endobj
+18 0 obj
+<< /Type /Annot /Subtype /Widget /FT /Ch /T (topics) /Ff 2097152 /Opt [(Alpha) (Beta) (Gamma)] /V () /DA (/Helv 11 Tf 0 g) /F 4 /Rect [180 356 340 424] /P 3 0 R /MK << /BC [0.4] /BG [1] >> >>
+endobj
+19 0 obj
+<< /Type /Annot /Subtype /Widget /FT /Ch /T (size) /Ff 0 /Opt [(Small) (Large)] /V () /DA (/Helv 11 Tf 0 g) /F 4 /Rect [180 286 340 332] /P 3 0 R /MK << /BC [0.4] /BG [1] >> >>
+endobj
 xref
-0 18
+0 20
 0000000000 65535 f 
 0000000015 00000 n 
-0000000189 00000 n 
-0000000246 00000 n 
-0000000435 00000 n 
-0000000532 00000 n 
-0000000605 00000 n 
-0000001205 00000 n 
-0000001390 00000 n 
-0000001563 00000 n 
-0000001789 00000 n 
-0000001870 00000 n 
-0000002086 00000 n 
-0000002300 00000 n 
-0000002505 00000 n 
-0000002644 00000 n 
-0000002823 00000 n 
-0000003002 00000 n 
+0000000203 00000 n 
+0000000260 00000 n 
+0000000463 00000 n 
+0000000560 00000 n 
+0000000633 00000 n 
+0000001377 00000 n 
+0000001562 00000 n 
+0000001735 00000 n 
+0000001961 00000 n 
+0000002042 00000 n 
+0000002258 00000 n 
+0000002472 00000 n 
+0000002677 00000 n 
+0000002816 00000 n 
+0000002995 00000 n 
+0000003174 00000 n 
+0000003353 00000 n 
+0000003561 00000 n 
 trailer
-<< /Size 18 /Root 1 0 R >>
+<< /Size 20 /Root 1 0 R >>
 startxref
-3181
+3754
 %%EOF

@@ -35,6 +35,9 @@ use super::{card, mix, text_width, ACCENT, TEXT};
 const PAPER: Color32 = Color32::from_rgb(255, 255, 255);
 /// What a filled-in answer is written in. A form is filled in black ink.
 const INK: Color32 = Color32::from_rgb(16, 16, 16);
+/// The plate a chosen row of a list box sits on — pdfium's own selection
+/// colour, so the preview and the saved page pick the row out the same way.
+const HIGHLIGHT: Color32 = Color32::from_rgb(0, 51, 113);
 
 /// How much of a field's height the type in it takes. The same fraction pdfium
 /// picks for an auto-sized field, so the preview and the saved page are the
@@ -164,9 +167,19 @@ pub fn draw(
             }
             FillValue::Toggle(true) => draw_mark(painter, p.rect, p.field.kind),
             FillValue::Toggle(false) => {}
-            FillValue::Choice(index) => {
-                let label = p.field.options.get(*index).cloned().unwrap_or_default();
-                draw_text(painter, p.rect, &label, size, scale, false);
+            // A combo box shows the answer and keeps the author's list out of
+            // sight; a list box shows the list, with the answer picked out of
+            // it — which is what the box on the page already looks like, so
+            // the plate has to put it back.
+            FillValue::Choice(index) => match p.field.kind {
+                FieldKind::List => draw_rows(painter, p.rect, p.field, &[*index], size, scale),
+                _ => {
+                    let label = p.field.options.get(*index).cloned().unwrap_or_default();
+                    draw_text(painter, p.rect, &label, size, scale, false);
+                }
+            },
+            FillValue::Choices(indices) => {
+                draw_rows(painter, p.rect, p.field, indices, size, scale)
             }
         }
     }
@@ -211,6 +224,46 @@ fn draw_text(painter: &Painter, rect: Rect, text: &str, size: f32, scale: f32, m
     }
 }
 
+/// A list box's own rows, in the author's order, with the chosen ones on a
+/// highlight — the way pdfium draws a list box, and so the way the page will
+/// look once the answer is in the file.
+///
+/// A row past the bottom of the box is not drawn: a list with more options than
+/// it has room for scrolls in a real viewer, and the top of it is what a reader
+/// who has not scrolled is looking at.
+fn draw_rows(
+    painter: &Painter,
+    rect: Rect,
+    field: &Field,
+    chosen: &[usize],
+    size: f32,
+    scale: f32,
+) {
+    let inset = INSET_PT * scale;
+    let row = size * 1.25;
+    for (i, label) in field.options.iter().enumerate() {
+        let top = rect.top() + inset + i as f32 * row;
+        if top + row > rect.bottom() {
+            break;
+        }
+        let line = Rect::from_min_size(
+            egui::pos2(rect.left() + inset, top),
+            Vec2::new((rect.width() - inset * 2.0).max(0.0), row),
+        );
+        let on = chosen.contains(&i);
+        if on {
+            painter.rect_filled(line, CornerRadius::ZERO, HIGHLIGHT);
+        }
+        painter.text(
+            egui::pos2(line.left() + inset, line.center().y),
+            Align2::LEFT_CENTER,
+            label,
+            FontId::proportional(size),
+            if on { PAPER } else { INK },
+        );
+    }
+}
+
 /// A tick in a box, a dot in a circle. Drawn rather than typed because the
 /// glyph a PDF uses for either is in a font (ZapfDingbats) the app does not
 /// carry, and a check mark is two lines.
@@ -239,20 +292,28 @@ fn draw_mark(painter: &Painter, rect: Rect, kind: FieldKind) {
 
 // ── The choice popup ───────────────────────────────────────────────────────
 
-/// A combo box's options, offered under it.
+/// A combo box's or a list box's options, offered under it.
 ///
 /// It wears the right-click menu's clothes — the same plate, the same row
 /// height, the same instant-in/animated-out hover — because it is the same kind
 /// of thing: a short list of the choices available *here*, at the point of the
 /// pointer. What it does not have is keys beside the rows, since these are the
 /// document's words rather than the app's commands.
+///
+/// One list serves both kinds of choice field, and `multi` is the whole
+/// difference: a combo box (and a single-select list box) is answered by the
+/// click that closes the list, while a multi-select list box is answered a row
+/// at a time and the set lands when the list goes away.
 pub struct Choices {
     /// The field being chosen for.
     pub page: usize,
     pub index: usize,
     pub options: Vec<String>,
-    /// Which option the file already carries, so the open list can tick it.
-    pub current: Option<usize>,
+    /// Which options are on right now, so the open list can pick them out —
+    /// and, while `multi`, the answer being assembled.
+    pub selected: Vec<usize>,
+    /// The author let this field hold more than one answer at once.
+    pub multi: bool,
     /// The field's own box on screen, which the list hangs under.
     pub anchor: Rect,
     pub hot: Option<usize>,
@@ -317,7 +378,7 @@ pub fn draw_choices(painter: &Painter, area: Rect, menu: &Choices) {
         if warm > 0.0 {
             painter.rect_filled(*r, CornerRadius::same(5), Color32::from_white_alpha(18));
         }
-        let current = Some(i) == menu.current;
+        let current = menu.selected.contains(&i);
         let ink = if current {
             ACCENT
         } else {
@@ -352,6 +413,8 @@ mod tests {
             value: String::new(),
             checked: false,
             options: vec!["Red".into(), "Green".into()],
+            selected: Vec::new(),
+            multiselect: false,
             multiline: false,
             read_only: false,
         }
@@ -396,7 +459,8 @@ mod tests {
                 page: 0,
                 index: 5,
                 options: vec!["Red".into(), "Green".into(), "Blue".into()],
-                current: Some(1),
+                selected: vec![1],
+                multi: false,
                 anchor: Rect::from_min_size(egui::pos2(100.0, 200.0), Vec2::new(90.0, 22.0)),
                 hot: None,
                 pressed: None,
