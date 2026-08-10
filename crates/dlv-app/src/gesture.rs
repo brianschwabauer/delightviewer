@@ -569,10 +569,16 @@ pub struct Input {
     /// the app acts on arrives through this struct, and a second channel for
     /// one button would be one more thing to keep in step.
     pub secondary_pressed: bool,
+    /// Is the right button down, and did it go up this frame? On a model the
+    /// right drag is the camera's (§6 M11), so the menu can no longer open on
+    /// the press — it opens on a release that did not travel, and that needs
+    /// both halves of the button here.
+    pub secondary_down: bool,
+    pub secondary_released: bool,
     /// Is the **middle** button down? Nothing in the gesture machine reads it
     /// either — it belongs to the orbit camera (§6 M11), where middle-drag
-    /// pans the model — and it rides here for `secondary_pressed`'s reason: one
-    /// struct carries every pointer fact the frame acted on.
+    /// orbits the model — and it rides here for `secondary_pressed`'s reason:
+    /// one struct carries every pointer fact the frame acted on.
     pub middle_down: bool,
     pub pointer_delta: Vec2,
     /// Points per millisecond, from egui's pointer velocity.
@@ -1652,6 +1658,8 @@ mod tests {
             pointer_double: false,
             shift: false,
             secondary_pressed: false,
+            secondary_down: false,
+            secondary_released: false,
             middle_down: false,
             pointer_delta: Vec2::ZERO,
             velocity: Vec2::ZERO,

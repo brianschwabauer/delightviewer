@@ -63,6 +63,11 @@ const CLOSE: f32 = TITLE_LINE;
 /// card's padding, which is empty space nobody can see, so the button can be
 /// comfortable to hit without being large to look at.
 const CLOSE_GRAB: f32 = 6.0;
+/// How far past [`CLOSE`] the hover wash reaches, in points. It borrows from
+/// [`CLOSE_GRAB`]'s spill — never all of it, so the lit circle stays inside the
+/// area that answers the click — and buys the `×` breathing room without
+/// moving it, resizing it, or changing what you have to hit.
+const CLOSE_WASH: f32 = 3.5;
 const HEADER_H: f32 = TITLE_LINE + HEADER_GAP;
 
 /// The button's corner, and — with [`CARD_PADDING`] added — the card's own.
@@ -2607,9 +2612,16 @@ fn draw_close(painter: &Painter, r: Rect, hovers: &Hovers) {
     if hover > 0.0 {
         // Circular, because the target is much bigger than the glyph and a
         // square wash that size reads as a panel rather than as a button.
+        //
+        // **Wider than the box the glyph is laid out in** (`CLOSE_WASH`): the
+        // `×`'s corners reach two thirds of the way to the box's edge, and a
+        // wash that stopped there looked like it was being worn rather than
+        // sat in. It still fits inside the grab area (`CLOSE_GRAB`), so the
+        // target, the glyph and the button's place on the card are all
+        // untouched — only the lit circle grew.
         painter.circle_filled(
             r.center(),
-            r.width() / 2.0,
+            r.width() / 2.0 + CLOSE_WASH,
             Color32::from_rgba_unmultiplied(255, 255, 255, (26.0 * hover) as u8),
         );
     }

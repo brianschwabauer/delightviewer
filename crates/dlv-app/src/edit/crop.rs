@@ -122,8 +122,10 @@ pub struct CropState {
     pub sweeping: bool,
 }
 
-/// How close, in screen points, the pointer has to be to a handle.
-pub const HANDLE_GRAB: f32 = 14.0;
+/// How close, in screen points, the pointer has to be to a handle. Kept a
+/// little ahead of half of [`HANDLE_LEN`], so the target still reaches past
+/// what is drawn rather than falling short of it.
+pub const HANDLE_GRAB: f32 = 18.0;
 /// A crop smaller than this in either axis is not a crop.
 const MIN_SIDE: f32 = 8.0;
 
@@ -277,8 +279,18 @@ fn clamp(p: Point, bounds: Rect) -> Point {
 const SCRIM: egui::Color32 = egui::Color32::from_rgba_premultiplied(0, 0, 0, 130);
 const LINE: egui::Color32 = egui::Color32::from_rgb(240, 240, 245);
 const GUIDE: egui::Color32 = egui::Color32::from_rgba_premultiplied(190, 190, 200, 110);
-const HANDLE_LEN: f32 = 18.0;
-const HANDLE_THICK: f32 = 3.0;
+/// The handles' size on screen. They were 18 × 3 and were easy to miss —
+/// hitting them meant aiming at the grab radius rather than at anything drawn,
+/// which is the one thing a handle exists not to make you do. 26 × 4.5 is
+/// roughly what every other crop UI on the machine draws.
+const HANDLE_LEN: f32 = 26.0;
+const HANDLE_THICK: f32 = 4.5;
+/// The dark casing drawn under each bar, in points of extra width. Handles are
+/// near-white, and a white bar on a white photograph is invisible however big
+/// it is — the picture *inside* the rectangle is the one part of the frame the
+/// scrim deliberately does not dim.
+const HANDLE_CASING: f32 = 2.0;
+const CASING: egui::Color32 = egui::Color32::from_rgba_premultiplied(0, 0, 0, 90);
 
 /// The crop overlay: everything outside the rectangle dimmed, the rectangle
 /// outlined, rule-of-thirds guides inside it, and grabbable handles on it.
@@ -323,15 +335,24 @@ pub fn draw(painter: &egui::Painter, state: &EditState, mapping: &Mapping) {
 
     // Handles: bars along the edges rather than dots, because a bar says which
     // way it moves and a dot does not.
-    let bar = |a: egui::Pos2, b: egui::Pos2| {
-        painter.line_segment([a, b], egui::Stroke::new(HANDLE_THICK, LINE));
-    };
-    let len = HANDLE_LEN.min(r.width() / 3.0).min(r.height() / 3.0).max(6.0);
+    //
+    // **Each handle is one polyline, and the casing is a pass of its own.** A
+    // corner is an L, not two bars: drawn as two segments it has a seam where
+    // they meet, and drawn casing-then-light *per segment* the second segment's
+    // casing lands on top of the first segment's light bar — which is the notch
+    // Brian photographed. One path per handle gives the corner a real join, and
+    // painting every casing before any light bar makes the dark a **border**
+    // around the whole set rather than something interleaved with it.
+    let len = HANDLE_LEN.min(r.width() / 3.0).min(r.height() / 3.0).max(8.0);
+    let mut handles: Vec<Vec<egui::Pos2>> = Vec::with_capacity(8);
     for corner in [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()] {
         let sx = if corner.x <= r.center().x { 1.0 } else { -1.0 };
         let sy = if corner.y <= r.center().y { 1.0 } else { -1.0 };
-        bar(corner, egui::pos2(corner.x + sx * len, corner.y));
-        bar(corner, egui::pos2(corner.x, corner.y + sy * len));
+        handles.push(vec![
+            egui::pos2(corner.x + sx * len, corner.y),
+            corner,
+            egui::pos2(corner.x, corner.y + sy * len),
+        ]);
     }
     for (a, b) in [
         (
@@ -351,7 +372,18 @@ pub fn draw(painter: &egui::Painter, state: &EditState, mapping: &Mapping) {
             egui::pos2(r.right(), r.center().y + len / 2.0),
         ),
     ] {
-        bar(a, b);
+        handles.push(vec![a, b]);
+    }
+    for (width, ink) in [
+        (HANDLE_THICK + HANDLE_CASING * 2.0, CASING),
+        (HANDLE_THICK, LINE),
+    ] {
+        for path in &handles {
+            painter.add(egui::Shape::line(
+                path.clone(),
+                egui::Stroke::new(width, ink),
+            ));
+        }
     }
 
     // The size, where it does not fight the picture.

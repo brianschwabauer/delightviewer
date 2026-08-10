@@ -30,6 +30,10 @@ const HEADER_GAP: f32 = 14.0;
 const HEADER_H: f32 = TITLE_LINE + HEADER_GAP;
 const CLOSE: f32 = TITLE_LINE;
 const CLOSE_GRAB: f32 = 6.0;
+/// How far past [`CLOSE`] the hover wash reaches — Save-as's `CLOSE_WASH`, for
+/// the same reason and to the same number, so the two cards' close buttons
+/// light up identically.
+const CLOSE_WASH: f32 = 3.5;
 const BTN_ROUNDING: u8 = 7;
 const PANEL_ROUNDING: u8 = BTN_ROUNDING + PAD as u8;
 const SEG_ROUNDING: u8 = 9;
@@ -596,9 +600,12 @@ fn draw_close(painter: &Painter, r: Rect, hovers: &Hovers) {
     let (hover, press) = (hovers.hover(key), hovers.press(key));
     let r = pressed_rect(r, press);
     if hover > 0.0 {
+        // Wider than the glyph's own box, so the `×` sits in the wash rather
+        // than wearing it — still inside `CLOSE_GRAB`, so nothing about the
+        // target moves (see Save-as's `CLOSE_WASH`).
         painter.circle_filled(
             r.center(),
-            r.width() / 2.0,
+            r.width() / 2.0 + CLOSE_WASH,
             Color32::from_rgba_unmultiplied(255, 255, 255, (26.0 * hover) as u8),
         );
     }

@@ -57,15 +57,35 @@ const MIN_NAME: f32 = 44.0;
 /// Where the dates were drawn, so the caller can hover them for the raw stamp.
 pub type DateHit = Rect;
 
-/// Draw the bar for `meta` across the top of `area`. Returns the rect the
-/// dates occupy, when there are any — the one field with a tooltip behind it.
-pub fn draw_bar(
-    painter: &Painter,
-    area: Rect,
-    meta: &Meta,
-    index: usize,
-    total: usize,
-) -> Option<DateHit> {
+/// What the bar drew, and what it could not fit.
+///
+/// The bar is a fixed strip of chrome over a window of any width, and the facts
+/// it carries are the file's, not the window's: a mesh brings five and a font
+/// brings six. In a small window they used to run off the left edge and print
+/// over the file name — two greys on one line, both unreadable. Now the bar
+/// **truncates**, and says so, and the whole of what it dropped is one hover
+/// away, which is the same bargain the dates already struck (§6 M1, revised
+/// 2026-08-09).
+pub struct Bar {
+    /// The strip itself — what the pointer has to be inside for the overflow
+    /// panel to open.
+    pub rect: Rect,
+    /// The dates' box, when there are dates: the one field with a tooltip.
+    pub dates: Option<DateHit>,
+    /// Every field the bar *wanted* to print, and the whole file name, present
+    /// only when what was drawn is not all of it. `None` means the bar fits and
+    /// there is nothing behind it to reveal.
+    pub overflow: Option<Overflow>,
+}
+
+/// The untruncated bar, for the hover panel.
+pub struct Overflow {
+    pub name: String,
+    pub fields: Vec<String>,
+}
+
+/// Draw the bar for `meta` across the top of `area`.
+pub fn draw_bar(painter: &Painter, area: Rect, meta: &Meta, index: usize, total: usize) -> Bar {
     scrim(painter, area);
 
     let bar = Rect::from_min_max(
@@ -144,6 +164,10 @@ pub fn draw_bar(
         fields.push(friendly.clone());
     }
 
+    // Everything the bar wanted to say, kept whole for the hover panel before
+    // anything is taken away from it.
+    let whole = fields.clone();
+
     // The name gives way, not the facts. It is the one field that can be
     // arbitrarily long and the only one the eye can reconstruct from an
     // ellipsis — "IMG_20250915_10…" is still recognizably the file you are
@@ -155,26 +179,43 @@ pub fn draw_bar(
             .sum::<f32>()
             + FIELD_GAP * (fields.len().saturating_sub(1)) as f32
     };
-    let mut fields_w = width_of(&fields);
 
-    // …and when even the facts do not fit, the **first** one gives way rather
-    // than running off the left edge over the name (§6 M13 found this with a
-    // `NotoSansCJK-Regular.ttc`: six fields, one of them "65535 glyphs"). The
-    // fields are drawn right to left, so the first is the leftmost and the
-    // most general — "OpenType" is the one whose loss costs the reader least,
-    // and the sheet behind it says the same thing anyway.
+    // …and when even the facts do not fit, they give way **from the left**,
+    // whole fields at a time (§6 M13 found this with a `NotoSansCJK-Regular
+    // .ttc`: six fields, one of them "65535 glyphs"; a 3D print brings seven).
+    // The fields are drawn right to left, so the leftmost is the most general
+    // and the one whose loss costs the reader least — and a field is dropped
+    // rather than shortened because half a number is a wrong number, which is
+    // the same reason the name is the only thing here that gets an ellipsis.
+    //
+    // What is dropped is replaced by a single mark, so the bar never quietly
+    // claims to be the whole story: the mark is what the hover is advertised
+    // by, and the panel behind it is the story.
     let room = bar.right() - MARGIN - x - NAME_GAP - MIN_NAME;
-    if fields_w > room && !fields.is_empty() {
-        let first = text_width_in(painter, &fields[0], font.clone());
-        let allowed = first - (fields_w - room);
-        fields[0] = elide(painter, &fields[0], &font, allowed);
-        fields_w = width_of(&fields);
+    let mut dropped = false;
+    if width_of(&fields) > room {
+        dropped = true;
+        // The mark costs a field's worth of room itself, so it is paid for
+        // before the fitting rather than added on top of a bar that just fit.
+        let mark_w = text_width_in(painter, ELLIPSIS, font.clone()) + FIELD_GAP;
+        while fields.len() > 1 && width_of(&fields) + mark_w > room {
+            fields.remove(0);
+        }
+        // One field that still does not fit: nothing is left to drop, so this
+        // is the one place a fact wears an ellipsis of its own.
+        if width_of(&fields) + mark_w > room {
+            let allowed = room - mark_w;
+            fields[0] = elide(painter, &fields[0], &font, allowed);
+        }
+        fields.insert(0, ELLIPSIS.to_string());
     }
+    let fields_w = width_of(&fields);
     let name_room = (bar.right() - MARGIN - fields_w - NAME_GAP - x).min(MAX_NAME);
+    let name = elide(painter, &meta.file_name, &font, name_room);
     painter.text(
         egui::pos2(x, mid),
         Align2::LEFT_CENTER,
-        elide(painter, &meta.file_name, &font, name_room),
+        &name,
         font.clone(),
         TEXT,
     );
@@ -213,7 +254,14 @@ pub fn draw_bar(
             right -= FIELD_GAP;
         }
     }
-    date_rect
+    Bar {
+        rect: bar,
+        dates: date_rect,
+        overflow: (dropped || name != meta.file_name).then(|| Overflow {
+            name: meta.file_name.clone(),
+            fields: whole,
+        }),
+    }
 }
 
 /// The size field, which on a camera RAW says what it is the size **of**.
@@ -278,6 +326,62 @@ pub fn draw_date_tooltip(painter: &Painter, anchor: Rect, raw: &str) {
         StrokeKind::Inside,
     );
     painter.text(rect.center(), Align2::CENTER_CENTER, raw, font, TEXT);
+}
+
+/// **The whole bar, as a card under it**, for the pointer that went looking for
+/// what the ellipsis swallowed.
+///
+/// One fact per line rather than the bar's one long row: the row is a shape you
+/// take in at a glance, and this is the thing you are reading because the glance
+/// was not enough. `raw` is the exact timestamp, which the dates' own tooltip
+/// would have said — with the panel open it says it here instead, so hovering
+/// the bar never opens two cards at once.
+pub fn draw_overflow(painter: &Painter, area: Rect, over: &Overflow, raw: Option<&str>) {
+    const PAD: f32 = 10.0;
+    const ROW: f32 = 19.0;
+    let font = FontId::proportional(BAR_FONT);
+    let mut rows: Vec<(String, Color32)> = Vec::with_capacity(over.fields.len() + 2);
+    rows.push((over.name.clone(), TEXT));
+    rows.extend(over.fields.iter().map(|f| (f.clone(), BAR_TEXT)));
+    if let Some(raw) = raw {
+        rows.push((raw.to_string(), BAR_FAINT));
+    }
+
+    let w = rows
+        .iter()
+        .map(|(t, _)| text_width_in(painter, t, font.clone()))
+        .fold(0.0f32, f32::max)
+        + PAD * 2.0;
+    let w = w.min(area.width() - MARGIN * 2.0);
+    let h = ROW * rows.len() as f32 + PAD * 2.0;
+    let rect = Rect::from_min_size(
+        egui::pos2(area.left() + MARGIN, area.top() + HEIGHT + 4.0),
+        Vec2::new(w, h),
+    );
+    painter.rect_filled(
+        rect,
+        CornerRadius::same(6),
+        Color32::from_rgba_unmultiplied(24, 24, 30, 244),
+    );
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(6),
+        Stroke::new(1.0, CARD_EDGE),
+        StrokeKind::Inside,
+    );
+    // Clipped rather than elided: the card is already as wide as the window
+    // allows, and a second ellipsis inside the thing that exists to undo one
+    // would be a joke at the reader's expense.
+    let painter = painter.with_clip_rect(rect.shrink(PAD - 2.0));
+    for (i, (text, ink)) in rows.iter().enumerate() {
+        painter.text(
+            egui::pos2(rect.left() + PAD, rect.top() + PAD + ROW * i as f32),
+            Align2::LEFT_TOP,
+            text,
+            font.clone(),
+            *ink,
+        );
+    }
 }
 
 /// Trim `text` with a trailing ellipsis until it fits `max`. Character-wise
@@ -364,7 +468,7 @@ mod tests {
                 created: Some(std::time::SystemTime::UNIX_EPOCH),
                 ..Default::default()
             };
-            let hit = draw_bar(ui.painter(), area(), &meta, 2, 42).expect("dates");
+            let hit = draw_bar(ui.painter(), area(), &meta, 2, 42).dates.expect("dates");
             assert!(hit.right() <= area().right() - MARGIN + 0.01, "{hit:?}");
             assert!(hit.left() > area().center().x, "dates belong on the right");
             assert!(hit.top() >= area().top() && hit.bottom() <= area().top() + HEIGHT + 0.01);
@@ -388,12 +492,63 @@ mod tests {
             };
             // Narrow enough that the two groups genuinely compete.
             let narrow = Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(560.0, 400.0));
-            let hit = draw_bar(ui.painter(), narrow, &meta, 9, 250).expect("dates");
+            let hit = draw_bar(ui.painter(), narrow, &meta, 9, 250).dates.expect("dates");
             assert!(
                 hit.left() > narrow.left(),
                 "the dates were pushed off {hit:?}"
             );
             assert!(hit.right() <= narrow.right() - MARGIN + 0.01);
+        });
+    }
+
+    /// A window too small for the facts drops them from the left, marks that it
+    /// did, and hands the whole set back for the hover panel — rather than
+    /// running the greys off the edge and over the file name.
+    #[test]
+    fn a_narrow_window_truncates_and_keeps_the_whole_bar_for_the_hover() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            let meta = Meta {
+                file_name: "benchy-hull-v3-repaired.3mf".into(),
+                format: "3MF".into(),
+                size_bytes: 1024 * 1024 * 3,
+                modified: Some(std::time::SystemTime::UNIX_EPOCH),
+                model: Some(dlv_doc::meta::ModelFacts {
+                    size_mm: (120.0, 80.4, 45.3),
+                    triangles: 412_480,
+                    watertight: true,
+                    volume_cm3: Some(31.7),
+                    pla_grams: Some(39.3),
+                    petg_grams: Some(40.2),
+                    unit_assumed: true,
+                }),
+                ..Default::default()
+            };
+            // Six fields in a phone-sized window: they cannot all fit.
+            let tiny = Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(420.0, 300.0));
+            let bar = draw_bar(ui.painter(), tiny, &meta, 3, 12);
+            let over = bar.overflow.expect("it did not all fit");
+            assert_eq!(over.name, meta.file_name);
+            assert!(
+                over.fields.len() >= 5,
+                "the panel gets everything: {:?}",
+                over.fields
+            );
+            let dates = bar.dates.expect("dates");
+            assert!(dates.left() > tiny.left(), "the dates were pushed off");
+
+            // …and a window with room for all of it has nothing to reveal, so
+            // the hover stays the dates' own and no mark is printed.
+            let wide = Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(1600.0, 900.0));
+            let bar = draw_bar(ui.painter(), wide, &meta, 3, 12);
+            assert!(bar.overflow.is_none(), "1600 pt fits six fields and a name");
+
+            // The panel draws, with the raw stamp standing in for the dates'
+            // own tooltip.
+            let over = draw_bar(ui.painter(), tiny, &meta, 3, 12)
+                .overflow
+                .expect("overflow");
+            draw_overflow(ui.painter(), tiny, &over, Some("2026-08-05 16:21"));
         });
     }
 
@@ -430,7 +585,7 @@ mod tests {
                 modified: Some(std::time::SystemTime::UNIX_EPOCH),
                 ..raw.clone()
             };
-            let hit = draw_bar(ui.painter(), area(), &meta, 0, 1).expect("dates");
+            let hit = draw_bar(ui.painter(), area(), &meta, 0, 1).dates.expect("dates");
             assert!(hit.right() <= area().right() - MARGIN + 0.01, "{hit:?}");
         });
     }
@@ -578,7 +733,7 @@ mod tests {
                 format: "PNG".into(),
                 ..Default::default()
             };
-            assert!(draw_bar(ui.painter(), area(), &meta, 0, 1).is_none());
+            assert!(draw_bar(ui.painter(), area(), &meta, 0, 1).dates.is_none());
         });
     }
 }

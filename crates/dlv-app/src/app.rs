@@ -527,6 +527,39 @@ enum Scrub {
     Waveform,
 }
 
+/// **What a camera drag on a model is doing** — see `App::model_pointer` for
+/// the button map.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Camera {
+    Orbit,
+    Pan,
+    Zoom,
+}
+
+impl Camera {
+    /// Shift swaps orbit and pan, so the middle button and the right button
+    /// each reach both and neither is the one you have to remember. Zoom is
+    /// only ever reached *through* Shift, so it has nothing to swap with.
+    fn flipped(self, shift: bool) -> Camera {
+        match (self, shift) {
+            (Camera::Orbit, true) => Camera::Pan,
+            (Camera::Pan, true) => Camera::Orbit,
+            (other, _) => other,
+        }
+    }
+}
+
+/// How far a Shift+left drag dollies, per point of vertical travel, in the
+/// units [`mesh::Orbit::dolly`] takes from the wheel. Tuned so a drag of about
+/// half the window doubles the distance — near enough to a handful of notches
+/// that the two zooms feel like the same control.
+const DRAG_DOLLY_RATE: f32 = 0.35;
+
+/// How far the right button may travel and still count as a click rather than
+/// a pan, in points of Manhattan distance. The gesture machine's own commit
+/// threshold is 10 px; this is the same idea for the button it does not read.
+const CLICK_SLOP: f32 = 6.0;
+
 /// **Who the pointer belongs to this frame**, decided once before any layer is
 /// asked for it (2026-08-08).
 ///
@@ -1174,6 +1207,10 @@ pub struct App {
     pointer_pos: Option<egui::Pos2>,
     /// The open right-click menu, if any (`ui::menu`).
     menu: Option<ui::menu::Menu>,
+    /// How far the right button has travelled since it went down, while the
+    /// menu is waiting for the release to decide whether the drag was a pan or
+    /// a click. `None` whenever the menu opens on the press instead.
+    secondary_travel: Option<f32>,
     /// A click that toggled playback: when, and what it turned it into. The
     /// flash drawn over the middle of the picture (`PLAY_FLASH`).
     play_flash: Option<(Instant, bool)>,
@@ -1356,6 +1393,7 @@ impl App {
             transparency: None,
             pointer_pos: None,
             menu: None,
+            secondary_travel: None,
             play_flash: None,
             swallow_press: false,
             help: ui::help::Help::default(),
@@ -2630,12 +2668,26 @@ impl App {
 
     /// **The orbit camera's pointer** (§6 M11).
     ///
-    /// It is answered here rather than through the gesture machine, and that is
-    /// the whole implementation of §6 M11's "on a model the pan-y dismiss and
-    /// the pan-x sibling handoff are **off**": a drag never reaches the machine
-    /// at all, so there is no handoff to accumulate and no dismiss to commit.
-    /// `←`/`→` still walk the siblings and `Esc`/`q` still quit, because those
-    /// are keys and keys were never the machine's.
+    /// **The left button belongs to the folder, not to the camera.** A folder
+    /// of mixed media is walked by swiping, and a model that ate the plain drag
+    /// was a hole in that strip — you could swipe onto it and not off it. So
+    /// the camera takes the buttons a CAD tool takes and leaves the primary
+    /// drag to the gesture machine, which is what restores the pan-x sibling
+    /// handoff and the pan-y dismiss on a model:
+    ///
+    /// | Gesture                | Does                    |
+    /// |------------------------|-------------------------|
+    /// | left drag              | swipe siblings / dismiss|
+    /// | `Shift` + left drag    | zoom (wheel-free dolly) |
+    /// | middle drag            | orbit                   |
+    /// | `Shift` + middle drag  | pan                     |
+    /// | right drag             | pan                     |
+    /// | `Shift` + right drag   | orbit                   |
+    /// | wheel                  | zoom                    |
+    /// | `Ctrl` + camera drag   | slide the section plane |
+    ///
+    /// `Shift` is the one rule: it swaps orbit and pan, so either button can do
+    /// either job and neither has to be the one you remember.
     ///
     /// Returns true while it is holding the pointer.
     fn model_pointer(
@@ -2698,30 +2750,48 @@ impl App {
             }
             return true;
         }
-        if !input.pointer_down {
+        // Which button is driving the camera. The primary is deliberately not
+        // one of them unless Shift is held: bare left-drag is the folder's.
+        let camera = if input.middle_down {
+            Some(Camera::Orbit.flipped(input.shift))
+        } else if input.secondary_down {
+            Some(Camera::Pan.flipped(input.shift))
+        } else if input.pointer_down && input.shift {
+            Some(Camera::Zoom)
+        } else {
+            None
+        };
+        let Some(camera) = camera else {
             return false;
-        }
+        };
         let (dx, dy) = (input.pointer_delta.x, input.pointer_delta.y);
         if dx != 0.0 || dy != 0.0 {
-            // **Ctrl slides the section plane** (§6 M14), and everything else
-            // is unchanged: Shift or the middle button pans, and the plain drag
-            // orbits, because orbiting is what you came to a model to do. The
-            // toggle deliberately does *not* claim the drag while it is up — a
-            // cut is a thing you look at from several sides, so taking the
-            // orbit away for as long as the plane exists would cost more than
-            // the modifier does.
+            // **Ctrl slides the section plane** (§6 M14), on whichever button
+            // is driving the camera. The toggle deliberately does *not* claim
+            // the drag while it is up — a cut is a thing you look at from
+            // several sides, so taking the orbit away for as long as the plane
+            // exists would cost more than the modifier does.
             if let (true, Some(device)) = (input.ctrl && view.has_section(), device.as_ref()) {
                 // Both axes of the drag, because the plane's normal points
                 // somewhere on the screen and only the camera knows where
                 // (`ModelView::drag_section`).
                 view.drag_section(device, dx, dy, viewport_height);
-            } else if input.shift || input.middle_down {
-                view.orbit.pan_by(dx, dy, viewport_height);
             } else {
-                view.orbit.orbit_by(dx, dy);
+                match camera {
+                    Camera::Orbit => view.orbit.orbit_by(dx, dy),
+                    Camera::Pan => view.orbit.pan_by(dx, dy, viewport_height),
+                    // Up is closer, which is the wheel's sign and the drag
+                    // idiom every 3D tool shares. The rate is the wheel's, so a
+                    // drag the height of the window travels about as far as a
+                    // handful of notches.
+                    Camera::Zoom => view.orbit.dolly(-dy * DRAG_DOLLY_RATE),
+                }
             }
         }
-        self.cursor = Some(egui::CursorIcon::Grabbing);
+        self.cursor = Some(match camera {
+            Camera::Zoom => egui::CursorIcon::ResizeVertical,
+            _ => egui::CursorIcon::Grabbing,
+        });
         true
     }
 
@@ -7152,6 +7222,8 @@ impl App {
                     .button_double_clicked(egui::PointerButton::Primary),
                 shift: i.modifiers.shift,
                 secondary_pressed: i.pointer.button_pressed(egui::PointerButton::Secondary),
+                secondary_down: i.pointer.button_down(egui::PointerButton::Secondary),
+                secondary_released: i.pointer.button_released(egui::PointerButton::Secondary),
                 middle_down: i.pointer.button_down(egui::PointerButton::Middle),
                 pointer_delta: Vec2::new(i.pointer.delta().x, i.pointer.delta().y),
                 // egui reports points per second; the Carousel's momentum
@@ -7704,7 +7776,30 @@ impl App {
             || self.saveas.is_some()
             || self.sigpad.is_some()
             || self.nav_confirm.is_some();
-        if !modal_up && input.secondary_pressed {
+        // **On a model the right button is the camera's**, so the menu cannot
+        // open on the press — it would flash open under every pan. It opens on
+        // a release that did not travel, which is the same "a click is a press
+        // that stayed put" rule the gesture machine's `Tap` runs on. Everywhere
+        // else the press still opens it: a menu that waits for the release is a
+        // menu that feels slow, and only the model has a reason to pay for it.
+        let deferred_menu = self.is_model_view()
+            && self.model.as_ref().is_some_and(|v| !v.is_frozen())
+            && !self.edit_mode;
+        let menu_now = if deferred_menu {
+            if input.secondary_pressed {
+                self.secondary_travel = Some(0.0);
+            } else if input.secondary_down {
+                if let Some(t) = &mut self.secondary_travel {
+                    *t += input.pointer_delta.x.abs() + input.pointer_delta.y.abs();
+                }
+            }
+            input.secondary_released
+                && self.secondary_travel.take().is_some_and(|t| t < CLICK_SLOP)
+        } else {
+            self.secondary_travel = None;
+            input.secondary_pressed
+        };
+        if !modal_up && menu_now {
             if let Some(pos) = input.pointer.map(|p| area.center() + egui::vec2(p.x, p.y)) {
                 // A right-click puts down whatever a left one would have: a
                 // half-drawn marquee, an open dropdown, a live scrub. None of
@@ -7786,16 +7881,20 @@ impl App {
         // pan, and after `edit_pointer` so a tool's drag is never one. A hold
         // on a modal is not a hold on the picture.
         self.tick_bypass(&input, claimed || !to_view, scrubbing);
-        if !claimed
-            && !scrubbing
-            && !orbiting
-            && to_view
-            && !self.is_audio_view()
-            // A model's picture is the camera's, so there is nothing for the
-            // view transform to do with it — and a wheel that dollied must not
-            // also zoom the quad it was drawn into.
-            && !self.is_model_view()
-        {
+        // **A model reaches the machine, but only for the swipe.** The camera
+        // owns zoom on a model, so the wheel and the pinch are taken off the
+        // input before the machine sees them — `model_pointer` has already
+        // spent them on the dolly, and a notch that also zoomed the quad the
+        // render was drawn into would leave the view above fit, which turns the
+        // pan-x handoff into a pan and costs the swipe. With the scale pinned
+        // at fit, every horizontal drag hands off and every vertical one
+        // dismisses: exactly what a folder of mixed media needs (§6 M11,
+        // revised 2026-08-09).
+        if self.is_model_view() {
+            input.wheel.clear();
+            input.zoom_delta = 1.0;
+        }
+        if !claimed && !scrubbing && !orbiting && to_view && !self.is_audio_view() {
             for event in self.gestures.update(&input) {
                 match event {
                     GestureEvent::Navigate(offset) => self.navigate(offset, input.now, true),
@@ -7940,18 +8039,11 @@ impl App {
                 });
                 self.hand_last = None;
             }
-            // …and it is refused on a model, because a hand cannot do it there
-            // (§6 M11: the pan-y dismiss is off, the orbit owns the drag). A
-            // script is a stand-in for a hand, so one that could hold a
-            // dismiss the hand cannot would photograph a gesture that does not
-            // exist — which is worse than not being able to photograph it.
-            Some(Step::Dismiss(drop)) => {
-                if self.is_model_view() {
-                    log::warn!("DLV_DEBUG_CMDS: a model has no pan-y dismiss — the orbit has the drag");
-                } else {
-                    self.gestures.hold_dismiss(*drop);
-                }
-            }
+            // …and a model takes it too, now that the camera has given the
+            // primary drag back to the gesture machine (see `model_pointer`).
+            // The refusal that used to live here was only ever a statement
+            // about which layer owned the drag.
+            Some(Step::Dismiss(drop)) => self.gestures.hold_dismiss(*drop),
             Some(Step::PageDrag(offset)) => self.gestures.hold_page_handoff(*offset),
             Some(Step::PageDrop(offset)) => {
                 self.gestures.hold_page_handoff(*offset);
@@ -9671,12 +9763,22 @@ impl App {
             let meta = self.meta.get_or_insert_with(|| {
                 Meta::read(self.siblings.current().unwrap_or(Path::new("")), None, None)
             });
-            let dates = ui::info::draw_bar(&painter, area, meta, index, total);
-            // The raw stamp, for the pointer that went looking for it.
-            if let (Some(rect), Some(pos)) = (dates, self.pointer_pos) {
-                if rect.contains(pos) {
-                    if let Some((_, raw)) = meta.dates() {
-                        ui::info::draw_date_tooltip(&painter, rect, &raw);
+            let bar = ui::info::draw_bar(&painter, area, meta, index, total);
+            let raw = meta.dates().map(|(_, raw)| raw);
+            match (&bar.overflow, self.pointer_pos) {
+                // A truncated bar reveals *all* of itself, the raw stamp
+                // included — anywhere on the strip, because the pointer that
+                // went looking has no way of knowing which field was cut.
+                (Some(over), Some(pos)) if bar.rect.contains(pos) => {
+                    ui::info::draw_overflow(&painter, area, over, raw.as_deref());
+                }
+                // A bar that fits keeps the narrower promise it always made:
+                // the dates alone have a longer answer behind them.
+                _ => {
+                    if let (Some(rect), Some(pos), Some(raw)) = (bar.dates, self.pointer_pos, raw) {
+                        if rect.contains(pos) {
+                            ui::info::draw_date_tooltip(&painter, rect, &raw);
+                        }
                     }
                 }
             }
