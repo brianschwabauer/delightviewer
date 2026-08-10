@@ -238,9 +238,18 @@ impl VectorDoc for PdfDoc {
         // pdfium's bitmaps have no alpha channel of their own unless one is
         // asked for; normalize to fully opaque either way, so the page composes
         // like any other opaque picture (§vector module docs).
-        for px in rgba.chunks_exact_mut(4) {
-            px[3] = 255;
-        }
+        //
+        // In bands (`crate::par`): a page at density 4 is 16 megapixels, and
+        // this is the purest per-pixel pass in the crate — each byte depends on
+        // its own offset and nothing else, so splitting it cannot change a
+        // result. The bands touch no pdfium state, so holding the library lock
+        // across them is fine.
+        crate::par::for_bands(&mut rgba, 4, (w as usize) * (h as usize), |_, band| {
+            for px in band.chunks_exact_mut(4) {
+                px[3] = 255;
+            }
+        });
+        // Not per-pixel and not parallel: a short bitmap is padded out opaque.
         rgba.resize((w as usize) * (h as usize) * 4, 255);
         Ok(PageImage {
             width: w,

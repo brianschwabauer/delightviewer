@@ -761,6 +761,17 @@ impl Gestures {
         self.dismiss = drop;
     }
 
+    /// Hold the **sibling** handoff at a given offset, for the `DLV_DEBUG_CMDS`
+    /// `swipe=` step (§8) — the horizontal member of the same family as
+    /// [`Gestures::hold_dismiss`] and [`Gestures::hold_page_handoff`], and for
+    /// the same reason: a swipe in flight draws two files as one strip, and a
+    /// synthetic press is through the whole gesture in four frames.
+    pub fn hold_handoff(&mut self, offset: f32) {
+        self.handoff_settle = None;
+        self.slide = None;
+        self.handoff = offset;
+    }
+
     /// Hold the **page** handoff at a given offset, for the `DLV_DEBUG_CMDS`
     /// `pagedrag=` step (§8). Its sibling's reason: what a page turn in flight
     /// draws is two pages at once, and there is no keyboard spelling of a
@@ -1405,8 +1416,15 @@ impl Gestures {
                 let target = (1.0 / fit_scale).clamp(1.0, MAX_SCALE);
                 self.zoom_to(target, Vec2::ZERO, fitted, input);
             }
-            Command::ZoomDouble => {
-                let target = (2.0 / fit_scale).clamp(1.0, MAX_SCALE);
+            // One arm for the whole number row: which multiple of source it is
+            // is the only thing that differs.
+            Command::ZoomDouble | Command::ZoomTriple | Command::ZoomQuadruple => {
+                let multiple = match cmd {
+                    Command::ZoomTriple => 3.0,
+                    Command::ZoomQuadruple => 4.0,
+                    _ => 2.0,
+                };
+                let target = (multiple / fit_scale).clamp(1.0, MAX_SCALE);
                 self.zoom_to(target, Vec2::ZERO, fitted, input);
             }
             _ => return false,

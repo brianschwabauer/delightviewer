@@ -194,6 +194,30 @@ impl Toasts {
         });
     }
 
+    /// `gio` has reported where the trashed file landed. Fill the URI into the
+    /// offer that is up, if it is still that file's — the toast went up before
+    /// `gio` started (`fileops::trash_async`), so this is the second half of one
+    /// message rather than a new one.
+    pub fn bind_trash_uri(&mut self, path: &std::path::Path, uri: Option<String>) {
+        if let Some(Undoable::Trash(t)) = self.current.as_mut().and_then(|t| t.undo.as_mut()) {
+            if t.original == path {
+                t.set_uri(uri);
+            }
+        }
+    }
+
+    /// The trash this toast offered to undo did not happen. Take the offer down
+    /// — leaving it up would be a button that puts back a file that never left.
+    pub fn drop_trash(&mut self, path: &std::path::Path) {
+        let is_this_one = matches!(
+            self.current.as_ref().and_then(|t| t.undo.as_ref()),
+            Some(Undoable::Trash(t)) if t.original == path
+        );
+        if is_this_one {
+            self.current = None;
+        }
+    }
+
     pub fn clear(&mut self) {
         self.current = None;
     }

@@ -199,6 +199,22 @@ pub fn info(doc: &dyn VectorDoc, kind: DocKind) -> VectorInfo {
     }
 }
 
+/// Touch the process-global back ends so the first document does not have to.
+///
+/// pdfium's dlopen-and-bind and resvg's `load_system_fonts` are each tens of
+/// milliseconds behind a `OnceLock`, paid by whoever opens the first PDF or the
+/// first SVG — or, for the font database, by whoever types the first text
+/// annotation. This is exactly the work that caller would have done, moved onto
+/// a thread nobody waits for (`dlv-app`'s `state::spawn_warmup`).
+///
+/// Failure is deliberately silent. A machine with no `libpdfium.so` is in the
+/// documented degraded mode, and the warm-up is not where it should hear about
+/// it: whatever fails here fails again, with a message, at the first PDF.
+pub fn warm() {
+    let _ = pdf::pdfium();
+    let _ = svg::fonts();
+}
+
 /// Open `path` as whichever kind of vector document it is.
 pub fn open(path: &Path, kind: DocKind) -> Result<Box<dyn VectorDoc>> {
     match kind {

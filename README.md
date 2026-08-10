@@ -48,6 +48,35 @@ Optional, each degrading to a missing feature rather than a failure:
 - `gio` for `d` (trash) and its undo.
 - An XDG desktop portal implementing `org.freedesktop.portal.Desktop`
   `FileChooser.OpenFile`, for `o` — the viewer never draws a picker of its own.
+- A **session bus**, for MPRIS — see below.
+
+## Media keys and playerctl: MPRIS
+
+The first video or audio file of a session puts the viewer on the session bus as
+`org.mpris.MediaPlayer2.delightviewer`, so the hardware media keys, `playerctl`
+and a Waybar media module drive the transport:
+
+```sh
+playerctl -p delightviewer status      # Playing / Paused / Stopped
+playerctl -p delightviewer metadata    # the file name, its URL and its length
+playerctl -p delightviewer play-pause  # what k and Space do
+playerctl -p delightviewer next        # the → key: the next file in the folder
+```
+
+Play, pause, stop, next, previous and quit; the name and length of what is
+playing. Not seeking — `CanSeek` is false, because a media key has never needed
+it. Navigation is the arrow keys it stands for, so `next` works on a folder of
+photographs too; while the file on screen is not a clip the player reports
+`Stopped` and nothing to play, and the bus name stays put rather than flapping
+on every arrow key.
+
+A second viewer takes `…delightviewer.instance<pid>` instead, which is the
+spec's own answer and keeps both windows controllable.
+
+Nothing is linked for this: it is the same hand-rolled D-Bus as the file chooser
+(`crates/dlv-app/src/dbus.rs`), a few hundred lines the other way round. A
+machine with no session bus simply has no MPRIS, like every other integration in
+the list above.
 
 ## PDF support: `libpdfium.so`
 
@@ -115,6 +144,65 @@ races on a half-written file.
 Code comments cite `§N.N` sections — those point into an internal design
 document, kept because the author navigates by them.
 
+## Installing
+
+Either path installs the same four things: the binary, a `.desktop` entry, the
+icon, and a small shared-mime-info file. Both are optional — the binary runs
+fine straight out of `target/release`; the rest is what makes the viewer a real
+choice in "Open With".
+
+**Arch, with makepkg.** The `PKGBUILD` at the repo root builds *this* checkout
+rather than cloning anything, so there is no source tarball and no second copy
+of the tree:
+
+```sh
+makepkg -si
+```
+
+It is a `-git` package (`pkgname=delightviewer-git`, version from
+`git describe`) and it `provides=delightviewer`. `pdfium-binaries`,
+`wl-clipboard` and `glib2` are optdepends — the features they unlock are the
+ones listed under Requirements. Nothing needs a post-install script; pacman's
+own hooks rebuild the desktop, MIME and icon caches.
+
+**Anywhere else, no root.**
+
+```sh
+cargo build --release
+bash build/install.sh
+```
+
+That drops the binary in `~/.local/bin`, the desktop entry in
+`~/.local/share/applications`, the icon in
+`~/.local/share/icons/hicolor` (the SVG under `scalable/apps`, plus 48/128/256
+PNGs), the MIME file in
+`~/.local/share/mime/packages`, and runs `update-mime-database` and
+`update-desktop-database` if they exist. Re-running it is a no-op that
+overwrites in place.
+
+### Desktop and MIME integration
+
+- `build/delightviewer.desktop` — the entry has to keep that exact basename,
+  because `delightviewer` is also the Wayland `app_id` the window sets, and
+  that match is the whole mechanism by which a compositor pairs the window
+  with the icon. `Exec` takes `%f`, one file, since the viewer refuses a list.
+  Two actions ride along: **Edit** (`--edit`) and **Play** (`--autoplay`), so a
+  file manager's context menu can offer all three.
+- `MimeType=` is generated from `OPENABLE_EXTENSIONS` in
+  `crates/dlv-doc/src/siblings.rs` — every still, RAW, container, model, gcode
+  and font spelling the viewer indexes.
+- `build/delightviewer.xml` fills the gaps a stock shared-mime-info leaves:
+  `model/x-ply`, `video/x-yuv4mpeg`, `audio/x-caf`, `audio/x-w64`, and the
+  `.gco`/`.g` spellings added to the existing `text/x.gcode`. Everything else —
+  `model/stl`, `model/obj`, `model/3mf`, `image/jxl`, `image/qoi`,
+  `image/x-exr`, the camera RAWs — is already upstream and is not repeated.
+- `build/delightviewer.svg` is the icon, hand-drawn on a 48-unit grid, and
+  `build/icons/delightviewer-{48,128,256}.png` are `rsvg-convert` renders of it
+  checked in beside it. Some launchers only read the sized directories and
+  ignore `scalable/apps` entirely, which is how the window ends up wearing a
+  generic icon; three files under 6 KB are a better answer than making the
+  installer depend on a rasteriser.
+
 ## Usage
 
 ```sh
@@ -155,7 +243,7 @@ The most-used bindings:
 | `j` / `l`, `,` / `.` | shuttle, frame step |
 | `[` / `]` | previous / next mark — in, out, cut edges |
 | `↑` / `↓` | volume (in edit mode, the clip's own gain) |
-| `i` | info bar — name, format, size and dates |
+| `i` / `I` | info bar — name, format, size and dates — and the full table behind it, EXIF and all |
 | `y` / `Y` | copy image / copy path |
 | `d` / `u`, `D` | trash / undo, delete permanently |
 | `r` / `R` | rename, rename from scratch (keeps the extension) |
@@ -287,7 +375,7 @@ A step is any command name — both the shell-friendly `zoom_in` and the
 canonical `zoom-in` that `keymap.toml` uses — optionally with `=arg` for the
 commands that open a field (`rename=new.png`, `type=hello`). Beyond commands
 there are steps for the things a keystroke cannot express: `tap`,
-`drag=x1,y1,x2,y2` and `handdrag=x1:y1:x2:y2`, `dismiss=<points>`,
+`drag=x1,y1,x2,y2` and `handdrag=x1:y1:x2:y2`, `swipe=<points>`, `dismiss=<points>`,
 `pagedrag=`/`pagedrop=<points>`, `section=<0..1>`, `cutdrag=<dx>:<dy>`,
 `menu=x:y`, and `chord` to hold the `s` which-key card open. An unknown step
 warns and is skipped.

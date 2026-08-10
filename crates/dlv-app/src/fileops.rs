@@ -8,12 +8,21 @@
 //! `gio trash` is the freedesktop trash implementation already installed, and
 //! it puts files where the desktop's own "restore" expects them.
 //!
-//! Nothing here blocks the event loop for longer than a `spawn`: the encode
-//! for a clipboard copy runs on a worker and the pipe write goes with it.
+//! Nothing here blocks the event loop **at all**. Every function below is
+//! blocking by design — spawning a process and waiting for it is the shape of
+//! all of this — and the `_async` wrappers are what the app actually calls: a
+//! transient thread per operation, answering on the library's own [`Msg`]
+//! channel and ringing the same doorbell every worker rings. The only things
+//! left on the event loop are the two that are a single syscall (`rename`,
+//! `delete`) and the fence that refuses a path that is not a file.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, OnceLock};
+
+use crate::state::{wake, Msg, Waker};
 
 /// A file operation's outcome, as the toast will phrase it.
 #[derive(Debug, Clone)]
@@ -54,6 +63,32 @@ pub fn copy_image_png(png: &[u8]) -> OpResult {
         Ok(()) => OpResult::Ok("Copied image".to_string()),
         Err(e) => OpResult::Failed(format!("Copy failed: {e}")),
     }
+}
+
+/// A clipboard copy as one whole job, on a thread of its own.
+///
+/// `encode` is the expensive half and it differs per key: `y` orients and
+/// encodes the decoded still, `s y` bakes the edit first, Enter in a screenshot
+/// session bakes and then quits. All three are tens of milliseconds of PNG
+/// encode (a `bake` is more) followed by a pipe write and a wait on `wl-copy`'s
+/// fork, and none of it has any business inside a frame.
+///
+/// The toast **waits for the answer** rather than going up optimistically: a
+/// copy leaves nothing on screen for a premature message to keep up with, so
+/// there is nothing to gain and a wrong "Copied image" to lose.
+pub fn copy_async<F>(quit: bool, tx: Sender<Msg>, waker: Arc<OnceLock<Waker>>, encode: F)
+where
+    F: FnOnce() -> Result<Vec<u8>, String> + Send + 'static,
+{
+    std::thread::spawn(move || {
+        let result = match encode() {
+            Ok(png) => copy_image_png(&png),
+            Err(e) => OpResult::Failed(format!("Copy failed: {e}")),
+        };
+        if tx.send(Msg::Clipboard { result, quit }).is_ok() {
+            wake(&waker);
+        }
+    });
 }
 
 fn spawn_wl_copy(args: &[&str], data: &[u8]) -> Result<(), String> {
@@ -205,6 +240,24 @@ pub struct Trashed {
     uri: Option<String>,
 }
 
+impl Trashed {
+    /// A handle for a trash that has been *started*. The undo toast goes up
+    /// before `gio` has run (`App::trash` says why), so the URI arrives later —
+    /// [`Msg::Trashed`] carries it, and [`Self::set_uri`] fills it in. An undo
+    /// pressed in the gap still works: [`untrash`] resolves the URI itself when
+    /// it has none.
+    pub fn pending(original: PathBuf) -> Trashed {
+        Trashed {
+            original,
+            uri: None,
+        }
+    }
+
+    pub fn set_uri(&mut self, uri: Option<String>) {
+        self.uri = uri;
+    }
+}
+
 /// A destructive operation must never be handed a path that is not one.
 ///
 /// This is not defensive padding; it is a real bug's fence. `App::path()`
@@ -214,7 +267,7 @@ pub struct Trashed {
 /// from. The router refuses those commands now, and this refuses them again
 /// here, because the router is a list somebody has to remember to add to and
 /// this is the last gate before a subprocess that deletes things.
-fn require_path(path: &Path) -> Result<(), String> {
+pub fn require_path(path: &Path) -> Result<(), String> {
     if path.as_os_str().is_empty() {
         return Err("no file is open".to_string());
     }
@@ -239,6 +292,43 @@ pub fn trash(path: &Path) -> Result<Trashed, String> {
         original: path.to_path_buf(),
         uri: trash_uri_for(path),
     })
+}
+
+/// `d`, off the event loop: two `gio` spawns, each of which is a process start
+/// and a wait on it.
+///
+/// The undoable toast is **already up** when this begins — the file has visibly
+/// left the screen by then, and a notice that lagged its disappearance by two
+/// process starts would be the one moment the viewer looked stuck. The app
+/// corrects itself from [`Msg::Trashed`]: `Ok` fills the URI into the offer that
+/// is up, `Err` puts the file back in the listing and says what went wrong.
+///
+/// [`require_path`] is *not* left to this thread. The fence has to have passed
+/// before the view acts as though the file is gone, so the caller runs it first
+/// and this runs it again, as it always did.
+pub fn trash_async(path: PathBuf, tx: Sender<Msg>, waker: Arc<OnceLock<Waker>>) {
+    std::thread::spawn(move || {
+        let answer = trash(&path).map(|t| t.uri);
+        if tx.send(Msg::Trashed(path, answer)).is_ok() {
+            wake(&waker);
+        }
+    });
+}
+
+/// `u`, off the event loop.
+///
+/// Pessimistic where [`trash_async`] is optimistic, and deliberately so: a file
+/// *leaving* is something the eye has already seen happen, so the toast may as
+/// well assume it worked, but a file coming **back** is not on screen until the
+/// restore has actually run. Nothing moves until this answers
+/// ([`Msg::Untrashed`]), which also means there is no rollback to get wrong.
+pub fn untrash_async(t: Trashed, tx: Sender<Msg>, waker: Arc<OnceLock<Waker>>) {
+    std::thread::spawn(move || {
+        let answer = untrash(&t);
+        if tx.send(Msg::Untrashed(t.original, answer)).is_ok() {
+            wake(&waker);
+        }
+    });
 }
 
 /// Find the `trash:///…` URI whose recorded original path is `path`.

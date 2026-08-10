@@ -290,16 +290,38 @@ fn apply_pts_delays(frames: &mut [AnimFrame], pts_us: &[i64], nominal_us: i64) {
 }
 
 /// Copy a scaled RGBA frame out of ffmpeg's padded rows into a tight buffer.
+///
+/// In row bands when the whole source is demonstrably in bounds
+/// (`crate::par`): a row's copy depends on nothing but its own index, so this is
+/// the pass's shape exactly, and a 1080p sequence is 8 MB of memcpy per frame
+/// against a memory bus that has more than one channel. Below `par`'s own size
+/// threshold — which most gifs are — it stays on this thread and costs nothing.
+///
+/// The unchecked case keeps the old row-at-a-time walk. Its out-of-bounds branch
+/// resizes the *whole* buffer, which is not something a band can do, and a
+/// truncated frame is not the case to be clever about.
 fn pack_rgba(frame: &dv_media::ffmpeg::util::frame::video::Video, w: u32, h: u32) -> Vec<u8> {
     let stride = frame.stride(0);
     let row = w as usize * 4;
+    let h = h as usize;
     let data = frame.data(0);
-    let mut out = Vec::with_capacity(row * h as usize);
-    for y in 0..h as usize {
+    let whole = h > 0 && row > 0 && (h - 1).saturating_mul(stride) + row <= data.len();
+    if whole {
+        let mut out = vec![0u8; row * h];
+        crate::par::for_bands(&mut out, row, w as usize * h, |first, band| {
+            for (i, dst) in band.chunks_mut(row).enumerate() {
+                let start = (first + i) * stride;
+                dst.copy_from_slice(&data[start..start + row]);
+            }
+        });
+        return out;
+    }
+    let mut out = Vec::with_capacity(row * h);
+    for y in 0..h {
         let start = y * stride;
         match data.get(start..start + row) {
             Some(s) => out.extend_from_slice(s),
-            None => out.resize(row * h as usize, 0),
+            None => out.resize(row * h, 0),
         }
     }
     out

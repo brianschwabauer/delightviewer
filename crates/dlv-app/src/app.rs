@@ -10,9 +10,10 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use dlv_doc::meta::RichMeta;
 use dlv_doc::{Animation, DocKind, GradeParams, Meta, Orientation, Siblings};
 use winit::application::ApplicationHandler;
 use winit::event::WindowEvent;
@@ -68,6 +69,16 @@ const POSITION_LINGER: Duration = Duration::from_millis(3000);
 /// reason it is cheaper — a number at full strength is a number, and a number
 /// at 60 % is a number that is arguing with the picture.
 const POSITION_FADE: Duration = Duration::from_millis(500);
+
+/// How long the zoom percentage lingers after the zoom changes. Its fade is
+/// [`POSITION_FADE`] — one leaving, so the two numbers go the same way.
+///
+/// Shorter than the position's three seconds, because it is a different kind of
+/// answer: `3 / 42` is where you *are*, and you go on wanting it while you look
+/// at the picture; `240%` is what the last notch did, and it is spent the moment
+/// it has been read. A wheel roll is two dozen of these in a row, and one that
+/// outstayed the gesture by three seconds would have stopped being transient.
+const ZOOM_LINGER: Duration = Duration::from_millis(1200);
 
 /// How many files PgUp/PgDn move. A page of a folder, in the absence of a grid
 /// to count rows off — enough that it is a jump and not a stutter.
@@ -184,6 +195,7 @@ fn page_texture(page: crate::rerender::PageTexture) -> Texture {
         id: page.id,
         size: page.size,
         orientation: page.orientation,
+        user: Orientation::Normal,
     }
 }
 
@@ -205,7 +217,11 @@ fn tool_command(tool: Tool) -> Command {
 /// Does this control act on release, because holding it means something else?
 fn defers_to_hold(hit: ui::editbar::Hit) -> bool {
     match hit {
-        ui::editbar::Hit::Tool(tool) => tool.is_shape() || tool == Tool::Signature,
+        // The crop joins them since §6 M15: press it and it is the crop, hold it
+        // and it is the rotate list.
+        ui::editbar::Hit::Tool(tool) => {
+            tool.is_shape() || tool == Tool::Signature || tool == Tool::Crop
+        }
         ui::editbar::Hit::Save => true,
         _ => false,
     }
@@ -223,12 +239,29 @@ struct Texture {
     id: egui::TextureId,
     /// Source pixel size, *before* orientation.
     size: (u32, u32),
+    /// What the *file* asked for — its EXIF tag, or `Normal` for everything
+    /// that arrives upright (an animation, a video frame, a page).
     orientation: Orientation,
+    /// What the **edit** asked for on top of it (§6 M15): the user's rotation
+    /// and flips, restated onto every live texture once a frame by
+    /// `App::sync_user_orientation`.
+    ///
+    /// Two fields rather than one composed value because the two have different
+    /// lifetimes: the file's tag is a fact about the pixels behind `id` and is
+    /// set when the texture is made, and this changes on a keystroke. A texture
+    /// whose pixels are *already* turned — the preview bake's — keeps this
+    /// `Normal`, which is the whole reason it is a separate field.
+    user: Orientation,
 }
 
 impl Texture {
+    /// The one transform, composed — the file's tag with the edit's on top.
+    fn effective(&self) -> Orientation {
+        self.orientation.then(self.user)
+    }
+
     fn display_size(&self) -> Vec2 {
-        let (w, h) = self.orientation.apply_to_size(self.size.0, self.size.1);
+        let (w, h) = self.effective().apply_to_size(self.size.0, self.size.1);
         Vec2::new(w as f32, h as f32)
     }
 }
@@ -264,6 +297,15 @@ enum Step {
     /// would accept (a synthetic `drag=` is consumed by edit mode), and its
     /// whole job is a picture, so a script has to be able to hold it still.
     Dismiss(f32),
+    /// `swipe=<points>` — hold the pan-x **sibling** handoff at this offset,
+    /// positive rightwards (which reveals the file *before* the one on screen).
+    ///
+    /// The third member of the family, for the same reason as the other two: a
+    /// swipe in flight draws the file in hand and the neighbour a viewport away
+    /// as one strip, a synthetic press walks through that in four frames, and
+    /// what the neighbour slot puts there — a real texture, a stand-in, a ghost
+    /// slab — is a thing only a held gesture can be photographed showing.
+    Swipe(f32),
     /// `pagedrag=<points>` — hold the pan-y **page** handoff at this offset,
     /// positive downwards (which reveals the page *before* the one on screen).
     /// The dismiss's own reason, for the dismiss's sibling: a page turn in
@@ -321,6 +363,7 @@ impl Step {
             Step::Drag(..) => "drag",
             Step::HandDrag(..) => "handdrag",
             Step::Dismiss(..) => "dismiss",
+            Step::Swipe(..) => "swipe",
             Step::PageDrag(..) => "pagedrag",
             Step::PageDrop(..) => "pagedrop",
             Step::Tap => "tap",
@@ -376,6 +419,13 @@ impl DebugScript {
                 match arg.as_deref().and_then(|a| a.trim().parse::<f32>().ok()) {
                     Some(offset) => steps.push(Step::PageDrop(offset)),
                     None => log::warn!("DLV_DEBUG_CMDS: pagedrop wants a number of points"),
+                }
+                continue;
+            }
+            if canonical == "swipe" {
+                match arg.as_deref().and_then(|a| a.trim().parse::<f32>().ok()) {
+                    Some(offset) => steps.push(Step::Swipe(offset)),
+                    None => log::warn!("DLV_DEBUG_CMDS: swipe wants an offset in points"),
                 }
                 continue;
             }
@@ -883,6 +933,7 @@ impl AnimState {
             _handle: Some(handle.clone()),
             size,
             orientation: Orientation::Normal,
+            user: Orientation::Normal,
         })
     }
 
@@ -908,62 +959,300 @@ impl AnimState {
     }
 }
 
-/// The `i` bar's facts, off the event loop.
+/// The `i` bar's facts, off the event loop — **in two halves**.
 ///
-/// [`Meta::read`] looks cheap and is not: a `stat`, a 64 KiB head read, an
-/// EXIF parse — and for a TIFF-based camera RAW the EXIF reader takes the
-/// *whole file* into memory to find its way around, which on a 60 MB frame is
-/// tens of milliseconds of the swipe crossfade that was supposed to be the
-/// smoothest thing in the app. A font pays for a face parse on top.
+/// A whole `Meta` looks cheap and is not: a `stat`, a 64 KiB head read, an EXIF
+/// parse — and for a TIFF-based camera RAW the EXIF reader takes the *whole
+/// file* into memory to find its way around, which on a 60 MB frame is tens of
+/// milliseconds of the swipe crossfade that was supposed to be the smoothest
+/// thing in the app. A font pays for a face parse on top.
+///
+/// So a read answers **twice**. The cheap half ([`Meta::read_cheap`]) is the
+/// `stat` and the head, it is microseconds, and it carries six of the bar's
+/// eight fields — so the bar is drawn on the frame after the arrow key rather
+/// than two or three frames later, which is what the blank strip between two
+/// files used to be. The expensive half ([`RichMeta`]) lands on top of it and
+/// **merges**: nothing is taken back and the bar never blanks in between.
 ///
 /// One request at a time and the newest wins: fast navigation through a folder
 /// asks for a dozen files and only ever wants the last one, so results are
 /// stamped with the sequence they were asked at and anything older than what
-/// has already landed is dropped. The path is checked as well, because a
-/// number can only order requests and the *file* is what the bar is about.
+/// has already landed is dropped. Both halves of one request carry the *same*
+/// sequence, and the worker is a single thread taking jobs in order, so the
+/// cheap answer to a newer question can never be undone by the rich answer to
+/// an older one. The path is checked as well, because a number can only order
+/// requests and the *file* is what the bar is about.
 struct MetaReader {
     tx: Sender<MetaJob>,
     rx: Receiver<(u64, Meta)>,
+    /// What the worker has already read, **shared with it** (2026-08-10). The
+    /// worker's own memory used to be private, so an arrow key back onto a file
+    /// whose facts were already in hand still cost a round trip — ask, answer,
+    /// wake, poll — and the bar was undrawn for the frame in between. The UI
+    /// thread reads this inside the frame instead ([`MetaReader::cached`]) and
+    /// the hit is on screen with the first frame of the crossfade.
+    cache: Arc<Mutex<MetaCache>>,
     seq: u64,
     landed: u64,
     /// What has been asked for. A draw that wants the bar asks every frame;
     /// this is what makes the second and later asks free.
     asked: Option<MetaAsk>,
+    /// The file whose neighbours have already been handed over, and whether
+    /// they were asked for richly. Recorded so the prefetch happens once per
+    /// file rather than once per frame — and again if the info bar comes on,
+    /// which is when the expensive half of a neighbour's facts starts being
+    /// worth reading ahead.
+    prefetched: Option<(PathBuf, bool)>,
 }
 
-/// The three things a read is identified by, app-side.
-#[derive(PartialEq)]
+/// What a read is identified by, app-side.
+#[derive(Clone, PartialEq)]
 struct MetaAsk {
     path: PathBuf,
     kind: Option<DocKind>,
     dimensions: Option<(u32, u32)>,
+    /// What the app already knows an unnameable container is — "H264 / AAC",
+    /// off the probe that opened it. Present so `dlv-doc` never runs a second
+    /// probe of a file ffmpeg has already been asked about (`Meta::with_doc`).
+    format: Option<String>,
 }
 
-struct MetaJob {
-    seq: u64,
-    ask: MetaAsk,
+enum MetaJob {
+    Read {
+        seq: u64,
+        ask: MetaAsk,
+        /// Is the expensive half wanted? False only for a neighbour read ahead
+        /// with the info bar down — nothing on screen is about to want its
+        /// EXIF.
+        rich: bool,
+        /// A neighbour, read to fill the cache and **not** to be drawn: the
+        /// answer is kept and nothing is sent back, because the bar it would
+        /// land on belongs to a file nobody has navigated to.
+        prefetch: bool,
+    },
+    /// Drop what is held about this file. It travels down the same channel as
+    /// the reads so it cannot overtake one — an invalidation that arrived
+    /// before the read it was meant to cancel would put the stale answer
+    /// straight back.
+    Forget(PathBuf),
+}
+
+/// How many files' facts are kept. Eight is two screens of arrowing back and
+/// forth over the same handful of frames, which is the motion this exists for;
+/// the entries are a few hundred bytes each, so the cap is about restraint
+/// rather than about memory.
+const META_CACHE: usize = 8;
+
+/// One file's two halves, as they were when the file last had this timestamp.
+struct MetaEntry {
+    path: PathBuf,
+    /// The modification time the halves below were read at. **It is half the
+    /// key**: a save or an overwrite moves it, so a rewritten file misses and
+    /// is read again without anybody having to remember to say so.
+    stamp: Option<std::time::SystemTime>,
+    /// The file's own facts — no kind and no dimensions, because those are
+    /// facts about what the app *decoded* and they go back on per ask
+    /// (`Meta::with_doc`).
+    cheap: Meta,
+    rich: Option<RichMeta>,
+}
+
+/// The worker's own memory of what it has already read (§6 M1, revised
+/// 2026-08-10).
+///
+/// Arrowing back one file used to re-read everything, EXIF included — which is
+/// the *most* likely navigation there is, and on a folder of RAWs it was the
+/// expensive one twice. Youngest at the back, oldest evicted from the front.
+#[derive(Default)]
+struct MetaCache {
+    entries: Vec<MetaEntry>,
+}
+
+/// One entry's two halves, as they come out of the cache: the cheap one always,
+/// the expensive one when it has been read.
+type Held = (Meta, Option<RichMeta>);
+
+/// The modification time half of the key. A `stat`, so it belongs on the worker
+/// thread — see [`MetaCache::any`] for what the UI thread does instead.
+fn stamp_of(path: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(path).ok().and_then(|m| m.modified().ok())
+}
+
+impl MetaCache {
+    /// What is held about `path` as it is *now* — both halves of the key. Youngest
+    /// at the back, so a hit also makes it the last thing evicted.
+    ///
+    /// **Nothing here touches the disk**, deliberately: this runs under a lock
+    /// the UI thread takes inside its frame, so the `stat` is the caller's to do
+    /// and the head read happens between calls rather than during one.
+    fn held(&mut self, path: &Path, stamp: Option<std::time::SystemTime>) -> Option<Held> {
+        let i = self
+            .entries
+            .iter()
+            .position(|e| e.path == path && e.stamp == stamp)?;
+        let entry = self.entries.remove(i);
+        let held = (entry.cheap.clone(), entry.rich.clone());
+        self.entries.push(entry);
+        Some(held)
+    }
+
+    /// What is held about `path` **at any timestamp** — the UI thread's peek.
+    ///
+    /// It skips the timestamp because the timestamp is a `stat`, and this is
+    /// called from inside the frame that a navigation is being drawn on. The
+    /// worker's own ask is checking it in parallel, so a file that changed under
+    /// the app shows one frame of the facts it had a moment ago and is then
+    /// corrected — against a bar that was not drawn at all, which is the bug
+    /// this exists for.
+    fn any(&self, path: &Path) -> Option<Held> {
+        let entry = self.entries.iter().rev().find(|e| e.path == path)?;
+        Some((entry.cheap.clone(), entry.rich.clone()))
+    }
+
+    /// A freshly read cheap half, and the room for it: any copy at another
+    /// timestamp is no longer about this file, and the oldest goes when full.
+    fn put(&mut self, path: &Path, stamp: Option<std::time::SystemTime>, cheap: Meta) {
+        self.entries.retain(|e| e.path != path);
+        if self.entries.len() >= META_CACHE {
+            self.entries.remove(0);
+        }
+        self.entries.push(MetaEntry {
+            path: path.to_path_buf(),
+            stamp,
+            cheap,
+            rich: None,
+        });
+    }
+
+    /// The expensive half, onto the entry it was read for. Silently dropped when
+    /// there is no such entry any more — the file was renamed or evicted while
+    /// its EXIF was being parsed, and an answer about a file this no longer
+    /// holds would be putting a forgotten one back.
+    fn put_rich(&mut self, path: &Path, stamp: Option<std::time::SystemTime>, rich: RichMeta) {
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.path == path && e.stamp == stamp)
+        {
+            entry.rich = Some(rich);
+        }
+    }
+
+    /// Drop whatever is held about `path`, at any timestamp — the file was
+    /// renamed, saved over or thrown away, and the app said so.
+    fn forget(&mut self, path: &Path) {
+        self.entries.retain(|e| e.path != path);
+    }
 }
 
 impl MetaReader {
     fn new(waker: crate::state::Waker) -> MetaReader {
         let (tx, jobs) = std::sync::mpsc::channel::<MetaJob>();
         let (done, rx) = std::sync::mpsc::channel();
+        let cache = Arc::new(Mutex::new(MetaCache::default()));
+        let held_cache = Arc::clone(&cache);
         std::thread::spawn(move || {
+            // Every hold on this lock is a `Vec` scan and a few hundred bytes of
+            // copy — **never a read**, because the UI thread takes the same lock
+            // in the middle of drawing a frame and a hold that waited on the
+            // disk would be the stall the cache was built to prevent.
             for job in jobs {
-                let meta = Meta::read(&job.ask.path, job.ask.kind, job.ask.dimensions);
-                if done.send((job.seq, meta)).is_err() {
-                    return;
+                let (seq, ask, rich, prefetch) = match job {
+                    MetaJob::Forget(path) => {
+                        if let Ok(mut cache) = held_cache.lock() {
+                            cache.forget(&path);
+                        }
+                        continue;
+                    }
+                    MetaJob::Read {
+                        seq,
+                        ask,
+                        rich,
+                        prefetch,
+                    } => (seq, ask, rich, prefetch),
+                };
+                if ask.path.as_os_str().is_empty() {
+                    continue;
                 }
-                waker();
+                // The `stat` first, off the lock: the timestamp is the other
+                // half of the key, so it has to be known before the lookup it
+                // decides.
+                let stamp = stamp_of(&ask.path);
+                let held = held_cache
+                    .lock()
+                    .ok()
+                    .and_then(|mut c| c.held(&ask.path, stamp));
+                let (cheap, mut have) = match held {
+                    Some((cheap, have)) => (cheap, have),
+                    None => {
+                        let cheap = Meta::read_cheap(&ask.path);
+                        if let Ok(mut cache) = held_cache.lock() {
+                            cache.put(&ask.path, stamp, cheap.clone());
+                        }
+                        (cheap, None)
+                    }
+                };
+                let mut meta =
+                    cheap
+                        .clone()
+                        .with_doc(ask.kind, ask.dimensions, ask.format.as_deref());
+                // The cheap answer goes out on its own **unless the expensive
+                // half is already in hand** — an arrow key back onto a file
+                // read a moment ago has the whole story to tell, and telling it
+                // in two messages would relayout the bar for nothing.
+                if !prefetch && !(rich && have.is_some()) {
+                    if done.send((seq, meta.clone())).is_err() {
+                        return;
+                    }
+                    waker();
+                }
+                if rich {
+                    let full = match have.take() {
+                        Some(r) => r,
+                        None => {
+                            let r = RichMeta::read(&ask.path, cheap.family, meta.format.is_empty());
+                            if let Ok(mut cache) = held_cache.lock() {
+                                cache.put_rich(&ask.path, stamp, r.clone());
+                            }
+                            r
+                        }
+                    };
+                    meta.merge(full);
+                    if !prefetch {
+                        if done.send((seq, meta)).is_err() {
+                            return;
+                        }
+                        waker();
+                    }
+                }
             }
         });
         MetaReader {
             tx,
             rx,
+            cache,
             seq: 0,
             landed: 0,
             asked: None,
+            prefetched: None,
         }
+    }
+
+    /// The answer **now**, on the UI thread, if the worker has already read this
+    /// file — a neighbour it read ahead, or one this session has been on before.
+    ///
+    /// This is the other half of what killed the flash. Asking earlier was not
+    /// enough: a hit still went ask → answer → wake → poll, so the frame the
+    /// arrow key landed on had no `Meta` and the bar was not drawn on it. Since
+    /// both neighbours are read ahead, arrow navigation is nearly always a hit
+    /// here and the bar simply never changes state.
+    fn cached(&self, ask: &MetaAsk) -> Option<Meta> {
+        let (cheap, rich) = self.cache.lock().ok()?.any(&ask.path)?;
+        let mut meta = cheap.with_doc(ask.kind, ask.dimensions, ask.format.as_deref());
+        if let Some(rich) = rich {
+            meta.merge(rich);
+        }
+        Some(meta)
     }
 
     /// Ask for `ask`, unless it is already the outstanding question.
@@ -972,15 +1261,43 @@ impl MetaReader {
             return;
         }
         self.seq += 1;
-        let _ = self.tx.send(MetaJob {
+        let _ = self.tx.send(MetaJob::Read {
             seq: self.seq,
-            ask: MetaAsk {
-                path: ask.path.clone(),
-                kind: ask.kind,
-                dimensions: ask.dimensions,
-            },
+            ask: ask.clone(),
+            rich: true,
+            prefetch: false,
         });
         self.asked = Some(ask);
+        // A new question about a new file: whatever was read ahead was read
+        // around the old one.
+        self.prefetched = None;
+    }
+
+    /// Read a neighbour's facts into the cache, so arriving there is free.
+    /// Nothing comes back — the answer is for the file's *next* visit.
+    fn prefetch(&mut self, path: &Path, rich: bool) {
+        let _ = self.tx.send(MetaJob::Read {
+            seq: self.seq,
+            ask: MetaAsk {
+                path: path.to_path_buf(),
+                kind: None,
+                dimensions: None,
+                format: None,
+            },
+            rich,
+            prefetch: true,
+        });
+    }
+
+    /// Have `around`'s neighbours been read ahead, at this depth?
+    fn has_prefetched(&self, around: &Path, rich: bool) -> bool {
+        self.prefetched
+            .as_ref()
+            .is_some_and(|(p, r)| p == around && *r >= rich)
+    }
+
+    fn mark_prefetched(&mut self, around: &Path, rich: bool) {
+        self.prefetched = Some((around.to_path_buf(), rich));
     }
 
     /// The newest answer that is not older than one already taken.
@@ -1011,6 +1328,19 @@ impl MetaReader {
     /// looking at any more, so the next draw is free to ask again.
     fn forget(&mut self) {
         self.asked = None;
+        self.prefetched = None;
+    }
+
+    /// The file changed on disk, or stopped being this file at all. The
+    /// timestamp in the cache key catches an overwrite on its own; this is for
+    /// the cases where the *name* moved — a rename, a trash, a chooser pointing
+    /// back at something this session has already read.
+    fn invalidate(&mut self, path: &Path) {
+        let _ = self.tx.send(MetaJob::Forget(path.to_path_buf()));
+        if self.asked.as_ref().is_some_and(|a| a.path == path) {
+            self.asked = None;
+        }
+        self.prefetched = None;
     }
 
     /// The app answered this one itself. A model's facts are the app's — it is
@@ -1256,11 +1586,18 @@ pub struct App {
     /// real neighbour sliding in beside the current file — the Carousel's
     /// adjacent slides, which are what make the drag read as one strip.
     neighbours: Vec<(PathBuf, Texture)>,
+    /// The prev/next **stand-ins**, for the neighbours the decode pool will not
+    /// warm: a video's yazi thumbnail, a PDF's warmed first page
+    /// (`state::warm_neighbour`). Kept apart from `neighbours` on purpose —
+    /// these are not the file's own pixels, so they may be drawn in the ghost
+    /// slab but must never be *promoted* into `image`, which would leave a
+    /// blurry copy standing where the real picture belongs.
+    ghosts: Vec<(PathBuf, Texture)>,
     /// Set when a navigation promoted a neighbour's texture into `image`, so
     /// the upload path can skip re-uploading the identical pixels.
     promoted: Option<PathBuf>,
     /// Frames waiting for the next redraw (textures need an egui context).
-    pending_placeholder: Option<(PathBuf, Frame)>,
+    pending_placeholder: Option<(PathBuf, Arc<Frame>)>,
     pending_doc: Option<(PathBuf, Doc)>,
     /// Finished page rasters waiting to become textures. Uploaded inside the
     /// frame, like everything else — a raster can land before there is a `Gfx`
@@ -1270,6 +1607,15 @@ pub struct App {
     /// Video/audio transport (§4.6). Built on the first temporal file and kept
     /// afterwards — the cpal device and the controller thread cost ~25 ms.
     player: Option<Player>,
+    /// The MPRIS service (`mpris.rs`), so playerctl, a Waybar module and the
+    /// hardware media keys can drive the transport. Started on the first
+    /// temporal file, for `Player`'s reason: a session of photographs has no
+    /// use for a bus connection and should not pay for one.
+    mpris: Option<crate::mpris::Mpris>,
+    /// What the bus has asked for, waiting for the frame that can run it — a
+    /// command needs the frame's `Input`, and a media key arrives between
+    /// frames like any other worker's message.
+    mpris_actions: Vec<crate::mpris::Action>,
     /// An animated still, looping (§4.2). No transport, by design.
     anim: Option<AnimState>,
     /// The open PDF or SVG: pages, the density debounce and the page-texture
@@ -1403,6 +1749,15 @@ pub struct App {
     /// coming back from edit mode to a bar you did not put away would be the
     /// app changing your mind for you).
     info_open: bool,
+    /// Is the **expanded** panel open (`I`)? A setting beside `info_open` and
+    /// for its reason: it follows navigation and shows the next file's facts,
+    /// because "keep telling me about these" is the question it answers.
+    ///
+    /// Independent of the bar. The bar is a sentence you glance at and this is
+    /// a table you read, and either is a reasonable thing to want on its own —
+    /// so `I` does not imply `i`, and putting the bar away does not take the
+    /// panel with it.
+    details_open: bool,
     /// What goes behind a picture with transparency in it (§6 M12) — a
     /// setting, like the info bar: it survives navigation, because "show me
     /// the alpha" is a thing you turn on for a folder of icons and not for one
@@ -1438,6 +1793,15 @@ pub struct App {
     /// on the first file, because every file wants one.
     meta_reader: Option<MetaReader>,
     navigated_at: Option<Instant>,
+    /// The zoom readout: the whole percent of source pixels the view is at, and
+    /// the fit scale it was measured against.
+    ///
+    /// The second half is what tells a *zoom* from a change of content: the fit
+    /// scale moving means the picture under the view changed size (a new file, a
+    /// crop being dragged), and the percentage moved without anyone asking.
+    zoom_readout: Option<(u32, f32)>,
+    /// When the readout last changed — `ZOOM_LINGER` from here it is gone.
+    zoom_shown_at: Option<Instant>,
 
     /// A page turn whose raster has landed and whose slide has not started yet
     /// (the slide needs the frame's `Input`, the upload does not).
@@ -1521,6 +1885,14 @@ pub struct App {
     /// One-shot latch so the window-map timestamp is logged exactly once.
     logged_first_frame: bool,
 
+    /// A clipboard copy is on a thread and has not answered yet.
+    ///
+    /// The blocking encode used to be its own rate limit: a held `y` could only
+    /// fire as fast as `wl-copy` finished. Off-thread it would fire as fast as
+    /// key repeat, so this is that limit, kept — one copy at a time, and the
+    /// last thing on the clipboard is the one the key was for.
+    copying: bool,
+
     /// A file chooser that is up, waiting to be answered (`o`). The dialog is
     /// somebody else's window on somebody else's thread, so what the app holds
     /// is the channel it will answer on — and while it is held, a second `o`
@@ -1539,8 +1911,12 @@ impl App {
     /// `path` is `None` for a bare `delightviewer` — a window with no file in
     /// it, which is the blank state rather than an error (§the empty state).
     pub fn new(path: Option<PathBuf>, library: Library, launch: LaunchOptions) -> App {
+        // One file, not the folder. The listing is a `read_dir` plus a
+        // Unicode-fold sort of every name in it, and this runs *before the
+        // window exists* — §4.1's whole subject. `Library::start` already asked
+        // the scan worker for it; `Msg::Siblings` folds it in.
         let siblings = match &path {
-            Some(p) => Siblings::for_file(p),
+            Some(p) => Siblings::single(p),
             None => Siblings::empty(),
         };
         let mut keymap = Keymap::default_bindings();
@@ -1559,11 +1935,14 @@ impl App {
             image: None,
             outgoing: None,
             neighbours: Vec::new(),
+            ghosts: Vec::new(),
             promoted: None,
             pending_placeholder: None,
             pending_doc: None,
             pending_pages: Vec::new(),
             player: None,
+            mpris: None,
+            mpris_actions: Vec::new(),
             anim: None,
             vector: None,
             model: None,
@@ -1604,6 +1983,7 @@ impl App {
             last_export: None,
             reveal_saved: false,
             info_open: launch.info,
+            details_open: false,
             bg: Background::default(),
             transparency: None,
             pointer_pos: None,
@@ -1632,6 +2012,8 @@ impl App {
             meta: None,
             meta_reader: None,
             navigated_at: None,
+            zoom_readout: None,
+            zoom_shown_at: None,
             page_turned: None,
             page_turn_slides: false,
             page_above: None,
@@ -1644,6 +2026,7 @@ impl App {
             watch: None,
             pending_transport: None,
             logged_first_frame: false,
+            copying: false,
             picker: None,
             blank_hits: None,
             blank_hovers: ui::hover::Hovers::new(),
@@ -1778,6 +2161,12 @@ impl App {
             }
         }
         got |= self.poll_picker();
+        // Media keys and playerctl. Parked rather than run: `execute` wants the
+        // frame's `Input`, and the frame is what this wakeup is asking for.
+        if let Some(actions) = self.mpris.as_mut().map(crate::mpris::Mpris::poll) {
+            got |= !actions.is_empty();
+            self.mpris_actions.extend(actions);
+        }
         let (messages, decoded) = self.library.poll();
         got |= decoded;
         for msg in messages {
@@ -1801,10 +2190,77 @@ impl App {
                         self.pending_pages.push((path, raster));
                     }
                 }
-                // A neighbour that turned out to be temporal media: classified,
-                // deliberately not decoded (§6 M2's preload policy).
+                // Never reaches here — `Library::poll` parks these where
+                // `take_ready` will find them. Named rather than wildcarded so
+                // a variant added later cannot be swallowed by accident.
+                Msg::Ready(_, _) => {}
+                // The folder, listed off the event loop. Only adopted for the
+                // file it was asked about: a scan that answers about somewhere
+                // the viewer has since left would move the picture.
+                Msg::Siblings(anchor, files) => {
+                    if Some(anchor.as_path()) == self.siblings.current() {
+                        self.siblings.adopt(files);
+                        // There are neighbours now — which is both something to
+                        // warm and something for the n/total indicator and the
+                        // info bar to say.
+                        self.preload_neighbours();
+                        if let Some(gfx) = &self.gfx {
+                            gfx.window.set_title(&self.title());
+                        }
+                    }
+                }
+                Msg::Clipboard { result, quit } => {
+                    self.copying = false;
+                    // The screenshot session's Enter is copy-*and*-quit, and a
+                    // failed copy must not be a closed window with nothing on
+                    // the clipboard.
+                    if quit && !result.is_error() {
+                        self.quit = true;
+                    } else {
+                        self.toasts
+                            .notify(result.message().to_string(), result.is_error());
+                    }
+                }
+                // The undo offer went up before `gio` ran; this is the URI it
+                // needs, or the news that there is nothing to undo.
+                Msg::Trashed(path, Ok(uri)) => self.toasts.bind_trash_uri(&path, uri),
+                Msg::Trashed(path, Err(e)) => {
+                    // Also logged, not just toasted: `gio trash` refuses tmpfs
+                    // and other "system internal" mounts, and a headless run
+                    // has no toast to read.
+                    log::warn!("trash {}: {e}", path.display());
+                    self.toasts.drop_trash(&path);
+                    self.siblings.insert(&path);
+                    self.after_file_change(None, Instant::now());
+                    self.toasts.notify(format!("Trash failed: {e}"), true);
+                }
+                Msg::Untrashed(path, Ok(())) => {
+                    self.siblings.insert(&path);
+                    self.after_file_change(None, Instant::now());
+                    self.toasts.notify("Restored", false);
+                }
+                Msg::Untrashed(path, Err(e)) => {
+                    log::warn!("restore {}: {e}", path.display());
+                    self.toasts.notify(format!("Restore failed: {e}"), true);
+                }
+                // A neighbour that was warmed rather than decoded: classified,
+                // given whatever cheap stand-in it had, and left alone (§6 M2's
+                // preload policy, `state::warm_neighbour`).
+                //
+                // If it is what is *on screen*, the preload and the navigation
+                // raced and the preload won: it was already inside a worker when
+                // the request arrived, so the request could not change its lane
+                // (`Decode::promote`). Ask again — this time nobody is guessing.
+                // Unless the warm pass answered the question anyway, which is
+                // what a video's probe now does: the doc is already cached, and
+                // re-requesting it would only classify the file a third time.
                 Msg::Deferred(path, kind) => {
-                    log::debug!("preload skipped {kind:?} {}", path.display());
+                    if path == current && self.library.get(&path).is_none() {
+                        log::debug!("re-requesting {kind:?} deferred under us");
+                        self.library.request(&path);
+                    } else {
+                        log::debug!("warmed, not decoded: {kind:?} {}", path.display());
+                    }
                 }
                 Msg::Failed(path, e) => {
                     log::warn!("{}: {e}", path.display());
@@ -1826,10 +2282,17 @@ impl App {
     }
 
     fn upload_pending(&mut self, ctx: &egui::Context) {
+        // The one fact the decode workers cannot learn for themselves, told to
+        // them as soon as there is a device to have asked (§item 3).
+        self.library
+            .set_max_texture_side(ctx.input(|i| i.max_texture_side).max(1) as u32);
         if let Some((_, f)) = self.pending_placeholder.take() {
             // A placeholder that arrives after the real image is worthless.
             if self.image.is_none() {
-                self.placeholder = Some(upload(ctx, "placeholder", &f));
+                // No worker copy for this one, on purpose: a yazi thumbnail is
+                // a few hundred kilobytes, and keying its ready pixels by path
+                // would collide with the real still's.
+                self.placeholder = Some(upload(ctx, "placeholder", &f, None));
                 log::info!("t+{:>6.1}ms  placeholder-drawn", crate::since_start_ms());
             }
         }
@@ -1840,19 +2303,23 @@ impl App {
         let temporal = matches!(doc, Doc::Temporal(_));
         match doc {
             Doc::Still(f) => {
+                // Taken either way: a promoted neighbour's pixels are already
+                // on the GPU, so the worker's copy of them is now dead weight.
+                let ready = self.library.take_ready(&path);
                 // A promoted neighbour is already these exact pixels on the
                 // GPU; re-uploading them would only burn a frame's budget.
                 if self.promoted.as_ref() != Some(&path) {
-                    self.image = Some(upload(ctx, "image", &f));
+                    self.image = Some(upload(ctx, "image", &f, ready));
                 }
                 self.promoted = None;
-                self.request_meta(&path, Some(f.kind), Some(f.display_size()));
+                self.request_meta(&path, Some(f.kind), Some(f.display_size()), None);
             }
             Doc::Animated(anim) => {
                 self.request_meta(
                     &path,
                     Some(DocKind::AnimatedStill),
                     Some((anim.width, anim.height)),
+                    None,
                 );
                 log::info!(
                     "t+{:>6.1}ms  animation  {} frames, {:.2}s loop",
@@ -1863,10 +2330,14 @@ impl App {
                 self.anim = Some(AnimState::new(anim));
             }
             Doc::Temporal(info) => {
+                // The codecs come off the probe that opened the file, so the
+                // info thread never opens it a second time to ask ffmpeg the
+                // same question.
                 self.request_meta(
                     &path,
                     Some(info.kind),
                     (info.width > 0).then_some((info.width, info.height)),
+                    info.codecs.clone(),
                 );
                 if !info.chapters.is_empty() {
                     log::info!(
@@ -1916,6 +2387,7 @@ impl App {
                         path: path.clone(),
                         kind: Some(DocKind::Model),
                         dimensions: None,
+                        format: None,
                     });
                 }
                 self.meta = Some(match scene.as_ref() {
@@ -1967,7 +2439,7 @@ impl App {
                 // carries no labels to say which it meant. The font's own
                 // numbers (glyphs, units per em) take the row instead.
                 let size = (info.kind != DocKind::Font).then_some(nominal);
-                self.request_meta(&path, Some(info.kind), size);
+                self.request_meta(&path, Some(info.kind), size, None);
                 log::info!(
                     "t+{:>6.1}ms  vector  {} page(s), {:.0}x{:.0}pt",
                     crate::since_start_ms(),
@@ -2052,6 +2524,12 @@ impl App {
             .player
             .get_or_insert_with(|| Player::new(&gfx.device, &gfx.queue, now));
         player.open(path, info, now);
+        // The desktop gets something to talk to on the same trigger and for the
+        // same reason (§ MPRIS, `mpris.rs`): the first clip is the first moment
+        // a media key could mean anything.
+        if self.mpris.is_none() {
+            self.mpris = Some(crate::mpris::Mpris::start(self.library.waker_handle()));
+        }
         // A transport key pressed while this file was still opening.
         if let Some((cmd, held, at)) = self.take_pending_transport(path, now) {
             self.transport(cmd, at, held);
@@ -2214,6 +2692,11 @@ impl App {
             }
         }
         self.navigated_at = Some(now);
+        // The next file arrives at its own fit, which is a zoom nobody asked
+        // for — and between two files of the same size the fit scale would not
+        // even move to say so. The readout starts over, unspoken.
+        self.zoom_readout = None;
+        self.zoom_shown_at = None;
         self.gestures
             .reset_for_new_item(direction, now, viewport_width);
 
@@ -2239,6 +2722,25 @@ impl App {
                 self.pending_doc = Some((path.clone(), doc));
             } else if let Some(e) = self.library.error(&path) {
                 self.error = Some(e.to_string());
+            }
+            // **The stand-in for a file with no pixels yet.** A neighbour warmed
+            // on the warm lane left a small picture of itself behind — yazi's
+            // video thumbnail, a PDF's first page — and it goes in exactly where
+            // the cold start's placeholder goes (§4.1): drawn immediately, and
+            // crossfaded out when the real frame or the real page arrives.
+            // Landing on a video is a picture now, not a file name.
+            //
+            // A decoded still needs none of this. Its pixels are already here,
+            // and a blurry copy underneath them would be nothing but something
+            // to fade out.
+            let decoded = matches!(
+                self.library.get(&path),
+                Some(Doc::Still(_) | Doc::Animated(_))
+            );
+            if !decoded && self.image.is_none() {
+                if let Some(f) = self.library.thumb(&path) {
+                    self.pending_placeholder = Some((path.clone(), f));
+                }
             }
             self.preload_neighbours();
         } else {
@@ -2290,11 +2792,15 @@ impl App {
             .filter_map(|&o| self.siblings.peek(o).map(Path::to_path_buf))
             .collect();
         self.neighbours.retain(|(p, _)| keep.iter().any(|k| k == p));
+        // The stand-ins follow the same keep-set the library prunes its warm
+        // artifacts with: a ghost for a file two away is a texture nothing can
+        // reveal.
+        self.ghosts.retain(|(p, _)| keep.iter().any(|k| k == p));
         let current_shown = self.image.is_some()
             || self.placeholder.is_some()
             || self.vector.is_some()
             || self.is_audio_view();
-        if !current_shown || self.neighbours.len() == keep.len() {
+        if !current_shown || !keep.iter().any(|p| self.wants_neighbour_texture(p)) {
             return;
         }
         let settled = self
@@ -2308,7 +2814,9 @@ impl App {
                 continue;
             }
             if let Some(f) = self.library.still(&path).cloned() {
-                self.neighbours.push((path, upload(ctx, "neighbour", &f)));
+                let ready = self.library.take_ready(&path);
+                self.neighbours
+                    .push((path, upload(ctx, "neighbour", &f, ready)));
                 break;
             }
             // An animated neighbour previews as its first frame — the real
@@ -2331,20 +2839,51 @@ impl App {
                         _handle: Some(handle),
                         size: (a.width, a.height),
                         orientation: Orientation::Normal,
+                        user: Orientation::Normal,
                     },
                 ));
+                break;
+            }
+            if self.ghosts.iter().any(|(p, _)| *p == path) {
+                continue;
+            }
+            // Not this file's pixels but its *picture*: the warm lane's
+            // thumbnail or first page, which is the only thing the neighbour
+            // slot can show for a file the decode pool deliberately never
+            // warms (`state::warm_neighbour`).
+            if let Some(f) = self.library.thumb(&path) {
+                self.ghosts.push((path, upload(ctx, "ghost", &f, None)));
                 break;
             }
         }
     }
 
+    /// Is there GPU work left for `path`'s neighbour slot? The same order
+    /// [`App::upload_neighbours`] takes: its own pixels first, a stand-in only
+    /// when there are none — so a still that finishes decoding after its ghost
+    /// went up still gets its real texture.
+    fn wants_neighbour_texture(&self, path: &Path) -> bool {
+        if self.neighbours.iter().any(|(p, _)| p == path) {
+            return false;
+        }
+        if self.library.still(path).is_some() || self.library.animation(path).is_some() {
+            return true;
+        }
+        !self.ghosts.iter().any(|(p, _)| p == path) && self.library.thumb(path).is_some()
+    }
+
     /// Warm the two files on either side, and drop anything further away.
     ///
-    /// `preload`, not `request`: a neighbour that turns out to be a video or an
-    /// audio file is classified and then left alone (§6 M2). Warming those
-    /// would mean a decoder — and, for audio, a full waveform pass — running
-    /// for a file nobody has asked to see, three of them at a time in a folder
-    /// of clips. Stills stay eagerly warmed; that is what makes `→` instant.
+    /// `preload`, not `request`: a neighbour that turns out to be a video, an
+    /// audio file or a PDF is never *decoded* here (§6 M2). Warming those would
+    /// mean a decoder — and, for audio, a full waveform pass — running for a
+    /// file nobody has asked to see, three of them at a time in a folder of
+    /// clips. Stills stay eagerly warmed; that is what makes `→` instant.
+    ///
+    /// What the others get is the warm lane's cheap pass instead
+    /// (`state::warm_neighbour`): a probe, a thumbnail, a first page. Nothing
+    /// that plays, and nothing that survives past the `{0, ±1}` keep-set this
+    /// prunes with.
     fn preload_neighbours(&mut self) {
         let keep: Vec<PathBuf> = [0isize, 1, -1]
             .iter()
@@ -2535,6 +3074,13 @@ impl App {
                     }
                 }
             }
+            // Rotate and flip (§6 M15). Each press composes onto whatever the
+            // document already carries, which is what makes `r r` a half turn
+            // without this knowing how far round it already is.
+            Command::RotateCw => self.reorient(Orientation::Rotate90),
+            Command::RotateCcw => self.reorient(Orientation::Rotate270),
+            Command::FlipHorizontal => self.reorient(Orientation::FlipH),
+            Command::FlipVertical => self.reorient(Orientation::FlipV),
             // `0`: back to the file as it is on disk, in one undo step —
             // annotations, crop, grade, trim and cuts together, because a
             // "reset" that left one of them behind would be a trap.
@@ -2641,11 +3187,13 @@ impl App {
             | Command::ZoomOut
             | Command::ZoomFit
             | Command::ZoomActual
-            | Command::ZoomDouble => {
+            | Command::ZoomDouble
+            | Command::ZoomTriple
+            | Command::ZoomQuadruple => {
                 // On a model the zoom keys are the camera's: `=`/`-` dolly and
-                // `0` re-frames (§6 M11). `1`/`2` — "100 %" and "200 %" — have
-                // nothing to be a percentage *of*, so they re-frame too rather
-                // than doing nothing.
+                // `0` re-frames (§6 M11). `1`–`4` — the source-pixel multiples
+                // — have nothing to be a percentage *of*, so they re-frame too
+                // rather than doing nothing.
                 if let Some(view) = &mut self.model {
                     if !view.is_frozen() {
                         match cmd {
@@ -2656,10 +3204,13 @@ impl App {
                     }
                     return;
                 }
-                self.gestures.command(cmd, input);
+                if self.gestures.command(cmd, input) {
+                    self.show_zoom(input.now);
+                }
             }
 
             Command::ToggleInfo => self.info_open = !self.info_open,
+            Command::ToggleDetails => self.details_open = !self.details_open,
             Command::CycleDisplay => self.cycle_display(input, held),
             // §6 M14's section plane. A model only — on anything else the key
             // says why, the same courtesy `b` pays an opaque picture.
@@ -2891,6 +3442,7 @@ impl App {
             id: tex.id,
             size: (tex.width, tex.height),
             orientation: Orientation::Normal,
+            user: Orientation::Normal,
         });
         if first {
             self.swapped_at = Some(input.now);
@@ -3103,6 +3655,7 @@ impl App {
                 id: tex.id,
                 size: tex.size,
                 orientation: tex.orientation,
+                user: Orientation::Normal,
             });
         }
         // The pages above and below, for the swipe to carry along with the one
@@ -3541,6 +4094,66 @@ impl App {
         self.toasts.notify("Edits reset", false);
     }
 
+    /// `r` / `R` / `H` / `V`, and the crop slot's dropdown: turn or flip the
+    /// picture by `delta` (§6 M15).
+    ///
+    /// **One undo step per press, and the marks come with it.** The document
+    /// carries the composed orientation and rewrites its own annots and crop
+    /// into the new grid (`EditDoc::reorient`), so this only has to hand it the
+    /// grid they are in *now* — which is `edit_bounds`, before anything moves.
+    ///
+    /// The live crop rectangle is restarted from the applied crop rather than
+    /// remapped: it is a rectangle being dragged, its handles are in screen
+    /// space, and the honest answer to "the picture turned under your drag" is
+    /// the same rectangle over the same pixels with the handles where the eye
+    /// now expects them.
+    fn reorient(&mut self, delta: Orientation) {
+        let Some(media) = self.edit.as_ref().map(|s| s.media) else {
+            return;
+        };
+        // A key that silently does nothing reads as broken, and each `no` here
+        // has a reason worth one sentence (`Media::has_orient`).
+        if !media.has_orient() {
+            self.toasts.notify(
+                match media {
+                    crate::edit::Media::Document | crate::edit::Media::Drawing => {
+                        "A document's rotation is the document's — this edit layer does not turn one"
+                    }
+                    crate::edit::Media::Model => "Turn a model with the orbit, not with the picture",
+                    _ => "Nothing to turn",
+                }
+                .to_string(),
+                false,
+            );
+            return;
+        }
+        let Some(bounds) = self.edit_bounds() else {
+            return;
+        };
+        let Some(state) = &mut self.edit else { return };
+        state.close_menus();
+        state.checkpoint();
+        state.doc.reorient(delta, bounds.width(), bounds.height());
+        // A half-typed text field is anchored in the old grid, and a drag in
+        // progress is measured against a picture that just moved.
+        state.text = None;
+        state.drag = None;
+        state.clear_selection();
+        let cropping = state.crop.is_some();
+        let applied = state.doc.crop;
+        if cropping {
+            let bounds = self.edit_bounds().unwrap_or_default();
+            if let Some(state) = &mut self.edit {
+                state.crop = Some(crop::CropState::start(applied, bounds));
+            }
+        }
+        // Nothing to say to the gesture layer: its scale is a multiple of the
+        // *fit*, and the fit is recomputed every frame from the content size —
+        // which `Texture::display_size` has already turned. A fitted picture
+        // stays fitted through a quarter turn, and a zoomed one stays at the
+        // zoom it was at, which is the answer either way.
+    }
+
     /// `Enter`: run the Save-as dialog, apply the crop, or commit the text
     /// field.
     ///
@@ -3564,6 +4177,13 @@ impl App {
         // function applies (§6 M8).
         if self.field_entry.is_some() {
             self.close_field(true);
+            return;
+        }
+        // A multi-select list box is answered a row at a time, so Enter is the
+        // key that says the set is finished — the same thing it says about a
+        // line of typed text (§6 M8).
+        if self.field_choices.is_some() {
+            self.close_choices(true);
             return;
         }
         // The page number is the other view-mode field, and Enter means the
@@ -3599,21 +4219,71 @@ impl App {
         self.copy_quit();
     }
 
+    /// The rotation and flips the **edit** is asking for (§6 M15), or `Normal`
+    /// when there is no session — or while a hold is peeling the edits off, in
+    /// which case the picture on screen is the file and this is one of the
+    /// things being peeled.
+    fn user_orient(&self) -> Orientation {
+        match self.showing_edits() {
+            true => self.edit.as_ref().map(|s| s.doc.orient).unwrap_or_default(),
+            false => Orientation::Normal,
+        }
+    }
+
+    /// Restate the edit's rotation onto every **live** texture, once a frame.
+    ///
+    /// Once a frame rather than at the keystroke because it cannot then drift:
+    /// a video frame and an animation frame are new textures several times a
+    /// second, and a rotation applied only where a texture is *made* would be
+    /// nine places to remember. The one texture skipped is the preview bake's,
+    /// whose pixels are already turned — `edits_are_baked` is the same question
+    /// the crop window and the annotation overlay ask of it, and the same
+    /// answer keeps this from turning them twice.
+    fn sync_user_orientation(&mut self) {
+        let baked = self.edits_are_baked();
+        let user = self.user_orient();
+        let live = match baked {
+            true => Orientation::Normal,
+            false => user,
+        };
+        for tex in [self.image.as_mut(), self.graded.as_mut()]
+            .into_iter()
+            .flatten()
+        {
+            tex.user = live;
+        }
+        // yazi's thumbnail is never baked — it is the *file*, standing in until
+        // the real pixels land — so it turns whatever the bake did.
+        if let Some(tex) = self.placeholder.as_mut() {
+            tex.user = user;
+        }
+    }
+
     /// The picture's full extent in display-oriented source pixels — the
     /// coordinate space every annotation and the crop live in.
+    ///
+    /// **Including the edit's own rotation** (§6 M15): the marks are in the grid
+    /// that is on screen, so a quarter turn swaps this and every mark was
+    /// carried across with it (`EditDoc::reorient`). It is asked of the document
+    /// rather than of `user_orient` because the coordinate space is a fact about
+    /// the document, not about what is being drawn this frame.
     fn edit_bounds(&self) -> Option<dlv_doc::edit::Rect> {
-        let path = &self.edit.as_ref()?.path;
+        let state = self.edit.as_ref()?;
+        let user = state.doc.orient;
+        let path = &state.path;
+        let turned = |w: u32, h: u32| {
+            let (w, h) = user.apply_to_size(w, h);
+            Some(dlv_doc::edit::Rect::from_size(w as f32, h as f32))
+        };
         if let Some(frame) = self.library.still(path) {
             let (w, h) = frame.display_size();
-            return Some(dlv_doc::edit::Rect::from_size(w as f32, h as f32));
+            return turned(w, h);
         }
-        // An animation is decoded upright by `animated.rs`, so its display
-        // grid and its source grid are the same one — same as a clip's.
+        // An animation is decoded upright by `animated.rs`, so its display grid
+        // and its source grid differ only by whatever the *edit* has turned it
+        // — same as a clip's.
         if let Some(anim) = self.library.animation(path) {
-            return Some(dlv_doc::edit::Rect::from_size(
-                anim.width as f32,
-                anim.height as f32,
-            ));
+            return turned(anim.width, anim.height);
         }
         // **A page is measured in points**, and that is the space its marks
         // and its crop are stored in (§6 M7): a PDF has no pixels of its own,
@@ -3646,13 +4316,14 @@ impl App {
                 view.size.1 as f32,
             ));
         }
-        // A video frame carries no EXIF, so its display grid and its source
-        // grid are the same one (M4's handoff note) — the crop rectangle *is*
-        // the source rectangle, which is why the export needs no conversion.
+        // A video frame carries no EXIF, so its display grid is its source grid
+        // through the edit's own rotation alone (§6 M15) — which is exactly what
+        // `Plan::display_size` computes on the export side, and why the crop
+        // rectangle there is taken back through the turn rather than used raw.
         match self.library.get(path) {
-            Some(Doc::Temporal(info)) if info.has_video && info.width > 0 => Some(
-                dlv_doc::edit::Rect::from_size(info.width as f32, info.height as f32),
-            ),
+            Some(Doc::Temporal(info)) if info.has_video && info.width > 0 => {
+                turned(info.width, info.height)
+            }
             _ => None,
         }
     }
@@ -3786,14 +4457,19 @@ impl App {
             self.watch = None;
             return;
         };
-        let stamp = file_stamp(&path);
         match &mut self.watch {
             // A different file, or the first one: start from what is there now.
             Some(watch) if watch.path == path => {
+                // **The `stat` is inside the poll interval, not outside it.**
+                // It used to be taken before this early-out, which meant one
+                // `fs::metadata` per frame for as long as a drawing was on
+                // screen — sixty a second to answer a question asked four times
+                // a second.
                 if now < watch.next {
                     return;
                 }
                 watch.next = now + RELOAD_POLL;
+                let stamp = file_stamp(&path);
                 if watch.stamp == stamp {
                     return;
                 }
@@ -3801,8 +4477,8 @@ impl App {
             }
             _ => {
                 self.watch = Some(Watch {
+                    stamp: file_stamp(&path),
                     path,
-                    stamp,
                     next: now + RELOAD_POLL,
                     warned: false,
                 });
@@ -3832,6 +4508,7 @@ impl App {
         self.restore_page = None;
         self.close_vector();
         self.library.forget(&path);
+        self.forget_meta(&path);
         self.library.request(&path);
         // The pixels are about to be rebuilt, and so is the answer to "is any
         // of this transparent" — an icon can gain or lose its alpha in an edit.
@@ -4050,16 +4727,112 @@ impl App {
     }
 
     /// Ask the worker for `path`'s facts. Idempotent: asking for the same
-    /// three things again is what the draw does every frame, and costs a
-    /// comparison.
-    fn request_meta(&mut self, path: &Path, kind: Option<DocKind>, dimensions: Option<(u32, u32)>) {
+    /// things again is what the draw does every frame, and costs a comparison.
+    ///
+    /// `format` is the codec label for a container no sniffer can name, which
+    /// only the caller holding the probe's answer has — see [`MetaAsk::format`].
+    fn request_meta(
+        &mut self,
+        path: &Path,
+        kind: Option<DocKind>,
+        dimensions: Option<(u32, u32)>,
+        format: Option<String>,
+    ) {
         self.ensure_meta_reader();
         if let Some(reader) = &mut self.meta_reader {
             reader.request(MetaAsk {
                 path: path.to_path_buf(),
                 kind,
                 dimensions,
+                format,
             });
+        }
+    }
+
+    /// The bare ask, on the frame the file appears — **before** anything has
+    /// been decoded.
+    ///
+    /// This is what killed the blank strip. The bar used to be asked for from
+    /// the *draw*, and only when it was up; now every navigation asks at once,
+    /// the cheap half comes back in microseconds, and the name, the format, the
+    /// size and the dates are on screen with the first frame of the crossfade.
+    /// The document's own ask follows when it lands and adds the dimensions —
+    /// and finds the expensive half already in the worker's cache, so it costs
+    /// a `stat` rather than a second EXIF parse.
+    ///
+    /// Once that has landed and the worker is idle, the neighbours are read
+    /// ahead: always the cheap half, and the expensive one only with the info
+    /// bar up, since that is the only state in which anything is about to print
+    /// a camera and a lens.
+    ///
+    /// **Asking earlier was not enough** (2026-08-10). An ask is still a round
+    /// trip — send, worker, wake, poll — so the frame the arrow key landed on had
+    /// no `Meta` whatever the worker already knew, and the bar was not drawn on
+    /// it: one blank strip per navigation, hit or miss. So the read-ahead cache
+    /// is looked in *here*, on this thread, before the ask; and since both
+    /// neighbours are read ahead, arrowing through a folder never asks at all.
+    fn tick_meta(&mut self) {
+        if !self.has_file() {
+            return;
+        }
+        let path = self.path();
+        let asking = self
+            .meta_reader
+            .as_ref()
+            .is_some_and(|r| r.asks_about(&path));
+        // **The hit, in this frame.** `tick_meta` runs before anything draws, so
+        // facts the worker has already read are installed in time to be drawn on
+        // the navigation frame itself rather than one wake-up later — which is
+        // the frame the bar used to be missing from (`MetaReader::cached`).
+        if self.meta.is_none() {
+            let ask = MetaAsk {
+                path: path.clone(),
+                kind: None,
+                dimensions: None,
+                format: None,
+            };
+            self.meta = self.meta_reader.as_ref().and_then(|r| r.cached(&ask));
+        }
+        // Asked for whenever the expensive half is still missing — a neighbour
+        // read ahead with the bar down is a cheap-only hit, and the EXIF the
+        // panel wants is still owed. `asking` is what keeps the bare ask from
+        // racing the document's own (see `asks_about`).
+        if !self.meta.as_ref().is_some_and(|m| m.rich) && !asking {
+            self.request_meta(&path, None, None, None);
+            return;
+        }
+        // Idle means the file on screen has both halves. Reading ahead while
+        // the current file's own EXIF is still outstanding would put a
+        // neighbour's read in front of the one somebody is looking at.
+        if !self.meta.as_ref().is_some_and(|m| m.rich) {
+            return;
+        }
+        let rich = self.info_open || self.details_open;
+        if self
+            .meta_reader
+            .as_ref()
+            .is_some_and(|r| r.has_prefetched(&path, rich))
+        {
+            return;
+        }
+        let neighbours: Vec<PathBuf> = [1isize, -1]
+            .iter()
+            .filter_map(|&o| self.siblings.peek(o).map(Path::to_path_buf))
+            .filter(|p| *p != path)
+            .collect();
+        if let Some(reader) = &mut self.meta_reader {
+            for neighbour in &neighbours {
+                reader.prefetch(neighbour, rich);
+            }
+            reader.mark_prefetched(&path, rich);
+        }
+    }
+
+    /// The file at `path` is not what the worker last read there — renamed,
+    /// saved over, or thrown away.
+    fn forget_meta(&mut self, path: &Path) {
+        if let Some(reader) = &mut self.meta_reader {
+            reader.invalidate(path);
         }
     }
 
@@ -4101,7 +4874,7 @@ impl App {
         // the shrunk one and the size is the real one, exactly as a still's
         // is: the number is the picture's, the pixels are what will fit.
         let max = ctx.input(|i| i.max_texture_side).max(1) as u32;
-        let shrunk = fit_within(baked.width, baked.height, &baked.rgba, max);
+        let shrunk = crate::state::fit_within(baked.width, baked.height, &baked.rgba, max);
         let (tw, th, pixels) = match &shrunk {
             Some(img) => (img.width(), img.height(), img.as_raw().as_slice()),
             None => (baked.width, baked.height, baked.rgba.as_slice()),
@@ -4118,6 +4891,8 @@ impl App {
                 // The bake orients the pixels; drawing them through a second
                 // rotation would undo its work.
                 orientation: Orientation::Normal,
+                // …and the edit's rotation is in them too, for the same reason.
+                user: Orientation::Normal,
             },
         });
     }
@@ -4371,6 +5146,15 @@ impl App {
                                         state.close_menus();
                                         state.signature_menu_open = true;
                                     }
+                                    // …and only where there is a rotation to
+                                    // offer: on a page a held crop is a held
+                                    // crop, with nothing behind it.
+                                    ui::editbar::Hit::Tool(Tool::Crop)
+                                        if state.media.has_orient() =>
+                                    {
+                                        state.close_menus();
+                                        state.crop_menu_open = true;
+                                    }
                                     ui::editbar::Hit::Save => {
                                         state.close_menus();
                                         state.save_menu_open = true;
@@ -4390,6 +5174,7 @@ impl App {
                             if matches!(
                                 over,
                                 Some(ui::editbar::Hit::Shape(_))
+                                    | Some(ui::editbar::Hit::Crop(_))
                                     | Some(ui::editbar::Hit::Signature(_))
                                     | Some(ui::editbar::Hit::SaveAction(_))
                             ) {
@@ -4564,6 +5349,32 @@ impl App {
                     let open = state.shape_menu_open;
                     state.close_menus();
                     state.shape_menu_open = !open;
+                }
+            }
+            Hit::CropMenu => {
+                if let Some(state) = &mut self.edit {
+                    let open = state.crop_menu_open;
+                    state.close_menus();
+                    state.crop_menu_open = !open;
+                }
+            }
+            // A row of that list. **Unlike the shape list these are not modes**:
+            // every one of them is a verb, so the picture turns under the
+            // pointer and the list closes, which is what a menu of verbs does.
+            // The crop itself is not here — it is the button in front of the
+            // list, handled by `Hit::Tool` above.
+            Hit::Crop(item) => {
+                let orient = self.edit.as_ref().map(|s| s.doc.orient).unwrap_or_default();
+                match item.delta(orient) {
+                    Some(delta) => self.reorient(delta),
+                    // The row the picture is already on: closing the menu is
+                    // the whole of the answer, and it is not an undo step for
+                    // a change that did not happen.
+                    None => {
+                        if let Some(state) = &mut self.edit {
+                            state.close_menus();
+                        }
+                    }
                 }
             }
             Hit::SignatureMenu => {
@@ -4750,6 +5561,7 @@ impl App {
                 id: tex.id,
                 size: (tex.width, tex.height),
                 orientation: frame.orientation,
+                user: Orientation::Normal,
             });
         }
     }
@@ -5692,25 +6504,31 @@ impl App {
             .as_ref()
             .map(|s| s.doc.clone())
             .unwrap_or_default();
-        let baked = dlv_doc::save::bake(
-            frame.width,
-            frame.height,
-            &frame.rgba,
-            frame.orientation,
-            &edit,
-        )
-        .map_err(|e| e.to_string())
-        .and_then(|baked| {
-            dlv_doc::save::encode(&baked, dlv_doc::save::Format::Png).map_err(|e| e.to_string())
-        });
-        match baked {
-            Ok(png) => {
-                let result = fileops::copy_image_png(&png);
-                self.toasts
-                    .notify(result.message().to_string(), result.is_error());
-            }
-            Err(e) => self.toasts.notify(format!("Copy failed: {e}"), true),
+        if self.copying {
+            return;
         }
+        self.copying = true;
+        // The bake is the save's own and has never been allowed on the event
+        // loop for a *file*; it is no more allowed on it for a clipboard.
+        fileops::copy_async(
+            false,
+            self.library.sender(),
+            self.library.waker_handle(),
+            move || {
+                dlv_doc::save::bake(
+                    frame.width,
+                    frame.height,
+                    &frame.rgba,
+                    frame.orientation,
+                    &edit,
+                )
+                .map_err(|e| e.to_string())
+                .and_then(|baked| {
+                    dlv_doc::save::encode(&baked, dlv_doc::save::Format::Png)
+                        .map_err(|e| e.to_string())
+                })
+            },
+        );
     }
 
     /// `s o` — the file that was just written, shown where it lives.
@@ -6286,6 +7104,14 @@ impl App {
         if state.doc.crop.is_some() {
             return Some("needs a re-encode: crop");
         }
+        // A container *can* carry a rotation as metadata, and this row cannot
+        // use that: `-c copy` with a display matrix written over the top would
+        // produce a file that some players turn and some do not, which is a
+        // worse answer than an honest re-encode. The rotation goes into the
+        // pixels or it does not go in.
+        if state.doc.orient != Orientation::Normal {
+            return Some("needs a re-encode: rotation");
+        }
         if !state.doc.grade.is_identity() {
             return Some("needs a re-encode: grade");
         }
@@ -6344,6 +7170,9 @@ impl App {
             segments,
             duration_us: info.duration_us,
             crop: doc.crop,
+            // A clip has no EXIF tag of its own, so the edit's rotation is the
+            // whole transform — nothing to compose it with.
+            orient: doc.orient,
             grade: doc.grade,
             // Each one carries its own window, in source microseconds — the
             // same clock `segments` are cut on, so a frame that survives the
@@ -6497,6 +7326,7 @@ impl App {
         if *overwrite {
             let dest = dest.clone();
             self.library.forget(&dest);
+            self.forget_meta(&dest);
             self.close_grade();
             if let Some(state) = &mut self.edit {
                 state.doc = Default::default();
@@ -7180,6 +8010,14 @@ impl App {
             } else {
                 rows.push(Row::Cmd(Command::ToggleInfo, "Info bar".into()));
             }
+            // Right under the bar it is the long form of, so the two read as
+            // one choice about how much you want told rather than as two
+            // unrelated toggles.
+            if self.details_open {
+                rows.push(Row::Active(Command::ToggleDetails, "All details".into()));
+            } else {
+                rows.push(Row::Cmd(Command::ToggleDetails, "All details".into()));
+            }
             rows.push(Row::Separator);
             // Only when there is a picture to put on the clipboard: the key
             // falls back to copying the path, but a *row* saying "copy image"
@@ -7276,10 +8114,13 @@ impl App {
             return;
         }
         // A combo's list is a menu by another name, and Esc puts a menu away
-        // without choosing anything from it. (Its sibling, the field editor,
+        // without choosing anything from it — including the rows of a
+        // multi-select list box, which are the one thing in it that could
+        // otherwise have been kept. (Its sibling, the field editor,
         // is not a rung: it takes the keyboard whole while it is open and
         // answers Esc itself — `draw_field_editor`.)
-        if self.field_choices.take().is_some() {
+        if self.field_choices.is_some() {
+            self.close_choices(false);
             return;
         }
         // A question that is waiting for an answer outranks everything: Esc
@@ -7331,6 +8172,13 @@ impl App {
             self.gestures.command(Command::ZoomFit, input);
             return;
         }
+        // The two info surfaces, outermost first: the panel is a card *over*
+        // the picture and the bar is chrome along its edge, so one Esc takes
+        // the card and the next takes the strip.
+        if self.details_open {
+            self.details_open = false;
+            return;
+        }
         if self.info_open {
             self.info_open = false;
             return;
@@ -7357,14 +8205,25 @@ impl App {
             self.copy_path();
             return;
         };
-        match fileops::encode_png(frame.width, frame.height, &frame.rgba, frame.orientation) {
-            Ok(png) => {
-                let result = fileops::copy_image_png(&png);
-                self.toasts
-                    .notify(result.message().to_string(), result.is_error());
-            }
-            Err(e) => self.toasts.notify(format!("Copy failed: {e}"), true),
+        // The file's own tag, and the edit's rotation if there is one (§6 M15).
+        // `y` is the *file* on the clipboard — the annotations and the crop are
+        // `export-clipboard`'s job, one letter along — but a picture pasted the
+        // wrong way up is not the file, it is a bug, so this one edit rides
+        // along. It costs nothing when there is no session: `Normal` composes
+        // away and `encode_png` takes the same early out it always did.
+        let orientation = frame.orientation.then(self.user_orient());
+        if self.copying {
+            return;
         }
+        self.copying = true;
+        // Encode and pipe on a thread: a PNG of a large photograph is tens of
+        // milliseconds and `wl-copy`'s handshake is more (`copy_async`).
+        fileops::copy_async(
+            false,
+            self.library.sender(),
+            self.library.waker_handle(),
+            move || fileops::encode_png(frame.width, frame.height, &frame.rgba, orientation),
+        );
     }
 
     /// Enter in a stdin screenshot session: the edited picture onto the
@@ -7385,28 +8244,37 @@ impl App {
             .as_ref()
             .map(|s| s.doc.clone())
             .unwrap_or_default();
-        let result = dlv_doc::save::bake(
-            frame.width,
-            frame.height,
-            &frame.rgba,
-            frame.orientation,
-            &edit,
-        )
-        .map_err(|e| e.to_string())
-        .and_then(|baked| {
-            fileops::encode_png(
-                baked.width,
-                baked.height,
-                &baked.rgba,
-                dlv_doc::Orientation::Normal,
-            )
-        })
-        .map(|png| fileops::copy_image_png(&png));
-        match result {
-            Ok(r) if !r.is_error() => self.quit = true,
-            Ok(r) => self.toasts.notify(r.message().to_string(), true),
-            Err(e) => self.toasts.notify(format!("Copy failed: {e}"), true),
+        if self.copying {
+            return;
         }
+        self.copying = true;
+        // Bake, encode and pipe on a thread; the window closes when
+        // `Msg::Clipboard { quit: true }` comes back, which is *after*
+        // `spawn_wl_copy` has seen wl-copy's foreground fork exit — so the
+        // clipboard is serving the data before there is no window.
+        fileops::copy_async(
+            true,
+            self.library.sender(),
+            self.library.waker_handle(),
+            move || {
+                dlv_doc::save::bake(
+                    frame.width,
+                    frame.height,
+                    &frame.rgba,
+                    frame.orientation,
+                    &edit,
+                )
+                .map_err(|e| e.to_string())
+                .and_then(|baked| {
+                    fileops::encode_png(
+                        baked.width,
+                        baked.height,
+                        &baked.rgba,
+                        dlv_doc::Orientation::Normal,
+                    )
+                })
+            },
+        );
     }
 
     fn copy_path(&mut self) {
@@ -7421,35 +8289,43 @@ impl App {
         self.toasts.notify(message, result.is_error());
     }
 
+    /// `d` — trash the file, optimistically.
+    ///
+    /// `gio trash` is two process spawns and a wait on each, which used to
+    /// happen right here: the picture stayed put for both of them and then
+    /// everything moved at once. The view acts *first* now and the toast goes up
+    /// with it; `Msg::Trashed` fills in the undo's URI when `gio` reports it, and
+    /// puts the file back if `gio` refused.
+    ///
+    /// The fence stays on this thread. A destructive operation must be refused
+    /// before the view pretends it happened — `require_path` is the last gate
+    /// before a subprocess that deletes things, and an optimistic UI must not be
+    /// what runs first.
     fn trash(&mut self, now: Instant) {
         let path = self.path();
-        match fileops::trash(&path) {
-            Ok(trashed) => {
-                let name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                self.library.forget(&path);
-                self.siblings.remove_current();
-                // Emptying the folder used to quit, which took the undo with
-                // it: the one moment you most want "put that back" is the
-                // moment the window closed. It lands on the blank state
-                // instead — the toast survives, `u` still works, and `o` is
-                // right there if it does not.
-                self.after_file_change(None, now);
-                self.toasts.notify_undoable(
-                    format!("Trashed {name}"),
-                    ui::toast::Undoable::Trash(trashed),
-                );
-            }
-            Err(e) => {
-                // Also logged, not just toasted: `gio trash` refuses tmpfs and
-                // other "system internal" mounts, and a headless run has no
-                // toast to read.
-                log::warn!("trash {}: {e}", path.display());
-                self.toasts.notify(format!("Trash failed: {e}"), true);
-            }
+        if let Err(e) = fileops::require_path(&path) {
+            log::warn!("trash {}: {e}", path.display());
+            self.toasts.notify(format!("Trash failed: {e}"), true);
+            return;
         }
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.library.forget(&path);
+        self.forget_meta(&path);
+        self.siblings.remove_current();
+        // Emptying the folder used to quit, which took the undo with
+        // it: the one moment you most want "put that back" is the
+        // moment the window closed. It lands on the blank state
+        // instead — the toast survives, `u` still works, and `o` is
+        // right there if it does not.
+        self.after_file_change(None, now);
+        self.toasts.notify_undoable(
+            format!("Trashed {name}"),
+            ui::toast::Undoable::Trash(fileops::Trashed::pending(path.clone())),
+        );
+        fileops::trash_async(path, self.library.sender(), self.library.waker_handle());
     }
 
     /// `D` — delete the file outright. Same bookkeeping as [`Self::trash`],
@@ -7464,6 +8340,7 @@ impl App {
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 self.library.forget(&path);
+                self.forget_meta(&path);
                 self.siblings.remove_current();
                 self.after_file_change(None, now);
                 self.toasts
@@ -7519,7 +8396,12 @@ impl App {
         // Re-decoded rather than trusted: the chooser may well have been used
         // to point at a file this session has already seen and since written.
         self.library.forget(&path);
-        self.siblings = Siblings::for_file(&path);
+        self.forget_meta(&path);
+        // The chooser's folder is a folder nothing has listed, and it can be a
+        // large one: same treatment as launch, one file now and the listing when
+        // the worker has it.
+        self.siblings = Siblings::single(&path);
+        self.library.scan(&path);
         self.after_file_change(None, now);
     }
 
@@ -7528,17 +8410,12 @@ impl App {
             return;
         };
         match undoable {
-            ui::toast::Undoable::Trash(t) => match fileops::untrash(&t) {
-                Ok(()) => {
-                    self.siblings.insert(&t.original);
-                    self.after_file_change(None, Instant::now());
-                    self.toasts.notify("Restored", false);
-                }
-                Err(e) => {
-                    log::warn!("restore {}: {e}", t.original.display());
-                    self.toasts.notify(format!("Restore failed: {e}"), true);
-                }
-            },
+            ui::toast::Undoable::Trash(t) => {
+                // Nothing moves until `gio` says it moved (`untrash_async` says
+                // why this half is not optimistic).
+                self.toasts.notify("Restoring…", false);
+                fileops::untrash_async(t, self.library.sender(), self.library.waker_handle());
+            }
         }
     }
 
@@ -7552,7 +8429,10 @@ impl App {
             Ok(target) => {
                 self.rename = None;
                 self.library.forget(&path);
-                self.siblings.rebind(&target);
+                self.forget_meta(&path);
+                // Two edits to the list in hand, not a rescan: the only entry
+                // that changed is the one whose new name was just typed.
+                self.siblings.replace_current(&target);
                 self.after_file_change(None, Instant::now());
                 self.toasts.notify(format!("Renamed to {new_name}"), false);
             }
@@ -7561,6 +8441,49 @@ impl App {
                     r.error = Some(e);
                 }
             }
+        }
+    }
+
+    /// Watch the zoom, and show the readout when the *user* moved it.
+    ///
+    /// Called once a frame with the gesture machine already ticked, so a wheel
+    /// notch, a pinch, a double-tap and a key's animation all arrive here the
+    /// same way — one place that knows the percentage, rather than a call at
+    /// each of the paths that can change it.
+    fn track_zoom(&mut self, input: &gesture::Input) {
+        // A model's zoom is the camera's dolly (§6 M11), which is not a
+        // percentage of anything, and an empty window has nothing to be one of.
+        if self.is_model_view() || !self.has_file() {
+            self.zoom_readout = None;
+            self.zoom_shown_at = None;
+            return;
+        }
+        let fitted = gesture::fit_size(input.content, input.viewport);
+        if fitted.x <= 0.0 {
+            return;
+        }
+        // The view's scale is relative to the fit, and the readout is of the
+        // *source* pixels — the same conversion `1`/`2` make.
+        let fit_scale = fitted.x / input.content.x.max(1.0);
+        let percent = (self.gestures.view().scale * fit_scale * 100.0)
+            .round()
+            .max(1.0) as u32;
+        let previous = self.zoom_readout.replace((percent, fit_scale));
+        // A new fit scale re-baselines in silence: the opening fit, a crop being
+        // dragged out, a resize. Those move the number without anyone having
+        // asked it a question, and the answer would be noise.
+        if let Some((was, was_fit)) = previous {
+            if (was_fit - fit_scale).abs() < 1e-4 && was != percent {
+                self.zoom_shown_at = Some(input.now);
+            }
+        }
+    }
+
+    /// A zoom command answers even when it changes nothing: `2` pressed at 200%
+    /// asked what the level is, and "nothing happened" is not the answer.
+    fn show_zoom(&mut self, now: Instant) {
+        if self.zoom_readout.is_some() {
+            self.zoom_shown_at = Some(now);
         }
     }
 
@@ -8059,6 +8982,13 @@ impl App {
                     }
                 }
             }
+            // …and the same bargain again for the zoom readout's hold.
+            if let Some(at) = self.zoom_shown_at {
+                let deadline = at + ZOOM_LINGER.saturating_sub(POSITION_FADE);
+                if deadline > now {
+                    next = Some(next.map_or(deadline, |n| n.min(deadline)));
+                }
+            }
             self.repaint_at = next;
         }
     }
@@ -8121,6 +9051,13 @@ impl App {
                 let age = now.duration_since(at);
                 age < POSITION_LINGER && POSITION_LINGER.saturating_sub(age) <= POSITION_FADE
             })
+            // The zoom readout's fade, on the same terms. Its *hold* needs no
+            // frames either — while the zoom is still moving the gesture or the
+            // animation is already keeping the loop awake.
+            || self.zoom_shown_at.is_some_and(|at| {
+                let age = now.saturating_duration_since(at);
+                age < ZOOM_LINGER && ZOOM_LINGER.saturating_sub(age) <= POSITION_FADE
+            })
     }
 
     /// One egui frame: uploads, input, commands, then everything that draws.
@@ -8152,6 +9089,15 @@ impl App {
         // Gestures first: a drag that lands this frame should be reflected in
         // what this frame draws, not in the next one.
         let mut commands: Vec<(Command, bool, Mods)> = Vec::new();
+
+        // Whatever the bus asked for while the loop was asleep. They go through
+        // the router exactly as the keys do, which is the whole point of
+        // turning them into commands (`mpris_command`).
+        for action in std::mem::take(&mut self.mpris_actions) {
+            if let Some(cmd) = self.mpris_command(action) {
+                commands.push((cmd, false, Mods::NONE));
+            }
+        }
 
         // ── The help sheet is modal, for the pointer as well as the keyboard ─
         //
@@ -8476,6 +9422,7 @@ impl App {
             // The refusal that used to live here was only ever a statement
             // about which layer owned the drag.
             Some(Step::Dismiss(drop)) => self.gestures.hold_dismiss(*drop),
+            Some(Step::Swipe(offset)) => self.gestures.hold_handoff(*offset),
             Some(Step::PageDrag(offset)) => self.gestures.hold_page_handoff(*offset),
             Some(Step::PageDrop(offset)) => {
                 self.gestures.hold_page_handoff(*offset);
@@ -8640,10 +9587,22 @@ impl App {
             annotate::install_fonts(ui.ctx());
         }
         self.tick_media(ui.ctx(), input.now);
+        // After `tick_media`, which is where a wrap, an end-of-file or a landed
+        // seek has just changed what there is to report.
+        self.sync_mpris();
         self.tick_vector(&input);
         self.tick_model(&input);
         self.tick_grade();
+        self.tick_meta();
         self.tick_preview_bake(ui.ctx());
+        // **After every tick that makes a texture, and before anything draws
+        // one** (§6 M15): a video frame and an animation frame are rebuilt in
+        // `tick_media` several times a second, so a rotation stated any earlier
+        // would be overwritten by the next frame's own texture. `gather_input`
+        // above reads the *previous* frame's answer, which is the same one,
+        // because nothing between there and here rebuilds a texture.
+        self.sync_user_orientation();
+        self.track_zoom(&input);
         if self.has_file() {
             self.blank_hits = None;
             self.blank_hovers.tick(None, None, input.now);
@@ -8686,6 +9645,77 @@ impl App {
         self.player
             .as_ref()
             .is_some_and(|p| p.kind() == Some(DocKind::Audio))
+    }
+
+    /// One MPRIS action as the command it stands for (`mpris.rs`).
+    ///
+    /// `Play` and `Pause` are the only two the keymap has no key for — the
+    /// transport is one toggle — so each is dropped when the transport is
+    /// already the way it is asking for. That matters: a compositor that binds
+    /// both `XF86AudioPlay` and `XF86AudioPause` to the same physical key would
+    /// otherwise toggle twice.
+    fn mpris_command(&mut self, action: crate::mpris::Action) -> Option<Command> {
+        use crate::mpris::Action;
+        let playing = self.player.as_ref().is_some_and(|p| p.is_playing());
+        match action {
+            Action::PlayPause => Some(Command::PlayPause),
+            Action::Play => (!playing).then_some(Command::PlayPause),
+            Action::Pause => playing.then_some(Command::PlayPause),
+            // There is no Stop in the transport and there should not be: a
+            // viewer's "stopped" is paused at the top of the file, which is
+            // exactly where opening one leaves it.
+            Action::Stop => {
+                let now = Instant::now();
+                if let Some(player) = self.player.as_mut().filter(|p| p.kind().is_some()) {
+                    if playing {
+                        player.play_pause(now);
+                    }
+                    player.seek_to(0);
+                }
+                None
+            }
+            Action::Next => Some(Command::NextSibling),
+            Action::Previous => Some(Command::PrevSibling),
+            Action::Quit => Some(Command::Quit),
+        }
+    }
+
+    /// Tell the MPRIS thread what the transport is doing.
+    ///
+    /// Unconditional and once a frame: the handle drops anything that has not
+    /// changed, so the cost of a frame that changed nothing is one comparison,
+    /// and the UI thread's part in the exchange is never more than a channel
+    /// send. **A file with no transport publishes the default snapshot** — a
+    /// stopped player that can do nothing — rather than the service releasing
+    /// its bus name: a name that comes and goes with every arrow key makes
+    /// Waybar and playerctl flap on `NameOwnerChanged`, and would take the
+    /// media keys away from the clip you are about to arrow back to.
+    fn sync_mpris(&mut self) {
+        if self.mpris.is_none() {
+            return;
+        }
+        let snapshot = match self.player.as_ref().filter(|p| p.kind().is_some()) {
+            Some(player) => {
+                let state = player.state();
+                crate::mpris::Snapshot::of(
+                    &self.path(),
+                    state.playing,
+                    state.position_us,
+                    state.duration_us,
+                    state.volume as f64,
+                )
+            }
+            None => crate::mpris::Snapshot::default(),
+        }
+        // Whether `Next`/`Previous` can do anything is a question about the
+        // folder, not about the file — see `Snapshot::with_neighbours`.
+        .with_neighbours(
+            self.siblings.peek(-1).is_some(),
+            self.siblings.peek(1).is_some(),
+        );
+        if let Some(mpris) = &mut self.mpris {
+            mpris.publish(snapshot);
+        }
     }
 
     /// Does the transport strip belong on screen at all? Video and Audio only
@@ -8906,7 +9936,9 @@ impl App {
             .as_ref()
             .is_some_and(|c| Some(c.page) != on_page)
         {
-            self.field_choices = None;
+            // …and the same for the rows of a list somebody was still turning:
+            // a page turn lands what is open rather than dropping it.
+            self.close_choices(true);
         }
         let pointer = scripted.unwrap_or(crate::edit::Pointer {
             pos: input
@@ -8954,20 +9986,48 @@ impl App {
                 menu.pressed = menu.hot;
             }
             if pointer.released {
-                let (chosen, on) = (menu.pressed, menu.hot);
+                let (chosen, on, multi) = (menu.pressed.take(), menu.hot, menu.multi);
+                let clicked = match (chosen, on) {
+                    (Some(a), Some(b)) if a == b => Some(a),
+                    _ => None,
+                };
+                // **A multi-select list stays up while it is being answered.**
+                // A row is turned on the way a checkbox is, and the set is
+                // what the field holds — so it lands when the list closes
+                // (`close_choices`, from Enter and from a click away) rather
+                // than on the click that turned the last row.
+                if multi {
+                    match clicked {
+                        Some(a) => match menu.selected.iter().position(|s| *s == a) {
+                            Some(at) => {
+                                menu.selected.remove(at);
+                            }
+                            None => {
+                                menu.selected.push(a);
+                                // The author's order, which is the order the
+                                // rows are shown in and the order they are
+                                // written back in.
+                                menu.selected.sort_unstable();
+                            }
+                        },
+                        // A release off the list is a click away from it.
+                        None if on.is_none() => self.close_choices(true),
+                        None => {}
+                    }
+                    return true;
+                }
                 let (page, index) = (menu.page, menu.index);
                 self.field_choices = None;
-                if let (Some(a), Some(b)) = (chosen, on) {
-                    if a == b {
-                        self.answer(page, index, dlv_doc::edit::FillValue::Choice(a));
-                    }
+                if let Some(a) = clicked {
+                    self.answer(page, index, dlv_doc::edit::FillValue::Choice(a));
                 }
                 return true;
             }
-            // A press anywhere else puts the list away without choosing, which
-            // is what clicking off a drop-down means everywhere.
+            // A press anywhere else puts the list away — without choosing for a
+            // combo, and landing the set for a multi-select list, which is what
+            // clicking off each of them means everywhere.
             if pointer.pressed && menu.hot.is_none() {
-                self.field_choices = None;
+                self.close_choices(true);
             }
             return true;
         }
@@ -9061,28 +10121,47 @@ impl App {
             // group with nothing chosen is a state a form can hold and nobody
             // means to reach by clicking the answer they just gave.
             FieldKind::Radio => self.answer(page, field.index, FillValue::Toggle(true)),
-            FieldKind::Combo => {
+            // Both kinds of choice field are answered from one list: the
+            // author's options, offered where the pointer is. A list box shows
+            // its options on the page as well, and the list over the top of
+            // them is still where they are *chosen* — a row you can only pick
+            // by hitting a few points of the widget would be a form that
+            // answered differently depending on how steady your hand was.
+            FieldKind::Combo | FieldKind::List => {
                 self.close_field(true);
-                let current = self
+                let unsaved = self
                     .edit
                     .as_ref()
-                    .and_then(|s| s.doc.fill_for(page, field.index))
-                    .and_then(|v| match v {
-                        FillValue::Choice(i) => Some(*i),
-                        _ => None,
-                    })
-                    .or_else(|| field.options.iter().position(|o| *o == field.value));
+                    .and_then(|s| s.doc.fill_for(page, field.index));
+                let selected = match unsaved {
+                    Some(FillValue::Choice(i)) => vec![*i],
+                    Some(FillValue::Choices(list)) => list.clone(),
+                    // Nothing unsaved, so the file's own answer: a list box
+                    // says which of its rows are on, and a combo only says
+                    // what it holds — the option carrying those words is the
+                    // one that is chosen.
+                    _ => match field.kind {
+                        FieldKind::List => field.selected.clone(),
+                        _ => field
+                            .options
+                            .iter()
+                            .position(|o| *o == field.value)
+                            .into_iter()
+                            .collect(),
+                    },
+                };
                 self.field_choices = Some(ui::formfill::Choices {
                     page,
                     index: field.index,
                     options: field.options.clone(),
-                    current,
+                    selected,
+                    multi: field.kind == FieldKind::List && field.multiselect,
                     anchor: spot.rect,
                     hot: None,
                     pressed: None,
                 });
             }
-            FieldKind::List | FieldKind::Other => {}
+            FieldKind::Other => {}
         }
     }
 
@@ -9113,6 +10192,29 @@ impl App {
         }
         state.checkpoint();
         state.doc.set_fill(page, index, value);
+    }
+
+    /// Put the open option list away, landing a multi-select list box's set of
+    /// rows when `keep`.
+    ///
+    /// The same bargain [`Self::close_field`] strikes over typed text, for the
+    /// same reason: Enter and a click away keep the answer, Esc throws it away,
+    /// and a field that already holds one is better off with the old answer
+    /// than with half of a new one. A combo box has nothing to land — its
+    /// answer went in on the click that chose it — so `keep` says nothing about
+    /// one.
+    fn close_choices(&mut self, keep: bool) {
+        let Some(menu) = self.field_choices.take() else {
+            return;
+        };
+        if !keep || !menu.multi {
+            return;
+        }
+        self.answer(
+            menu.page,
+            menu.index,
+            dlv_doc::edit::FillValue::Choices(menu.selected),
+        );
     }
 
     /// Close the field editor, landing what was typed when `keep` — which is
@@ -9375,6 +10477,7 @@ impl App {
                 // A video frame carries no EXIF; rotation metadata in a
                 // container is M5's problem, not the viewer's.
                 orientation: Orientation::Normal,
+                user: Orientation::Normal,
             });
             // The frame the install deferred to (§4.1): now there are real
             // pixels for the placeholder to crossfade into.
@@ -9457,12 +10560,14 @@ impl App {
                 };
                 match self.neighbours.iter().find(|(p, _)| p == path) {
                     Some((_, tex)) => draw_item(painter, area, tex, View::FIT, nx, 0.0, 1.0, None),
-                    // No pixels yet (a video, a PDF, a still mid-decode): a
-                    // quiet slab at the file's own aspect, riding the same
-                    // offset — never its name.
+                    // No pixels of its own yet (a video, a PDF, a still
+                    // mid-decode): a quiet slab at the file's own aspect,
+                    // riding the same offset, with the warmed stand-in inside
+                    // it when the warm lane found one — never its name.
                     None => {
-                        if let Some(size) = self.doc_size(path) {
-                            draw_ghost(painter, area, size, nx);
+                        let ghost = self.ghosts.iter().find(|(p, _)| p == path).map(|(_, t)| t);
+                        if let Some(size) = ghost_size(self.doc_size(path), ghost) {
+                            draw_ghost(painter, area, size, nx, ghost);
                         }
                     }
                 }
@@ -9591,8 +10696,11 @@ impl App {
                 if !moving {
                     draw_first_frame(painter, area, &self.title(), self.error.as_deref());
                 } else if !standing_in {
+                    // No stand-in to pass: a landing file's warmed picture is
+                    // adopted as the *placeholder* (`after_file_change`), which
+                    // is the arm above this one.
                     if let Some(size) = self.doc_size(&self.path()) {
-                        draw_ghost(painter, area, size, x);
+                        draw_ghost(painter, area, size, x, None);
                     }
                 }
             }
@@ -10136,6 +11244,13 @@ impl App {
         self.info_open && !self.edit_mode && !self.help.open && self.rename.is_none()
     }
 
+    /// …and the expanded panel, on the same terms and for the same reasons: a
+    /// table of camera settings over a modal dialog is a caption on the wrong
+    /// thing, and edit mode is about the marks.
+    fn details_visible(&self) -> bool {
+        self.details_open && !self.edit_mode && !self.help.open && self.rename.is_none()
+    }
+
     /// The flash a click on a video leaves behind: the glyph of what the click
     /// *did*, in the middle of the picture, growing and fading out.
     ///
@@ -10213,24 +11328,19 @@ impl App {
         // brings it back, because it was never turned off.
         let bar_up = self.info_bar_visible();
         if bar_up {
-            // The facts belong to the file, so a file with none read yet has
-            // no bar to draw — which is the frame or two between a navigation
-            // and the worker's answer, and never again for that file. Asked
-            // for here rather than only on the document's arrival because the
-            // bar is up long before the decode is done, and the name and the
-            // size are knowable without it.
-            if self.meta.is_none() {
-                let path = self.path();
-                let asking = self
-                    .meta_reader
-                    .as_ref()
-                    .is_some_and(|r| r.asks_about(&path));
-                if !asking {
-                    self.request_meta(&path, None, None);
-                }
-            }
+            // The facts belong to the file, and `tick_meta` has already asked
+            // for them — off the navigation rather than off the draw, and out of
+            // the worker's cache in the same frame when it has them.
             let (index, total) = (self.siblings.index(), self.siblings.len());
-            if let Some(meta) = &self.meta {
+            // **And drawn even when it does not.** On a genuine cold miss the
+            // bar is drawn from the file's *name* (`Meta::naming`) — which the
+            // app holds without touching the disk — and the facts land into the
+            // space to its right a frame later. The alternative is the strip
+            // vanishing for a frame on every navigation, which is the flash this
+            // whole two-halves arrangement was for and which asking earlier did
+            // not fix on its own.
+            let naming = self.meta.is_none().then(|| Meta::naming(&self.path()));
+            if let Some(meta) = self.meta.as_ref().or(naming.as_ref()) {
                 let bar = ui::info::draw_bar(&painter, area, meta, index, total);
                 let raw = meta.dates().map(|(_, raw)| raw);
                 match (&bar.overflow, self.pointer_pos) {
@@ -10256,6 +11366,15 @@ impl App {
             }
         }
 
+        // The long form of the same facts (`I`), which coexists with the bar:
+        // it is drawn from whatever half of the `Meta` has landed, so it fills
+        // in as the EXIF arrives rather than waiting for all of it.
+        if self.details_visible() {
+            if let Some(meta) = &self.meta {
+                ui::details::draw(&painter, area, meta);
+            }
+        }
+
         // The bare position indicator, for when the bar is not up: it fades
         // out after a navigation. With the bar up it would be the same number
         // printed over itself.
@@ -10276,6 +11395,14 @@ impl App {
                 self.siblings.len(),
                 alpha,
             );
+        }
+        // The zoom readout, in the opposite corner and on the same clock. It
+        // draws with the bar up as well as without it: unlike the position, the
+        // bar has no copy of this fact to stand down for.
+        if let (Some((percent, _)), Some(at)) = (self.zoom_readout, self.zoom_shown_at) {
+            let left = ZOOM_LINGER.saturating_sub(now.saturating_duration_since(at));
+            let alpha = (left.as_secs_f32() / POSITION_FADE.as_secs_f32()).clamp(0.0, 1.0);
+            ui::info::draw_zoom(&painter, area, percent, alpha, bar_up);
         }
         // The page number, which is a **control** (§6 M7): drag it to turn
         // pages, click it to type one. In view mode as much as in edit mode —
@@ -10448,52 +11575,40 @@ impl ApplicationHandler<crate::Wake> for App {
     }
 }
 
-fn upload(ctx: &egui::Context, name: &str, f: &Frame) -> Texture {
-    // Most GPUs allow 8192–16384 px a side, so a 4000×3000 photo goes up at
-    // full resolution and zoom is a bilinear magnify of real pixels. Anything
-    // past the device limit still has to be resampled, and M1 replaced M0's
-    // nearest-neighbour stand-in with a proper filtered downscale — a heavy
-    // shrink is where nearest is at its ugliest.
+/// One still onto the GPU.
+///
+/// `ready` is the decode worker's own copy of these pixels: premultiplied, and
+/// already fitted to the texture limit (`state::prepare_texture`). When there is
+/// one — every still that came down the decode path — all that happens on this
+/// thread is the handoff, which is what §item 3 was about: the premultiply of a
+/// 24 MP photograph is ~20 ms and the Catmull-Rom shrink of an oversized one is
+/// more, and neither of them belongs inside a frame.
+///
+/// It is still **re-checked** against the real limit rather than trusted. Most
+/// GPUs allow 8192–16384 px a side, so a 4000×3000 photo goes up whole and zoom
+/// is a bilinear magnify of real pixels; a worker that fitted to
+/// `SAFE_MAX_SIDE` before the device existed could in principle have made
+/// something this device cannot hold, and the fallback below is the answer.
+fn upload(ctx: &egui::Context, name: &str, f: &Frame, ready: Option<egui::ColorImage>) -> Texture {
     let max = ctx.input(|i| i.max_texture_side).max(1) as u32;
-    let shrunk = fit_within(f.width, f.height, &f.rgba, max);
-    let (tw, th, pixels) = match &shrunk {
-        Some(img) => (img.width(), img.height(), img.as_raw().as_slice()),
-        None => (f.width, f.height, f.rgba.as_slice()),
-    };
-    let image = egui::ColorImage::from_rgba_unmultiplied([tw as usize, th as usize], pixels);
+    let image = ready
+        .filter(|img| img.size[0] as u32 <= max && img.size[1] as u32 <= max)
+        .unwrap_or_else(|| {
+            let shrunk = crate::state::fit_within(f.width, f.height, &f.rgba, max);
+            let (tw, th, pixels) = match &shrunk {
+                Some(img) => (img.width(), img.height(), img.as_raw().as_slice()),
+                None => (f.width, f.height, f.rgba.as_slice()),
+            };
+            egui::ColorImage::from_rgba_unmultiplied([tw as usize, th as usize], pixels)
+        });
     let handle = ctx.load_texture(name, image, egui::TextureOptions::LINEAR);
     Texture {
         id: handle.id(),
         _handle: Some(handle),
         size: (f.width, f.height),
         orientation: f.orientation,
+        user: Orientation::Normal,
     }
-}
-
-/// Filtered downscale to fit `max` on the long side. `None` means it already
-/// fits — the overwhelmingly common case, and no copy.
-///
-/// Catmull-Rom rather than the M0 nearest-neighbour stand-in: this path only
-/// runs on images larger than the GPU's maximum texture side, which means the
-/// shrink is severe, which is precisely where point sampling aliases into
-/// glitter. It costs tens of milliseconds on an image that big, once.
-fn fit_within(w: u32, h: u32, rgba: &[u8], max: u32) -> Option<image::RgbaImage> {
-    if w <= max && h <= max {
-        return None;
-    }
-    let src = image::RgbaImage::from_raw(w, h, rgba.to_vec())?;
-    let scale = (max as f32 / w.max(h) as f32).min(1.0);
-    let (nw, nh) = (
-        ((w as f32 * scale) as u32).max(1),
-        ((h as f32 * scale) as u32).max(1),
-    );
-    log::debug!("image {w}x{h} exceeds the {max}px texture limit; showing {nw}x{nh}");
-    Some(image::imageops::resize(
-        &src,
-        nw,
-        nh,
-        image::imageops::FilterType::CatmullRom,
-    ))
 }
 
 /// The pre-decode frame: themed background plus the file name, so the window
@@ -10517,9 +11632,39 @@ fn draw_first_frame(painter: &egui::Painter, rect: egui::Rect, title: &str, erro
     }
 }
 
+/// The corner the *empty* ghost slab is drawn with — the same 8 the app's own
+/// plates use. A slab with a stand-in in it is drawn square instead: a stand-in
+/// is a picture, and this is the one place in the viewer a picture could have
+/// been given corners no other picture has.
+const GHOST_CORNER: u8 = 8;
+
+/// The shape a ghost slab should take, from the best thing known about the file:
+/// what the library can say about the document itself, and failing that the
+/// aspect of whatever stand-in was warmed for it.
+///
+/// `None` means **nothing is known**, and the answer to that is to draw nothing
+/// at all: a slab at a guessed aspect is a wrong picture of the file's shape,
+/// and it would move when the truth arrived.
+fn ghost_size(doc: Option<Vec2>, thumb: Option<&Texture>) -> Option<Vec2> {
+    doc.or_else(|| thumb.map(Texture::display_size))
+        .filter(|s| s.x > 0.0 && s.y > 0.0)
+}
+
 /// A file with no pixels yet, standing in at its own aspect: a quiet slab a
-/// step lighter than the background, exactly where the picture will land.
-fn draw_ghost(painter: &egui::Painter, rect: egui::Rect, content: Vec2, x_offset: f32) {
+/// step lighter than the background, exactly where the picture will land — with
+/// the warm lane's thumbnail drawn inside it when there is one.
+///
+/// The thumbnail is the whole point of the slab where one exists: a small blurry
+/// copy of the right picture reads as the file arriving, and an empty rectangle
+/// reads as the app thinking. No spinner either way; the slab is already the
+/// statement that something is coming.
+fn draw_ghost(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    content: Vec2,
+    x_offset: f32,
+    thumb: Option<&Texture>,
+) {
     let fitted = gesture::fit_size(content, Vec2::new(rect.width(), rect.height()));
     if fitted.x <= 0.0 {
         return;
@@ -10527,9 +11672,15 @@ fn draw_ghost(painter: &egui::Painter, rect: egui::Rect, content: Vec2, x_offset
     let centre = rect.center() + egui::vec2(x_offset, 0.0);
     painter.with_clip_rect(rect).rect_filled(
         egui::Rect::from_center_size(centre, egui::vec2(fitted.x, fitted.y)),
-        0,
+        if thumb.is_some() { 0 } else { GHOST_CORNER },
         egui::Color32::from_rgb(30, 30, 36),
     );
+    // Under the same fit as the slab, so the two coincide when the stand-in is
+    // the shape the document turned out to be — and letterbox inside it, over
+    // the slab, when it is not.
+    if let Some(tex) = thumb {
+        draw_item(painter, rect, tex, View::FIT, x_offset, 0.0, 1.0, None);
+    }
 }
 
 /// The page-shaped rectangle a vector document shows before its first raster
@@ -10587,7 +11738,9 @@ fn draw_item(
         .filter(|c| c.width() >= 1.0 && c.height() >= 1.0)
         .map(|c| [c.x0 / full.x, c.y0 / full.y, c.x1 / full.x, c.y1 / full.y])
         .unwrap_or([0.0, 0.0, 1.0, 1.0]);
-    push_oriented_quad(&mut mesh, placed, tex.orientation, tint, window);
+    // The file's tag and the edit's rotation, as one transform — the same
+    // composition `save::bake` makes on the way to a file (§6 M15).
+    push_oriented_quad(&mut mesh, placed, tex.effective(), tint, window);
     // Clip to the window so a zoomed or sliding image cannot paint over the
     // overlays' margins.
     painter.with_clip_rect(rect).add(egui::Shape::mesh(mesh));
@@ -10786,6 +11939,159 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
     use dlv_doc::AnimFrame;
+
+    /// A texture handle-free stand-in, for the sizing arithmetic that never
+    /// touches the GPU.
+    fn sized(width: u32, height: u32) -> Texture {
+        Texture {
+            _handle: None,
+            id: egui::TextureId::default(),
+            size: (width, height),
+            orientation: Orientation::Normal,
+            user: Orientation::Normal,
+        }
+    }
+
+    /// **A ghost slab is only ever drawn at a shape somebody knows.** What the
+    /// library can say about the document wins, because it is about the file
+    /// rather than about a thumbnail of it; the warmed stand-in's own aspect is
+    /// the fallback; and when nothing at all is known the answer is to draw
+    /// nothing, not to guess an aspect that would move when the truth landed.
+    #[test]
+    fn a_ghost_takes_the_shape_the_library_knows_and_otherwise_the_thumbnails() {
+        let thumb = sized(160, 90);
+        let probed = Vec2::new(1920.0, 1080.0);
+        assert_eq!(ghost_size(Some(probed), Some(&thumb)), Some(probed));
+        assert_eq!(ghost_size(Some(probed), None), Some(probed));
+        assert_eq!(
+            ghost_size(None, Some(&thumb)),
+            Some(Vec2::new(160.0, 90.0)),
+            "the thumbnail's aspect is still the file's aspect"
+        );
+        assert_eq!(ghost_size(None, None), None, "nothing known: draw nothing");
+        // A degenerate size is nothing known either — `fit_size` would divide by
+        // it, and a zero-width slab is not a stand-in for anything.
+        assert_eq!(ghost_size(Some(Vec2::new(0.0, 100.0)), None), None);
+        assert_eq!(ghost_size(None, Some(&sized(0, 0))), None);
+    }
+
+    /// **Arrowing back is free** (2026-08-10). The worker keeps the expensive
+    /// half of what it has read, keyed by the file *and its timestamp*, so the
+    /// most likely navigation there is — one file forward and one back — does
+    /// not pay for the same EXIF twice. A rewrite moves the timestamp and the
+    /// entry is dropped without anybody having to say so.
+    #[test]
+    fn the_meta_cache_holds_a_file_until_it_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.png");
+        let b = dir.path().join("b.png");
+        image::RgbaImage::from_pixel(4, 2, image::Rgba([1, 2, 3, 255]))
+            .save(&a)
+            .unwrap();
+        image::RgbaImage::from_pixel(2, 4, image::Rgba([4, 5, 6, 255]))
+            .save(&b)
+            .unwrap();
+
+        let mut cache = MetaCache::default();
+        // What the worker does with one job, in order: stat, look, read what is
+        // not there. The read is deliberately *outside* the lookup (the UI thread
+        // holds this cache's lock inside a frame), so the test spells it out too.
+        let read = |cache: &mut MetaCache, path: &Path| -> Held {
+            let stamp = stamp_of(path);
+            if let Some(held) = cache.held(path, stamp) {
+                return held;
+            }
+            let cheap = Meta::read_cheap(path);
+            cache.put(path, stamp, cheap.clone());
+            (cheap, None)
+        };
+
+        let (cheap, rich) = read(&mut cache, &a);
+        assert_eq!(cheap.format, "PNG");
+        assert!(rich.is_none(), "nothing rich asked yet");
+        cache.put_rich(&a, stamp_of(&a), RichMeta::default());
+
+        // Away and back: the same entry, expensive half and all.
+        read(&mut cache, &b);
+        let (_, rich) = read(&mut cache, &a);
+        assert!(rich.is_some(), "the EXIF was read a second time");
+        // …and the youngest is at the back, which is what the eviction order is.
+        assert_eq!(cache.entries.last().unwrap().path, a);
+        assert_eq!(cache.entries.len(), 2);
+
+        // Rewritten: a new timestamp is a new file as far as this is concerned.
+        std::thread::sleep(Duration::from_millis(20));
+        image::RgbaImage::from_pixel(8, 8, image::Rgba([9, 9, 9, 255]))
+            .save(&a)
+            .unwrap();
+        let (_, rich) = read(&mut cache, &a);
+        assert!(rich.is_none(), "a stale answer survived");
+        assert_eq!(cache.entries.len(), 2, "and the stale copy did not linger");
+
+        // Told outright — a rename, a trash, an overwrite the clock missed.
+        cache.forget(&a);
+        assert!(!cache.entries.iter().any(|e| e.path == a));
+
+        // The cap holds, oldest out first.
+        for i in 0..META_CACHE + 4 {
+            let path = dir.path().join(format!("f{i}.png"));
+            std::fs::write(&path, b"not a png").unwrap();
+            read(&mut cache, &path);
+        }
+        assert_eq!(cache.entries.len(), META_CACHE);
+        assert!(
+            cache.entries.last().unwrap().path.ends_with("f11.png"),
+            "the newest is the one that stayed"
+        );
+    }
+
+    /// **The hit the UI thread can take inside a frame** (2026-08-10) — the
+    /// second half of killing the info bar's flash.
+    ///
+    /// Asking on the navigation rather than on the draw was not enough: the ask
+    /// still went to a worker and came back on the *next* wake-up, so a hit and a
+    /// miss cost the same one blank frame. This lookup is by **name alone**,
+    /// because the timestamp is a `stat` and there is a frame being drawn — a
+    /// file that changed under the app is one frame stale here and corrected by
+    /// the ask that is running in parallel.
+    #[test]
+    fn the_ui_thread_reads_the_meta_cache_by_name_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.png");
+        image::RgbaImage::from_pixel(4, 2, image::Rgba([1, 2, 3, 255]))
+            .save(&a)
+            .unwrap();
+
+        let mut cache = MetaCache::default();
+        assert!(cache.any(&a).is_none(), "nothing read, nothing to hand over");
+
+        let stamp = stamp_of(&a);
+        cache.put(&a, stamp, Meta::read_cheap(&a));
+        let (cheap, rich) = cache.any(&a).expect("the cheap half is enough to draw");
+        assert_eq!(cheap.format, "PNG");
+        assert!(rich.is_none(), "a cheap-only entry still owes its EXIF");
+
+        // The expensive half joins it, and the peek hands over both — which is
+        // what makes a `Shift+I` panel land whole on an arrow key back.
+        cache.put_rich(&a, stamp, RichMeta::default());
+        assert!(cache.any(&a).expect("held").1.is_some());
+
+        // Rewritten under the app: no `stat` here, so this is deliberately the
+        // answer from a moment ago rather than no answer at all.
+        std::thread::sleep(Duration::from_millis(20));
+        image::RgbaImage::from_pixel(8, 8, image::Rgba([9, 9, 9, 255]))
+            .save(&a)
+            .unwrap();
+        assert!(
+            cache.any(&a).is_some(),
+            "a stale fact beats a bar that is not drawn"
+        );
+        // …and the worker's own lookup, which does stat, is what corrects it.
+        assert!(cache.held(&a, stamp_of(&a)).is_none());
+
+        cache.forget(&a);
+        assert!(cache.any(&a).is_none());
+    }
 
     fn animation(n: usize) -> Arc<Animation> {
         Arc::new(Animation {

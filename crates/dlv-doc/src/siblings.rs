@@ -127,9 +127,17 @@ pub struct Siblings {
 }
 
 impl Siblings {
-    /// Build the sibling list around `path`. `path` is always present, even
-    /// when its extension is not in [`OPENABLE_EXTENSIONS`] — it opened, so it
-    /// is openable, whatever the name claims.
+    /// Build the sibling list around `path`, reading the directory **on this
+    /// thread**. `path` is always present, even when its extension is not in
+    /// [`OPENABLE_EXTENSIONS`] — it opened, so it is openable, whatever the name
+    /// claims.
+    ///
+    /// The viewer does not call this any more: a `read_dir` plus a Unicode-fold
+    /// sort of 20 000 names is not something the window may wait for, so the app
+    /// starts on [`Self::single`] and [`Self::adopt`]s the listing when the scan
+    /// worker delivers it (`dlv-app`'s `state::spawn_scan_worker`). It stays as
+    /// the synchronous statement of what that listing *is*, and is what the
+    /// tests below build from.
     pub fn for_file(path: &Path) -> Siblings {
         let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         let dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
@@ -153,12 +161,38 @@ impl Siblings {
         }
     }
 
-    /// A one-file list, for the degenerate case (no readable directory).
+    /// A one-file list: the degenerate case (no readable directory), and — since
+    /// the scan moved to a worker — **what every session starts on**. One file
+    /// is a viewer that can already draw, zoom, edit and save; the only thing it
+    /// cannot do is `←`/`→`, for the few milliseconds until [`Self::adopt`].
     pub fn single(path: &Path) -> Siblings {
         Siblings {
             files: vec![path.to_path_buf()],
             index: 0,
         }
+    }
+
+    /// Fold in a listing that arrived from the scan worker, **keeping the file
+    /// on screen selected**.
+    ///
+    /// The selection is held by identity, not by number — the same rule
+    /// [`Self::add`] follows, and for a stronger reason here: the incoming list
+    /// is a whole directory and the current index is a position in a list of
+    /// one. A current file the scan did not see (an unopenable extension, or a
+    /// file written since) joins the listing exactly as [`Self::for_file`] would
+    /// have put it there. An empty list, or a current file that has since gone,
+    /// keeps what is held: a listing is not worth losing the picture over.
+    pub fn adopt(&mut self, mut files: Vec<PathBuf>) {
+        let Some(current) = self.files.get(self.index).cloned() else {
+            return;
+        };
+        if !files.iter().any(|p| p == &current) {
+            files.push(current.clone());
+            // `list` already sorts; only the push can put a name out of place.
+            sort(&mut files);
+        }
+        self.index = files.iter().position(|p| p == &current).unwrap_or(0);
+        self.files = files;
     }
 
     pub fn len(&self) -> usize {
@@ -231,13 +265,31 @@ impl Siblings {
     }
 
     /// Re-point at `path` (after a rename), keeping the list otherwise intact.
-    /// Falls back to a full rebuild when `path` is not a member.
+    ///
+    /// A path that is not a member **joins** the list at its sorted position
+    /// rather than triggering a rebuild. The rebuild is what this used to do,
+    /// and it was a `read_dir` on the event loop for the one thing it is
+    /// certainly not needed for: the name the user just typed is the only entry
+    /// that changed, and it is right here.
     pub fn rebind(&mut self, path: &Path) {
         let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-        match self.files.iter().position(|p| p == &path) {
-            Some(i) => self.index = i,
-            None => *self = Siblings::for_file(&path),
+        if let Some(i) = self.files.iter().position(|p| p == &path) {
+            self.index = i;
+            return;
         }
+        self.files.push(path.clone());
+        sort(&mut self.files);
+        self.index = self.files.iter().position(|p| p == &path).unwrap_or(0);
+    }
+
+    /// A rename: the current entry leaves the listing under its old name and
+    /// rejoins it under the new one, still selected. Two edits to a list that is
+    /// already in hand — no directory read, which is the whole point.
+    pub fn replace_current(&mut self, path: &Path) {
+        if self.index < self.files.len() {
+            self.files.remove(self.index);
+        }
+        self.rebind(path);
     }
 
     /// Drop the current entry (after a trash) and land on what takes its
@@ -561,14 +613,78 @@ mod tests {
         assert_eq!(s.remove_current().map(file_name), Some("c.png".to_string()));
     }
 
+    /// `rebind` selects a name that is not in the list by *adding* it — it no
+    /// longer re-reads the directory, so the name it left behind is still there.
+    /// A rename wants both halves, which is what `replace_current` is for.
     #[test]
-    fn rebind_follows_a_rename() {
+    fn rebind_adds_a_name_it_does_not_know_without_reading_the_directory() {
         let dir = dir_with(&["a.png", "b.png"]);
         let mut s = Siblings::for_file(&dir.path().join("a.png"));
         std::fs::rename(dir.path().join("a.png"), dir.path().join("z.png")).expect("rename");
         s.rebind(&dir.path().join("z.png"));
         assert_eq!(s.current().map(file_name), Some("z.png".to_string()));
-        assert_eq!(names(s.files()), vec!["b.png", "z.png"]);
+        assert_eq!(names(s.files()), vec!["a.png", "b.png", "z.png"]);
+    }
+
+    /// A rename, as the app performs it: the old name goes, the new one takes
+    /// its sorted place, and it is what is on screen afterwards.
+    #[test]
+    fn replace_current_swaps_one_name_for_another_and_stays_on_it() {
+        let dir = dir_with(&["a.png", "b.png", "m.png"]);
+        let mut s = Siblings::for_file(&dir.path().join("m.png"));
+        assert_eq!(s.index(), 2);
+        std::fs::rename(dir.path().join("m.png"), dir.path().join("aa.png")).expect("rename");
+        s.replace_current(&dir.path().join("aa.png"));
+        assert_eq!(names(s.files()), vec!["a.png", "aa.png", "b.png"]);
+        assert_eq!(s.current().map(file_name), Some("aa.png".to_string()));
+    }
+
+    /// The listing lands from the scan worker while a one-file session is
+    /// already on screen: the file that is showing stays showing, and `←`/`→`
+    /// start working. The index it lands on is the one a synchronous
+    /// `for_file` would have produced.
+    #[test]
+    fn an_adopted_listing_keeps_the_file_on_screen_current() {
+        let dir = dir_with(&["a.png", "m.png", "z.png"]);
+        let opened = dir.path().join("m.png");
+        let mut s = Siblings::single(&opened);
+        assert_eq!(s.len(), 1);
+        assert!(s.next_file().is_none(), "nowhere to go before the listing");
+
+        s.adopt(list(dir.path()));
+        assert_eq!(names(s.files()), vec!["a.png", "m.png", "z.png"]);
+        assert_eq!(s.index(), Siblings::for_file(&opened).index());
+        assert_eq!(s.current().map(file_name), Some("m.png".to_string()));
+        assert_eq!(s.next_file().map(file_name), Some("z.png".to_string()));
+    }
+
+    /// A listing the current file is not in still has to contain it — the same
+    /// rule `for_file` follows, and the case is the same one: it opened, so it
+    /// is openable, whatever its extension says.
+    #[test]
+    fn an_adopted_listing_makes_room_for_a_current_file_it_did_not_see() {
+        let dir = dir_with(&["a.png", "mystery.blob", "z.png"]);
+        let opened = dir.path().join("mystery.blob");
+        let mut s = Siblings::single(&opened);
+        s.adopt(list(dir.path()));
+        assert_eq!(names(s.files()), vec!["a.png", "mystery.blob", "z.png"]);
+        assert_eq!(s.index(), 1);
+    }
+
+    /// An empty listing, and a listing that lands on an empty session: neither
+    /// is worth losing what is on screen over.
+    #[test]
+    fn adopting_never_takes_the_current_file_away() {
+        let dir = dir_with(&["only.png"]);
+        let opened = dir.path().join("only.png");
+        let mut s = Siblings::single(&opened);
+        s.adopt(Vec::new());
+        assert_eq!(names(s.files()), vec!["only.png"]);
+        assert_eq!(s.current().map(file_name), Some("only.png".to_string()));
+
+        let mut empty = Siblings::empty();
+        empty.adopt(list(dir.path()));
+        assert!(empty.is_empty(), "a blank window has no file to anchor on");
     }
 
     fn file_name(p: &Path) -> String {

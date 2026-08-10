@@ -12,17 +12,39 @@
 //! - **Video and audio** do *not* decode here at all. The worker probes them
 //!   and hands back a [`TemporalInfo`]; the pixels come from the dv-playback
 //!   controller on the main thread, which owns the GPU.
-//! - **Preload is stills-only.** Warming a neighbour must never spin up a
-//!   decoder, an audio device or a waveform pass for a file nobody is looking
-//!   at — a folder of 4K video would have three decoders running to show one.
-//!   A preloaded non-still is classified, recorded as *deferred*, and dropped;
-//!   navigating to it re-requests it for real.
+//! - **Only stills are decoded on spec.** Warming a neighbour must never spin
+//!   up a decoder, an audio device or a waveform pass for a file nobody is
+//!   looking at — a folder of 4K video would have three decoders running to
+//!   show one.
+//!
+//! What a non-still neighbour gets instead is [`warm_neighbour`]'s **cheap
+//! pass** (2026-08-10), because "nothing" turned out to be too strict: the
+//! keystroke onto a video was paying for a probe and the keystroke onto a PDF
+//! for a page render, and both are things a warm lane can do without opening
+//! anything that plays. A video's probe is cached as a [`Doc::Temporal`] exactly
+//! as a navigation would have cached it, and a video's yazi thumbnail and a
+//! PDF's first page are cached as **stand-ins** ([`ThumbCache`]) — small
+//! pictures the app draws in the neighbour slot during a swipe and crossfades
+//! out of when the real thing lands. The pass is made once per file per visit;
+//! the `Deferred` that ends it is the record ([`warm_admits`]).
+//!
+//! The 2026-08-10 threading pass moved four more things off the threads that
+//! could not afford them. **Decode is a pool of [`DECODE_WORKERS`] with two
+//! lanes** ([`Queues`]), because one worker served in arrival order meant a
+//! keystroke waiting behind a speculative warm. **The waveform** is its own
+//! thread rather than the tail of a decode, because it is a whole second audio
+//! pass and every later navigation used to queue behind it. **The premultiply
+//! and the oversized-image downscale** happen here, so the frame that shows a
+//! picture only hands the GPU a buffer ([`Msg::Ready`]). And **the directory
+//! scan** is a worker too ([`Msg::Siblings`]): the window must not wait on a
+//! 20 000-file `read_dir`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, OnceLock};
-use std::time::Instant;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use dlv_doc::vector::{self, VectorInfo};
 use dlv_doc::{Animation, DocKind, Orientation, Still};
@@ -64,6 +86,14 @@ pub struct TemporalInfo {
     pub fps: (u32, u32),
     /// The container's chapters, in source order; empty for most files.
     pub chapters: Arc<[dv_media::Chapter]>,
+    /// What the info bar calls this file — "H264 / AAC" — kept from the probe
+    /// that opened it.
+    ///
+    /// A/V is the one thing no magic sniffer names, and `meta.rs` used to
+    /// answer that by running `dv_media::probe` **again** on the info thread:
+    /// a second ffmpeg open of a file this probe had already opened, for a
+    /// string this probe already had. It rides here instead.
+    pub codecs: Option<String>,
 }
 
 /// A decoded document, whatever kind it turned out to be.
@@ -122,18 +152,50 @@ pub type Waker = Arc<dyn Fn() + Send + Sync>;
 
 /// What a worker sends back to the event loop.
 pub enum Msg {
-    /// T1: yazi's cached preview, decoded. Orientation is already baked in by
-    /// yazi, so this is always upright.
-    Placeholder(PathBuf, Frame),
+    /// T1: a **stand-in** for a file with no pixels on screen yet — yazi's
+    /// cached preview, decoded, or a warmed PDF's first page. Orientation is
+    /// already baked in by whoever wrote it, so this is always upright.
+    ///
+    /// Shared rather than owned: [`Library::poll`] keeps a copy in
+    /// [`ThumbCache`] on the way past, so the same pixels serve the crossfade
+    /// now and the neighbour slot on the next swipe.
+    Placeholder(PathBuf, Arc<Frame>),
     /// T3: the real thing.
     Loaded(PathBuf, Doc),
+    /// A still's **upload-ready** pixels: premultiplied, and already fitted to
+    /// the device's texture limit. Sent just before the [`Msg::Loaded`] it
+    /// belongs to, and swallowed by [`Library::poll`] — the app never sees this
+    /// variant as a message, it takes the image out of
+    /// [`Library::take_ready`] when it uploads.
+    Ready(PathBuf, egui::ColorImage),
     /// An audio file's peaks, which take a full decode pass and so arrive
     /// after the file itself is already on screen (§4.6).
     Waveform(PathBuf, Arc<Waveform>),
     /// A vector page, rasterized at the size the app asked for (§4.4).
     Page(PathBuf, PageRaster),
-    /// Classified during a *preload* and deliberately not decoded: temporal
-    /// media is too heavy to warm speculatively.
+    /// The folder this file lives in, listed and sorted off the event loop.
+    /// The `PathBuf` is the file the scan was *asked about*, so the app can
+    /// tell a listing for what is on screen from one for a folder it has since
+    /// left.
+    Siblings(PathBuf, Vec<PathBuf>),
+    /// A clipboard copy finished (`fileops::copy_async`). `quit` is the
+    /// screenshot session's Enter: copy, then close the window.
+    Clipboard {
+        result: crate::fileops::OpResult,
+        quit: bool,
+    },
+    /// `gio trash` finished. `Ok` carries the `trash:///…` URI the undo wants,
+    /// which cannot be known until the file is actually in the trash — the
+    /// toast went up before that (`App::trash` says why).
+    Trashed(PathBuf, Result<Option<String>, String>),
+    /// `gio trash --restore` finished, for the file it was asked about.
+    Untrashed(PathBuf, Result<(), String>),
+    /// Classified during a *preload*, given [`warm_neighbour`]'s cheap pass, and
+    /// deliberately **not decoded**: temporal media and vector documents are too
+    /// heavy to open speculatively.
+    ///
+    /// It is also the record that the pass has been made, which is what stops
+    /// the next arrow key making it again ([`warm_admits`]).
     Deferred(PathBuf, DocKind),
     /// Terminal for this file: nothing more will arrive.
     Failed(PathBuf, String),
@@ -144,17 +206,219 @@ pub enum Msg {
 /// evicted just to be fetched again by the next arrow key.
 const CACHE_CAPACITY: usize = 3;
 
-/// One job for the decode worker.
-struct Request {
-    path: PathBuf,
-    /// True when this file is only being warmed for a possible navigation.
-    preload: bool,
+/// How many stand-ins to hold. Four: the file on screen and the two either
+/// side, plus one spare so the entry for the file just *left* outlives the
+/// keep-set recomputed the moment it stops being a neighbour.
+///
+/// They are small on purpose — a yazi thumbnail is a few hundred kilobytes and
+/// a page warmed at [`DEFAULT_FIT`] is about two megabytes — which is the whole
+/// reason a cache of them is affordable where a cache of decoders is not.
+const THUMB_CAPACITY: usize = 4;
+
+/// How many decode workers. Two, deliberately modest: the same machine is
+/// running ffmpeg's decode threads, the vector worker and the bake's row bands,
+/// and a third classifier would be taking cores off the playback this is meant
+/// to leave room for. Two is what it takes for a *running* preload to stop
+/// being able to hold up a keystroke.
+const DECODE_WORKERS: usize = 2;
+
+/// The texture limit a still is fitted to before the device has said what its
+/// real one is — the first decode starts before wgpu has picked an adapter
+/// (§4.1), so for a moment there is nobody to ask.
+///
+/// Every GPU wgpu will talk to on Linux allows at least this (it is wgpu's own
+/// downlevel default), so an image that fits inside it needs no decision at
+/// all. One that does not is left alone until the UI thread, which by the time
+/// it draws knows the truth. See [`prepare_texture`].
+const SAFE_MAX_SIDE: u32 = 8192;
+
+/// How long the singleton warm-up waits before touching pdfium and resvg. The
+/// cold-start budget §4.1 protects is 250 ms; this is comfortably past it, so
+/// the warm-up cannot be the reason the first picture is late.
+const WARM_DELAY: Duration = Duration::from_millis(500);
+
+/// The decode queues: the file being *looked at*, and the neighbours being
+/// warmed on spec.
+///
+/// Two deques rather than one channel, because a channel's only priority is
+/// arrival order and arrival order is exactly wrong here. The neighbours of the
+/// *previous* file are queued a whole keystroke before the next `→`, so a
+/// single queue hands a worker a speculative warm while the file the user is
+/// looking at waits behind it. A worker always drains `urgent` first.
+///
+/// A preload that is already *inside* a worker cannot be preempted — that is
+/// what the second worker is for. A queued one can never be taken ahead of a
+/// queued request, which is the guarantee that matters.
+#[derive(Default)]
+struct Queues {
+    /// Files someone is looking at. Drained first, always.
+    urgent: VecDeque<PathBuf>,
+    /// Neighbours, warmed in case navigation lands on them.
+    warm: VecDeque<PathBuf>,
+    /// The library is gone; the workers may stop parking and exit.
+    closed: bool,
 }
 
-/// The decode side of the app: a request channel out, results in, and a small
+/// The two lanes, the doorbell the workers park on, and the one fact the app
+/// has to tell them.
+#[derive(Default)]
+struct Decode {
+    queues: Mutex<Queues>,
+    ready: Condvar,
+    /// The device's maximum texture side, published by the app once there is a
+    /// device to ask. 0 means "not yet" — see [`SAFE_MAX_SIDE`].
+    max_side: AtomicU32,
+}
+
+impl Decode {
+    fn push(&self, path: PathBuf, preload: bool) {
+        let mut queues = self.lock();
+        if preload {
+            queues.warm.push_back(path);
+        } else {
+            queues.urgent.push_back(path);
+        }
+        drop(queues);
+        self.ready.notify_one();
+    }
+
+    /// A warm neighbour someone has just navigated to: it changes lanes rather
+    /// than waiting behind the rest of the warms. `true` when it was still
+    /// queued — `false` means a worker already has it, and a running job cannot
+    /// be preempted.
+    fn promote(&self, path: &Path) -> bool {
+        let mut queues = self.lock();
+        let Some(i) = queues.warm.iter().position(|p| p == path) else {
+            return false;
+        };
+        let path = queues.warm.remove(i).unwrap_or_else(|| path.to_path_buf());
+        queues.urgent.push_back(path);
+        true
+    }
+
+    /// The next job and whether it is speculative, parking until there is one.
+    /// `None` means the library is gone and the worker should exit.
+    fn take(&self) -> Option<(PathBuf, bool)> {
+        let mut queues = self.lock();
+        loop {
+            if let Some(path) = queues.urgent.pop_front() {
+                return Some((path, false));
+            }
+            if let Some(path) = queues.warm.pop_front() {
+                return Some((path, true));
+            }
+            if queues.closed {
+                return None;
+            }
+            queues = match self.ready.wait(queues) {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+        }
+    }
+
+    fn close(&self) {
+        self.lock().closed = true;
+        self.ready.notify_all();
+    }
+
+    /// The published texture limit, or `None` while there is no device.
+    fn max_side(&self) -> Option<u32> {
+        match self.max_side.load(Ordering::Relaxed) {
+            0 => None,
+            n => Some(n),
+        }
+    }
+
+    /// A poisoned queue is recovered rather than propagated: what it guards is
+    /// two lists of paths, and refusing to decode anything for the rest of the
+    /// session because one decode panicked would be the worse failure.
+    fn lock(&self) -> std::sync::MutexGuard<'_, Queues> {
+        self.queues.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// The **stand-ins**, newest first: one small picture per path for a file whose
+/// real pixels are not here yet.
+///
+/// Keyed by path *and* mtime, because the two things that fill it are both
+/// derived from bytes on disk — yazi's thumbnail and a warmed page render — and
+/// an overwrite (§6 M7) leaves both of them showing the file as it was. A key
+/// that has moved is a miss, which costs one plain frame.
+///
+/// Eviction is by age past [`THUMB_CAPACITY`], and [`Library::prune`] retains
+/// the same `{0, ±1}` keep-set the neighbour textures use, so in practice the
+/// cap is a ceiling and not a policy.
+#[derive(Default)]
+struct ThumbCache {
+    entries: VecDeque<(PathBuf, Option<SystemTime>, Arc<Frame>)>,
+}
+
+impl ThumbCache {
+    fn put(&mut self, path: PathBuf, frame: Arc<Frame>) {
+        let mtime = modified(&path);
+        self.entries.retain(|(p, _, _)| *p != path);
+        self.entries.push_front((path, mtime, frame));
+        self.entries.truncate(THUMB_CAPACITY);
+    }
+
+    /// The stand-in for `path`, if it is still about the bytes on disk.
+    fn get(&self, path: &Path) -> Option<&Arc<Frame>> {
+        let (_, mtime, frame) = self.entries.iter().find(|(p, _, _)| p == path)?;
+        (*mtime == modified(path)).then_some(frame)
+    }
+
+    fn retain(&mut self, keep: &[PathBuf]) {
+        self.entries.retain(|(p, _, _)| keep.contains(p));
+    }
+
+    fn forget(&mut self, path: &Path) {
+        self.entries.retain(|(p, _, _)| p != path);
+    }
+}
+
+/// **The warm lane's admission rule**, as one answer that can be read in one
+/// place — and asked without a worker pool draining the queue behind it.
+///
+/// - `warmed` — a pass has already been made for this path (`Library::deferred`,
+///   which only a real request clears). Once is the whole budget: a folder of
+///   video would otherwise re-probe both neighbours on every arrow key.
+/// - `cached` — what the library already holds for it.
+/// - `stand_in` — whether a stand-in for it is already held.
+fn warm_admits(warmed: bool, cached: Option<&Doc>, stand_in: bool) -> bool {
+    if warmed {
+        return false;
+    }
+    match cached {
+        // Nothing here yet: the ordinary warm — a still decodes in full,
+        // anything else gets [`warm_neighbour`]'s cheap pass.
+        None => true,
+        // A **heavy** doc holds no pixels on this side at all, so a warm pass
+        // still has a stand-in to fetch for it. That is what makes arrowing back
+        // to the video or the PDF you just left as cheap as arrowing onto it the
+        // first time — no second cache, no snapshot-on-close.
+        Some(Doc::Temporal(_) | Doc::Vector(_)) => !stand_in,
+        // The pixels are already here; there is nothing left to warm.
+        Some(_) => false,
+    }
+}
+
+/// A file's modification time, or `None` for anything unreadable — which
+/// compares equal to itself, so a file that has gone away is not spuriously a
+/// key change.
+fn modified(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).ok()?.modified().ok()
+}
+
+/// The decode side of the app: two priority lanes out, results in, and a small
 /// cache of what has already been decoded.
 pub struct Library {
-    requests: Sender<Request>,
+    decode: Arc<Decode>,
+    /// The directory-scan worker's queue (§item 4).
+    scans: Sender<PathBuf>,
+    /// The channel the workers answer on, kept so the transient threads the app
+    /// spawns for a trash or a clipboard copy can answer on it too.
+    msgs: Sender<Msg>,
     /// The vector worker's queue. Separate from the decode worker's because a
     /// 4× page render must never sit behind a speculative still preload — and
     /// because pdfium has to stay on one thread for its whole life (`pdf.rs`).
@@ -162,11 +426,26 @@ pub struct Library {
     rx: Receiver<Msg>,
     waker: Arc<OnceLock<Waker>>,
     cache: HashMap<PathBuf, Doc>,
+    /// Upload-ready pixels for the stills in `cache`, until the frame that
+    /// shows them takes them ([`Library::take_ready`]).
+    ///
+    /// One extra copy of a still, for as long as it has not reached the GPU.
+    /// It is bounded by the same three-entry cache everything else here is, and
+    /// what it buys is the ~20 ms premultiply of a 24 MP photograph off the
+    /// frame that was supposed to draw it.
+    ready: HashMap<PathBuf, egui::ColorImage>,
+    /// Stand-ins for the files with no pixels here — see [`ThumbCache`].
+    thumbs: ThumbCache,
     waveforms: HashMap<PathBuf, Arc<Waveform>>,
     /// Requested and not yet answered — so a repeated navigation does not
-    /// queue the same decode twice.
+    /// queue the same decode twice. Main-thread only, like the rest of this
+    /// bookkeeping: the workers own no state but the queues, which is what
+    /// keeps a pool as easy to reason about as the one worker was.
     in_flight: HashSet<PathBuf>,
-    /// Classified by a preload and skipped on purpose (temporal media).
+    /// Warmed by a preload and not decoded — and, because that is the same
+    /// thing, the record that a file's warm pass has been *spent*
+    /// ([`warm_admits`]). Cleared by [`Library::request`]: looking at a file is
+    /// what makes it worth warming again once it is left behind.
     deferred: HashMap<PathBuf, DocKind>,
     failed: HashMap<PathBuf, String>,
 }
@@ -182,22 +461,36 @@ impl Library {
     /// of the one moment §4.1 exists to protect.
     pub fn start(first: Option<&Path>) -> Library {
         let (msg_tx, rx) = mpsc::channel();
-        let (requests, req_rx) = mpsc::channel::<Request>();
         let (vectors, vec_rx) = mpsc::channel::<VecRequest>();
+        let (scans, scan_rx) = mpsc::channel::<PathBuf>();
         let waker: Arc<OnceLock<Waker>> = Arc::new(OnceLock::new());
+        let decode = Arc::new(Decode::default());
 
         if let Some(first) = first {
             spawn_placeholder(first.to_path_buf(), msg_tx.clone(), waker.clone());
         }
         spawn_vector_worker(vec_rx, msg_tx.clone(), waker.clone());
-        spawn_worker(req_rx, msg_tx, vectors.clone(), waker.clone());
+        spawn_scan_worker(scan_rx, msg_tx.clone(), waker.clone());
+        for _ in 0..DECODE_WORKERS {
+            spawn_worker(
+                decode.clone(),
+                msg_tx.clone(),
+                vectors.clone(),
+                waker.clone(),
+            );
+        }
+        spawn_warmup();
 
         let mut lib = Library {
-            requests,
+            decode,
+            scans,
+            msgs: msg_tx,
             vectors,
             rx,
             waker,
             cache: HashMap::new(),
+            ready: HashMap::new(),
+            thumbs: ThumbCache::default(),
             waveforms: HashMap::new(),
             in_flight: HashSet::new(),
             deferred: HashMap::new(),
@@ -205,6 +498,7 @@ impl Library {
         };
         if let Some(first) = first {
             lib.request(first);
+            lib.scan(first);
         }
         lib
     }
@@ -222,35 +516,87 @@ impl Library {
         self.waker.clone()
     }
 
+    /// The channel the workers answer on, for the transient threads the app
+    /// runs a trash or a clipboard copy on (`fileops`). They are the app's
+    /// threads, not the library's, but there is one doorbell and one inbox and
+    /// they belong here.
+    pub fn sender(&self) -> Sender<Msg> {
+        self.msgs.clone()
+    }
+
+    /// Tell the workers how large a texture this device can hold, so the
+    /// downscale of an oversized image happens there rather than inside a frame
+    /// (§item 3). Called every frame; it is one relaxed store of a number that
+    /// never changes after the first.
+    pub fn set_max_texture_side(&self, max: u32) {
+        if max > 0 && self.decode.max_side.load(Ordering::Relaxed) != max {
+            self.decode.max_side.store(max, Ordering::Relaxed);
+        }
+    }
+
+    /// List `path`'s folder on the scan worker. The answer is
+    /// [`Msg::Siblings`], tagged with this same path.
+    pub fn scan(&self, path: &Path) {
+        let _ = self.scans.send(path.to_path_buf());
+    }
+
+    /// The upload-ready pixels for `path`, if a worker made some. Taken, not
+    /// borrowed: the next thing that happens to them is `load_texture`, and
+    /// holding a second copy after that would be holding it for nothing.
+    pub fn take_ready(&mut self, path: &Path) -> Option<egui::ColorImage> {
+        self.ready.remove(path)
+    }
+
     /// Ask for `path` unless it is already decoded, already queued, or already
     /// known to be undecodable. A file that a *preload* deferred is asked for
     /// again here: this call means someone is looking at it.
     pub fn request(&mut self, path: &Path) {
         self.deferred.remove(path);
-        self.send(path, false);
-    }
-
-    /// Warm `path` in case navigation lands on it. Stills only — see the
-    /// module docs.
-    pub fn preload(&mut self, path: &Path) {
-        if self.deferred.contains_key(path) {
+        if self.cache.contains_key(path) || self.failed.contains_key(path) {
             return;
         }
-        self.send(path, true);
+        self.enqueue(path, false);
     }
 
-    fn send(&mut self, path: &Path, preload: bool) {
-        if self.cache.contains_key(path)
-            || self.in_flight.contains(path)
-            || self.failed.contains_key(path)
-        {
+    /// Warm `path` in case navigation lands on it.
+    ///
+    /// A still is decoded in full. Everything else gets [`warm_neighbour`]'s
+    /// cheap pass instead — and gets it **once**: `deferred` doubles as the
+    /// record that the pass has been made, and only a real [`Library::request`]
+    /// clears it. Without that a folder of video would re-probe both
+    /// neighbours on every arrow key.
+    pub fn preload(&mut self, path: &Path) {
+        let admit = warm_admits(
+            self.deferred.contains_key(path),
+            self.cache.get(path),
+            self.thumbs.get(path).is_some(),
+        );
+        if !admit || self.failed.contains_key(path) {
+            return;
+        }
+        self.enqueue(path, true);
+    }
+
+    /// The stand-in for `path` — a yazi thumbnail or a warmed first page —
+    /// while its real pixels are elsewhere or nowhere.
+    pub fn thumb(&self, path: &Path) -> Option<Arc<Frame>> {
+        self.thumbs.get(path).cloned()
+    }
+
+    /// Put `path` in a lane, unless a worker already has it.
+    fn enqueue(&mut self, path: &Path, preload: bool) {
+        if self.in_flight.contains(path) {
+            // Already queued, or already inside a worker. If it is queued as a
+            // *warm* and this is the real ask, it changes lanes — which is also
+            // what stops a navigation onto a just-preloaded video from being
+            // answered with the `Deferred` the preload policy would have sent.
+            if !preload {
+                self.decode.promote(path);
+            }
             return;
         }
         self.in_flight.insert(path.to_path_buf());
-        let _ = self.requests.send(Request {
-            path: path.to_path_buf(),
-            preload,
-        });
+        self.decode.push(path.to_path_buf(), preload);
     }
 
     /// Ask the vector worker for one page at an exact pixel size (§4.4). The
@@ -268,6 +614,8 @@ impl Library {
     /// bytes behind that name are not what we decoded.
     pub fn forget(&mut self, path: &Path) {
         self.cache.remove(path);
+        self.ready.remove(path);
+        self.thumbs.forget(path);
         self.waveforms.remove(path);
         self.failed.remove(path);
         self.deferred.remove(path);
@@ -317,6 +665,12 @@ impl Library {
                     self.cache.insert(path.clone(), doc.clone());
                     out.push(Msg::Loaded(path, doc));
                 }
+                // Not a message the app handles — it is the *pixels* for the
+                // `Loaded` right behind it, parked where the upload will find
+                // them.
+                Msg::Ready(path, image) => {
+                    self.ready.insert(path, image);
+                }
                 Msg::Waveform(path, w) => {
                     self.waveforms.insert(path.clone(), w.clone());
                     out.push(Msg::Waveform(path, w));
@@ -334,7 +688,14 @@ impl Library {
                     self.failed.insert(path.clone(), e.clone());
                     out.push(Msg::Failed(path, e));
                 }
-                placeholder => out.push(placeholder),
+                // Filed on the way past: the app wants it *now* if it is the
+                // file on screen, and the neighbour slot wants it later either
+                // way.
+                Msg::Placeholder(path, frame) => {
+                    self.thumbs.put(path.clone(), frame.clone());
+                    out.push(Msg::Placeholder(path, frame));
+                }
+                other => out.push(other),
             }
         }
         (out, got)
@@ -344,15 +705,30 @@ impl Library {
     /// is three entries; this is a retain, not an LRU.
     pub fn prune(&mut self, keep: &[PathBuf]) {
         self.waveforms.retain(|p, _| keep.contains(p));
+        // The warm artifacts follow the same keep-set as the textures made from
+        // them: a stand-in for a file two away is a picture nothing can reveal.
+        self.thumbs.retain(keep);
         if self.cache.len() <= CACHE_CAPACITY {
             return;
         }
         self.cache.retain(|p, _| keep.contains(p));
+        // The ready copies follow the cache exactly — a still nobody is going
+        // to draw has no texture to be made ready for.
+        self.ready.retain(|p, _| keep.contains(p));
+    }
+}
+
+impl Drop for Library {
+    /// The workers park on a condvar rather than on a channel now, so closing
+    /// the library has to say so out loud — a `Sender` going away used to be
+    /// the whole message.
+    fn drop(&mut self) {
+        self.decode.close();
     }
 }
 
 /// Ring the event loop's doorbell, if it has been hung yet.
-fn wake(waker: &Arc<OnceLock<Waker>>) {
+pub(crate) fn wake(waker: &Arc<OnceLock<Waker>>) {
     if let Some(w) = waker.get() {
         w();
     }
@@ -363,33 +739,136 @@ fn wake(waker: &Arc<OnceLock<Waker>>) {
 fn spawn_placeholder(path: PathBuf, tx: Sender<Msg>, waker: Arc<OnceLock<Waker>>) {
     std::thread::spawn(move || {
         let t = Instant::now();
-        let Some(bytes) = dlv_doc::yazi_cache::lookup(&path) else {
+        let Some(frame) = yazi_thumb(&path) else {
             log::debug!("yazi placeholder: miss ({:?})", t.elapsed());
             return;
         };
-        let Ok(img) = image::load_from_memory(&bytes) else {
-            log::debug!("yazi placeholder: cached file is not an image");
-            return;
-        };
-        let rgba = img.to_rgba8();
         log::info!(
             "t+{:>6.1}ms  placeholder-decoded  {}x{}",
             crate::since_start_ms(),
-            rgba.width(),
-            rgba.height()
+            frame.width,
+            frame.height
         );
-        let _ = tx.send(Msg::Placeholder(
-            path,
-            Frame {
-                width: rgba.width(),
-                height: rgba.height(),
-                rgba: rgba.into_raw(),
-                orientation: Orientation::Normal,
-                kind: DocKind::Still,
-            },
-        ));
+        let _ = tx.send(Msg::Placeholder(path, Arc::new(frame)));
         wake(&waker);
     });
+}
+
+/// yazi's cached preview for `path`, decoded. `None` for every kind of miss —
+/// no cache dir, no entry, an entry that is not an image.
+///
+/// **yazi previews more than pictures**, which is the whole reason this is
+/// reachable from the warm lane now: the same cache directory holds the frame it
+/// grabbed from a video and the page it rendered from a PDF, under a key that
+/// already includes the file's mtime. Finding one costs a hash and a small JPEG
+/// decode.
+fn yazi_thumb(path: &Path) -> Option<Frame> {
+    let bytes = dlv_doc::yazi_cache::lookup(path)?;
+    let img = match image::load_from_memory(&bytes) {
+        Ok(img) => img,
+        Err(_) => {
+            log::debug!("yazi placeholder: cached file is not an image");
+            return None;
+        }
+    };
+    let rgba = img.to_rgba8();
+    Some(Frame {
+        width: rgba.width(),
+        height: rgba.height(),
+        rgba: rgba.into_raw(),
+        orientation: Orientation::Normal,
+        kind: DocKind::Still,
+    })
+}
+
+/// **The warm lane's stand-in pass** — what a neighbour that is not a still is
+/// worth doing speculatively.
+///
+/// The preload policy's rule has not changed: no decoder, no player, no audio
+/// device, no waveform for a file nobody is looking at. But "nothing" was too
+/// strict, because two things about a video and a PDF are cheap and both of them
+/// are exactly what the keystroke pays for:
+///
+/// - **a video's probe**, cached as a [`Doc::Temporal`] just as a navigation
+///   would have cached it, so landing on the clip opens the player without an
+///   ffmpeg open in front of it — and so `doc_size` can answer its aspect for
+///   the ghost slab before anything has decoded;
+/// - **a PDF's first page** at [`DEFAULT_FIT`], which pdfium can be asked for
+///   from this thread because every entry into the library in `dlv_doc::vector`
+///   takes one process-global lock and the document never leaves the function.
+///   The vector worker's one-document model is untouched: nothing here is handed
+///   to it, and nothing it holds is read.
+///
+/// Plus yazi's thumbnail, which is the only picture available for a video
+/// without opening a decoder.
+///
+/// Every one of these is best-effort and silent on failure: a warm that comes
+/// back with nothing costs the keystroke exactly what it costs today.
+fn warm_neighbour(path: &Path, kind: DocKind, tx: &Sender<Msg>, waker: &Arc<OnceLock<Waker>>) {
+    match kind {
+        DocKind::Video => {
+            if let Some(frame) = yazi_thumb(path) {
+                if tx
+                    .send(Msg::Placeholder(path.to_path_buf(), Arc::new(frame)))
+                    .is_err()
+                {
+                    return;
+                }
+                wake(waker);
+            }
+            match probe_temporal(path, kind) {
+                Ok(info) => {
+                    log::debug!(
+                        "warmed probe {}x{} {:.1}s  {}",
+                        info.width,
+                        info.height,
+                        info.duration_us as f32 / 1e6,
+                        path.display()
+                    );
+                    let _ = tx.send(Msg::Loaded(path.to_path_buf(), Doc::Temporal(info)));
+                    wake(waker);
+                }
+                Err(e) => log::debug!("warm probe {}: {e}", path.display()),
+            }
+        }
+        // **SVG is left out on purpose.** resvg opens and draws an icon in
+        // single milliseconds, so there is nothing here to buy — and its raster
+        // carries its own alpha (§6 M12), which the stand-in's upload path
+        // (`from_rgba_unmultiplied`) would multiply a second time. A font's
+        // specimen sheet is composed rather than read, and is just as fast.
+        DocKind::Pdf => {
+            if let Some(frame) = warm_first_page(path, kind) {
+                let _ = tx.send(Msg::Placeholder(path.to_path_buf(), Arc::new(frame)));
+                wake(waker);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Page 1 of a vector document at the default fit, opened and closed inside
+/// this call. Opaque by construction — pdfium composites a page onto white — so
+/// premultiplied and unmultiplied are the same bytes and it can go down the
+/// stand-in path as-is.
+fn warm_first_page(path: &Path, kind: DocKind) -> Option<Frame> {
+    let t = Instant::now();
+    let doc = vector::open(path, kind).ok()?;
+    let (w, h) = vector::raster_size(doc.page_size(0)?, DEFAULT_FIT, 1);
+    let page = doc.render(0, w, h).ok()?;
+    log::debug!(
+        "warmed page 1 at {}x{} in {:.1}ms  {}",
+        page.width,
+        page.height,
+        t.elapsed().as_secs_f32() * 1e3,
+        path.display()
+    );
+    Some(Frame {
+        width: page.width,
+        height: page.height,
+        rgba: page.rgba,
+        orientation: Orientation::Normal,
+        kind,
+    })
 }
 
 /// **T2 + T3** — classify, then decode, for every file the app asks about.
@@ -397,17 +876,20 @@ fn spawn_placeholder(path: PathBuf, tx: Sender<Msg>, waker: Arc<OnceLock<Waker>>
 /// about to read anyway, so splitting them would buy a page-cache hit and cost
 /// a thread.
 ///
-/// One worker, served in request order, is deliberate: the app always requests
-/// the file it is *showing* before the neighbours it is merely preloading, so
-/// a queue is already a priority queue.
+/// [`DECODE_WORKERS`] of them, taking from [`Queues`] — the file on screen
+/// first, the speculative warms after. The reasoning that used to live here
+/// ("the app requests before it preloads, so a queue is already a priority
+/// queue") was true of the *order things are asked in* and false of the order
+/// they come out: the neighbours of file N are queued before the request for
+/// file N+1 exists.
 fn spawn_worker(
-    requests: Receiver<Request>,
+    decode: Arc<Decode>,
     tx: Sender<Msg>,
     vectors: Sender<VecRequest>,
     waker: Arc<OnceLock<Waker>>,
 ) {
     std::thread::spawn(move || {
-        for Request { path, preload } in requests {
+        while let Some((path, preload)) = decode.take() {
             let kind = match dlv_doc::classify(&path) {
                 Ok(k) => k,
                 Err(e) => {
@@ -418,8 +900,11 @@ fn spawn_worker(
             };
             log::info!("t+{:>6.1}ms  classified  {kind:?}", crate::since_start_ms());
 
-            // Preload policy (§6 M2): only stills are warmed speculatively.
+            // Preload policy (§6 M2): only stills are *decoded* speculatively.
+            // Everything else gets the cheap pass and then says so — the
+            // `Deferred` is what stops the next arrow key warming it again.
             if preload && !matches!(kind, DocKind::Still) {
+                warm_neighbour(&path, kind, &tx, &waker);
                 let _ = tx.send(Msg::Deferred(path, kind));
                 wake(&waker);
                 continue;
@@ -436,7 +921,18 @@ fn spawn_worker(
                             still.orientation,
                             path.display()
                         );
-                        Msg::Loaded(path.clone(), Doc::Still(Arc::new(from_still(still, kind))))
+                        let frame = from_still(still, kind);
+                        // The premultiply and the oversized-image shrink, here
+                        // rather than in the frame that draws it (§item 3). It
+                        // goes out *before* the `Loaded` it belongs to, so the
+                        // pixels are already parked when the app is told there
+                        // is a picture.
+                        if let Some(image) = prepare_texture(&frame, decode.max_side()) {
+                            if tx.send(Msg::Ready(path.clone(), image)).is_err() {
+                                return;
+                            }
+                        }
+                        Msg::Loaded(path.clone(), Doc::Still(Arc::new(frame)))
                     }
                     Err(e) => Msg::Failed(path.clone(), e.to_string()),
                 },
@@ -498,27 +994,156 @@ fn spawn_worker(
             }
             wake(&waker);
 
-            // The waveform is a full audio decode pass (§4.6), so it happens
-            // after the file is already on screen and playable.
+            // The waveform is a full **second** decode pass over the whole
+            // file (§4.6), and it used to run right here, on the worker, with
+            // every later classify and decode queued behind it: opening one
+            // podcast made the next three arrow keys wait on peaks nobody had
+            // asked for. It gets a thread of its own instead. Spawned after the
+            // `Loaded` above has been sent, so the file is on screen and
+            // playable before its peaks are even started.
             if wants_waveform {
-                match load_waveform(&path) {
-                    Ok(w) => {
-                        log::info!(
-                            "t+{:>6.1}ms  waveform  {} buckets  {}",
-                            crate::since_start_ms(),
-                            w.peaks.len(),
-                            path.display()
-                        );
-                        if tx.send(Msg::Waveform(path.clone(), Arc::new(w))).is_err() {
-                            return;
-                        }
-                        wake(&waker);
-                    }
-                    Err(e) => log::warn!("waveform {}: {e}", path.display()),
-                }
+                spawn_waveform(path, tx.clone(), waker.clone());
             }
         }
     });
+}
+
+/// **The waveform thread** — one per audio file that reaches the screen.
+///
+/// Transient rather than a standing worker: only a *requested* audio file wants
+/// peaks (the preload policy defers temporal media), so these are as rare as
+/// audio files someone opens, and a thread that exists for the length of one is
+/// cheaper to reason about than a queue nobody would ever fill.
+fn spawn_waveform(path: PathBuf, tx: Sender<Msg>, waker: Arc<OnceLock<Waker>>) {
+    std::thread::spawn(move || match load_waveform(&path) {
+        Ok(w) => {
+            log::info!(
+                "t+{:>6.1}ms  waveform  {} buckets  {}",
+                crate::since_start_ms(),
+                w.peaks.len(),
+                path.display()
+            );
+            if tx.send(Msg::Waveform(path, Arc::new(w))).is_ok() {
+                wake(&waker);
+            }
+        }
+        Err(e) => log::warn!("waveform {}: {e}", path.display()),
+    });
+}
+
+/// **The scan worker** — `read_dir` plus a Unicode-fold sort of every name in
+/// it, which on a 20 000-file folder is tens of milliseconds and used to run in
+/// `App::new`, *before the window existed* (§4.1). The app starts on a one-file
+/// list and folds the real one in when it lands.
+///
+/// One thread served in order, because the answer only ever matters for the
+/// folder currently on screen: a second scan means the first one's answer is
+/// about somewhere the viewer has left, and the app drops it by its tag.
+fn spawn_scan_worker(requests: Receiver<PathBuf>, tx: Sender<Msg>, waker: Arc<OnceLock<Waker>>) {
+    std::thread::spawn(move || {
+        for path in requests {
+            let t = Instant::now();
+            let dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
+            let files = dlv_doc::siblings::list(&dir);
+            log::info!(
+                "t+{:>6.1}ms  scanned  {} file(s) in {:.1}ms  {}",
+                crate::since_start_ms(),
+                files.len(),
+                t.elapsed().as_secs_f32() * 1e3,
+                dir.display()
+            );
+            if tx.send(Msg::Siblings(path, files)).is_err() {
+                return;
+            }
+            wake(&waker);
+        }
+    });
+}
+
+/// **The warm-up** — the process-global back ends nobody has asked for yet.
+///
+/// The first PDF pays pdfium's dlopen and bind, and the first SVG — or the
+/// first *text annotation*, which is drawn through resvg too — pays
+/// `load_system_fonts` walking `/usr/share/fonts`. Both are `OnceLock`s behind
+/// tens of milliseconds, so this is exactly the work their first real caller
+/// would have done, moved off the keystroke that wanted it.
+///
+/// Silence is the whole contract. A machine with no `libpdfium.so` is in the
+/// documented degraded mode (README), and the warm-up is not where it finds
+/// that out: whatever fails here fails again, out loud, at the first PDF.
+fn spawn_warmup() {
+    std::thread::spawn(|| {
+        // After the cold-start budget, not during it: the one thing this must
+        // not do is take a core off the first decode.
+        std::thread::sleep(WARM_DELAY);
+        dlv_doc::vector::warm();
+    });
+}
+
+/// Turn a decoded still into the exact buffer `load_texture` wants —
+/// premultiplied, and shrunk first if the device cannot hold it.
+///
+/// `None` when the answer is not knowable yet: an image over [`SAFE_MAX_SIDE`]
+/// decoded before the device has published its real limit would be guessing at
+/// how much detail to throw away, and the UI thread knows by the time it draws.
+/// (Also `None` for a buffer whose length does not match its dimensions, which
+/// is a decoder bug — reporting it as "no ready pixels" keeps it a wrong
+/// picture on the UI thread rather than a dead worker.)
+fn prepare_texture(f: &Frame, max_side: Option<u32>) -> Option<egui::ColorImage> {
+    let expected = (f.width as usize)
+        .checked_mul(f.height as usize)?
+        .checked_mul(4)?;
+    if f.rgba.len() != expected {
+        log::warn!(
+            "still {}x{} has {} bytes, not {expected}",
+            f.width,
+            f.height,
+            f.rgba.len()
+        );
+        return None;
+    }
+    let max = max_side.unwrap_or(SAFE_MAX_SIDE);
+    let oversized = f.width > max || f.height > max;
+    if oversized && max_side.is_none() {
+        return None;
+    }
+    match fit_within(f.width, f.height, &f.rgba, max) {
+        Some(small) => Some(egui::ColorImage::from_rgba_unmultiplied(
+            [small.width() as usize, small.height() as usize],
+            small.as_raw(),
+        )),
+        None => Some(egui::ColorImage::from_rgba_unmultiplied(
+            [f.width as usize, f.height as usize],
+            &f.rgba,
+        )),
+    }
+}
+
+/// Filtered downscale to fit `max` on the long side. `None` means it already
+/// fits — the overwhelmingly common case, and no copy.
+///
+/// Catmull-Rom rather than the M0 nearest-neighbour stand-in: this path only
+/// runs on images larger than the GPU's maximum texture side, which means the
+/// shrink is severe, which is precisely where point sampling aliases into
+/// glitter. It costs tens of milliseconds on an image that big — which is why
+/// it lives on this side of the channel now, and not in `app::upload`.
+pub(crate) fn fit_within(w: u32, h: u32, rgba: &[u8], max: u32) -> Option<image::RgbaImage> {
+    if w <= max && h <= max {
+        return None;
+    }
+    let src = image::RgbaImage::from_raw(w, h, rgba.to_vec())?;
+    let scale = (max as f32 / w.max(h) as f32).min(1.0);
+    let (nw, nh) = (
+        ((w as f32 * scale) as u32).max(1),
+        ((h as f32 * scale) as u32).max(1),
+    );
+    log::debug!("image {w}x{h} exceeds the {max}px texture limit; showing {nw}x{nh}");
+    Some(image::imageops::resize(
+        &src,
+        nw,
+        nh,
+        image::imageops::FilterType::CatmullRom,
+    ))
 }
 
 /// **The vector worker** (§4.4) — one thread, for the life of the process, that
@@ -683,8 +1308,15 @@ fn probe_temporal(path: &Path, kind: DocKind) -> Result<TemporalInfo, String> {
     let info = dv_media::probe(path).map_err(|e| e.to_string())?;
     let has_video = info.video_codec.is_some() && matches!(kind, DocKind::Video);
     let has_audio = info.audio_codec.is_some();
+    // The bar's label, in the order it reads: picture then sound.
+    let codecs: Vec<String> = [info.video_codec.as_ref(), info.audio_codec.as_ref()]
+        .into_iter()
+        .flatten()
+        .map(|c| c.to_uppercase())
+        .collect();
     Ok(TemporalInfo {
         kind,
+        codecs: (!codecs.is_empty()).then(|| codecs.join(" / ")),
         // A duration of zero is what every target computed from it collapses
         // to — the chapters, the trim, the scrub bar — so a container whose
         // *header* has no duration is asked again, of the streams themselves.
@@ -749,5 +1381,365 @@ fn from_still(s: Still, kind: DocKind) -> Frame {
         rgba: s.rgba,
         orientation: s.orientation,
         kind,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(name: &str) -> PathBuf {
+        PathBuf::from(name)
+    }
+
+    /// **The guarantee the pool exists for.** A warm neighbour queued a whole
+    /// keystroke ago must never be handed out ahead of the file someone is
+    /// looking at — which is exactly what the single arrival-ordered channel
+    /// this replaced did.
+    #[test]
+    fn a_queued_warm_is_never_taken_before_a_queued_request() {
+        let decode = Decode::default();
+        // The order the app actually asks in: last file's neighbours, then this
+        // file's request, then this file's neighbours.
+        decode.push(p("prev.png"), true);
+        decode.push(p("next.png"), true);
+        decode.push(p("current.png"), false);
+        decode.push(p("after.png"), true);
+
+        assert_eq!(decode.take(), Some((p("current.png"), false)));
+        // …and only then the warms, in the order they were asked for.
+        assert_eq!(decode.take(), Some((p("prev.png"), true)));
+        assert_eq!(decode.take(), Some((p("next.png"), true)));
+        assert_eq!(decode.take(), Some((p("after.png"), true)));
+    }
+
+    /// Navigating onto a file that is already queued as a warm moves it lanes
+    /// instead of leaving it behind the other warms — and it stops being
+    /// speculative, which is what keeps the preload policy from answering a
+    /// real navigation with `Deferred`.
+    #[test]
+    fn navigating_onto_a_queued_warm_promotes_it_out_of_the_warm_lane() {
+        let decode = Decode::default();
+        decode.push(p("a.png"), true);
+        decode.push(p("b.mp4"), true);
+        decode.push(p("c.png"), true);
+
+        assert!(decode.promote(Path::new("b.mp4")));
+        assert_eq!(
+            decode.take(),
+            Some((p("b.mp4"), false)),
+            "and not a preload"
+        );
+        assert_eq!(decode.take(), Some((p("a.png"), true)));
+        assert_eq!(decode.take(), Some((p("c.png"), true)));
+
+        // Nothing to promote is not an error — it is the case where a worker
+        // already has the file, which cannot be preempted.
+        assert!(!decode.promote(Path::new("gone.png")));
+    }
+
+    /// Two workers park on the same condvar; closing the library has to release
+    /// both of them, because a `Sender` going away is no longer the message.
+    #[test]
+    fn closing_releases_every_parked_worker() {
+        let decode = Arc::new(Decode::default());
+        let parked: Vec<_> = (0..DECODE_WORKERS)
+            .map(|_| {
+                let decode = decode.clone();
+                std::thread::spawn(move || decode.take())
+            })
+            .collect();
+        decode.close();
+        for worker in parked {
+            assert_eq!(worker.join().expect("worker"), None);
+        }
+        // And a worker that arrives after the close does not park at all.
+        assert_eq!(decode.take(), None);
+    }
+
+    /// The texture limit is a fact only the app has, and the workers read it
+    /// without one until it does.
+    #[test]
+    fn the_texture_limit_is_unknown_until_the_app_publishes_it() {
+        let decode = Decode::default();
+        assert_eq!(decode.max_side(), None);
+        decode.max_side.store(16384, Ordering::Relaxed);
+        assert_eq!(decode.max_side(), Some(16384));
+    }
+
+    fn opaque_frame(width: u32, height: u32) -> Frame {
+        Frame {
+            width,
+            height,
+            rgba: vec![200u8; width as usize * height as usize * 4],
+            orientation: Orientation::Normal,
+            kind: DocKind::Still,
+        }
+    }
+
+    /// An image inside the limit is premultiplied on the worker at its own size,
+    /// and one past the limit comes back already fitted — the two things
+    /// `app::upload` used to do inside a frame.
+    #[test]
+    fn ready_pixels_are_premultiplied_and_fitted_on_the_worker() {
+        let f = opaque_frame(64, 32);
+        let image = prepare_texture(&f, Some(16384)).expect("ready");
+        assert_eq!(image.size, [64, 32]);
+
+        let big = opaque_frame(300, 100);
+        let fitted = prepare_texture(&big, Some(128)).expect("ready");
+        assert_eq!(fitted.size, [128, 42], "fitted to the long side");
+    }
+
+    /// Before the device has said anything, an oversized image is **left
+    /// alone**: guessing at how much detail to throw away is worse than the one
+    /// resample the UI thread can do once it knows the truth. Anything that fits
+    /// inside `SAFE_MAX_SIDE` needs no guess and is prepared anyway.
+    #[test]
+    fn an_oversized_image_waits_for_the_real_limit_and_a_normal_one_does_not() {
+        assert!(prepare_texture(&opaque_frame(SAFE_MAX_SIDE + 1, 4), None).is_none());
+        assert!(prepare_texture(&opaque_frame(64, 64), None).is_some());
+    }
+
+    /// A buffer whose length does not match its dimensions is a decoder bug, and
+    /// `ColorImage::from_rgba_unmultiplied` asserts on it. On a worker thread
+    /// that assert is a decode that silently never arrives, so it is a `None`
+    /// instead and the picture stays the UI thread's problem.
+    #[test]
+    fn a_mismatched_buffer_makes_no_ready_pixels_instead_of_killing_the_worker() {
+        let mut f = opaque_frame(8, 8);
+        f.rgba.truncate(17);
+        assert!(prepare_texture(&f, Some(4096)).is_none());
+    }
+
+    /// Everything a worker sends arrives through one inbox, and the two things
+    /// the library keeps for itself land where the app looks for them: the
+    /// waveform in its own map (it is not a message the app acts on), and a
+    /// still's ready pixels waiting for the upload that takes them.
+    #[test]
+    fn the_library_files_a_waveform_and_holds_ready_pixels_for_the_upload() {
+        let mut lib = Library::start(None);
+        let path = p("/tmp/does-not-need-to-exist.wav");
+        let peaks = Arc::new(Waveform {
+            meta: dv_media::WaveformMeta {
+                sample_rate: 48_000,
+                samples_per_bucket: 512,
+                count: 2,
+            },
+            peaks: vec![(-40, 40), (-10, 10)],
+        });
+        let tx = lib.sender();
+        tx.send(Msg::Waveform(path.clone(), peaks.clone()))
+            .expect("send");
+        tx.send(Msg::Ready(
+            path.clone(),
+            egui::ColorImage::from_rgba_unmultiplied([1, 1], &[1, 2, 3, 255]),
+        ))
+        .expect("send");
+
+        let (messages, got) = lib.poll();
+        assert!(got);
+        assert_eq!(
+            lib.waveform(&path).map(|w| w.peaks.len()),
+            Some(2),
+            "the peaks are cached where the audio view reads them"
+        );
+        // The waveform is passed on (it is what wakes the redraw); the ready
+        // pixels are not a message at all.
+        assert!(matches!(messages.as_slice(), [Msg::Waveform(_, _)]));
+        assert!(lib.take_ready(&path).is_some());
+        assert!(lib.take_ready(&path).is_none(), "taken, not borrowed");
+    }
+
+    fn thumb_frame(width: u32, height: u32) -> Arc<Frame> {
+        Arc::new(opaque_frame(width, height))
+    }
+
+    /// The stand-in cache is bounded and **content-keyed**: four entries, oldest
+    /// out, and an entry whose file has been written since is a miss rather than
+    /// a picture of the file as it was.
+    #[test]
+    fn the_stand_in_cache_is_bounded_and_drops_a_rewritten_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths: Vec<PathBuf> = (0..THUMB_CAPACITY + 1)
+            .map(|i| {
+                let p = dir.path().join(format!("{i}.mp4"));
+                std::fs::write(&p, b"x").expect("write");
+                p
+            })
+            .collect();
+
+        let mut thumbs = ThumbCache::default();
+        for p in &paths {
+            thumbs.put(p.clone(), thumb_frame(8, 8));
+        }
+        assert!(
+            thumbs.get(&paths[0]).is_none(),
+            "the oldest is out at the cap"
+        );
+        for p in &paths[1..] {
+            assert!(thumbs.get(p).is_some(), "{} kept", p.display());
+        }
+
+        // An overwrite (§6 M7) moves the mtime, and the entry stops answering.
+        let rewritten = &paths[1];
+        std::thread::sleep(Duration::from_millis(10));
+        std::fs::write(rewritten, b"different bytes").expect("write");
+        assert!(thumbs.get(rewritten).is_none(), "stale bytes are a miss");
+        // …and re-warming it takes the key with it.
+        thumbs.put(rewritten.clone(), thumb_frame(8, 8));
+        assert!(thumbs.get(rewritten).is_some());
+
+        // The keep-set discipline the neighbour textures use.
+        thumbs.retain(&[paths[2].clone()]);
+        assert!(thumbs.get(&paths[2]).is_some());
+        assert!(thumbs.get(rewritten).is_none(), "not in the keep-set");
+    }
+
+    /// A stand-in arriving on the channel is **filed on the way past**: the app
+    /// is still told about it (it may be the file on screen, mid-crossfade), and
+    /// a copy stays behind for the neighbour slot to draw on the next swipe.
+    #[test]
+    fn a_stand_in_is_both_delivered_and_kept() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("clip.mp4");
+        std::fs::write(&path, b"x").expect("write");
+
+        let mut lib = Library::start(None);
+        lib.sender()
+            .send(Msg::Placeholder(path.clone(), thumb_frame(160, 90)))
+            .expect("send");
+        let (messages, _) = lib.poll();
+        assert!(matches!(messages.as_slice(), [Msg::Placeholder(p, _)] if *p == path));
+        assert_eq!(
+            lib.thumb(&path).map(|f| (f.width, f.height)),
+            Some((160, 90)),
+            "and kept for the neighbour slot"
+        );
+        // A file whose bytes changed under us is forgotten outright.
+        lib.forget(&path);
+        assert!(lib.thumb(&path).is_none());
+    }
+
+    /// **The warm lane's one pass per visit.** A neighbour that is not a still
+    /// is warmed once and then left alone: the `Deferred` that ends the pass is
+    /// what stops the next arrow key re-probing it, and a real request — someone
+    /// looking at it — is the only thing that opens the question again.
+    ///
+    /// A *heavy* doc already in the cache is the exception, and the reason
+    /// arrowing back to the video you just left is cheap: the probe is cached but
+    /// no pixels are, so one more warm pass has a stand-in to fetch.
+    #[test]
+    fn a_warmed_neighbour_is_warmed_once_and_re_warmed_only_for_its_stand_in() {
+        let still = Doc::Still(Arc::new(opaque_frame(4, 4)));
+        let clip = Doc::Temporal(probed(1920, 1080));
+
+        // Never seen: the ordinary warm.
+        assert!(warm_admits(false, None, false));
+        // Warmed already — the `Deferred` that ended the pass. Nothing reopens
+        // the question but a real request, which clears it.
+        assert!(!warm_admits(true, None, false));
+        assert!(!warm_admits(true, Some(&clip), false));
+        // Decoded: the pixels are here and there is nothing to fetch.
+        assert!(!warm_admits(false, Some(&still), false));
+        // A probed video (or a PDF's page shape) with no stand-in yet: one more
+        // pass, which is what makes arrowing *back* onto it instant.
+        assert!(warm_admits(false, Some(&clip), false));
+        assert!(!warm_admits(false, Some(&clip), true), "it already has one");
+    }
+
+    /// The library's own gate agrees with the rule: a warmed path is not queued
+    /// again, and being looked at is what opens it up.
+    #[test]
+    fn the_library_stops_re_warming_a_file_it_has_already_warmed() {
+        let mut lib = Library::start(None);
+        let clip = p("/tmp/delightviewer-warm-policy.mp4");
+        lib.sender()
+            .send(Msg::Deferred(clip.clone(), DocKind::Video))
+            .expect("send");
+        lib.poll();
+
+        assert!(lib.deferred.contains_key(&clip), "the pass is on record");
+        lib.preload(&clip);
+        assert!(
+            !lib.in_flight.contains(&clip),
+            "and a second arrow key queues nothing"
+        );
+        // Being looked at is the only thing that opens the question again.
+        lib.request(&clip);
+        assert!(!lib.deferred.contains_key(&clip));
+    }
+
+    fn probed(width: u32, height: u32) -> TemporalInfo {
+        TemporalInfo {
+            kind: DocKind::Video,
+            duration_us: 3_000_000,
+            has_video: true,
+            has_audio: false,
+            width,
+            height,
+            fps: (25, 1),
+            chapters: Vec::new().into(),
+            codecs: None,
+        }
+    }
+
+    /// The warmed artifacts are pruned with the same `{0, ±1}` keep-set as
+    /// everything else the library holds — a stand-in for a file two away is a
+    /// picture nothing can reveal.
+    #[test]
+    fn warm_artifacts_are_pruned_with_the_keep_set() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let files: Vec<PathBuf> = ["prev.mp4", "cur.pdf", "next.mp4", "far.mp4"]
+            .iter()
+            .map(|n| {
+                let p = dir.path().join(n);
+                std::fs::write(&p, b"x").expect("write");
+                p
+            })
+            .collect();
+        let mut lib = Library::start(None);
+        for f in &files {
+            lib.thumbs.put(f.clone(), thumb_frame(8, 8));
+        }
+        lib.prune(&files[..3]);
+        for f in &files[..3] {
+            assert!(lib.thumb(f).is_some(), "{} is a neighbour", f.display());
+        }
+        assert!(lib.thumb(&files[3]).is_none(), "two away is gone");
+    }
+
+    /// A PDF's first page comes back at the default fit, opaque, and shaped like
+    /// the page — which is what makes it usable both as the crossfade's stand-in
+    /// and as the ghost slab's aspect.
+    #[test]
+    fn a_pdf_first_page_warms_at_the_default_fit() {
+        let pdf = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/n-doc-3p.pdf");
+        let Some(frame) = warm_first_page(&pdf, DocKind::Pdf) else {
+            // No libpdfium is the documented degraded mode (README), and a warm
+            // that finds nothing is a warm that costs nothing.
+            eprintln!("skipped: no pdfium");
+            return;
+        };
+        // The page's own size, through the same fit the vector worker's first
+        // render uses — so the stand-in lands exactly where the real page will.
+        let page = vector::open(&pdf, DocKind::Pdf)
+            .expect("open")
+            .page_size(0)
+            .expect("page 1");
+        assert_eq!(
+            (frame.width, frame.height),
+            vector::raster_size(page, DEFAULT_FIT, 1)
+        );
+        assert_eq!(frame.kind, DocKind::Pdf);
+        assert_eq!(
+            frame.rgba.len(),
+            frame.width as usize * frame.height as usize * 4
+        );
+        assert!(
+            frame.rgba.chunks_exact(4).all(|px| px[3] == 255),
+            "a page is paper: fully opaque, so unmultiplied and premultiplied \
+             are the same bytes"
+        );
     }
 }
