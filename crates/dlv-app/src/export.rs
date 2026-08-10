@@ -21,7 +21,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
 use dlv_doc::animsave::{self, AnimFormat};
@@ -763,6 +763,138 @@ impl Saver {
             out.push(done);
         }
         out
+    }
+}
+
+// ── The preview bake ────────────────────────────────────────────────────────
+
+/// What came back from the preview baker. `baked` is `None` when the bake
+/// failed, which is a fact the app has to hear: the answer it was showing
+/// belongs to a document that no longer exists, and going quiet would leave it
+/// on screen for good.
+pub struct BakeDone {
+    pub path: PathBuf,
+    pub doc: EditDoc,
+    pub baked: Option<save::Baked>,
+}
+
+/// One request, and the pixels to run it on.
+struct BakeRequest {
+    path: PathBuf,
+    doc: EditDoc,
+    frame: Arc<Frame>,
+}
+
+/// Preview mode's exact answer, off the event loop.
+///
+/// The same `save::bake` the file gets, on the same pixels — but a 60-megapixel
+/// photograph is hundreds of milliseconds of it, and on the event loop that is
+/// hundreds of milliseconds of frozen window, re-paid on every keystroke that
+/// changes the document.
+///
+/// **A single-slot mailbox, not a queue.** Only the newest document is worth
+/// baking: if three edits land while one bake runs, the first two are answers
+/// nobody will ever see. Submitting *replaces* whatever is waiting, so the
+/// worker always picks up the latest, and at most one stale result is ever in
+/// flight — the app drops it on arrival by comparing the document it carries
+/// against the one on screen.
+pub struct PreviewBaker {
+    slot: Arc<(Mutex<Option<BakeRequest>>, Condvar)>,
+    rx: Receiver<BakeDone>,
+    /// The last thing handed over, so the app's per-frame "is this baked yet"
+    /// does not re-submit the job already running.
+    asked: Option<(PathBuf, EditDoc)>,
+}
+
+impl PreviewBaker {
+    pub fn new(waker: Waker) -> PreviewBaker {
+        let slot: Arc<(Mutex<Option<BakeRequest>>, Condvar)> =
+            Arc::new((Mutex::new(None), Condvar::new()));
+        let (tx, rx) = mpsc::channel();
+        let mailbox = slot.clone();
+        std::thread::spawn(move || loop {
+            let job = {
+                let (lock, ready) = &*mailbox;
+                let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if let Some(job) = slot.take() {
+                        break job;
+                    }
+                    slot = ready.wait(slot).unwrap_or_else(|e| e.into_inner());
+                }
+            };
+            let baked = match save::bake(
+                job.frame.width,
+                job.frame.height,
+                &job.frame.rgba,
+                job.frame.orientation,
+                &job.doc,
+            ) {
+                Ok(baked) => Some(baked),
+                Err(e) => {
+                    log::warn!("preview bake: {e}");
+                    None
+                }
+            };
+            let done = BakeDone {
+                path: job.path,
+                doc: job.doc,
+                baked,
+            };
+            if tx.send(done).is_err() {
+                return;
+            }
+            waker();
+        });
+        PreviewBaker {
+            slot,
+            rx,
+            asked: None,
+        }
+    }
+
+    /// Has this exact bake already been asked for? The question the draw asks
+    /// every frame, and the reason a bake is submitted once rather than sixty
+    /// times a second while it runs.
+    pub fn asked_for(&self, path: &Path, doc: &EditDoc) -> bool {
+        self.asked
+            .as_ref()
+            .is_some_and(|(p, d)| p == path && d == doc)
+    }
+
+    pub fn submit(&mut self, path: PathBuf, doc: EditDoc, frame: Arc<Frame>) {
+        let request = BakeRequest {
+            path: path.clone(),
+            doc: doc.clone(),
+            frame,
+        };
+        let (lock, ready) = &*self.slot;
+        {
+            let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
+            // Whatever was waiting is superseded, not queued behind.
+            *slot = Some(request);
+        }
+        ready.notify_one();
+        self.asked = Some((path, doc));
+    }
+
+    /// The newest finished bake. Anything older in the channel is a document
+    /// two edits ago and is dropped here rather than uploaded and replaced.
+    ///
+    /// The outstanding question is closed **only by its own answer**: an
+    /// undo back through a document that has already been baked once must be
+    /// able to ask for it again, and a job still running must not be asked for
+    /// twice.
+    pub fn poll(&mut self) -> Option<BakeDone> {
+        let done = self.rx.try_iter().last()?;
+        if self
+            .asked
+            .as_ref()
+            .is_some_and(|(p, d)| *p == done.path && *d == done.doc)
+        {
+            self.asked = None;
+        }
+        Some(done)
     }
 }
 

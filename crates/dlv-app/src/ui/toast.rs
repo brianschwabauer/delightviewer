@@ -223,19 +223,39 @@ impl Toasts {
             .find_map(|b| b.rect.filter(|r| r.contains(pos)).map(|_| b.action))
     }
 
-    /// When the next repaint is needed, so a toast fades and expires on time
-    /// even in a viewer that otherwise only redraws on input.
-    pub fn next_repaint(&self, now: Instant) -> Option<Duration> {
+    /// When the fade of the toast that is up begins — the one instant a *still*
+    /// toast needs the event loop woken for.
+    ///
+    /// A toast has no fade-in: it is drawn at full alpha from the frame it is
+    /// born until [`FADE`] before it expires, which for an undo is nearly eight
+    /// seconds of redrawing a plate that is identical every time. So the plate
+    /// asks for nothing while it sits there and asks for exactly one wake-up at
+    /// the moment it starts to leave; from there
+    /// [`is_animating`](Toasts::is_animating) carries it at full rate.
+    pub fn fade_starts_at(&self, now: Instant) -> Option<Instant> {
         let toast = self.current.as_ref()?;
-        // A sticky toast has no clock to keep: it is not going to expire, not
-        // going to fade, and asking for a repaint every 16 ms to redraw the
-        // identical plate would hold the event loop open for as long as it is
-        // up — which for a half-typed cut is as long as you are thinking.
+        // A sticky toast has no clock to keep: it is not going to expire and
+        // not going to fade. It is taken down by whatever ends the state it
+        // describes, which is an event like any other.
         if toast.sticky {
             return None;
         }
+        let at = toast.born + toast.lifetime.saturating_sub(FADE);
+        (at > now).then_some(at)
+    }
+
+    /// Is the toast's alpha actually changing this frame? True only inside the
+    /// closing [`FADE`] — the only stretch of a toast's life that is animation
+    /// rather than a picture that happens to be on screen.
+    pub fn is_animating(&self, now: Instant) -> bool {
+        let Some(toast) = self.current.as_ref() else {
+            return false;
+        };
+        if toast.sticky {
+            return false;
+        }
         let age = now.duration_since(toast.born);
-        (age < toast.lifetime).then(|| Duration::from_millis(16))
+        age < toast.lifetime && toast.lifetime.saturating_sub(age) <= FADE
     }
 
     /// Draw the toast and retire it once its life is over.
@@ -345,7 +365,8 @@ mod tests {
         let mut toasts = Toasts::new();
         toasts.notify_sticky("Cut from 0:02.4 — ' to end it", false);
         let long_after = Instant::now() + NOTICE_LIFETIME * 4;
-        assert!(toasts.next_repaint(long_after).is_none());
+        assert!(toasts.fade_starts_at(long_after).is_none());
+        assert!(!toasts.is_animating(long_after));
 
         let ctx = egui::Context::default();
         let _ = ctx.run_ui(Default::default(), |ui| {
@@ -360,6 +381,36 @@ mod tests {
         // …and the state ending takes it down.
         assert!(toasts.clear_sticky());
         assert!(!toasts.is_showing());
+    }
+
+    /// A plate that is standing still costs nothing: the eight seconds an undo
+    /// is up are one scheduled wake-up, and only the fade at the end is drawn
+    /// at frame rate.
+    #[test]
+    fn a_still_toast_asks_for_one_wake_up_and_not_a_stream() {
+        let mut toasts = Toasts::new();
+        toasts.notify_confirm(
+            "Delete permanently?",
+            &[("Delete", ToastAction::Delete, true)],
+            false,
+        );
+        let born = Instant::now();
+        // The long middle: nothing moving, one deadline, at the fade.
+        for t in [Duration::ZERO, CONFIRM_LIFETIME / 2] {
+            assert!(!toasts.is_animating(born + t), "static at {t:?}");
+            let at = toasts.fade_starts_at(born + t).expect("a fade to wake for");
+            let scheduled = at.duration_since(born);
+            assert!(
+                scheduled.abs_diff(CONFIRM_LIFETIME - FADE) < Duration::from_millis(20),
+                "woken at {scheduled:?}"
+            );
+        }
+        // …and inside the fade it is the frame rate that carries it.
+        let fading = born + CONFIRM_LIFETIME - FADE / 2;
+        assert!(toasts.is_animating(fading));
+        assert!(toasts.fade_starts_at(fading).is_none());
+        // Once it is over there is nothing left to ask for.
+        assert!(!toasts.is_animating(born + CONFIRM_LIFETIME + Duration::from_secs(1)));
     }
 
     /// `clear_sticky` is for sticky toasts alone — a save's "Saved x.png" is

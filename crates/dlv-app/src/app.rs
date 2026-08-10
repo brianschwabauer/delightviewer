@@ -9,6 +9,7 @@
 //! four overlays in `ui/`.
 
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -55,6 +56,18 @@ const CROSSFADE: Duration = Duration::from_millis(80);
 /// starts feeling like chrome, and `i` pins it up permanently when it should
 /// be (`ui::info`).
 const POSITION_LINGER: Duration = Duration::from_millis(3000);
+
+/// …and how much of that linger is the leaving.
+///
+/// The number used to fade linearly across the whole three seconds, which meant
+/// three seconds of frames to move an alpha nobody could see move — and an idle
+/// viewer that had just been arrowed to a picture went on burning the GPU long
+/// after it had settled. It holds, then it goes: opaque for the first two and a
+/// half seconds (one scheduled wake-up, no frames in between), and a half
+/// second of actual fade at frame rate. Reading it is easier for the same
+/// reason it is cheaper — a number at full strength is a number, and a number
+/// at 60 % is a number that is arguing with the picture.
+const POSITION_FADE: Duration = Duration::from_millis(500);
 
 /// How many files PgUp/PgDn move. A page of a folder, in the absence of a grid
 /// to count rows off — enough that it is a jump and not a stutter.
@@ -679,6 +692,69 @@ struct AnimState {
     /// keeps looping while it is annotated — this is the deliberate escape
     /// hatch for lining an arrow up on one frame, not a transport.
     frozen_at: Option<i64>,
+    /// The graded copy's buffer, kept between ticks. A loop is ten frames a
+    /// second and a frame is megabytes: allocating a fresh `Vec` for each one
+    /// is a per-frame allocation and free of the whole picture, for a buffer
+    /// that is the same size every time.
+    scratch: Vec<u8>,
+    /// Frames already baked, for the document they were baked from.
+    baked: BakeCache,
+}
+
+/// Preview mode's baked animation frames, held for as long as the document
+/// they came from stands.
+///
+/// A looping animation with edits on it re-bakes the *same* frames over and
+/// over — `save::bake` per frame, ten times a second, forever. Cached, a loop
+/// pays for each frame once and then costs nothing but the upload.
+///
+/// The key is the whole `(EditDoc, fully)` pair, so any edit at all empties
+/// it: a stale bake is a wrong picture, and there is no partial invalidation
+/// worth having when a single grade slider changes every pixel of every frame.
+#[derive(Default)]
+struct BakeCache {
+    key: Option<(dlv_doc::edit::EditDoc, bool)>,
+    frames: std::collections::HashMap<usize, Arc<dlv_doc::save::Baked>>,
+    bytes: usize,
+}
+
+impl BakeCache {
+    /// Frame `index` baked through `edit`, from the cache when it is there.
+    ///
+    /// Capped by the decode's own [`FRAME_BUDGET_BYTES`]: the frames it is
+    /// caching were themselves admitted under that budget, so at worst this
+    /// holds a second copy of an animation that already fit in memory. Past
+    /// the cap it simply stops adding — the frames already in stay in, which
+    /// for a loop means the beginning is cached and the tail re-bakes, rather
+    /// than an eviction cycle that caches nothing.
+    ///
+    /// [`FRAME_BUDGET_BYTES`]: dlv_doc::animated::FRAME_BUDGET_BYTES
+    fn get_or_bake(
+        &mut self,
+        index: usize,
+        edit: &dlv_doc::edit::EditDoc,
+        fully: bool,
+        bake: impl FnOnce() -> Option<dlv_doc::save::Baked>,
+    ) -> Option<Arc<dlv_doc::save::Baked>> {
+        if self
+            .key
+            .as_ref()
+            .is_none_or(|(d, f)| d != edit || *f != fully)
+        {
+            self.frames.clear();
+            self.bytes = 0;
+            self.key = Some((edit.clone(), fully));
+        }
+        if let Some(hit) = self.frames.get(&index) {
+            return Some(hit.clone());
+        }
+        let baked = Arc::new(bake()?);
+        if self.bytes + baked.rgba.len() <= dlv_doc::animated::FRAME_BUDGET_BYTES {
+            self.bytes += baked.rgba.len();
+            self.frames.insert(index, baked.clone());
+        }
+        Some(baked)
+    }
 }
 
 impl AnimState {
@@ -689,6 +765,8 @@ impl AnimState {
             index: None,
             texture: None,
             frozen_at: None,
+            scratch: Vec::new(),
+            baked: BakeCache::default(),
         }
     }
 
@@ -748,18 +826,23 @@ impl AnimState {
         {
             return None;
         }
-        let frame = self.anim.frames.get(want)?;
-        let mut size = (self.anim.width, self.anim.height);
+        // The `Arc` is cloned so the frames can be read while the bake cache —
+        // which lives on the same struct — is written.
+        let anim = self.anim.clone();
+        let frame = anim.frames.get(want)?;
+        let mut size = (anim.width, anim.height);
         let image = if fully && !edit.is_clean() {
-            // The animation is decoded upright, so the bake must not rotate.
-            let baked = dlv_doc::save::bake(
-                self.anim.width,
-                self.anim.height,
-                &frame.rgba,
-                Orientation::Normal,
-                edit,
-            )
-            .ok()?;
+            let baked = self.baked.get_or_bake(want, edit, fully, || {
+                // The animation is decoded upright, so the bake must not rotate.
+                dlv_doc::save::bake(
+                    anim.width,
+                    anim.height,
+                    &frame.rgba,
+                    Orientation::Normal,
+                    edit,
+                )
+                .ok()
+            })?;
             size = (baked.width, baked.height);
             egui::ColorImage::from_rgba_unmultiplied(
                 [baked.width as usize, baked.height as usize],
@@ -771,9 +854,15 @@ impl AnimState {
                 &frame.rgba,
             )
         } else {
-            let mut rgba = frame.rgba.clone();
-            dlv_doc::grade::apply(&mut rgba, &edit.grade);
-            egui::ColorImage::from_rgba_unmultiplied([size.0 as usize, size.1 as usize], &rgba)
+            // Into the scratch buffer rather than a fresh one: same bytes, no
+            // allocation, and `clone_from` reuses the capacity it already has.
+            self.scratch.clear();
+            self.scratch.extend_from_slice(&frame.rgba);
+            dlv_doc::grade::apply(&mut self.scratch, &edit.grade);
+            egui::ColorImage::from_rgba_unmultiplied(
+                [size.0 as usize, size.1 as usize],
+                &self.scratch,
+            )
         };
         match &mut self.texture {
             // A full bake can change the size (a crop), and egui's `set`
@@ -816,6 +905,121 @@ impl AnimState {
             t -= f.delay_us;
         }
         now + Duration::from_millis(16)
+    }
+}
+
+/// The `i` bar's facts, off the event loop.
+///
+/// [`Meta::read`] looks cheap and is not: a `stat`, a 64 KiB head read, an
+/// EXIF parse — and for a TIFF-based camera RAW the EXIF reader takes the
+/// *whole file* into memory to find its way around, which on a 60 MB frame is
+/// tens of milliseconds of the swipe crossfade that was supposed to be the
+/// smoothest thing in the app. A font pays for a face parse on top.
+///
+/// One request at a time and the newest wins: fast navigation through a folder
+/// asks for a dozen files and only ever wants the last one, so results are
+/// stamped with the sequence they were asked at and anything older than what
+/// has already landed is dropped. The path is checked as well, because a
+/// number can only order requests and the *file* is what the bar is about.
+struct MetaReader {
+    tx: Sender<MetaJob>,
+    rx: Receiver<(u64, Meta)>,
+    seq: u64,
+    landed: u64,
+    /// What has been asked for. A draw that wants the bar asks every frame;
+    /// this is what makes the second and later asks free.
+    asked: Option<MetaAsk>,
+}
+
+/// The three things a read is identified by, app-side.
+#[derive(PartialEq)]
+struct MetaAsk {
+    path: PathBuf,
+    kind: Option<DocKind>,
+    dimensions: Option<(u32, u32)>,
+}
+
+struct MetaJob {
+    seq: u64,
+    ask: MetaAsk,
+}
+
+impl MetaReader {
+    fn new(waker: crate::state::Waker) -> MetaReader {
+        let (tx, jobs) = std::sync::mpsc::channel::<MetaJob>();
+        let (done, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for job in jobs {
+                let meta = Meta::read(&job.ask.path, job.ask.kind, job.ask.dimensions);
+                if done.send((job.seq, meta)).is_err() {
+                    return;
+                }
+                waker();
+            }
+        });
+        MetaReader {
+            tx,
+            rx,
+            seq: 0,
+            landed: 0,
+            asked: None,
+        }
+    }
+
+    /// Ask for `ask`, unless it is already the outstanding question.
+    fn request(&mut self, ask: MetaAsk) {
+        if self.asked.as_ref() == Some(&ask) {
+            return;
+        }
+        self.seq += 1;
+        let _ = self.tx.send(MetaJob {
+            seq: self.seq,
+            ask: MetaAsk {
+                path: ask.path.clone(),
+                kind: ask.kind,
+                dimensions: ask.dimensions,
+            },
+        });
+        self.asked = Some(ask);
+    }
+
+    /// The newest answer that is not older than one already taken.
+    fn poll(&mut self) -> Option<Meta> {
+        let mut out = None;
+        for (seq, meta) in self.rx.try_iter() {
+            if seq >= self.landed {
+                self.landed = seq;
+                out = Some(meta);
+            }
+        }
+        out
+    }
+
+    /// Is there already a question outstanding about this file — of *any*
+    /// shape?
+    ///
+    /// The bar can ask before the document has landed, and it can only ask the
+    /// bare question (no kind, no dimensions); the document's own ask carries
+    /// both. Two asks means two answers, and the bare one arriving second
+    /// would quietly take the dimensions back off a bar that had them. So the
+    /// bar asks only when nothing at all has been asked for this file.
+    fn asks_about(&self, path: &Path) -> bool {
+        self.asked.as_ref().is_some_and(|a| a.path == path)
+    }
+
+    /// A navigation: the outstanding question was about a file nobody is
+    /// looking at any more, so the next draw is free to ask again.
+    fn forget(&mut self) {
+        self.asked = None;
+    }
+
+    /// The app answered this one itself. A model's facts are the app's — it is
+    /// holding the parsed mesh — so its `Meta` is built on the spot and this
+    /// says so: nothing already in flight may land on top of it, and the draw
+    /// must not ask for the same file again.
+    fn take_over(&mut self, ask: MetaAsk) {
+        self.landed = self.seq + 1;
+        self.asked = Some(ask);
     }
 }
 
@@ -1105,6 +1309,14 @@ pub struct App {
     grade_preview: Option<GradePreview>,
     /// The save worker, built on the first save (§6 M4's job pattern).
     saver: Option<Saver>,
+    /// The preview-bake worker, built on the first preview bake of the
+    /// session — same pattern, and for the same reason: the bake is the save's
+    /// own, and the save has never been allowed on the event loop either.
+    baker: Option<crate::export::PreviewBaker>,
+    /// A finished bake waiting for a texture. It arrives on the worker's
+    /// wakeup, where there is no `egui::Context` to upload through, so it is
+    /// picked up by the next `tick_preview_bake`.
+    pending_bake: Option<crate::export::BakeDone>,
     /// The Save-as dialog (§5 `S`), when it is up.
     saveas: Option<ui::saveas::SaveAs>,
     /// The adopt-a-signature modal (§6 M9), when it is up.
@@ -1222,6 +1434,9 @@ pub struct App {
     rename: Option<ui::rename::Rename>,
     toasts: ui::toast::Toasts,
     meta: Option<Meta>,
+    /// The worker that reads it (§4.1's "nothing heavy on the swipe"). Built
+    /// on the first file, because every file wants one.
+    meta_reader: Option<MetaReader>,
     navigated_at: Option<Instant>,
 
     /// A page turn whose raster has landed and whose slide has not started yet
@@ -1361,6 +1576,8 @@ impl App {
             graded: None,
             grade_preview: None,
             saver: None,
+            baker: None,
+            pending_bake: None,
             saveas: None,
             sigpad: None,
             signatures: None,
@@ -1413,6 +1630,7 @@ impl App {
             cursor: None,
             toasts: ui::toast::Toasts::new(),
             meta: None,
+            meta_reader: None,
             navigated_at: None,
             page_turned: None,
             page_turn_slides: false,
@@ -1540,6 +1758,25 @@ impl App {
         for done in saves {
             self.finish_save(done);
         }
+        // The preview bake, if one landed. Uploaded by the redraw this wakeup
+        // is about to ask for — there is no `egui::Context` here.
+        if let Some(done) = self
+            .baker
+            .as_mut()
+            .and_then(crate::export::PreviewBaker::poll)
+        {
+            self.pending_bake = Some(done);
+            got = true;
+        }
+        // The `i` bar's facts. Kept only for the file on screen: a read that
+        // finished after two more arrow keys is about a file nobody is looking
+        // at, and the bar it would fill is the *next* one's.
+        if let Some(meta) = self.meta_reader.as_mut().and_then(MetaReader::poll) {
+            if meta.path == current {
+                self.meta = Some(meta);
+                got = true;
+            }
+        }
         got |= self.poll_picker();
         let (messages, decoded) = self.library.poll();
         got |= decoded;
@@ -1609,14 +1846,14 @@ impl App {
                     self.image = Some(upload(ctx, "image", &f));
                 }
                 self.promoted = None;
-                self.meta = Some(Meta::read(&path, Some(f.kind), Some(f.display_size())));
+                self.request_meta(&path, Some(f.kind), Some(f.display_size()));
             }
             Doc::Animated(anim) => {
-                self.meta = Some(Meta::read(
+                self.request_meta(
                     &path,
                     Some(DocKind::AnimatedStill),
                     Some((anim.width, anim.height)),
-                ));
+                );
                 log::info!(
                     "t+{:>6.1}ms  animation  {} frames, {:.2}s loop",
                     crate::since_start_ms(),
@@ -1626,11 +1863,11 @@ impl App {
                 self.anim = Some(AnimState::new(anim));
             }
             Doc::Temporal(info) => {
-                self.meta = Some(Meta::read(
+                self.request_meta(
                     &path,
                     Some(info.kind),
                     (info.width > 0).then_some((info.width, info.height)),
-                ));
+                );
                 if !info.chapters.is_empty() {
                     log::info!(
                         "t+{:>6.1}ms  chapters  {}  {}",
@@ -1667,7 +1904,20 @@ impl App {
                 // Two `with_` calls rather than one because the two files have
                 // genuinely different facts, and an `Option` per row would be a
                 // panel that had to be asked what it was looking at.
+                // The one kind read on this thread. A mesh or a toolpath has
+                // no EXIF and no face to parse, so the read is a `stat` and a
+                // head — next to the parse that has just finished, nothing —
+                // and the facts that follow it are the app's own, which a
+                // worker has no way to hand back.
                 let meta = Meta::read(&path, Some(DocKind::Model), None);
+                self.ensure_meta_reader();
+                if let Some(reader) = &mut self.meta_reader {
+                    reader.take_over(MetaAsk {
+                        path: path.clone(),
+                        kind: Some(DocKind::Model),
+                        dimensions: None,
+                    });
+                }
                 self.meta = Some(match scene.as_ref() {
                     dlv_doc::Scene::Mesh(mesh) => {
                         let stats = mesh.stats();
@@ -1717,7 +1967,7 @@ impl App {
                 // carries no labels to say which it meant. The font's own
                 // numbers (glyphs, units per em) take the row instead.
                 let size = (info.kind != DocKind::Font).then_some(nominal);
-                self.meta = Some(Meta::read(&path, Some(info.kind), size));
+                self.request_meta(&path, Some(info.kind), size);
                 log::info!(
                     "t+{:>6.1}ms  vector  {} page(s), {:.0}x{:.0}pt",
                     crate::since_start_ms(),
@@ -1926,6 +2176,10 @@ impl App {
         self.swapped_at = None;
         self.video_swap_pending = false;
         self.meta = None;
+        // The question the reader is holding was about the file we just left.
+        if let Some(reader) = &mut self.meta_reader {
+            reader.forget();
+        }
         self.anim = None;
         self.pending_doc = None;
         // Edits belong to a file, not to the viewer: moving on drops the
@@ -3727,7 +3981,23 @@ impl App {
     /// Preview mode's exact answer, through the save's own bake. Only a still
     /// goes through here; an animation bakes per frame and a clip does not
     /// bake at all.
+    ///
+    /// **The bake is off the event loop** (`export::PreviewBaker`). It is the
+    /// same per-pixel grade, annotation raster and crop the *save* runs, on a
+    /// 60-megapixel photograph, restarted by every keystroke that touches the
+    /// document — the one place in the app where a single frame's work is
+    /// measured in hundreds of milliseconds. Until it lands, the live preview
+    /// stands in, which is the same picture edit mode shows and differs only
+    /// in that `Pixelate` draws as its shaded grid rather than the real mosaic
+    /// (`tick_grade` keeps the graded texture alive here for exactly that).
     fn tick_preview_bake(&mut self, ctx: &egui::Context) {
+        // Taken whatever mode we are in now: a bake that finished after a Tab
+        // is still the right answer for the document it names, and one that
+        // finished after an edit has to be dropped rather than left to be
+        // uploaded later against a document it was never baked from.
+        if let Some(done) = self.pending_bake.take() {
+            self.accept_bake(ctx, done);
+        }
         if self.edit_mode || self.bypass {
             return;
         }
@@ -3739,45 +4009,117 @@ impl App {
             self.preview_bake = None;
             return;
         }
-        let (path, doc) = (state.path.clone(), state.doc.clone());
+        // **Compared before anything is cloned.** This runs every frame and
+        // the answer is almost always "what is on screen is already right";
+        // cloning the path and the whole document to find that out was a
+        // per-frame allocation for a question a borrow can answer.
         if self
             .preview_bake
             .as_ref()
-            .is_some_and(|b| b.path == path && b.doc == doc)
+            .is_some_and(|b| b.path == state.path && b.doc == state.doc)
         {
             return;
         }
-        let Some(frame) = self.library.still(&path).cloned() else {
+        if self
+            .baker
+            .as_ref()
+            .is_some_and(|b| b.asked_for(&state.path, &state.doc))
+        {
+            return;
+        }
+        let Some(frame) = self.library.still(&state.path).cloned() else {
             return;
         };
-        match dlv_doc::save::bake(
-            frame.width,
-            frame.height,
-            &frame.rgba,
-            frame.orientation,
-            &doc,
-        ) {
-            Ok(baked) => {
-                let image = egui::ColorImage::from_rgba_unmultiplied(
-                    [baked.width as usize, baked.height as usize],
-                    &baked.rgba,
-                );
-                let handle = ctx.load_texture("preview", image, egui::TextureOptions::LINEAR);
-                self.preview_bake = Some(PreviewBake {
-                    path,
-                    doc,
-                    texture: Texture {
-                        id: handle.id(),
-                        _handle: Some(handle),
-                        size: (baked.width, baked.height),
-                        // The bake orients the pixels; drawing them through a
-                        // second rotation would undo its work.
-                        orientation: Orientation::Normal,
-                    },
-                });
-            }
-            Err(e) => log::warn!("preview bake: {e}"),
+        let (path, doc) = (state.path.clone(), state.doc.clone());
+        self.ensure_baker();
+        if let Some(baker) = &mut self.baker {
+            baker.submit(path, doc, frame);
         }
+    }
+
+    fn ensure_meta_reader(&mut self) {
+        if self.meta_reader.is_some() {
+            return;
+        }
+        let waker = self.library.waker_handle();
+        self.meta_reader = Some(MetaReader::new(std::sync::Arc::new(move || {
+            if let Some(w) = waker.get() {
+                w();
+            }
+        })));
+    }
+
+    /// Ask the worker for `path`'s facts. Idempotent: asking for the same
+    /// three things again is what the draw does every frame, and costs a
+    /// comparison.
+    fn request_meta(&mut self, path: &Path, kind: Option<DocKind>, dimensions: Option<(u32, u32)>) {
+        self.ensure_meta_reader();
+        if let Some(reader) = &mut self.meta_reader {
+            reader.request(MetaAsk {
+                path: path.to_path_buf(),
+                kind,
+                dimensions,
+            });
+        }
+    }
+
+    /// The bake worker, built on the first preview bake of the session — the
+    /// same "pay for the thread when it is first wanted" `ensure_saver` uses.
+    fn ensure_baker(&mut self) {
+        if self.baker.is_some() {
+            return;
+        }
+        let waker = self.library.waker_handle();
+        self.baker = Some(crate::export::PreviewBaker::new(std::sync::Arc::new(
+            move || {
+                if let Some(w) = waker.get() {
+                    w();
+                }
+            },
+        )));
+    }
+
+    /// A finished bake, on its way to a texture — or dropped, when the
+    /// document moved on while it ran.
+    fn accept_bake(&mut self, ctx: &egui::Context, done: crate::export::BakeDone) {
+        let current = self
+            .edit
+            .as_ref()
+            .is_some_and(|s| s.path == done.path && s.doc == done.doc);
+        if !current {
+            return;
+        }
+        let Some(baked) = done.baked else {
+            // The bake failed: whatever is on screen is a picture of an older
+            // document, and the live preview is the honest fallback.
+            self.preview_bake = None;
+            return;
+        };
+        // Through the same limit `upload` respects. A bake is at the source's
+        // own resolution, and a 9000 px photograph is past what the device can
+        // hold — which wgpu answers with a validation *panic*. The texture is
+        // the shrunk one and the size is the real one, exactly as a still's
+        // is: the number is the picture's, the pixels are what will fit.
+        let max = ctx.input(|i| i.max_texture_side).max(1) as u32;
+        let shrunk = fit_within(baked.width, baked.height, &baked.rgba, max);
+        let (tw, th, pixels) = match &shrunk {
+            Some(img) => (img.width(), img.height(), img.as_raw().as_slice()),
+            None => (baked.width, baked.height, baked.rgba.as_slice()),
+        };
+        let image = egui::ColorImage::from_rgba_unmultiplied([tw as usize, th as usize], pixels);
+        let handle = ctx.load_texture("preview", image, egui::TextureOptions::LINEAR);
+        self.preview_bake = Some(PreviewBake {
+            path: done.path,
+            doc: done.doc,
+            texture: Texture {
+                id: handle.id(),
+                _handle: Some(handle),
+                size: (baked.width, baked.height),
+                // The bake orients the pixels; drawing them through a second
+                // rotation would undo its work.
+                orientation: Orientation::Normal,
+            },
+        });
     }
 
     /// The hold that peels the edits off (`BYPASS_HOLD`).
@@ -4332,9 +4674,15 @@ impl App {
     /// texture. Identity costs nothing — no pass, no texture, no branch on the
     /// draw side beyond an `Option`.
     fn tick_grade(&mut self) {
-        // Edit mode only: preview mode's still goes through the CPU bake
-        // (`tick_preview_bake`), which is a superset of this pass.
-        if !self.edit_mode || !self.showing_edits() {
+        // Preview mode's still goes through the CPU bake, which is a superset
+        // of this pass — but that bake runs on a worker now, and until it
+        // lands the *live* preview is what is on screen. So the graded texture
+        // is kept in preview mode too: it costs one shader pass when the
+        // parameters change and nothing at all when they do not, and without
+        // it every edit would flash the ungraded picture for as long as the
+        // bake took. `draw_content` still prefers the bake whenever it is
+        // ready, so this is a stand-in and never a second answer.
+        if !self.showing_edits() {
             if self.graded.is_some() {
                 self.close_grade();
             }
@@ -4364,6 +4712,22 @@ impl App {
         let Some(frame) = self.library.still(&path).cloned() else {
             return;
         };
+        // **A picture the device cannot hold.** `GradePreview` uploads the
+        // source at full resolution, and wgpu answers a texture past
+        // `max_texture_dimension_2d` with a *panic*, not a `None` — a 9000 px
+        // photograph took the whole app down. Those go ungraded in the live
+        // preview; preview mode's bake is on the CPU and still gives the exact
+        // answer, which is the picture that matters.
+        let too_big = self.gfx.as_ref().is_some_and(|gfx| {
+            let max = gfx.device.limits().max_texture_dimension_2d;
+            frame.width > max || frame.height > max
+        });
+        if too_big {
+            if self.graded.is_some() {
+                self.close_grade();
+            }
+            return;
+        }
         if self.grade_preview.is_none() {
             let Some(gfx) = &self.gfx else { return };
             self.grade_preview = Some(GradePreview::new(&gfx.device));
@@ -7676,6 +8040,25 @@ impl App {
             if let Some(deadline) = self.watch.as_ref().map(|w| w.next) {
                 next = Some(next.map_or(deadline, |n| n.min(deadline)));
             }
+            // A toast that is up but standing still: one wake-up, at the
+            // moment it begins to leave, rather than 480 frames of plate.
+            if let Some(deadline) = self.toasts.fade_starts_at(now) {
+                next = Some(next.map_or(deadline, |n| n.min(deadline)));
+            }
+            // The same bargain for the position indicator's hold — plus the
+            // 250 ms after a navigation at which `upload_neighbours` decides
+            // the move has settled and starts prefetching, which was riding on
+            // the linger's frames and would otherwise wait for the next event.
+            if let Some(at) = self.navigated_at {
+                for deadline in [
+                    at + Duration::from_millis(250),
+                    at + POSITION_LINGER.saturating_sub(POSITION_FADE),
+                ] {
+                    if deadline > now {
+                        next = Some(next.map_or(deadline, |n| n.min(deadline)));
+                    }
+                }
+            }
             self.repaint_at = next;
         }
     }
@@ -7722,16 +8105,22 @@ impl App {
             // …and the menu's rows have fades of their own, on their own
             // tracker.
             || self.menu.as_ref().is_some_and(ui::menu::Menu::animating)
-            || self.toasts.next_repaint(now).is_some()
+            // A toast is a still picture for all but the last 250 ms of its
+            // life; only the fade is an animation (`Toasts::fade_starts_at`
+            // wakes the loop for it).
+            || self.toasts.is_animating(now)
             // The click-landed flash, which is the one animation that exists
             // precisely because nothing else on screen is moving yet.
             || self
                 .play_flash
                 .is_some_and(|(at, _)| now.saturating_duration_since(at) < PLAY_FLASH)
-            || self
-                .navigated_at
-                .map(|at| now.duration_since(at) < POSITION_LINGER)
-                .unwrap_or(false)
+            // The position indicator, but only over its fade: the hold before
+            // it is a number sitting still, which the repaint policy wakes up
+            // for once rather than sixty times a second.
+            || self.navigated_at.is_some_and(|at| {
+                let age = now.duration_since(at);
+                age < POSITION_LINGER && POSITION_LINGER.saturating_sub(age) <= POSITION_FADE
+            })
     }
 
     /// One egui frame: uploads, input, commands, then everything that draws.
@@ -9824,25 +10213,43 @@ impl App {
         // brings it back, because it was never turned off.
         let bar_up = self.info_bar_visible();
         if bar_up {
-            let (index, total) = (self.siblings.index(), self.siblings.len());
-            let meta = self.meta.get_or_insert_with(|| {
-                Meta::read(self.siblings.current().unwrap_or(Path::new("")), None, None)
-            });
-            let bar = ui::info::draw_bar(&painter, area, meta, index, total);
-            let raw = meta.dates().map(|(_, raw)| raw);
-            match (&bar.overflow, self.pointer_pos) {
-                // A truncated bar reveals *all* of itself, the raw stamp
-                // included — anywhere on the strip, because the pointer that
-                // went looking has no way of knowing which field was cut.
-                (Some(over), Some(pos)) if bar.rect.contains(pos) => {
-                    ui::info::draw_overflow(&painter, area, over, raw.as_deref());
+            // The facts belong to the file, so a file with none read yet has
+            // no bar to draw — which is the frame or two between a navigation
+            // and the worker's answer, and never again for that file. Asked
+            // for here rather than only on the document's arrival because the
+            // bar is up long before the decode is done, and the name and the
+            // size are knowable without it.
+            if self.meta.is_none() {
+                let path = self.path();
+                let asking = self
+                    .meta_reader
+                    .as_ref()
+                    .is_some_and(|r| r.asks_about(&path));
+                if !asking {
+                    self.request_meta(&path, None, None);
                 }
-                // A bar that fits keeps the narrower promise it always made:
-                // the dates alone have a longer answer behind them.
-                _ => {
-                    if let (Some(rect), Some(pos), Some(raw)) = (bar.dates, self.pointer_pos, raw) {
-                        if rect.contains(pos) {
-                            ui::info::draw_date_tooltip(&painter, rect, &raw);
+            }
+            let (index, total) = (self.siblings.index(), self.siblings.len());
+            if let Some(meta) = &self.meta {
+                let bar = ui::info::draw_bar(&painter, area, meta, index, total);
+                let raw = meta.dates().map(|(_, raw)| raw);
+                match (&bar.overflow, self.pointer_pos) {
+                    // A truncated bar reveals *all* of itself, the raw stamp
+                    // included — anywhere on the strip, because the pointer
+                    // that went looking has no way of knowing which field was
+                    // cut.
+                    (Some(over), Some(pos)) if bar.rect.contains(pos) => {
+                        ui::info::draw_overflow(&painter, area, over, raw.as_deref());
+                    }
+                    // A bar that fits keeps the narrower promise it always
+                    // made: the dates alone have a longer answer behind them.
+                    _ => {
+                        if let (Some(rect), Some(pos), Some(raw)) =
+                            (bar.dates, self.pointer_pos, raw)
+                        {
+                            if rect.contains(pos) {
+                                ui::info::draw_date_tooltip(&painter, rect, &raw);
+                            }
                         }
                     }
                 }
@@ -9854,10 +10261,11 @@ impl App {
         // printed over itself.
         if !bar_up {
             let alpha = match self.navigated_at {
+                // Hold, then go: full strength until the last POSITION_FADE of
+                // the linger, and only then on its way out.
                 Some(at) => {
-                    let age = now.duration_since(at).as_secs_f32();
-                    let life = POSITION_LINGER.as_secs_f32();
-                    (1.0 - (age / life)).clamp(0.0, 1.0)
+                    let left = POSITION_LINGER.saturating_sub(now.duration_since(at));
+                    (left.as_secs_f32() / POSITION_FADE.as_secs_f32()).clamp(0.0, 1.0)
                 }
                 None => 0.0,
             };

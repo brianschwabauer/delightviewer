@@ -107,6 +107,10 @@ impl Menu {
 
     /// Is a fade still running? A menu that stopped being repainted would
     /// freeze a hover halfway out.
+    ///
+    /// Still *running* — an open menu with the pointer sitting on a row is a
+    /// picture, not an animation, and it answers no here (`Hovers::animating`).
+    /// A menu can be open for as long as somebody is deciding.
     pub fn animating(&self) -> bool {
         self.hovers.animating()
     }
@@ -343,6 +347,10 @@ mod tests {
         m.hot = Some(2);
         m.tick(t0);
         assert_eq!(m.hovers.hover(2), 1.0);
+        // An open menu with the pointer resting on a row is a still picture —
+        // it must not hold the event loop open for as long as you deliberate.
+        m.tick(t0 + std::time::Duration::from_millis(16));
+        assert!(!m.animating(), "a lit row under the pointer is not motion");
 
         m.hot = None;
         m.tick(t0 + std::time::Duration::from_millis(120));

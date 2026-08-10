@@ -42,6 +42,14 @@ pub struct Hovers<K: Key = Hit> {
     /// ever warm at once.
     items: Vec<(K, f32, f32)>,
     last: Option<Instant>,
+    /// What the last [`tick`](Hovers::tick) was told is under the pointer and
+    /// under the button. Kept only so [`animating`](Hovers::animating) can tell
+    /// a fade that is still running from an amount that has arrived and is
+    /// being *held* there — a pointer resting on a button is not an animation,
+    /// and asking for 60 frames a second to redraw the identical highlight is
+    /// how an idle viewer ends up costing a battery.
+    hot: Option<K>,
+    pressed: Option<K>,
 }
 
 // Derived `Default` would demand `K: Default`, which a key never needs to be.
@@ -50,6 +58,8 @@ impl<K: Key> Default for Hovers<K> {
         Hovers {
             items: Vec::new(),
             last: None,
+            hot: None,
+            pressed: None,
         }
     }
 }
@@ -70,6 +80,8 @@ impl<K: Key> Hovers<K> {
             // step; a fade that has been off screen for a second is simply over.
             .min(0.25);
         self.last = Some(now);
+        self.hot = hot;
+        self.pressed = pressed;
         for (hit, hover, press) in &mut self.items {
             if Some(*hit) != hot {
                 *hover = (*hover - dt / FADE).max(0.0);
@@ -129,10 +141,19 @@ impl<K: Key> Hovers<K> {
             .map(|(hit, hover, _)| (*hit, *hover))
     }
 
-    /// Is anything still moving? The app repaints on events, so a fade that
+    /// Is anything still *moving*? The app repaints on events, so a fade that
     /// nobody asks to be drawn would freeze halfway.
+    ///
+    /// "Moving" is the whole point of the question. The in-half of the rule is
+    /// a snap, so the only amount that ever changes between frames is one on
+    /// its way *down*: an amount whose control is no longer hot, or no longer
+    /// held, and has not yet reached zero (a finished fade is dropped by
+    /// `tick`'s retain). A pointer parked on a button holds a 1.0 that will be
+    /// exactly 1.0 next frame too — nothing to draw, so nothing to ask for.
     pub fn animating(&self) -> bool {
-        !self.items.is_empty()
+        self.items.iter().any(|(hit, hover, press)| {
+            (*hover > 0.0 && Some(*hit) != self.hot) || (*press > 0.0 && Some(*hit) != self.pressed)
+        })
     }
 }
 
@@ -174,6 +195,12 @@ mod tests {
         // left.
         h.tick(Some(hit), None, t0 + Duration::from_millis(16));
         assert_eq!(h.hover(hit), 1.0);
+        // …and a pointer that has not moved is not an animation: a highlight
+        // held at 1.0 must not keep the repaint clock running.
+        assert!(
+            !h.animating(),
+            "a hover parked under the pointer must not ask for frames"
+        );
 
         h.tick(None, None, t0 + Duration::from_millis(16 + 120));
         let half = h.hover(hit);
@@ -195,10 +222,18 @@ mod tests {
         let hit = Hit::Save;
         h.tick(Some(hit), Some(hit), t0);
         assert_eq!(h.press(hit), 1.0);
+        // A button held down is as static as one merely hovered.
+        assert!(!h.animating());
         h.tick(Some(hit), None, t0 + Duration::from_millis(40));
         assert!(h.press(hit) > 0.0 && h.press(hit) < 1.0);
         // …and the hover it is under is untouched by the release.
         assert_eq!(h.hover(hit), 1.0);
+        // The release *is* moving, even though the pointer has not: the
+        // depress is on its way back up under a hover that is staying put.
+        assert!(h.animating());
+        h.tick(Some(hit), None, t0 + Duration::from_millis(400));
+        assert_eq!(h.press(hit), 0.0);
+        assert!(!h.animating(), "a spent release stops the clock too");
     }
 
     /// The depress is a fixed pixel squeeze, not a ratio — a wide control and a
