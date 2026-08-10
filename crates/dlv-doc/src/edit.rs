@@ -92,9 +92,14 @@ impl Rect {
 
     /// The integer pixel rectangle this crop selects out of a `w × h` image:
     /// rounded, clamped, and never empty.
+    ///
+    /// Degenerate on purpose-proof: an empty rectangle, or an image claiming
+    /// to be zero pixels wide, comes back as one pixel rather than as a
+    /// `clamp(min > max)` panic on the way to a save.
     pub fn to_pixels(&self, w: u32, h: u32) -> (u32, u32, u32, u32) {
-        let x0 = (self.x0.round().max(0.0) as u32).min(w.saturating_sub(1));
-        let y0 = (self.y0.round().max(0.0) as u32).min(h.saturating_sub(1));
+        let (w, h) = (w.max(1), h.max(1));
+        let x0 = (self.x0.round().max(0.0) as u32).min(w - 1);
+        let y0 = (self.y0.round().max(0.0) as u32).min(h - 1);
         let x1 = (self.x1.round().max(0.0) as u32).clamp(x0 + 1, w);
         let y1 = (self.y1.round().max(0.0) as u32).clamp(y0 + 1, h);
         (x0, y0, x1 - x0, y1 - y0)
@@ -1230,6 +1235,11 @@ mod tests {
         // An ordinary crop rounds to the nearest pixel.
         let r = Rect { x0: 10.4, y0: 20.6, x1: 60.4, y1: 70.6 };
         assert_eq!(r.to_pixels(100, 80), (10, 21, 50, 50));
+        // An image claiming no pixels at all is one pixel, not a panic on the
+        // way to a save — the answer has to be *some* rectangle whatever it is
+        // handed.
+        assert_eq!(Rect::default().to_pixels(0, 0), (0, 0, 1, 1));
+        assert_eq!(Rect::from_size(0.0, 0.0).to_pixels(100, 0), (0, 0, 1, 1));
     }
 
     #[test]

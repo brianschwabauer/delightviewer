@@ -15,6 +15,7 @@
 //! and the viewer inherits it.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dlv_doc::DocKind;
@@ -40,6 +41,15 @@ pub const LOOP_LEAD_US: i64 = 100_000;
 /// keeps reading "the end" until the seek lands, and a seek per frame while
 /// that happens would be a stampede for a decision already made.
 const WRAP_DEBOUNCE: Duration = Duration::from_millis(250);
+/// How long the event loop stays awake for a frame it has asked for.
+///
+/// A seek or a step that lands on the frame already on screen republishes an
+/// identical one, and a wait that can only end by *noticing a different frame*
+/// never ends there — a paused viewer then wakes every 4 ms for the rest of
+/// the session. Long enough to cover a cold source open (hardware-decoder
+/// probe plus trial decode), short enough that a frame that never arrives
+/// costs a handful of wake-ups.
+const AWAIT_TIMEOUT: Duration = Duration::from_millis(500);
 /// One `↑`/`↓` step.
 pub const VOLUME_STEP: f32 = 0.1;
 /// How far past the source's own level `↑` will go — 200%.
@@ -108,6 +118,51 @@ pub fn ladder_rung(playing: bool, rate: f64, off_ladder: bool) -> f64 {
     }
 }
 
+/// How far before the end the loop asks for its wrap on a clip of
+/// `duration_us` — [`LOOP_LEAD_US`], or nothing at all.
+///
+/// The lead is an *anticipation*, and it only means anything on a clip several
+/// times longer than it. On a shorter one every position in the file is "near
+/// the end", so the loop asks for a wrap once per [`WRAP_DEBOUNCE`] for as
+/// long as the file is open — a seek storm on a clip that is not ending. There
+/// the wrap waits for the end itself, which the end-of-stream branch of
+/// [`Player::wrap_if_ending`] answers.
+pub fn loop_lead(duration_us: i64) -> i64 {
+    if duration_us > LOOP_LEAD_US * 4 {
+        LOOP_LEAD_US
+    } else {
+        0
+    }
+}
+
+/// **Is this the end of the file, and does the loop own it?** — the decision
+/// inside [`Player::wrap_if_ending`], without the controller.
+///
+/// `was_playing` is the previous poll's answer and `user_paused` is "a key
+/// asked for this stop". Stopped on the last frame is stopped on the last
+/// frame whether the decoder ran out or somebody pressed `k` two frames early,
+/// and only the key knows which — so the key is asked.
+pub fn wants_wrap(
+    position_us: i64,
+    duration_us: i64,
+    playing: bool,
+    rate: f64,
+    was_playing: bool,
+    user_paused: bool,
+) -> bool {
+    if duration_us <= 0 || user_paused {
+        return false;
+    }
+    if position_us < duration_us - loop_lead(duration_us) {
+        return false;
+    }
+    if playing {
+        rate > 0.0
+    } else {
+        was_playing
+    }
+}
+
 /// What the transport strip needs to draw itself.
 #[derive(Clone, Copy)]
 pub struct TransportState {
@@ -153,11 +208,19 @@ pub struct Player {
     activity_at: Instant,
     /// The frame currently converted and on screen (pts, source serial).
     shown: Option<(i64, u64)>,
-    /// A decode is expected to land shortly (a new source, a seek, a step).
-    /// The controller publishes frames on its own thread with no callback, so
-    /// this is what tells the event loop to stay awake for the next few
-    /// milliseconds instead of sleeping through the frame it just asked for.
-    awaiting: bool,
+    /// The identity of the *publication* that frame came from — a republished
+    /// frame is a new `Arc` even when its pts and serial are the ones already
+    /// on screen, which is exactly what a seek onto the current frame
+    /// produces. It is what tells an arrival from a still slot.
+    published: Option<usize>,
+    /// A decode is expected to land shortly (a new source, a seek, a step) —
+    /// until this instant. The controller publishes frames on its own thread
+    /// with no callback, so this is what tells the event loop to stay awake
+    /// for the next few milliseconds instead of sleeping through the frame it
+    /// just asked for. It has an end ([`AWAIT_TIMEOUT`]) rather than only a
+    /// clearing condition, so a frame that never visibly changes cannot leave
+    /// the loop spinning.
+    awaiting_until: Option<Instant>,
     /// The playhead's smoothing, so the position bar glides (see [`Playhead`]).
     playhead: Playhead,
     /// Was it playing last time the loop looked? The difference between "it
@@ -165,6 +228,11 @@ pub struct Player {
     /// `L` from restarting a clip that was deliberately left at its last
     /// frame.
     was_playing: bool,
+    /// **A pause this application asked for**, as opposed to the controller
+    /// running out of file. From position alone the two are the same thing —
+    /// stopped, on the last frame — and `L` must restart one and leave the
+    /// other exactly where the hand that pressed `k` put it.
+    user_paused: bool,
     /// When the last wrap was asked for — see [`WRAP_DEBOUNCE`].
     wrapped_at: Option<Instant>,
 }
@@ -272,9 +340,11 @@ impl Player {
             last_bump: now,
             activity_at: now,
             shown: None,
-            awaiting: false,
+            published: None,
+            awaiting_until: None,
             playhead: Playhead::new(now),
             was_playing: false,
+            user_paused: false,
             wrapped_at: None,
         }
     }
@@ -317,12 +387,14 @@ impl Player {
         });
         self.activity_at = now;
         self.shown = None;
-        self.awaiting = info.has_video;
+        self.published = None;
+        self.await_frame();
         // A new file is a new ladder — `SetSource` puts the controller's rate
         // back to 1× and the viewer must not think it is still at 8×.
         self.off_ladder = true;
         self.playhead = Playhead::new(now);
         self.was_playing = false;
+        self.user_paused = false;
         self.wrapped_at = None;
         log::info!(
             "t+{:>6.1}ms  playback-source  {} ({:?}, {} µs)",
@@ -337,7 +409,8 @@ impl Player {
     /// leave audio running behind the picture.
     pub fn close(&mut self, renderer: &mut egui_wgpu::Renderer) {
         self.shown = None;
-        self.awaiting = false;
+        self.published = None;
+        self.awaiting_until = None;
         if self.active.take().is_some() {
             self.pb.pause();
             self.pb.clear_source();
@@ -367,10 +440,17 @@ impl Player {
     /// between decoded frames so the handle glides instead of hopping.
     pub fn state_at(&mut self, now: Instant) -> TransportState {
         let mut state = self.state();
-        state.position_us = self
+        let shown = self
             .playhead
-            .update(state.position_us, now, state.playing, state.rate)
-            .clamp(0, state.duration_us.max(0));
+            .update(state.position_us, now, state.playing, state.rate);
+        // Only clamp to a duration there is one of — a container with no
+        // duration header reports 0, and clamping to it would peg the readout
+        // to 00:00 for the whole file.
+        state.position_us = if state.duration_us > 0 {
+            shown.clamp(0, state.duration_us)
+        } else {
+            shown.max(0)
+        };
         state
     }
 
@@ -380,7 +460,14 @@ impl Player {
 
     /// True while a requested frame has not arrived yet.
     pub fn awaiting_frame(&self) -> bool {
-        self.awaiting
+        self.awaiting_until
+            .is_some_and(|until| Instant::now() < until)
+    }
+
+    /// Stay awake for the frame just asked for — a source, a seek, a step.
+    /// Audio-only has no frame coming, so it never waits for one.
+    fn await_frame(&mut self) {
+        self.awaiting_until = self.has_video().then(|| Instant::now() + AWAIT_TIMEOUT);
     }
 
     /// The decoded frame, converted to something the view transform can draw.
@@ -396,9 +483,15 @@ impl Player {
         }
         let frame = self.pb.current_frame()?;
         let key = (frame.pts_us, frame.source_serial);
-        if self.shown != Some(key) {
+        // The *publication*, not the picture: a seek onto the frame already on
+        // screen — `[` at 0, `,` on the first frame, `.` on the last — arrives
+        // as a new `Arc` carrying the same pts and serial, and a wait that
+        // only ends on a changed key never ends for it.
+        let published = Arc::as_ptr(&frame) as usize;
+        if self.shown != Some(key) || self.published != Some(published) {
             self.shown = Some(key);
-            self.awaiting = false;
+            self.published = Some(published);
+            self.awaiting_until = None;
         }
         Some(self.converter.convert(device, queue, renderer, &frame, grade))
     }
@@ -452,6 +545,12 @@ impl Player {
         // own `Play` has already put the rate back to 1× — so one line covers
         // a toggle whose direction this thread deliberately does not know.
         self.off_ladder = true;
+        // And for the loop, the same key going either way is the same claim:
+        // wherever the playhead is left, a *hand* left it there. A toggle that
+        // resumed clears this again the moment the transport is seen running
+        // short of the end (see [`Self::wrap_if_ending`]) — which is the one
+        // reading that cannot be the pre-command state.
+        self.user_paused = true;
         // The clock is the audio clock while audio is audible (§4.4), so this
         // line is also the evidence that the cpal stream is running. It records
         // the position the key was pressed at; which way the toggle went is the
@@ -467,6 +566,9 @@ impl Player {
         self.note_activity(now);
         let current = ladder_rung(self.pb.is_playing(), self.pb.rate(), self.off_ladder);
         self.off_ladder = false;
+        // A shuttle is an unambiguous "run it": whatever pause was parked here
+        // is over, and the loop owns the end of the file again.
+        self.user_paused = false;
         let mut landed = current;
         if let Some(next) = shuttle_step(current, dir, held, &mut self.last_bump, now) {
             landed = dir * next;
@@ -499,8 +601,9 @@ impl Player {
     /// The second branch is the belt: a stall, or a shuttle rate that steps
     /// clean over the lead, can put the end past us before this is asked. Then
     /// the controller has already stopped and the wrap is a restart — but only
-    /// if it was *playing* last time we looked, because a clip parked on its
-    /// last frame by a `]` is a clip somebody put there on purpose.
+    /// if it was *playing* last time we looked and no key asked for the stop,
+    /// because a clip parked on its last frame by a `]`, a `,` or a `k` a
+    /// frame from the end is a clip somebody put there on purpose.
     pub fn wrap_if_ending(&mut self, now: Instant) -> bool {
         let playing = self.pb.is_playing();
         let was = std::mem::replace(&mut self.was_playing, playing);
@@ -508,28 +611,37 @@ impl Player {
         if self.active.is_none() || duration <= 0 {
             return false;
         }
+        let position = self.pb.position_us();
+        // Running, and nowhere near the end: whatever pause a key last asked
+        // for has been answered and overtaken. This is the one reading of
+        // `is_playing` a pause cannot still be in flight behind — the pause
+        // would have left the playhead where it stopped it, up at the end.
+        if playing && position < duration - loop_lead(duration) {
+            self.user_paused = false;
+        }
         if self
             .wrapped_at
             .is_some_and(|at| now.saturating_duration_since(at) < WRAP_DEBOUNCE)
         {
             return false;
         }
-        if self.pb.position_us() < duration - LOOP_LEAD_US {
+        if !wants_wrap(
+            position,
+            duration,
+            playing,
+            self.pb.rate(),
+            was,
+            self.user_paused,
+        ) {
             return false;
         }
-        if playing && self.pb.rate() > 0.0 {
-            self.wrapped_at = Some(now);
-            self.seek_to(0);
-            return true;
-        }
-        if !playing && was {
-            self.wrapped_at = Some(now);
-            self.seek_to(0);
+        self.wrapped_at = Some(now);
+        self.seek_to(0);
+        if !playing {
             self.pb.play();
             self.was_playing = true;
-            return true;
         }
-        false
+        true
     }
 
     pub fn skip(&mut self, delta_us: i64, now: Instant) {
@@ -556,20 +668,34 @@ impl Player {
         // A frame step is a pause with a destination, so it leaves the ladder
         // for `play_pause`'s reason and by the same one line.
         self.off_ladder = true;
-        self.awaiting = self.has_video();
+        // A step parks the playhead on purpose, the last frame included.
+        self.user_paused = true;
+        self.await_frame();
         self.pb.step(frames);
     }
 
     pub fn seek_to(&mut self, us: i64) {
-        let dur = self.pb.duration_us().max(0);
-        self.awaiting = self.has_video();
-        self.pb.seek(us.clamp(0, dur));
+        let dur = self.pb.duration_us();
+        self.await_frame();
+        // **An unknown duration is not a duration of zero.** A container with
+        // no duration header reports 0, and clamping into `0..=0` pinned every
+        // skip, chapter, `]` and scrub to the head of the file. Ask for the
+        // target instead; running out of file is the decoder's own answer, and
+        // it gives it at EOF whether or not the header knew where that was.
+        let to = if dur > 0 { us.clamp(0, dur) } else { us.max(0) };
+        self.pb.seek(to);
     }
 
     /// Seek to a fraction of the duration — the waveform's click/drag (§4.6).
     pub fn seek_fraction(&mut self, f: f32, now: Instant) {
         self.note_activity(now);
-        let dur = self.pb.duration_us().max(0);
+        let dur = self.pb.duration_us();
+        // A fraction of an unknown length is not a position, and a track whose
+        // ends mean nothing is better left alone than answered with a jump to
+        // zero.
+        if dur <= 0 {
+            return;
+        }
         self.seek_to((f.clamp(0.0, 1.0) as f64 * dur as f64) as i64);
     }
 
@@ -772,6 +898,50 @@ mod tests {
         let behind = p.update(960_000, t0 + Duration::from_millis(70), true, -2.0);
         let forward = p.update(1_000_000, t0 + Duration::from_millis(71), true, -2.0);
         assert!(forward >= 1_000_000 - p.step_us, "{behind} then {forward}");
+    }
+
+    /// **A `k` two frames from the end is not "it ran off the end".** The loop
+    /// used to read the two the same way — stopped, up at the end, playing a
+    /// moment ago — and restarted a clip the hand had just parked.
+    #[test]
+    fn a_user_pause_at_the_end_is_not_the_end_of_the_file() {
+        let dur = 10_000_000;
+        let at_end = dur - 20_000;
+        // Ran out of file: it was playing last poll and nothing asked it to
+        // stop, so the loop takes it.
+        assert!(wants_wrap(at_end, dur, false, 1.0, true, false));
+        // The same position, the same instant — but a key asked for the stop.
+        assert!(!wants_wrap(at_end, dur, false, 1.0, true, true));
+        // And a pause that arrives before the controller has processed it
+        // (still reporting `playing`) is refused by the same flag.
+        assert!(!wants_wrap(at_end, dur, true, 1.0, true, true));
+        // Parked at the end by a `]` — stopped last poll too — stays parked.
+        assert!(!wants_wrap(at_end, dur, false, 1.0, false, false));
+        // Playing through the lead still wraps, and a reverse shuttle at the
+        // end never does.
+        assert!(wants_wrap(at_end, dur, true, 1.0, true, false));
+        assert!(!wants_wrap(at_end, dur, true, -2.0, true, false));
+        // Short of the lead is not the end at all.
+        let short = dur - LOOP_LEAD_US - 1;
+        assert!(!wants_wrap(short, dur, true, 1.0, true, false));
+    }
+
+    /// A clip shorter than the lead is "ending" at every position in it, which
+    /// used to fire a seek every debounce tick for as long as it was open.
+    #[test]
+    fn a_clip_shorter_than_the_lead_does_not_storm() {
+        assert_eq!(loop_lead(10_000_000), LOOP_LEAD_US);
+        assert_eq!(loop_lead(LOOP_LEAD_US * 4 + 1), LOOP_LEAD_US);
+        assert_eq!(loop_lead(LOOP_LEAD_US * 4), 0);
+        assert_eq!(loop_lead(60_000), 0);
+        // 60 ms of file: the head of it is not the end of it, and the wrap
+        // waits for the end itself.
+        let dur = 60_000;
+        assert!(!wants_wrap(0, dur, true, 1.0, true, false));
+        assert!(!wants_wrap(dur - 1, dur, true, 1.0, true, false));
+        assert!(wants_wrap(dur, dur, false, 1.0, true, false));
+        // …and a file of no length at all is never wrapped.
+        assert!(!wants_wrap(0, 0, true, 1.0, true, false));
     }
 
     /// A discrete press is never paced — that is the whole difference.

@@ -53,7 +53,7 @@
 //! in the log.
 
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::animated::Animation;
 use crate::edit::EditDoc;
@@ -219,7 +219,7 @@ pub fn save_animation(
     if anim.frames.is_empty() {
         return Err(DocError::Decode("save: the animation has no frames".into()));
     }
-    let temp = temp_sibling(dest);
+    let temp = save::temp_sibling(dest);
     let result = match format {
         AnimFormat::Gif => write_gif(&temp, anim, orientation, edit, progress),
         AnimFormat::Apng => write_apng(&temp, anim, orientation, edit, progress),
@@ -236,12 +236,6 @@ pub fn save_animation(
         return Err(DocError::Io(e));
     }
     Ok(std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0))
-}
-
-fn temp_sibling(dest: &Path) -> PathBuf {
-    let dir = dest.parent().unwrap_or_else(|| Path::new("."));
-    let name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("output");
-    dir.join(format!(".{name}.dlv-{}.tmp", std::process::id()))
 }
 
 /// One frame, through the still bake. This is the whole reason an annotation
@@ -294,7 +288,10 @@ fn write_gif(
             0,
             // µs → ms as a ratio, so the encoder's own centisecond rounding is
             // the only rounding there is.
-            image::Delay::from_numer_denom_ms(delay as u32, 1000),
+            // Saturating, not truncating: a frame claiming a delay longer than
+            // a `u32` of microseconds — seventy-one minutes — would otherwise
+            // come out as a short one rather than as the long one it asked for.
+            image::Delay::from_numer_denom_ms(delay.min(u32::MAX as i64) as u32, 1000),
         );
         encoder
             .encode_frame(frame)
@@ -539,6 +536,7 @@ mod tests {
     use crate::animated::{decode_animation, AnimFrame};
     use crate::edit::{AnnotOp, Rect, Style, PALETTE};
     use crate::grade::GradeParams;
+    use std::path::PathBuf;
 
     fn fixture(name: &str) -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))

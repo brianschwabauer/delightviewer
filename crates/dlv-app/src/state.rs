@@ -684,11 +684,20 @@ fn render_page(
 
 fn probe_temporal(path: &Path, kind: DocKind) -> Result<TemporalInfo, String> {
     let info = dv_media::probe(path).map_err(|e| e.to_string())?;
+    let has_video = info.video_codec.is_some() && matches!(kind, DocKind::Video);
+    let has_audio = info.audio_codec.is_some();
     Ok(TemporalInfo {
         kind,
-        duration_us: info.duration_us.unwrap_or(0),
-        has_video: info.video_codec.is_some() && matches!(kind, DocKind::Video),
-        has_audio: info.audio_codec.is_some(),
+        // A duration of zero is what every target computed from it collapses
+        // to — the chapters, the trim, the scrub bar — so a container whose
+        // *header* has no duration is asked again, of the streams themselves.
+        // Plenty of files (a stream copy, anything still being written) have
+        // lost the header value and kept the stream's.
+        duration_us: info
+            .duration_us
+            .unwrap_or_else(|| stream_duration_us(path, has_video, has_audio)),
+        has_video,
+        has_audio,
         width: info.width.unwrap_or(0),
         height: info.height.unwrap_or(0),
         fps: match (info.fps_num, info.fps_den) {
@@ -697,6 +706,26 @@ fn probe_temporal(path: &Path, kind: DocKind) -> Result<TemporalInfo, String> {
         },
         chapters: info.chapters.into(),
     })
+}
+
+/// The duration the *streams* report, for a container whose header has none —
+/// the same second question the playback controller asks before it gives up on
+/// a length (`dv-playback`'s `SetSource`). 0 when nobody knows.
+///
+/// The video open here is deliberately software-only (`VideoDecoder::open`):
+/// this is a question about stream metadata and must not cost a
+/// hardware-decoder probe on a worker thread.
+fn stream_duration_us(path: &Path, has_video: bool, has_audio: bool) -> i64 {
+    if has_video {
+        let d = dv_media::VideoDecoder::open(path).map_or(0, |d| d.duration_us());
+        if d > 0 {
+            return d;
+        }
+    }
+    if has_audio {
+        return dv_media::AudioDecoder::open(path).map_or(0, |d| d.duration_us());
+    }
+    0
 }
 
 /// `dv_media::generate_waveform` writes a `waveform.pk`; the viewer wants the

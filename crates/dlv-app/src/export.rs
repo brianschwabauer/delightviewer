@@ -717,6 +717,10 @@ impl Saver {
         }
         if self.tx.send((seq, job)).is_err() {
             self.running -= 1;
+            // No result will ever come back to release the names this job just
+            // claimed, so they are released here — a worker that has gone must
+            // not cost every later save a version number.
+            self.pending.retain(|r| r.seq != Some(seq));
             log::warn!("the save worker is gone");
         }
     }

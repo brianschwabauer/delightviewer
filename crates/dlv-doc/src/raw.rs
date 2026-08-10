@@ -196,7 +196,7 @@ fn tiff_preview(file: &mut File, head: &[u8], len: u64, path: &Path) -> Result<P
     let mut orientation = None;
 
     while let Some((offset, depth)) = queue.pop() {
-        if seen.len() >= MAX_IFDS || seen.contains(&offset) || offset + 2 > len {
+        if seen.len() >= MAX_IFDS || seen.contains(&offset) || past_end(offset, 2, len) {
             continue;
         }
         seen.push(offset);
@@ -322,7 +322,7 @@ impl Entry {
             self.inline.to_vec()
         } else {
             let at = u32_at(&self.inline, le) as u64;
-            if at + total as u64 > len {
+            if past_end(at, total as u64, len) {
                 return Ok(Vec::new());
             }
             read_at(file, at, total)?
@@ -341,7 +341,7 @@ impl Entry {
 fn read_ifd(file: &mut File, offset: u64, le: bool, len: u64) -> Result<Option<Vec<Entry>>> {
     let count = u16_at(&read_at(file, offset, 2)?, le) as usize;
     let span = count * 12;
-    if count == 0 || offset + 2 + span as u64 > len {
+    if count == 0 || past_end(offset, 2 + span as u64, len) {
         return Ok(None);
     }
     let bytes = read_at(file, offset + 2, span)?;
@@ -360,8 +360,10 @@ fn read_ifd(file: &mut File, offset: u64, le: bool, len: u64) -> Result<Option<V
 
 /// The `next IFD` pointer that follows a directory's entries.
 fn ifd_next(file: &mut File, offset: u64, entries: usize, le: bool, len: u64) -> Result<Option<u64>> {
-    let at = offset + 2 + entries as u64 * 12;
-    if at + 4 > len {
+    let Some(at) = offset.checked_add(2 + entries as u64 * 12) else {
+        return Ok(None);
+    };
+    if past_end(at, 4, len) {
         return Ok(None);
     }
     Ok(Some(u32_at(&read_at(file, at, 4)?, le) as u64))
@@ -413,7 +415,7 @@ fn walk_boxes(
     best: &mut Option<(u64, u64)>,
 ) -> Result<()> {
     let mut at = start;
-    while at + 8 <= end && *budget > 0 {
+    while !past_end(at, 8, end) && *budget > 0 {
         *budget -= 1;
         let header = read_at(file, at, 8)?;
         let declared = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as u64;
@@ -421,7 +423,7 @@ fn walk_boxes(
         // 0 means "to the end of the file", 1 means a 64-bit size follows.
         let (size, body) = match declared {
             0 => (end - at, 8u64),
-            1 if at + 16 <= end => {
+            1 if !past_end(at, 16, end) => {
                 let ext = read_at(file, at + 8, 8)?;
                 let mut wide = [0u8; 8];
                 wide.copy_from_slice(&ext);
@@ -430,9 +432,13 @@ fn walk_boxes(
             1 => return Ok(()),
             n => (n, 8u64),
         };
-        if size < body || at + size > end {
+        // A box's stated size is 64 bits wide and entirely the file's own
+        // number: `at + size` is where overflow would otherwise wrap the bounds
+        // check into passing.
+        if size < body || past_end(at, size, end) {
             return Ok(());
         }
+        let stop = at + size;
 
         if let Some(slot) = PREVIEW_BOXES.iter().position(|b| b.as_slice() == kind) {
             if let Some(span) = preview_box(file, at, size, PREVIEW_LENGTH_AT[slot], len)? {
@@ -444,11 +450,11 @@ fn walk_boxes(
             // A `uuid` box names itself with 16 bytes before its content.
             let skip = if &kind == b"uuid" { 16 } else { 0 };
             let inner = at + body + skip;
-            if inner < at + size {
-                walk_boxes(file, inner, at + size, depth + 1, len, budget, best)?;
+            if inner < stop {
+                walk_boxes(file, inner, stop, depth + 1, len, budget, best)?;
             }
         }
-        at += size;
+        at = stop;
     }
     Ok(())
 }
@@ -516,13 +522,26 @@ fn raf_preview(file: &mut File, head: &[u8], len: u64) -> Result<Option<Vec<u8>>
 
 // ── Shared plumbing ─────────────────────────────────────────────────────────
 
+/// Does `span` bytes at `at` run past `end` — **including when the sum itself
+/// runs past a `u64`**?
+///
+/// Every offset and length in this module is a number the file chose, and a
+/// TIFF `LONG8` value or a 64-bit BMFF box size can be `u64::MAX`. Adding one
+/// to a start would panic in debug and wrap in release, and a wrapped sum is
+/// small, so the bounds check the whole parse rests on would pass. An overflow
+/// is a malformed file and is answered here as "outside", which is what every
+/// caller already does something sensible with.
+fn past_end(at: u64, span: u64, end: u64) -> bool {
+    at.checked_add(span).is_none_or(|stop| stop > end)
+}
+
 /// Is there a JPEG of `span` bytes at `offset`, inside a file of `len`?
 ///
 /// Both halves matter. The bounds check is what makes every offset in this
 /// module safe to act on; the `FF D8 FF` is what stops a tag that points at
 /// sensor data from being handed to a decoder as if it were a picture.
 fn is_jpeg_at(file: &mut File, offset: u64, span: u64, len: u64) -> Result<bool> {
-    if span < 4 || offset + span > len {
+    if span < 4 || past_end(offset, span, len) {
         return Ok(false);
     }
     Ok(read_at(file, offset, 3)? == [0xff, 0xd8, 0xff])
@@ -889,6 +908,47 @@ pub(crate) mod tests {
         bytes.extend_from_slice(&ifd(&[entry(tag::SUB_IFDS, 4, 1, 8)], 8));
         let (_dir, path) = written("loop.dng", &bytes);
         assert!(preview(&path).is_err());
+    }
+
+    /// A `LONG8` SubIFD pointer near `u64::MAX` must be refused rather than
+    /// wrap the bounds check that is supposed to catch it — `offset + 2` on a
+    /// number the file chose is a panic in debug and a small number in release.
+    #[test]
+    fn a_subifd_offset_at_the_top_of_the_address_space_is_refused() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"II\x2a\x00");
+        bytes.extend_from_slice(&8u32.to_le_bytes());
+        // IFD0 is 2 + 12 + 4 bytes, so the out-of-line `LONG8` value that
+        // follows it begins at 26.
+        const VALUE_AT: u32 = 26;
+        bytes.extend_from_slice(&ifd(&[entry(tag::SUB_IFDS, 16, 1, VALUE_AT)], 0));
+        assert_eq!(bytes.len() as u32, VALUE_AT);
+        bytes.extend_from_slice(&(u64::MAX - 1).to_le_bytes());
+        let (_dir, path) = written("huge-subifd.dng", &bytes);
+        assert!(matches!(
+            preview(&path).expect_err("refused"),
+            DocError::Refused(_)
+        ));
+    }
+
+    /// The same for a BMFF box that states a 64-bit size of `u64::MAX`: the
+    /// walk's `at + size` must not be what decides whether the box fits.
+    #[test]
+    fn a_box_size_at_the_top_of_the_address_space_is_refused() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&12u32.to_be_bytes());
+        bytes.extend_from_slice(b"ftyp");
+        bytes.extend_from_slice(b"crx ");
+        // Size 1 means "a 64-bit size follows", and the one that follows is as
+        // large as an offset can be.
+        bytes.extend_from_slice(&1u32.to_be_bytes());
+        bytes.extend_from_slice(b"uuid");
+        bytes.extend_from_slice(&u64::MAX.to_be_bytes());
+        let (_dir, path) = written("huge-box.cr3", &bytes);
+        assert!(matches!(
+            preview(&path).expect_err("refused"),
+            DocError::Refused(_)
+        ));
     }
 
     /// Big-endian TIFFs exist (`MM`), and the walk must read one the same way.

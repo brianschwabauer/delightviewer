@@ -174,9 +174,8 @@ pub fn save_with(source: &Path, dest: &Path, edit: &EditDoc, options: Options) -
     let filled = if edit.fills.is_empty() {
         None
     } else {
-        // Its own temporary, beside the save's — `temp_sibling` answers the
-        // same name for the same destination, and the two passes are alive at
-        // the same moment.
+        // Its own temporary, beside the save's: the two passes are alive at the
+        // same moment and must not be writing the same file.
         let staged = crate::save::temp_sibling(&dest.with_extension("filled"));
         crate::form::apply_to_file(source, &staged, &edit.fills)?;
         Some(Staged(staged))
@@ -187,18 +186,27 @@ pub fn save_with(source: &Path, dest: &Path, edit: &EditDoc, options: Options) -
         .map_err(|e| DocError::Decode(format!("pdf: {e}")))?;
     apply(&mut document, edit)?;
     let tmp = crate::save::temp_sibling(dest);
-    document
+    let saved = document
         .save_to_file(&tmp)
-        .map_err(|e| DocError::Decode(format!("pdf: save: {e}")))?;
+        .map_err(|e| DocError::Decode(format!("pdf: save: {e}")));
     // The document holds the file it was loaded from open; on an overwrite the
     // rename below replaces exactly that file, so it goes first.
     drop(document);
+    // Every way out from here takes the working file with it — a failed save
+    // must not leave a `.dlv-*.tmp` beside the document it failed to write.
+    if let Err(e) = saved {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
     // **The third pass**, on the finished bytes and before they are given the
     // destination's name: fills, then marks and crop, then flatten. Each one
     // needs the document held a way the others do not, and flatten needs the
     // fields the fill just answered to still be there.
     if options.flatten {
-        crate::form::flatten_file(&tmp)?;
+        if let Err(e) = crate::form::flatten_file(&tmp) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
     }
     let bytes = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
     if let Err(e) = std::fs::rename(&tmp, dest) {
@@ -340,6 +348,12 @@ pub fn export_pages(
 ) -> Result<u64> {
     if pages.len() != dests.len() {
         return Err(DocError::Decode("pdf: a page without a name".into()));
+    }
+    // **Nothing selected is its own answer, said before anything is opened.**
+    // The lengths agreeing does not mean there is a page: two empty lists agree
+    // too, and the fill pass below names its temporary after `dests[0]`.
+    if pages.is_empty() {
+        return Err(DocError::Decode("pdf: no pages to export".into()));
     }
     let pdfium = crate::vector::pdf::pdfium()?;
     // **The lock is held for the edit, and then only around each render.** A
@@ -1066,6 +1080,32 @@ pub(crate) mod tests {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../fixtures")
             .join(name)
+    }
+
+    /// Exporting no pages is a mistake to be told about, not a panic. The
+    /// lengths agreeing is not enough on its own — two empty lists agree, and
+    /// the fill pass names its temporary after the first destination.
+    #[test]
+    fn exporting_no_pages_says_so_rather_than_indexing_nothing() {
+        let edit = EditDoc {
+            fills: vec![crate::edit::Fill {
+                page: 0,
+                index: 0,
+                value: crate::edit::FillValue::Text("Ada".into()),
+            }],
+            ..Default::default()
+        };
+        let err = export_pages(
+            &fixture("q-form.pdf"),
+            &edit,
+            &[],
+            150,
+            crate::save::Format::Png,
+            &[],
+            &mut |_| true,
+        )
+        .expect_err("no pages");
+        assert!(err.to_string().contains("no pages"), "{err}");
     }
 
     fn style() -> Style {

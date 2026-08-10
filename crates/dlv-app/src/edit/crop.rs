@@ -120,6 +120,12 @@ pub struct CropState {
     /// True while a *fresh* rectangle is being swept out, so the guides can
     /// stay out of the way until there is a rectangle to guide.
     pub sweeping: bool,
+    /// The rectangle as it was when the pointer last went down. A drag is not
+    /// a crop until it is let go of — keys are *not* suspended while the
+    /// button is held, so `Enter` can arrive halfway through a sweep, and what
+    /// it should apply is what was there before the sweep started rather than
+    /// the two-pixel rectangle currently under the pointer.
+    pub before: Rect,
 }
 
 /// How close, in screen points, the pointer has to be to a handle. Kept a
@@ -134,10 +140,12 @@ impl CropState {
     /// picture is the starting rectangle, which is what makes the first drag
     /// on a corner feel like cropping rather than like drawing.
     pub fn start(existing: Option<Rect>, bounds: Rect) -> CropState {
+        let rect = existing.unwrap_or(bounds);
         CropState {
-            rect: existing.unwrap_or(bounds),
+            rect,
             drag: None,
             sweeping: false,
+            before: rect,
         }
     }
 }
@@ -172,6 +180,7 @@ pub fn update(state: &mut EditState, mapping: &Mapping, pointer: &Pointer, bound
         // new rectangle here". Once something *is* cropped, the middle goes
         // back to meaning move — which is when moving does something.
         let uncropped = crop.rect == bounds;
+        crop.before = crop.rect;
         match hit(crop.rect, mapping, pos) {
             Some(Handle::Inside) if uncropped => {
                 crop.rect = Rect::from_corners(at, at);
@@ -202,15 +211,49 @@ pub fn update(state: &mut EditState, mapping: &Mapping, pointer: &Pointer, bound
     let target = Point::new(at.x - grab.x, at.y - grab.y);
     crop.rect = moved(crop.rect, handle, target, bounds);
     if pointer.released || !pointer.down {
+        let swept = crop.sweeping;
         crop.drag = None;
         crop.sweeping = false;
-        // A sweep that produced nothing (a click) goes back to the whole
-        // picture rather than leaving a 1 px crop nobody can grab.
         if crop.rect.width() < MIN_SIDE || crop.rect.height() < MIN_SIDE {
-            crop.rect = bounds;
+            // A *sweep* that produced nothing is a click, and a click means
+            // the whole picture rather than a 1 px crop nobody can grab. An
+            // **adjustment** of a crop that already exists means no such
+            // thing: dragging the right edge onto the left one is a crop that
+            // went too far, not a request to throw the crop away — so it gets
+            // the same [`MIN_SIDE`] floor the keyboard nudge has always had.
+            crop.rect = if swept {
+                bounds
+            } else {
+                floored(crop.rect, handle, bounds)
+            };
         }
     }
     true
+}
+
+/// Push a rectangle that has been dragged flat back out to [`MIN_SIDE`],
+/// moving the side the drag was holding and leaving its anchor where it is.
+fn floored(r: Rect, handle: Handle, bounds: Rect) -> Rect {
+    let mut out = r;
+    if out.width() < MIN_SIDE {
+        if handle.moves_x0() {
+            out.x0 = (out.x1 - MIN_SIDE).max(bounds.x0);
+            out.x1 = (out.x0 + MIN_SIDE).min(bounds.x1);
+        } else {
+            out.x1 = (out.x0 + MIN_SIDE).min(bounds.x1);
+            out.x0 = (out.x1 - MIN_SIDE).max(bounds.x0);
+        }
+    }
+    if out.height() < MIN_SIDE {
+        if handle.moves_y0() {
+            out.y0 = (out.y1 - MIN_SIDE).max(bounds.y0);
+            out.y1 = (out.y0 + MIN_SIDE).min(bounds.y1);
+        } else {
+            out.y1 = (out.y0 + MIN_SIDE).min(bounds.y1);
+            out.y0 = (out.y1 - MIN_SIDE).max(bounds.y0);
+        }
+    }
+    out
 }
 
 /// Apply the live rectangle to the document. A crop that is the whole picture
@@ -219,7 +262,17 @@ pub fn apply(state: &mut EditState, bounds: Rect) -> bool {
     let Some(crop) = state.crop.take() else {
         return false;
     };
-    let rect = crop.rect.clamped_to(bounds);
+    // A commit can land **mid-drag**: keys are not suspended while the pointer
+    // is down, so `Enter`, `a`, `g`, `Tab` or `s` can all arrive between the
+    // press and the release. A half-swept rectangle is not a crop yet — the
+    // rectangle that was there before the sweep began is — and an adjustment
+    // still in hand gets the floor its release would have given it.
+    let live = match crop.drag {
+        Some(_) if crop.sweeping => crop.before,
+        Some((handle, _)) => floored(crop.rect, handle, bounds),
+        None => crop.rect,
+    };
+    let rect = live.clamped_to(bounds);
     let whole = (rect.x0 - bounds.x0).abs() < 0.5
         && (rect.y0 - bounds.y0).abs() < 0.5
         && (rect.x1 - bounds.x1).abs() < 0.5
@@ -538,6 +591,59 @@ mod tests {
         update(&mut s, &m, &press(40.0, 40.0), bounds());
         update(&mut s, &m, &release(40.0, 40.0), bounds());
         assert_eq!(s.crop.as_ref().expect("crop").rect, bounds());
+    }
+
+    /// Adjusting an existing crop until the dragged edge meets its opposite is
+    /// a crop that went too far, not a request to throw the crop away — the
+    /// pointer gets the same [`MIN_SIDE`] floor the arrow keys have.
+    #[test]
+    fn dragging_an_edge_onto_its_opposite_keeps_a_crop() {
+        let mut s = state();
+        let m = mapping();
+        // A real crop first.
+        update(&mut s, &m, &press(0.0, 0.0), bounds());
+        update(&mut s, &m, &release(100.0, 60.0), bounds());
+        // Now pull its left edge (at x = 100) onto the right one.
+        update(&mut s, &m, &press(100.0, 180.0), bounds());
+        update(&mut s, &m, &hold(399.0, 180.0), bounds());
+        update(&mut s, &m, &release(399.0, 180.0), bounds());
+        let r = s.crop.as_ref().expect("crop").rect;
+        assert_ne!(r, bounds(), "an adjustment threw the whole crop away");
+        assert!(r.width() >= MIN_SIDE, "{r:?}");
+        assert_eq!(r.y0, 60.0, "the sides nobody dragged moved");
+        assert_eq!(r.x1, 400.0);
+    }
+
+    /// `Enter` (and `a`, `g`, `Tab`, `s`) are not suspended while the button is
+    /// down, so a commit can land halfway through a sweep. A sweep that has not
+    /// been let go of is not a crop yet.
+    #[test]
+    fn committing_halfway_through_a_sweep_is_not_a_crop() {
+        let mut s = state();
+        let m = mapping();
+        // Mouse down starts a 0 × 0 rectangle…
+        update(&mut s, &m, &press(120.0, 100.0), bounds());
+        assert!(s.crop.as_ref().expect("crop").sweeping);
+        // …and Enter arrives before the button comes up.
+        assert!(!apply(&mut s, bounds()), "a 0 × 0 crop was applied");
+        assert!(s.doc.crop.is_none());
+        assert!(!s.is_dirty());
+    }
+
+    /// The same mid-sweep commit over a crop that already exists keeps *that*
+    /// crop rather than replacing it with the rectangle under the pointer.
+    #[test]
+    fn committing_halfway_through_a_sweep_keeps_the_crop_that_was_there() {
+        let mut s = state();
+        let m = mapping();
+        update(&mut s, &m, &press(0.0, 0.0), bounds());
+        update(&mut s, &m, &release(100.0, 60.0), bounds());
+        let existing = s.crop.as_ref().expect("crop").rect;
+        // A press outside it starts a fresh sweep; Enter lands mid-drag.
+        update(&mut s, &m, &press(20.0, 20.0), bounds());
+        update(&mut s, &m, &hold(23.0, 22.0), bounds());
+        assert!(apply(&mut s, bounds()));
+        assert_eq!(s.doc.crop, Some(existing));
     }
 
     #[test]

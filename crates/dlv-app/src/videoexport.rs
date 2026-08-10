@@ -738,16 +738,15 @@ fn run_exact(
     }
 
     let (Some(device), Some(queue)) = (device, queue) else {
-        let _ = child.kill();
         return Err("no GPU device for the frame walk".into());
     };
     let (w, h) = plan.output_size();
     let mut renderer = render::FrameRenderer::new(device, queue, w, h)?;
 
-    let mut stdin = child.stdin.take().ok_or("ffmpeg stdin")?;
+    let mut stdin = child.get().stdin.take().ok_or("ffmpeg stdin")?;
     // ffmpeg's stdout must be drained or the pipe fills and the encode
     // deadlocks behind our frame writes.
-    let stdout = child.stdout.take();
+    let stdout = child.get().stdout.take();
     let drain = std::thread::spawn(move || {
         if let Some(out) = stdout {
             for _ in BufReader::new(out).lines() {}
@@ -756,7 +755,10 @@ fn run_exact(
 
     let walk = walk(plan, &mut renderer, &mut stdin, progress);
     drop(stdin); // EOF → ffmpeg finalizes
-    let status = child.wait().map_err(|e| format!("waiting for ffmpeg: {e}"))?;
+    let status = child
+        .get()
+        .wait()
+        .map_err(|e| format!("waiting for ffmpeg: {e}"))?;
     let _ = drain.join();
     walk?;
     if !status.success() {
@@ -821,9 +823,17 @@ fn walk(
             let p = (written as f32 / expected as f32).clamp(0.0, 1.0);
             if p - last_reported >= 0.01 {
                 last_reported = p;
-                if !progress(p) {
-                    return Err(CANCELLED.into());
-                }
+            }
+            // The **cancel** is asked on every frame, not only on the ones that
+            // move the bar. `expected` is an estimate — a VFR source, or the
+            // `(25, 1)` fallback for a file whose rate could not be read, runs
+            // the walk past it — and once `p` clamps at 1.0 the delta never
+            // opens again, so a bar-gated question stops being asked for the
+            // whole tail of the encode and `Cancel` there did nothing. The
+            // number handed over is still the last one that moved, so nothing
+            // about what the bar shows changes.
+            if !progress(last_reported) {
+                return Err(CANCELLED.into());
             }
         }
     }
@@ -890,7 +900,37 @@ fn run_stream_copy(
     })
 }
 
-fn spawn(args: &[String], pipe_stdin: bool) -> Result<Child, String> {
+/// A spawned ffmpeg, reaped on **every** way out of the function that started
+/// it. `Child` does not wait on drop — it only closes the pipes — so an early
+/// return between the spawn and the `wait` leaves the encoder running, and then
+/// a zombie for as long as the app lives. The exact path has several such
+/// returns (no GPU device, a renderer that will not build, a missing stdin, a
+/// failed `wait`), which is why this is a guard rather than a `kill()` written
+/// out at each of them.
+struct Reaped(Option<Child>);
+
+impl Reaped {
+    /// The child, for the pipes and the one real `wait`.
+    fn get(&mut self) -> &mut Child {
+        self.0.as_mut().expect("the child is only taken on drop")
+    }
+}
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            // Both, in this order, and both ignored: `kill` fails harmlessly on
+            // a child that has already exited (and refuses to signal a recycled
+            // pid), and `wait` on one already waited for hands back the status
+            // it cached. What matters is that a child which is *still running*
+            // is stopped and then reaped.
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn spawn(args: &[String], pipe_stdin: bool) -> Result<Reaped, String> {
     let mut cmd = Command::new("ffmpeg");
     if !pipe_stdin {
         cmd.arg("-nostdin");
@@ -904,13 +944,14 @@ fn spawn(args: &[String], pipe_stdin: bool) -> Result<Child, String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     cmd.spawn()
+        .map(|c| Reaped(Some(c)))
         .map_err(|e| format!("spawning ffmpeg (is it on PATH?): {e}"))
 }
 
 /// Drive a child that does all its own work, turning `-progress`'s
 /// `out_time_us` into a fraction of `total_us`.
-fn wait_with_progress(mut child: Child, total_us: i64, progress: Progress) -> Result<(), String> {
-    let stderr = child.stderr.take();
+fn wait_with_progress(mut child: Reaped, total_us: i64, progress: Progress) -> Result<(), String> {
+    let stderr = child.get().stderr.take();
     let tail = std::thread::spawn(move || {
         let mut lines: Vec<String> = Vec::new();
         if let Some(err) = stderr {
@@ -924,21 +965,24 @@ fn wait_with_progress(mut child: Child, total_us: i64, progress: Progress) -> Re
         lines.join("\n")
     });
     let mut cancelled = false;
-    if let Some(out) = child.stdout.take() {
+    if let Some(out) = child.get().stdout.take() {
         for line in BufReader::new(out).lines().map_while(Result::ok) {
             if let Some(us) = line.strip_prefix("out_time_us=").and_then(|v| v.trim().parse::<i64>().ok()) {
                 if !progress((us as f32 / total_us.max(1) as f32).clamp(0.0, 1.0)) {
                     // Stop the encoder rather than merely stop watching it: an
                     // abandoned ffmpeg would go on writing the `.part` file
                     // that `Scratch` is about to delete out from under it.
-                    let _ = child.kill();
+                    let _ = child.get().kill();
                     cancelled = true;
                     break;
                 }
             }
         }
     }
-    let status = child.wait().map_err(|e| format!("waiting for ffmpeg: {e}"))?;
+    let status = child
+        .get()
+        .wait()
+        .map_err(|e| format!("waiting for ffmpeg: {e}"))?;
     let tail = tail.join().unwrap_or_default();
     if cancelled {
         return Err(CANCELLED.into());
@@ -1669,5 +1713,43 @@ mod tests {
         let err = run(&plan, None, None, &mut |_| true).expect_err("should refuse");
         assert!(err.contains("every frame has been cut"), "{err}");
         assert!(!dir.path().join("out.mp4").exists());
+    }
+
+    /// **Cancel is not the progress bar's passenger.** `expected_frames` is an
+    /// estimate; here the plan's rate underestimates it by 25×, so the fraction
+    /// pins at 1.0 after two frames and the reporting delta never opens again.
+    /// The walk must still be asking whether to stop — before the fix the whole
+    /// tail of the encode ran on with `Cancel` pressed.
+    #[test]
+    fn a_cancel_lands_even_once_the_progress_has_pinned_at_one() {
+        if !have_ffmpeg() {
+            eprintln!("a_cancel_lands: no ffmpeg — skipped");
+            return;
+        }
+        let Some((device, queue)) = headless() else {
+            eprintln!("a_cancel_lands: no wgpu adapter — skipped");
+            return;
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src = fixture(dir.path());
+        let dest = dir.path().join("clip-cancelled.mp4");
+        let mut plan = base_plan(&src, dest.clone(), vec![(0, 3_000_000)]);
+        plan.fps = (1, 1); // 75 frames to walk, an estimate of 3
+
+        let mut calls = 0u32;
+        let err = run(&plan, Some(&device), Some(&queue), &mut |_| {
+            calls += 1;
+            calls < 10
+        })
+        .expect_err("the cancel should unwind");
+        assert!(is_cancelled(&err), "{err}");
+        // Asked once a frame: the tenth call is the tenth frame, long before
+        // the seventy-fifth.
+        assert_eq!(calls, 10);
+        // A cancelled save leaves nothing behind — not the output, not the
+        // `.part` (`Scratch`'s `Drop`).
+        assert!(!dest.exists());
+        let part = dir.path().join("clip-cancelled.mp4.part");
+        assert!(!part.exists());
     }
 }

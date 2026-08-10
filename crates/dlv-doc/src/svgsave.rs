@@ -275,20 +275,30 @@ pub fn splice(original: &str, edit: &EditDoc) -> Result<String> {
     // The root tag is read from the *shortened* text, so its byte ranges are
     // honest whatever removing the old group moved.
     let root = root(&text)?;
+    let mut tag_end = root.tag.end;
     if let Some(crop) = edit.crop {
         let tag = rebuild_tag(&text, &root, crop);
+        tag_end = root.tag.start + tag.len();
         text.replace_range(root.tag.clone(), &tag);
+    }
+    if group.is_empty() {
+        return Ok(text);
+    }
+    // **`<svg …/>` is a document too** — an empty one, which is exactly the
+    // file somebody draws the first mark on. It has no `</svg>` to put a group
+    // in front of, so it is given one: its own `/>` becomes `>`, and the close
+    // follows the group.
+    if text[..tag_end].ends_with("/>") {
+        text.replace_range(tag_end - 2..tag_end, ">");
+        text.push_str(&group);
+        text.push_str("</svg>\n");
+        return Ok(text);
     }
     let Some(close) = text.rfind("</svg") else {
         return Err(DocError::Decode("svg: no closing </svg>".into()));
     };
-    match group.is_empty() {
-        true => Ok(text),
-        false => {
-            text.insert_str(close, &group);
-            Ok(text)
-        }
-    }
+    text.insert_str(close, &group);
+    Ok(text)
 }
 
 /// The byte range of an existing annotation group, `<g …>` through `</g>`.
@@ -841,6 +851,34 @@ mod tests {
     fn pixel(map: &resvg::tiny_skia::Pixmap, x: u32, y: u32) -> [u8; 4] {
         let p = map.pixel(x, y).expect("in bounds").demultiply();
         [p.red(), p.green(), p.blue(), p.alpha()]
+    }
+
+    /// An empty document is written as `<svg …/>` by plenty of tools, and it is
+    /// the likeliest file for a first mark to land on. The save has to grow it a
+    /// closing tag rather than refuse it for not having one.
+    #[test]
+    fn a_self_closing_root_is_given_a_body_to_hold_the_group() {
+        const EMPTY: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100" viewBox="0 0 200 100"/>
+"##;
+        // With nothing to draw, the file is handed back exactly as it was.
+        assert_eq!(splice(EMPTY, &EditDoc::default()).expect("splice"), EMPTY);
+
+        let out = splice(EMPTY, &doc_with(vec![arrow().op])).expect("splice");
+        assert!(!out.contains("/>\n<g"), "the root is no longer self-closing");
+        assert!(out.contains(&format!("<g id=\"{GROUP_ID}\">")), "{out}");
+        assert!(out.trim_end().ends_with("</svg>"), "{out}");
+        // And what comes out is a document a renderer accepts.
+        render(&out, 200, 100);
+
+        // The same with a crop, which rewrites the root tag on the way past.
+        let edit = EditDoc {
+            crop: Some(Rect { x0: 0.0, y0: 0.0, x1: 100.0, y1: 50.0 }),
+            ..doc_with(vec![arrow().op])
+        };
+        let out = splice(EMPTY, &edit).expect("splice");
+        assert!(out.contains("viewBox=\"0 0 100 50\""), "{out}");
+        assert!(out.trim_end().ends_with("</svg>"), "{out}");
+        render(&out, 100, 50);
     }
 
     /// The headline of §6 M12: the saved file **is** the original plus one

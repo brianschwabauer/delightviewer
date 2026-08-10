@@ -295,23 +295,49 @@ fn encode_avif(baked: &Baked, dest: &Path, crf: u8, speed: u8) -> Result<()> {
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| DocError::Decode(format!("ffmpeg: {e}")))?;
-    {
-        let stdin = child
+    // **Drained on a thread, before a byte of the PNG goes in** — the same
+    // shape as `animsave::write_ffmpeg`, for the same reason: stderr is a pipe
+    // with a fixed buffer, and an ffmpeg with more than that to say would stop
+    // writing and wait while we are still filling its stdin, with each process
+    // blocked on the other. A large still is more than enough to reach that.
+    let stderr = child.stderr.take();
+    let tail = std::thread::spawn(move || {
+        use std::io::{BufRead, BufReader};
+        let mut lines: Vec<String> = Vec::new();
+        if let Some(err) = stderr {
+            for line in BufReader::new(err).lines().map_while(std::result::Result::ok) {
+                lines.push(line);
+                if lines.len() > 8 {
+                    lines.remove(0);
+                }
+            }
+        }
+        lines.join("\n")
+    });
+
+    let piped = (|| -> Result<()> {
+        let mut stdin = child
             .stdin
-            .as_mut()
+            .take()
             .ok_or_else(|| DocError::Decode("ffmpeg: no stdin".into()))?;
         stdin
             .write_all(&png)
             .map_err(|e| DocError::Decode(format!("ffmpeg: {e}")))?;
-    }
-    let output = child
-        .wait_with_output()
+        stdin.flush().ok();
+        Ok(()) // stdin drops here → EOF → ffmpeg finalizes
+    })();
+
+    let status = child
+        .wait()
         .map_err(|e| DocError::Decode(format!("ffmpeg: {e}")))?;
-    if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr);
-        let line = err.lines().next_back().unwrap_or("encode failed");
+    let tail = tail.join().unwrap_or_default();
+    // What ffmpeg said about why it failed beats what the broken pipe said
+    // about the write that failed because of it.
+    if !status.success() {
+        let line = tail.lines().next_back().unwrap_or("encode failed");
         return Err(DocError::Decode(format!("avif: {line}")));
     }
+    piped?;
     Ok(())
 }
 
@@ -326,13 +352,25 @@ fn flatten_on_white(baked: &Baked) -> Vec<u8> {
     rgb
 }
 
+/// A hidden working file beside `dest`, **different on every call**.
+///
+/// The destination and the process id are not enough to tell two writes apart:
+/// a re-save while the first one is still encoding, an export whose fill pass
+/// is alive beside its save, or two jobs on the save worker aimed at one name
+/// would all be handed the same path — and would interleave their bytes into it
+/// and rename the mixture into place, or delete each other's file on the way
+/// out. The counter is what makes each call's temporary its own.
 pub(crate) fn temp_sibling(dest: &Path) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
     let dir = dest.parent().unwrap_or_else(|| Path::new("."));
     let name = dest
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("output");
-    dir.join(format!(".{name}.dlv-{}.tmp", std::process::id()))
+    let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+    dir.join(format!(".{name}.dlv-{}-{serial}.tmp", std::process::id()))
 }
 
 // ── Orientation ────────────────────────────────────────────────────────────
@@ -737,6 +775,22 @@ mod tests {
     use super::*;
     use crate::edit::{AnnotOp, Point, Style, PALETTE};
     use crate::grade::GradeParams;
+
+    /// Two saves aimed at one name must not be handed one working file: they
+    /// would write into it at the same time and rename the mixture into place.
+    #[test]
+    fn two_temporaries_for_one_destination_are_two_files() {
+        let dest = Path::new("/pictures/shot.png");
+        let a = temp_sibling(dest);
+        let b = temp_sibling(dest);
+        assert_ne!(a, b);
+        assert_eq!(a.parent(), Some(Path::new("/pictures")));
+        for temp in [&a, &b] {
+            let name = temp.file_name().unwrap().to_string_lossy().into_owned();
+            assert!(name.starts_with(".shot.png.dlv-"), "{name}");
+            assert!(name.ends_with(".tmp"), "{name}");
+        }
+    }
 
     /// A flat mid-gray canvas.
     fn canvas(w: u32, h: u32, v: u8) -> Vec<u8> {

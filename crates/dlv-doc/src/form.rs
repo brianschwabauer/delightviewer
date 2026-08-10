@@ -644,7 +644,11 @@ fn save_copy(
         return Err(DocError::Decode("pdf form: save failed".into()));
     }
     let tmp = crate::save::temp_sibling(dest);
-    std::fs::write(&tmp, &writer.out)?;
+    if let Err(e) = std::fs::write(&tmp, &writer.out) {
+        // A write that ran out of room leaves the part of it that fit.
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
     if let Err(e) = std::fs::rename(&tmp, dest) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e.into());

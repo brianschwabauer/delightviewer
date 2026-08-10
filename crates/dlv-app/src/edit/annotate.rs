@@ -230,6 +230,15 @@ fn select(
 ) -> bool {
     let Some(pos) = pointer.pos else {
         state.grab = None;
+        // The pointer left the window mid-marquee. The rectangle has been
+        // updating the selection every frame, so ending it here **finishes**
+        // it — what it last crossed is what stays selected — rather than
+        // leaving a rectangle drawn over the picture with nothing driving it.
+        // Keeping the frame is the other half: a marquee that fell through to
+        // the gesture machine would carry on as a pan under the drawn box.
+        if state.marquee.take().is_some() {
+            return true;
+        }
         return false;
     };
     let at = m.to_image(pos);
@@ -2970,6 +2979,36 @@ mod tests {
         marquee(&mut s, &m, &press(90.0, 90.0), m.content);
         marquee(&mut s, &m, &hold(5.0, 5.0), m.content);
         assert_eq!(s.selected, vec![0]);
+    }
+
+    /// A marquee let go of **outside the window** ends with the drag like any
+    /// other: the rectangle goes away, what it crossed stays selected, and the
+    /// frame is not handed to the gesture machine to pan with.
+    #[test]
+    fn a_marquee_that_leaves_the_window_ends_rather_than_hanging() {
+        let mut s = with_three_boxes();
+        let m = mapping();
+        marquee(&mut s, &m, &press(5.0, 90.0), m.content);
+        marquee(&mut s, &m, &hold(120.0, 5.0), m.content);
+        assert_eq!(s.selected, vec![0, 1]);
+        // The pointer is gone: no position, and the button never came up here.
+        let lost = Pointer {
+            pos: None,
+            down: true,
+            pressed: false,
+            released: false,
+            double: false,
+            shift: false,
+        };
+        assert!(
+            marquee(&mut s, &m, &lost, m.content),
+            "the drag fell through to the gesture machine"
+        );
+        assert!(s.marquee.is_none(), "the rectangle outlived the drag");
+        assert_eq!(s.selected, vec![0, 1], "what it caught was thrown away");
+        assert!(!s.is_dirty(), "selecting is not an edit");
+        // …and with nothing in hand it is still the gesture machine's frame.
+        assert!(!marquee(&mut s, &m, &lost, m.content));
     }
 
     /// Zoomed in, a drag on empty picture is a pan — so it is handed straight

@@ -275,7 +275,16 @@ fn decode_with_ffmpeg(path: &Path) -> Result<(u32, u32, Vec<u8>)> {
     let mut out = Vec::with_capacity(row * h as usize);
     for y in 0..h as usize {
         let start = y * stride;
-        out.extend_from_slice(&plane[start..start + row]);
+        match plane.get(start..start + row) {
+            Some(s) => out.extend_from_slice(s),
+            // A plane shorter than its own stride says it should be is not
+            // worth a panic — the rest of the picture goes out black, which is
+            // the answer `animated::pack_rgba` gives to the same question.
+            None => {
+                out.resize(row * h as usize, 0);
+                break;
+            }
+        }
     }
     Ok((w, h, out))
 }
