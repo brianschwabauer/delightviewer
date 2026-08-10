@@ -817,6 +817,11 @@ impl Playback {
 struct Active {
     spec: SourceSpec,
     dec: Option<VideoDecoder>,
+    /// The file `dec` actually reads — the proxy when one opened, else
+    /// `spec.path`. It is the [`VidCache`] key this decoder is parked under when
+    /// the source closes, and keying it off `spec.path` would hand a later
+    /// proxy-less `SetSource` a decoder for the wrong file.
+    dec_path: Option<PathBuf>,
     index: Option<KeyframeIndex>,
     /// pts of the most recently published frame.
     cur_pts: i64,
@@ -877,6 +882,7 @@ impl VidCache {
     /// Remove and return the decoder for `path`, if cached (checks it out).
     fn take(&mut self, path: &std::path::Path) -> Option<VidSlot> {
         let i = self.slots.iter().position(|s| s.path == path)?;
+        log::debug!("decoder cache hit {}", path.display());
         Some(self.slots.remove(i))
     }
 
@@ -887,6 +893,50 @@ impl VidCache {
         self.slots.insert(0, slot);
         self.slots.truncate(self.cap);
     }
+
+    /// Park a **single source's** decoder here rather than dropping it.
+    ///
+    /// Closing a source used to drop it outright, so arrowing off a clip in the
+    /// viewer and back re-paid the ffmpeg open, the hardware trial decode and
+    /// the probe — for a file that had been open a keystroke earlier. Timeline
+    /// mode has always returned its decoders to this cache; a single source is
+    /// parked in the same one, on the same key, under the same cap.
+    ///
+    /// **The position is not retained.** A parked slot is adopted with a pending
+    /// exact seek (`Active.want`, set by every `SetSource`), which is precisely
+    /// what a fresh open is adopted with — so `cur_pts` starts unknown and the
+    /// service pass seeks, exactly as it would have.
+    fn park(
+        &mut self,
+        path: PathBuf,
+        dec: VideoDecoder,
+        index: Option<KeyframeIndex>,
+        frame_dur: i64,
+    ) {
+        self.put(VidSlot {
+            path,
+            dec,
+            index,
+            frame_dur,
+            cur_pts: i64::MIN,
+            last_kf: None,
+            warm: None,
+        });
+    }
+}
+
+/// Retire the active source, parking its video decoder for the next
+/// [`Cmd::SetSource`] that names the same file ([`VidCache::park`]).
+///
+/// The audio decoder is not parked with it: it lives on the render thread behind
+/// `AudioCmd::SetSource(None)` and has no slot here to go in, and its open is
+/// the cheap half of the pair.
+fn retire_active(active: &mut Option<Active>, cache: &mut VidCache) {
+    let Some(mut a) = active.take() else { return };
+    let (Some(dec), Some(path)) = (a.dec.take(), a.dec_path.take()) else {
+        return;
+    };
+    cache.park(path, dec, a.index.take(), a.frame_dur);
 }
 
 /// Open (or check out of the cache) the decoder for a source path, loading its
@@ -1075,29 +1125,47 @@ fn controller_thread(
                             dec_cache.put(s);
                         }
                     }
+                    // And the source being replaced, for the same reason: a
+                    // `SetSource` straight onto another clip must not be the one
+                    // path that throws a decoder away.
+                    retire_active(&mut active, &mut dec_cache);
                     // Video decode prefers the proxy (§4.3); a proxy that
                     // fails to open (corrupt, evicted mid-read) falls back to
                     // the original silently — never a black preview.
+                    //
+                    // `acquire_slot` rather than a bare open, so a decoder
+                    // parked by the last close is checked back out instead of
+                    // reopened. The index is loaded below from the spec, not
+                    // taken from the slot: an index built while the file was on
+                    // screen is one a parked slot would not have.
                     let mut via_proxy = false;
-                    let mut dec = None;
+                    let mut slot = None;
+                    let opening = Instant::now();
                     if spec.has_video {
                         if let Some(pp) = spec.proxy.as_deref() {
-                            match VideoDecoder::open_with(pp, &hw) {
-                                Ok(d) => {
-                                    via_proxy = true;
-                                    dec = Some(d);
-                                }
-                                Err(e) => {
-                                    log::warn!("proxy open {} ({e}); using original", pp.display())
-                                }
+                            slot = acquire_slot(&mut dec_cache, &hw, pp, None);
+                            via_proxy = slot.is_some();
+                            if slot.is_none() {
+                                log::warn!("proxy {}; using the original", pp.display());
                             }
                         }
-                        if dec.is_none() {
-                            match VideoDecoder::open_with(&spec.path, &hw) {
-                                Ok(d) => dec = Some(d),
-                                Err(e) => log::warn!("open {}: {e}", spec.path.display()),
-                            }
+                        if slot.is_none() {
+                            slot = acquire_slot(&mut dec_cache, &hw, &spec.path, None);
                         }
+                    }
+                    let (dec_path, dec) = match slot {
+                        Some(s) => (Some(s.path), Some(s.dec)),
+                        None => (None, None),
+                    };
+                    if let Some(p) = &dec_path {
+                        // The number retention exists to move: a fresh open is
+                        // the probe plus the hardware trial decode, a parked one
+                        // is a `Vec::remove`.
+                        log::debug!(
+                            "video decoder for {} in {:.1}ms",
+                            p.display(),
+                            opening.elapsed().as_secs_f32() * 1e3
+                        );
                     }
                     let index = if via_proxy {
                         spec.proxy_index.as_ref()
@@ -1141,6 +1209,7 @@ fn controller_thread(
                     active = Some(Active {
                         spec: *spec,
                         dec,
+                        dec_path,
                         index,
                         cur_pts: i64::MIN,
                         frame_dur,
@@ -1163,7 +1232,7 @@ fn controller_thread(
                     play,
                     serial,
                 } => {
-                    active = None;
+                    retire_active(&mut active, &mut dec_cache);
                     // Migrate the old timeline's decoders back to the cache and
                     // remember what frame is on screen (no-flash comparison).
                     let (old_pub_path, old_pub_src, old_black) =
@@ -1247,7 +1316,11 @@ fn controller_thread(
                     sync_audio(&shared, &atx);
                 }
                 Cmd::ClearSource => {
-                    active = None;
+                    // **Parked, not dropped** ([`VidCache::park`]). Closing a
+                    // source is what the viewer does on every arrow key, and
+                    // the decoder it was throwing away is the one the arrow key
+                    // back would have had to build again.
+                    retire_active(&mut active, &mut dec_cache);
                     if let Some(mut ts) = timeline.take() {
                         if let Some(s) = ts.cur.take() {
                             dec_cache.put(s);
@@ -2155,6 +2228,73 @@ mod tests {
 
     /// One frame at 60 fps, the unit both guards are expressed in.
     const FD: i64 = 16_666;
+
+    /// **A decoder parked on close is the decoder found on reopen** — the whole
+    /// of the retention change. Arrowing off a clip in the viewer used to drop
+    /// the decoder, so arrowing back re-paid the ffmpeg open, the hardware trial
+    /// decode and the probe for a file that had been open a keystroke earlier.
+    ///
+    /// It is the same LRU, the same key and the same cap timeline mode has always
+    /// used, so this also pins the thing that would break first: a parked slot is
+    /// **checked out**, not shared, and its position starts unknown so the
+    /// adopting `SetSource`'s pending seek lands exactly where a fresh open would
+    /// have.
+    #[test]
+    fn a_parked_decoder_is_checked_back_out_by_path() {
+        let clip = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/k-clip-3s.mp4");
+        let mut cache = VidCache::new(3);
+        // Software only: the trial decode this test is about not repeating is
+        // also the slowest thing a hardware probe would do here.
+        let Some(mut slot) = acquire_slot(&mut cache, &[], &clip, None) else {
+            eprintln!("skipped: no decodable fixture");
+            return;
+        };
+        // Somewhere in the middle of the file, as a closing source would be.
+        assert!(slot.dec.seek(1_000_000).is_ok());
+        slot.cur_pts = 1_000_000;
+        let frame_dur = slot.frame_dur;
+        cache.park(slot.path.clone(), slot.dec, slot.index, frame_dur);
+
+        let parked = acquire_slot(&mut cache, &[], &clip, None).expect("parked");
+        assert_eq!(parked.path, clip);
+        assert_eq!(parked.frame_dur, frame_dur, "its cadence came back with it");
+        assert_eq!(
+            parked.cur_pts,
+            i64::MIN,
+            "position is not retained: the adopter seeks"
+        );
+        assert!(parked.warm.is_none() && parked.last_kf.is_none());
+        // Checked out, not shared — nothing may hand the same decoder out twice.
+        assert!(cache.take(&clip).is_none());
+    }
+
+    /// The cap is the cap: parking past it retires the least-recently-used file,
+    /// which is what keeps retention from being an unbounded pile of open
+    /// decoders in a folder of clips.
+    #[test]
+    fn parking_past_the_cap_evicts_the_oldest_file() {
+        let clip = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/k-clip-3s.mp4");
+        let mut cache = VidCache::new(1);
+        let Some(slot) = acquire_slot(&mut cache, &[], &clip, None) else {
+            eprintln!("skipped: no decodable fixture");
+            return;
+        };
+        let first = std::path::PathBuf::from("/first.mp4");
+        cache.park(first.clone(), slot.dec, None, FD);
+        assert!(cache.take(&first).is_some());
+
+        let Some(slot) = acquire_slot(&mut cache, &[], &clip, None) else {
+            return;
+        };
+        let Some(other) = acquire_slot(&mut cache, &[], &clip, None) else {
+            return;
+        };
+        cache.park(first.clone(), slot.dec, None, FD);
+        cache.park(std::path::PathBuf::from("/second.mp4"), other.dec, None, FD);
+        assert!(cache.take(&first).is_none(), "the oldest is out at the cap");
+    }
 
     /// The window is half-open: the frame covers from its own pts up to (not
     /// including) the next one. Anything else double-publishes on the boundary
