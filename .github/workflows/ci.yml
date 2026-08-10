@@ -24,4 +24,7 @@ jobs:
             libavutil-dev libswscale-dev libswresample-dev libavfilter-dev \
             libavdevice-dev pkg-config libasound2-dev
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      # Generate the dv-* media fixtures up front: parallel test binaries
+      # racing the generator was the one CI failure mode (§ README, Building).
+      - run: bash build/test-assets.sh
       - run: cargo test --workspace
