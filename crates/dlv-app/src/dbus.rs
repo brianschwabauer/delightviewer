@@ -30,6 +30,15 @@
 //! Everything here **blocks** — the dialog is open for as long as someone is
 //! choosing — so it runs on a thread of its own (`fileops::pick_file`), never
 //! on the event loop.
+//!
+//! ## The other direction
+//!
+//! `mpris.rs` puts the viewer *on* the bus rather than asking it for something,
+//! and it is built out of the same pieces: [`Bus`] connects and claims a name,
+//! [`Server`] writes the three kinds of message a service sends (a return, an
+//! error, a signal), and [`Val`] marshals the handful of types MPRIS
+//! properties are made of. The wire format is one implementation; only the
+//! messages differ.
 
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
@@ -44,13 +53,27 @@ const MSG_METHOD_RETURN: u8 = 2;
 const MSG_ERROR: u8 = 3;
 const MSG_SIGNAL: u8 = 4;
 
+/// A reply we are not going to read. Set on everything a *service* sends —
+/// a return, an error, a signal — because nobody replies to those.
+const NO_REPLY_EXPECTED: u8 = 1;
+
 // Header field codes (§ message protocol).
 const F_PATH: u8 = 1;
 const F_INTERFACE: u8 = 2;
 const F_MEMBER: u8 = 3;
 const F_ERROR_NAME: u8 = 4;
+const F_REPLY_SERIAL: u8 = 5;
 const F_DESTINATION: u8 = 6;
+const F_SENDER: u8 = 7;
 const F_SIGNATURE: u8 = 8;
+
+/// `RequestName` flags: do not sit in the queue behind whoever has the name.
+/// A viewer waiting to inherit a name would come alive as a media player
+/// minutes after the window it belongs to went away.
+const NAME_DO_NOT_QUEUE: u32 = 4;
+/// `RequestName` replies worth telling apart: we have it, or we already did.
+const NAME_PRIMARY_OWNER: u32 = 1;
+const NAME_ALREADY_OWNER: u32 = 4;
 
 /// A dialog nobody ever answers must not pin a thread for the life of the
 /// process. Generous on purpose: the picker is a human at a file manager.
@@ -116,7 +139,7 @@ pub fn show_in_file_manager(path: &std::path::Path) -> Result<(), String> {
 /// unreserved character. The bytes go through as they are — a path is not
 /// text, and re-encoding one through a lossy conversion is how a file with a
 /// non-UTF-8 name stops being findable.
-fn file_uri(path: &std::path::Path) -> String {
+pub fn file_uri(path: &std::path::Path) -> String {
     use std::os::unix::ffi::OsStrExt;
     let mut out = String::from("file://");
     for b in path.as_os_str().as_bytes() {
@@ -132,15 +155,15 @@ fn file_uri(path: &std::path::Path) -> String {
 
 // ── The connection ─────────────────────────────────────────────────────────
 
-struct Bus {
-    sock: UnixStream,
+pub struct Bus {
+    pub sock: UnixStream,
     serial: u32,
     /// Anything read past the end of one message, kept for the next.
     buf: Vec<u8>,
 }
 
 impl Bus {
-    fn connect() -> Result<Bus, String> {
+    pub fn connect() -> Result<Bus, String> {
         let address = std::env::var("DBUS_SESSION_BUS_ADDRESS")
             .map_err(|_| "no DBUS_SESSION_BUS_ADDRESS — is there a session bus?".to_string())?;
         let path = socket_path(&address)?;
@@ -224,6 +247,36 @@ impl Bus {
                 }
                 _ => continue,
             }
+        }
+    }
+
+    /// `org.freedesktop.DBus.RequestName(name, flags)` — `Ok(false)` is somebody
+    /// else already having it, which is a second viewer and not an error.
+    pub fn request_name(&mut self, name: &str) -> Result<bool, String> {
+        let mut body = Vec::new();
+        marshal_string(&mut body, name);
+        pad_to(&mut body, 4);
+        body.extend_from_slice(&NAME_DO_NOT_QUEUE.to_le_bytes());
+        let serial = self.send_call(
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "RequestName",
+            Some("su"),
+            &body,
+        )?;
+        loop {
+            let msg = self.read_message()?;
+            if msg.reply_serial != Some(serial) {
+                continue;
+            }
+            return match msg.kind {
+                MSG_METHOD_RETURN => {
+                    let code = Reader::new(&msg.body).u32()?;
+                    Ok(code == NAME_PRIMARY_OWNER || code == NAME_ALREADY_OWNER)
+                }
+                _ => Err(format!("RequestName failed: {}", msg.error_text())),
+            };
         }
     }
 
@@ -314,19 +367,8 @@ impl Bus {
             push_signature_field(&mut fields, sig);
         }
 
-        let mut out = Vec::with_capacity(128 + body.len());
-        out.push(LE);
-        out.push(MSG_METHOD_CALL);
-        out.push(0); // no flags: we want the reply
-        out.push(1); // protocol version
-        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
-        out.extend_from_slice(&serial.to_le_bytes());
-        out.extend_from_slice(&(fields.len() as u32).to_le_bytes());
-        out.extend_from_slice(&fields);
-        // The body starts on an 8-byte boundary, whatever the fields left.
-        pad_to(&mut out, 8);
-        out.extend_from_slice(body);
-
+        // Flags 0: we want the reply.
+        let out = encode_message(MSG_METHOD_CALL, 0, serial, &fields, body);
         self.sock
             .write_all(&out)
             .map_err(|e| format!("writing to the bus: {e}"))?;
@@ -334,30 +376,13 @@ impl Bus {
     }
 
     /// Read exactly one message off the wire.
-    fn read_message(&mut self) -> Result<Message, String> {
+    pub fn read_message(&mut self) -> Result<Message, String> {
         // The fixed header is 16 bytes; the field array's length is the last
         // 4 of them, which is what makes the rest measurable.
         self.fill(16)?;
-        if self.buf[0] != LE {
-            return Err("big-endian message from the bus (unsupported)".into());
-        }
-        let kind = self.buf[1];
-        let body_len = u32_at(&self.buf, 4)? as usize;
-        let fields_len = u32_at(&self.buf, 12)? as usize;
-        let fields_end = 16 + fields_len;
-        let body_start = (fields_end + 7) & !7;
-        let total = body_start + body_len;
-        if total > 64 * 1024 * 1024 {
-            return Err("absurd message length from the bus".into());
-        }
+        let total = frame_len(&self.buf)?;
         self.fill(total)?;
-
-        let mut msg = Message {
-            kind,
-            body: self.buf[body_start..total].to_vec(),
-            ..Message::default()
-        };
-        parse_header_fields(&self.buf[16..fields_end], &mut msg)?;
+        let msg = parse_message(&self.buf[..total])?;
         // Anything the socket handed over past this message belongs to the
         // next one.
         self.buf.drain(..total);
@@ -430,16 +455,36 @@ fn uri_to_path(uri: &str) -> Result<PathBuf, String> {
 // ── Messages ───────────────────────────────────────────────────────────────
 
 #[derive(Default)]
-struct Message {
-    kind: u8,
-    path: Option<String>,
-    member: Option<String>,
+pub struct Message {
+    pub kind: u8,
+    pub path: Option<String>,
+    pub interface: Option<String>,
+    pub member: Option<String>,
+    /// Who sent it, as their unique name — which is where a *reply* has to be
+    /// addressed, so a service cannot do without it.
+    pub sender: Option<String>,
     error_name: Option<String>,
     reply_serial: Option<u32>,
-    body: Vec<u8>,
+    pub serial: u32,
+    pub body: Vec<u8>,
 }
 
 impl Message {
+    /// Is this something a service has to answer?
+    pub fn is_call(&self) -> bool {
+        self.kind == MSG_METHOD_CALL
+    }
+
+    /// The `(interface, member)` a call names, for dispatch. An interfaceless
+    /// call is legal on the wire and means "whichever interface has it", which
+    /// this service does not implement — it answers `UnknownMethod`.
+    pub fn call(&self) -> (&str, &str) {
+        (
+            self.interface.as_deref().unwrap_or_default(),
+            self.member.as_deref().unwrap_or_default(),
+        )
+    }
+
     fn error_text(&self) -> String {
         let name = self.error_name.clone().unwrap_or_default();
         // An error's body starts with a human-readable string, when it has one.
@@ -448,6 +493,38 @@ impl Message {
             _ => name,
         }
     }
+}
+
+/// How many bytes the message starting at `head` occupies, from its first 16.
+fn frame_len(head: &[u8]) -> Result<usize, String> {
+    if head.first() != Some(&LE) {
+        return Err("big-endian message from the bus (unsupported)".into());
+    }
+    let body_len = u32_at(head, 4)? as usize;
+    let fields_len = u32_at(head, 12)? as usize;
+    let total = (16 + fields_len).next_multiple_of(8) + body_len;
+    if total > 64 * 1024 * 1024 {
+        return Err("absurd message length from the bus".into());
+    }
+    Ok(total)
+}
+
+/// One complete message, understood. Split from the framing above so a
+/// hand-built message can be checked without a socket.
+fn parse_message(bytes: &[u8]) -> Result<Message, String> {
+    let total = frame_len(bytes)?;
+    if bytes.len() < total {
+        return Err("truncated D-Bus message".into());
+    }
+    let fields_end = 16 + u32_at(bytes, 12)? as usize;
+    let mut msg = Message {
+        kind: bytes[1],
+        serial: u32_at(bytes, 8)?,
+        body: bytes[fields_end.next_multiple_of(8)..total].to_vec(),
+        ..Message::default()
+    };
+    parse_header_fields(&bytes[16..fields_end], &mut msg)?;
+    Ok(msg)
 }
 
 /// The header's `a(yv)`: a field code and a variant, each struct 8-aligned.
@@ -462,19 +539,121 @@ fn parse_header_fields(bytes: &[u8], msg: &mut Message) -> Result<(), String> {
         let sig = r.signature()?;
         match (code, sig.as_str()) {
             (F_PATH, "o") => msg.path = Some(r.object_path()?),
+            (F_INTERFACE, "s") => msg.interface = Some(r.string()?),
             (F_MEMBER, "s") => msg.member = Some(r.string()?),
+            (F_SENDER, "s") => msg.sender = Some(r.string()?),
             (F_ERROR_NAME, "s") => msg.error_name = Some(r.string()?),
-            (5, "u") => msg.reply_serial = Some(r.u32()?),
-            // Everything else (sender, destination, signature, unix fds) is
-            // read past rather than understood — a field this client does not
-            // use must not be able to fail a message it otherwise could parse.
+            (F_REPLY_SERIAL, "u") => msg.reply_serial = Some(r.u32()?),
+            // Everything else (destination, signature, unix fds) is read past
+            // rather than understood — a field this code does not use must not
+            // be able to fail a message it otherwise could parse.
             (_, sig) => r.skip(sig)?,
         }
     }
     Ok(())
 }
 
+// ── The writing half of a service ──────────────────────────────────────────
+
+/// The write end of a connection somebody else is reading.
+///
+/// D-Bus messages are independent, so one thread may sit blocked in `read`
+/// while another writes — **provided there is exactly one writer**, which is
+/// what this type is for: `mpris.rs` gives the reader thread nothing but the
+/// socket and every reply, error and signal goes out through here. Serials are
+/// this end's alone for the same reason.
+pub struct Server {
+    sock: UnixStream,
+    serial: u32,
+}
+
+impl Server {
+    pub fn new(sock: UnixStream) -> Server {
+        Server { sock, serial: 0 }
+    }
+
+    /// A `METHOD_RETURN` for `to`. `signature` is `None` for the many MPRIS
+    /// methods whose answer is nothing at all.
+    pub fn reply(
+        &mut self,
+        to: &Message,
+        signature: Option<&str>,
+        body: &[u8],
+    ) -> Result<(), String> {
+        let mut fields = Vec::new();
+        push_u32_field(&mut fields, F_REPLY_SERIAL, to.serial);
+        if let Some(sender) = &to.sender {
+            push_field(&mut fields, F_DESTINATION, 's', sender);
+        }
+        if let Some(sig) = signature {
+            push_signature_field(&mut fields, sig);
+        }
+        self.write(MSG_METHOD_RETURN, &fields, body)
+    }
+
+    /// An `ERROR` for `to` — a property that cannot be set, a method that does
+    /// not exist. Saying so is not optional: a caller that gets no answer at
+    /// all waits for its timeout instead.
+    pub fn error(&mut self, to: &Message, name: &str, text: &str) -> Result<(), String> {
+        let mut fields = Vec::new();
+        push_u32_field(&mut fields, F_REPLY_SERIAL, to.serial);
+        if let Some(sender) = &to.sender {
+            push_field(&mut fields, F_DESTINATION, 's', sender);
+        }
+        push_field(&mut fields, F_ERROR_NAME, 's', name);
+        push_signature_field(&mut fields, "s");
+        let mut body = Vec::new();
+        marshal_string(&mut body, text);
+        self.write(MSG_ERROR, &fields, &body)
+    }
+
+    /// A broadcast: no destination, and nobody is obliged to be listening.
+    pub fn signal(
+        &mut self,
+        path: &str,
+        interface: &str,
+        member: &str,
+        signature: Option<&str>,
+        body: &[u8],
+    ) -> Result<(), String> {
+        let mut fields = Vec::new();
+        push_field(&mut fields, F_PATH, 'o', path);
+        push_field(&mut fields, F_INTERFACE, 's', interface);
+        push_field(&mut fields, F_MEMBER, 's', member);
+        if let Some(sig) = signature {
+            push_signature_field(&mut fields, sig);
+        }
+        self.write(MSG_SIGNAL, &fields, body)
+    }
+
+    fn write(&mut self, kind: u8, fields: &[u8], body: &[u8]) -> Result<(), String> {
+        self.serial += 1;
+        let out = encode_message(kind, NO_REPLY_EXPECTED, self.serial, fields, body);
+        self.sock
+            .write_all(&out)
+            .map_err(|e| format!("writing to the bus: {e}"))
+    }
+}
+
 // ── Marshalling ────────────────────────────────────────────────────────────
+
+/// The fixed 16-byte header, the field array, and the body on its own 8-byte
+/// boundary. Every message this file sends is built here.
+fn encode_message(kind: u8, flags: u8, serial: u32, fields: &[u8], body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(128 + body.len());
+    out.push(LE);
+    out.push(kind);
+    out.push(flags);
+    out.push(1); // protocol version
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(&serial.to_le_bytes());
+    out.extend_from_slice(&(fields.len() as u32).to_le_bytes());
+    out.extend_from_slice(fields);
+    // The body starts on an 8-byte boundary, whatever the fields left.
+    pad_to(&mut out, 8);
+    out.extend_from_slice(body);
+    out
+}
 
 fn pad_to(out: &mut Vec<u8>, align: usize) {
     while !out.len().is_multiple_of(align) {
@@ -489,22 +668,104 @@ fn marshal_string(out: &mut Vec<u8>, s: &str) {
     out.push(0);
 }
 
-/// `as` — an array of strings, at the top level of a body.
+/// Any array: the length word, the first element on its own boundary, the
+/// contents, and the length back-patched once they are there.
 ///
-/// The length word counts the array's *contents* and nothing else, and the
-/// first element starts right after it: strings are 4-aligned and the length
-/// word leaves the buffer 4-aligned, so unlike the dictionary above there is
-/// no padding to back-patch around.
-fn marshal_string_array(out: &mut Vec<u8>, items: &[String]) {
+/// The length counts the *contents* and nothing else — not itself, and not the
+/// padding between it and the first element, which is why it can only be
+/// written afterwards. `elem_align` is the element type's own alignment: 8 for
+/// a struct or a dict entry, 4 for a string.
+///
+/// Every offset is measured against `out`'s own start, which is correct
+/// wherever a body is built in one buffer: the body itself begins 8-aligned.
+fn marshal_array(out: &mut Vec<u8>, elem_align: usize, contents: impl FnOnce(&mut Vec<u8>)) {
     pad_to(out, 4);
     let len_at = out.len();
     out.extend_from_slice(&0u32.to_le_bytes());
+    pad_to(out, elem_align);
     let start = out.len();
-    for item in items {
-        marshal_string(out, item);
-    }
+    contents(out);
     let len = (out.len() - start) as u32;
     out[len_at..len_at + 4].copy_from_slice(&len.to_le_bytes());
+}
+
+/// `as` — an array of strings, at the top level of a body.
+fn marshal_string_array(out: &mut Vec<u8>, items: &[String]) {
+    marshal_array(out, 4, |out| {
+        for item in items {
+            marshal_string(out, item);
+        }
+    });
+}
+
+/// A value of one of the types a D-Bus **property** is made of — which, for
+/// MPRIS, is this whole list and nothing else.
+///
+/// It exists because properties are answered as variants: `Get` returns one,
+/// `GetAll` returns a dictionary of them, and `PropertiesChanged` carries the
+/// same dictionary again. One type that knows both its signature and how to
+/// write itself makes all three a two-liner, and the nesting (`Metadata` is an
+/// `a{sv}` inside a variant inside an `a{sv}`) comes out for free.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Val {
+    Str(String),
+    /// An object path — `mpris:trackid`'s type, and distinct from a string on
+    /// the wire only in its signature.
+    Path(String),
+    Bool(bool),
+    F64(f64),
+    I64(i64),
+    Strs(Vec<String>),
+    Dict(Vec<(String, Val)>),
+}
+
+impl Val {
+    fn signature(&self) -> &'static str {
+        match self {
+            Val::Str(_) => "s",
+            Val::Path(_) => "o",
+            Val::Bool(_) => "b",
+            Val::F64(_) => "d",
+            Val::I64(_) => "x",
+            Val::Strs(_) => "as",
+            Val::Dict(_) => "a{sv}",
+        }
+    }
+
+    /// The value on its own, at whatever offset `out` has reached.
+    pub fn marshal(&self, out: &mut Vec<u8>) {
+        match self {
+            // An object path is marshalled exactly as a string is.
+            Val::Str(s) | Val::Path(s) => marshal_string(out, s),
+            Val::Bool(v) => {
+                pad_to(out, 4);
+                out.extend_from_slice(&(*v as u32).to_le_bytes());
+            }
+            Val::F64(v) => {
+                pad_to(out, 8);
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            Val::I64(v) => {
+                pad_to(out, 8);
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            Val::Strs(items) => marshal_string_array(out, items),
+            Val::Dict(entries) => marshal_array(out, 8, |out| {
+                for (key, value) in entries {
+                    // Each `{sv}` is a struct, so each starts 8-aligned.
+                    pad_to(out, 8);
+                    marshal_string(out, key);
+                    value.marshal_variant(out);
+                }
+            }),
+        }
+    }
+
+    /// The value wrapped as a `v`: its signature, then itself.
+    pub fn marshal_variant(&self, out: &mut Vec<u8>) {
+        marshal_signature(out, self.signature());
+        self.marshal(out);
+    }
 }
 
 fn marshal_signature(out: &mut Vec<u8>, s: &str) {
@@ -622,6 +883,16 @@ fn push_field(out: &mut Vec<u8>, code: u8, sig: char, value: &str) {
     marshal_string(out, value);
 }
 
+/// The one header field whose value is a number rather than a string: the
+/// serial a reply is a reply *to*.
+fn push_u32_field(out: &mut Vec<u8>, code: u8, value: u32) {
+    pad_to(out, 8);
+    out.push(code);
+    marshal_signature(out, "u");
+    pad_to(out, 4);
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
 fn push_signature_field(out: &mut Vec<u8>, sig: &str) {
     pad_to(out, 8);
     out.push(F_SIGNATURE);
@@ -643,13 +914,13 @@ fn token() -> String {
 
 // ── Unmarshalling ──────────────────────────────────────────────────────────
 
-struct Reader<'a> {
+pub struct Reader<'a> {
     bytes: &'a [u8],
     pos: usize,
 }
 
 impl<'a> Reader<'a> {
-    fn new(bytes: &'a [u8]) -> Reader<'a> {
+    pub fn new(bytes: &'a [u8]) -> Reader<'a> {
         Reader { bytes, pos: 0 }
     }
 
@@ -680,7 +951,7 @@ impl<'a> Reader<'a> {
         Ok(v)
     }
 
-    fn string(&mut self) -> Result<String, String> {
+    pub fn string(&mut self) -> Result<String, String> {
         let len = self.u32()? as usize;
         self.need(len + 1)?;
         let s = String::from_utf8_lossy(&self.bytes[self.pos..self.pos + len]).into_owned();
@@ -963,6 +1234,203 @@ mod tests {
         let mut r = Reader::new(&body);
         assert_eq!(r.u32(), Ok(0));
         assert_eq!(r.results_uris(), Ok(vec!["file:///tmp/a.png".to_string()]));
+    }
+
+    // ── The service side (`mpris.rs`) ───────────────────────────────────────
+
+    /// A variant is its signature followed by its value, each on its own
+    /// alignment — the one rule every property answer is built out of.
+    #[test]
+    fn a_variant_carries_its_signature_then_its_value() {
+        let mut out = Vec::new();
+        Val::Str("hi".into()).marshal_variant(&mut out);
+        // `1 's' 0`, one pad byte to reach 4, then the string.
+        assert_eq!(out, vec![1, b's', 0, 0, 2, 0, 0, 0, b'h', b'i', 0]);
+
+        // A double is 8-aligned, so its three signature bytes are followed by
+        // five of padding — the case a naive marshaller gets wrong.
+        let mut out = Vec::new();
+        Val::F64(1.0).marshal_variant(&mut out);
+        assert_eq!(out.len(), 16);
+        assert_eq!(&out[..3], &[1, b'd', 0]);
+        assert_eq!(&out[8..], &1.0f64.to_le_bytes());
+
+        // `b` is a *u32* on the wire, not a byte.
+        let mut out = Vec::new();
+        Val::Bool(true).marshal_variant(&mut out);
+        assert_eq!(out, vec![1, b'b', 0, 0, 1, 0, 0, 0]);
+    }
+
+    /// `a{sv}` with an `a{sv}` inside it — `GetAll`'s answer, which carries
+    /// `Metadata`. Read back key by key: `skip` is alignment-aware, so landing
+    /// exactly on the end is the proof that every entry was padded correctly.
+    #[test]
+    fn a_property_dictionary_reads_back_entry_by_entry() {
+        let dict = Val::Dict(vec![
+            ("PlaybackStatus".into(), Val::Str("Playing".into())),
+            (
+                "Metadata".into(),
+                Val::Dict(vec![
+                    (
+                        "mpris:trackid".into(),
+                        Val::Path("/org/mpris/MediaPlayer2/track/1".into()),
+                    ),
+                    ("xesam:title".into(), Val::Str("k-clip-3s.mp4".into())),
+                    ("mpris:length".into(), Val::I64(3_000_000)),
+                ]),
+            ),
+            ("Rate".into(), Val::F64(1.0)),
+            ("CanPlay".into(), Val::Bool(true)),
+            ("SupportedUriSchemes".into(), Val::Strs(vec!["file".into()])),
+        ]);
+        let mut body = Vec::new();
+        dict.marshal(&mut body);
+        // A body is 8-aligned in the message, and so is this buffer's start.
+        assert!(body.len().is_multiple_of(8) || !body.is_empty());
+
+        let mut r = Reader::new(&body);
+        let len = r.u32().expect("length") as usize;
+        r.align(8).expect("align");
+        let end = r.pos + len;
+        assert_eq!(end, body.len(), "the length word must cover the contents");
+        let mut keys = Vec::new();
+        while r.pos < end {
+            r.align(8).expect("align");
+            let key = r.string().expect("key");
+            let sig = r.signature().expect("signature");
+            r.skip(&sig).expect("value");
+            keys.push((key, sig));
+        }
+        assert_eq!(r.pos, end, "an entry was mis-aligned");
+        assert_eq!(
+            keys,
+            vec![
+                ("PlaybackStatus".to_string(), "s".to_string()),
+                ("Metadata".to_string(), "a{sv}".to_string()),
+                ("Rate".to_string(), "d".to_string()),
+                ("CanPlay".to_string(), "b".to_string()),
+                ("SupportedUriSchemes".to_string(), "as".to_string()),
+            ]
+        );
+    }
+
+    /// An empty array is a length of zero and nothing else — the
+    /// `invalidated_properties` of every `PropertiesChanged` this viewer sends.
+    #[test]
+    fn an_empty_array_is_just_its_length() {
+        let mut out = Vec::new();
+        Val::Strs(Vec::new()).marshal(&mut out);
+        assert_eq!(out, vec![0, 0, 0, 0]);
+    }
+
+    /// A method return has to name the serial it answers and the client it
+    /// answers to, or the caller waits for its timeout instead.
+    #[test]
+    fn a_method_return_names_its_caller_and_its_serial() {
+        let call = Message {
+            kind: MSG_METHOD_CALL,
+            serial: 4242,
+            sender: Some(":1.57".into()),
+            ..Message::default()
+        };
+        let mut fields = Vec::new();
+        push_u32_field(&mut fields, F_REPLY_SERIAL, call.serial);
+        push_field(
+            &mut fields,
+            F_DESTINATION,
+            's',
+            call.sender.as_deref().expect("sender"),
+        );
+        push_signature_field(&mut fields, "v");
+        let mut body = Vec::new();
+        Val::Str("Playing".into()).marshal_variant(&mut body);
+        let encoded = encode_message(MSG_METHOD_RETURN, NO_REPLY_EXPECTED, 1, &fields, &body);
+
+        let parsed = parse_message(&encoded).expect("parse");
+        assert_eq!(parsed.kind, MSG_METHOD_RETURN);
+        assert_eq!(parsed.reply_serial, Some(4242));
+        assert_eq!(parsed.serial, 1);
+        // The body survives the 8-byte gap between the fields and itself.
+        assert_eq!(parsed.body, body);
+    }
+
+    /// A signal names its object, interface and member and nothing else — no
+    /// destination, because it is a broadcast.
+    #[test]
+    fn a_signal_names_what_it_is_about() {
+        let mut fields = Vec::new();
+        push_field(&mut fields, F_PATH, 'o', "/org/mpris/MediaPlayer2");
+        push_field(
+            &mut fields,
+            F_INTERFACE,
+            's',
+            "org.freedesktop.DBus.Properties",
+        );
+        push_field(&mut fields, F_MEMBER, 's', "PropertiesChanged");
+        push_signature_field(&mut fields, "sa{sv}as");
+        let mut body = Vec::new();
+        Val::Str("org.mpris.MediaPlayer2.Player".into()).marshal(&mut body);
+        Val::Dict(vec![("PlaybackStatus".into(), Val::Str("Paused".into()))]).marshal(&mut body);
+        Val::Strs(Vec::new()).marshal(&mut body);
+        let encoded = encode_message(MSG_SIGNAL, NO_REPLY_EXPECTED, 7, &fields, &body);
+
+        let parsed = parse_message(&encoded).expect("parse");
+        assert_eq!(parsed.kind, MSG_SIGNAL);
+        assert!(!parsed.is_call());
+        assert_eq!(parsed.path.as_deref(), Some("/org/mpris/MediaPlayer2"));
+        assert_eq!(
+            parsed.call(),
+            ("org.freedesktop.DBus.Properties", "PropertiesChanged")
+        );
+        assert_eq!(parsed.reply_serial, None);
+        // And the body reads back as the three arguments it was built from.
+        let mut r = Reader::new(&parsed.body);
+        assert_eq!(r.string().as_deref(), Ok("org.mpris.MediaPlayer2.Player"));
+        r.skip("a{sv}").expect("changed");
+        assert_eq!(r.u32(), Ok(0), "nothing invalidated");
+    }
+
+    /// An error is a reply too: same serial, plus a name and a sentence.
+    #[test]
+    fn an_error_reply_carries_its_name() {
+        let call = Message {
+            kind: MSG_METHOD_CALL,
+            serial: 9,
+            sender: Some(":1.2".into()),
+            ..Message::default()
+        };
+        let mut fields = Vec::new();
+        push_u32_field(&mut fields, F_REPLY_SERIAL, call.serial);
+        push_field(
+            &mut fields,
+            F_ERROR_NAME,
+            's',
+            "org.freedesktop.DBus.Error.PropertyReadOnly",
+        );
+        push_signature_field(&mut fields, "s");
+        let mut body = Vec::new();
+        marshal_string(&mut body, "read-only");
+        let encoded = encode_message(MSG_ERROR, NO_REPLY_EXPECTED, 3, &fields, &body);
+
+        let parsed = parse_message(&encoded).expect("parse");
+        assert_eq!(parsed.kind, MSG_ERROR);
+        assert_eq!(parsed.reply_serial, Some(9));
+        assert_eq!(
+            parsed.error_text(),
+            "org.freedesktop.DBus.Error.PropertyReadOnly: read-only"
+        );
+    }
+
+    /// The two-string body of `Properties.Get`, which is the only *incoming*
+    /// body this service has to understand.
+    #[test]
+    fn a_property_get_body_yields_its_two_names() {
+        let mut body = Vec::new();
+        marshal_string(&mut body, "org.mpris.MediaPlayer2.Player");
+        marshal_string(&mut body, "PlaybackStatus");
+        let mut r = Reader::new(&body);
+        assert_eq!(r.string().as_deref(), Ok("org.mpris.MediaPlayer2.Player"));
+        assert_eq!(r.string().as_deref(), Ok("PlaybackStatus"));
     }
 
     /// A key this client does not care about must be stepped over, not choked

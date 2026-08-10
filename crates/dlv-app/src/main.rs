@@ -16,6 +16,7 @@ mod gesture;
 mod graphics;
 mod keymap;
 mod mesh;
+mod mpris;
 mod playback;
 mod print;
 mod rerender;
