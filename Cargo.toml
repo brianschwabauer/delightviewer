@@ -1,6 +1,12 @@
 [workspace]
 resolver = "2"
-members = ["crates/dlv-doc", "crates/dlv-app"]
+members = [
+    "crates/dv-core",
+    "crates/dv-media",
+    "crates/dv-playback",
+    "crates/dlv-doc",
+    "crates/dlv-app",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -9,7 +15,7 @@ license = "GPL-3.0-or-later"
 repository = "https://github.com/bschwabauer/delightviewer"
 
 [workspace.lints.rust]
-unsafe_code = "warn"
+unsafe_code = "warn" # dv-media overrides: ffmpeg FFI lives there
 
 [workspace.lints.clippy]
 all = "warn"
@@ -19,15 +25,25 @@ unwrap_used = "warn"
 thiserror = "2"
 log = "0.4"
 env_logger = "0.11"
-# Shared with delightvideo by path (§2.1). `default-features = false` drops
-# whisper.cpp — the viewer never transcribes (§2.2).
-dv-media = { path = "../delightvideo/crates/dv-media", default-features = false }
+# Shared crate dependencies, matching the delightvideo workspace the `dv-*`
+# crates were vendored from.
+anyhow = "1"
+crossbeam-channel = "0.5"
+parking_lot = "0.12"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# The `dv-*` crates in `crates/` are vendored from the delightvideo project
+# (GPL-3.0-or-later, same author) so this repo builds standalone (§2.1).
+# `default-features = false` drops whisper.cpp — the viewer never
+# transcribes (§2.2).
+dv-media = { path = "crates/dv-media", default-features = false }
 # The playback controller (§4.6, §6 M2): one file in, NV12 frame textures and
 # audio out. Brings wgpu 29 — the same one `egui_wgpu::wgpu` re-exports.
-dv-playback = { path = "../delightvideo/crates/dv-playback" }
+dv-playback = { path = "crates/dv-playback" }
 # The project model, for `GradeParams` alone (§4.5). Already in the build
 # through dv-playback; naming it here is what lets `dlv-doc` use it too.
-dv-core = { path = "../delightvideo/crates/dv-core" }
+dv-core = { path = "crates/dv-core" }
 
 # Version lockstep with delightvideo (§2.3). wgpu is reached only through
 # `egui_wgpu::wgpu`, never as a direct dependency.

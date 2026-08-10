@@ -1,0 +1,248 @@
+//! Media classification (§9). Decides `MediaKind`, pulls dimensions / codecs /
+//! duration / fps / sample rate. Still images (PNG/JPG/WebP) are validated with
+//! the `image` crate (dimensions only, no full decode); everything else is
+//! opened with ffmpeg and must have a decodable video *or* audio stream.
+
+use std::path::Path;
+
+use dv_core::model::MediaKind;
+use ffmpeg_next as ffmpeg;
+
+use crate::{ensure_ffmpeg, MediaError, Result};
+
+/// Everything `dv-app` needs to insert a `media` row (§8.1) after import.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProbeInfo {
+    pub kind: MediaKind,
+    /// `None` for images (infinite source range, §1).
+    pub duration_us: Option<i64>,
+    /// e.g. `"h264"`; `None` when there is no (decodable) video stream.
+    pub video_codec: Option<String>,
+    /// e.g. `"aac"`; `None` when there is no (decodable) audio stream.
+    pub audio_codec: Option<String>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    /// `avg_frame_rate` numerator/denominator (§8.1). `None` for audio/images.
+    pub fps_num: Option<u32>,
+    pub fps_den: Option<u32>,
+    /// Audio sample rate in Hz, when an audio stream exists.
+    pub sample_rate: Option<u32>,
+    pub has_audio: bool,
+    /// Container chapters in source order, empty when the file has none.
+    pub chapters: Vec<Chapter>,
+}
+
+/// One container chapter, in microseconds off the start of the file. The title
+/// is whatever the container's `title` metadata said, or empty.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Chapter {
+    pub start_us: i64,
+    pub end_us: i64,
+    pub title: String,
+}
+
+/// Classify `path`. Returns [`MediaError::Unsupported`] when the file is
+/// neither a still image nor a container with a decodable video/audio stream.
+pub fn probe(path: &Path) -> Result<ProbeInfo> {
+    if let Some(info) = probe_image(path)? {
+        return Ok(info);
+    }
+    ensure_ffmpeg();
+    probe_av(path)
+}
+
+/// Try to read `path` as a still image. `Ok(None)` means "not one of our image
+/// formats" (fall through to ffmpeg); `Ok(Some)` is a valid image.
+fn probe_image(path: &Path) -> Result<Option<ProbeInfo>> {
+    use image::ImageFormat;
+
+    // Guess from content, not just the extension — a mislabeled `.png` that is
+    // really JPEG still classifies correctly.
+    let reader = match image::ImageReader::open(path) {
+        Ok(r) => r,
+        Err(_) => return Ok(None), // unreadable as a plain file: let ffmpeg try
+    };
+    let reader = match reader.with_guessed_format() {
+        Ok(r) => r,
+        Err(_) => return Ok(None),
+    };
+    match reader.format() {
+        Some(ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::WebP) => {}
+        _ => return Ok(None),
+    }
+    // Dimensions only — avoids decoding the full pixel buffer (§9).
+    let (w, h) = image::image_dimensions(path)?;
+    Ok(Some(ProbeInfo {
+        kind: MediaKind::Image,
+        duration_us: None,
+        video_codec: None,
+        audio_codec: None,
+        width: Some(w),
+        height: Some(h),
+        fps_num: None,
+        fps_den: None,
+        sample_rate: None,
+        has_audio: false,
+        chapters: Vec::new(),
+    }))
+}
+
+fn probe_av(path: &Path) -> Result<ProbeInfo> {
+    // A container we can't even demux is a clean reject (§9), not a raw ffmpeg
+    // error — e.g. a text file or an unknown format.
+    let ictx = ffmpeg::format::input(&path).map_err(|e| {
+        MediaError::Unsupported(format!(
+            "{}: not a recognized media file ({e})",
+            path.display()
+        ))
+    })?;
+
+    // Best streams of each medium, if any.
+    let video = ictx.streams().best(ffmpeg::media::Type::Video);
+    let audio = ictx.streams().best(ffmpeg::media::Type::Audio);
+
+    // Resolve a decodable video stream → (codec name, w, h, fps).
+    let mut video_codec = None;
+    let mut width = None;
+    let mut height = None;
+    let mut fps_num = None;
+    let mut fps_den = None;
+    if let Some(stream) = video {
+        let params = stream.parameters();
+        if let Ok(ctx) = ffmpeg::codec::context::Context::from_parameters(params) {
+            if let Ok(decoder) = ctx.decoder().video() {
+                video_codec =
+                    ffmpeg::codec::decoder::find(decoder.id()).map(|c| c.name().to_string());
+                width = Some(decoder.width());
+                height = Some(decoder.height());
+                let r = stream.avg_frame_rate();
+                if r.numerator() > 0 && r.denominator() > 0 {
+                    fps_num = Some(r.numerator() as u32);
+                    fps_den = Some(r.denominator() as u32);
+                }
+            }
+        }
+    }
+
+    // Resolve a decodable audio stream → (codec name, sample rate).
+    let mut audio_codec = None;
+    let mut sample_rate = None;
+    if let Some(stream) = audio {
+        let params = stream.parameters();
+        if let Ok(ctx) = ffmpeg::codec::context::Context::from_parameters(params) {
+            if let Ok(decoder) = ctx.decoder().audio() {
+                audio_codec =
+                    ffmpeg::codec::decoder::find(decoder.id()).map(|c| c.name().to_string());
+                sample_rate = Some(decoder.rate());
+            }
+        }
+    }
+
+    let has_video = video_codec.is_some();
+    let has_audio = audio_codec.is_some();
+    if !has_video && !has_audio {
+        return Err(MediaError::Unsupported(format!(
+            "{}: no decodable video or audio stream",
+            path.display()
+        )));
+    }
+
+    let duration_us = duration_us(&ictx);
+    let chapters = chapters(&ictx, duration_us);
+
+    Ok(ProbeInfo {
+        kind: if has_video {
+            MediaKind::Video
+        } else {
+            MediaKind::Audio
+        },
+        duration_us,
+        video_codec,
+        audio_codec,
+        width,
+        height,
+        fps_num,
+        fps_den,
+        sample_rate,
+        has_audio,
+        chapters,
+    })
+}
+
+/// Chapter start/end in a chapter's own time base, converted to microseconds.
+/// Saturates rather than wrapping — a bogus `start` on a broken file must not
+/// come back as a negative time.
+fn chapter_us(ts: i64, time_base: (i32, i32)) -> i64 {
+    let (num, den) = time_base;
+    if num <= 0 || den <= 0 {
+        return 0;
+    }
+    ((ts as i128 * num as i128 * 1_000_000) / den as i128).clamp(i64::MIN as i128, i64::MAX as i128)
+        as i64
+}
+
+/// The container's chapters, sorted by start. Conservative: only a chapter
+/// that starts before the file does, or past its end, is dropped — a zero- or
+/// negative-length one is kept, because the only thing this list is used for
+/// is "where do the chapters begin".
+fn chapters(ictx: &ffmpeg::format::context::Input, duration_us: Option<i64>) -> Vec<Chapter> {
+    let mut out: Vec<Chapter> = ictx
+        .chapters()
+        .filter_map(|c| {
+            let tb = c.time_base();
+            let tb = (tb.numerator(), tb.denominator());
+            let start_us = chapter_us(c.start(), tb);
+            let end_us = chapter_us(c.end(), tb);
+            if start_us < 0 {
+                return None;
+            }
+            if let Some(d) = duration_us {
+                if start_us > d {
+                    return None;
+                }
+            }
+            Some(Chapter {
+                start_us,
+                end_us,
+                title: c.metadata().get("title").unwrap_or_default().to_string(),
+            })
+        })
+        .collect();
+    out.sort_by_key(|c| c.start_us);
+    out
+}
+
+/// Container duration in microseconds. `AVFormatContext::duration` is already
+/// in `AV_TIME_BASE` (= 1 µs) units; fall back to `None` if unknown (< 0).
+fn duration_us(ictx: &ffmpeg::format::context::Input) -> Option<i64> {
+    let d = ictx.duration();
+    if d > 0 {
+        // AV_TIME_BASE is 1_000_000, so the value is already microseconds.
+        Some(d)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chapter_times_convert_through_their_own_time_base() {
+        // The common matroska chapter base, 1/1_000_000_000.
+        assert_eq!(chapter_us(0, (1, 1_000_000_000)), 0);
+        assert_eq!(chapter_us(2_500_000_000, (1, 1_000_000_000)), 2_500_000);
+        // A millisecond base, and a non-unit numerator.
+        assert_eq!(chapter_us(1_500, (1, 1_000)), 1_500_000);
+        assert_eq!(chapter_us(3, (1001, 30_000)), 100_100);
+        // A degenerate base is a zero, not a panic.
+        assert_eq!(chapter_us(42, (0, 1)), 0);
+        assert_eq!(chapter_us(42, (1, 0)), 0);
+        // Long files stay exact rather than overflowing an i64 multiply.
+        assert_eq!(
+            chapter_us(10_000_000_000_000, (1, 1_000_000_000)),
+            10_000_000_000
+        );
+    }
+}

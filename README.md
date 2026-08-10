@@ -12,8 +12,10 @@ Carousel-style gesture system.
 cargo build --release
 ```
 
-The workspace takes `dv-media`, `dv-playback` and `dv-export` from
-`../delightvideo` by path, so that checkout has to be a sibling of this one.
+The build is standalone — no sibling checkouts needed. `crates/dv-core`,
+`crates/dv-media` and `crates/dv-playback` are vendored from the delightvideo
+project (same author, also GPL-3.0-or-later); `dv-media`'s `transcribe` feature
+is off here, since the viewer never transcribes.
 
 ## PDF support: `libpdfium.so`
 
@@ -72,6 +74,11 @@ DLV_DEBUG_CMDS="zoom_in,zoom_in,page_down,zoom_fit,quit" \
 `fixtures/` holds the generated files the tests assert against — images and
 animated stills from `ffmpeg -f lavfi`, a three-page PDF from `groff -Tpdf`, and
 a hand-written SVG. They are checked in because the tests name them.
+
+The vendored `dv-*` crates instead generate their media fixtures on demand into
+`build/assets/` via `build/test-assets.sh` (needs the `ffmpeg` CLI; those tests
+skip cleanly without it). It is gitignored — run `bash build/test-assets.sh`
+once before `cargo test` if a parallel first run races on a half-written file.
 
 ## License
 
