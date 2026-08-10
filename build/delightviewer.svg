@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  The app icon, hand-authored. Installed to
+  /usr/share/icons/hicolor/scalable/apps/delightviewer.svg, where the app_id
+  `delightviewer` finds it.
+
+  A dark squircle card — the viewfinder — with a play triangle for the media
+  and a sun over a horizon for the still. Drawn on a 48-unit grid and checked
+  at 48px: nothing is thinner than 2.5 units, and the card is opaque so the
+  icon reads the same on a light shelf and a dark one. Colours are plain hex
+  rather than oklch on purpose: this file is rendered by whatever the icon
+  theme uses, not by a browser.
+-->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="48" height="48">
+  <title>Delight Viewer</title>
+
+  <!-- The card. rx is generous so the corners read as squircle-ish at any
+       size; the frame is the whole icon rather than an outline inside it. -->
+  <rect x="3" y="3" width="42" height="42" rx="12" fill="#242833"/>
+
+  <!-- Sun, high and left: the still half of the motif, and the only warm
+       thing in the icon. -->
+  <circle cx="14.5" cy="14.5" r="3" fill="#ffb454"/>
+
+  <!-- Play triangle. Optically centred on the card rather than measured to
+       it — a right-pointing triangle looks left-heavy when its bounding box
+       is centred. Stroked in its own fill with round joins, which is what
+       rounds the three points without hand-drawing arcs. -->
+  <path d="M20.5 15.5 L32.5 24 L20.5 32.5 Z"
+        fill="#63a4ff" stroke="#63a4ff" stroke-width="3.6"
+        stroke-linejoin="round"/>
+</svg>

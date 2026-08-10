@@ -1,0 +1,32 @@
+[Desktop Entry]
+Type=Application
+Version=1.4
+Name=Delight Viewer
+GenericName=Media Viewer
+Comment=Quick-look viewer for images, video, audio, PDF, 3D models and fonts
+# The basename of this file has to stay `delightviewer.desktop`: it is the
+# Wayland app_id the window sets (APP_ID in crates/dlv-app/src/app.rs), and
+# that match is what lets a compositor find the icon below.
+Icon=delightviewer
+# One file. The viewer takes a single path and refuses a list, so %f, never %F.
+Exec=delightviewer %f
+Terminal=false
+StartupNotify=false
+StartupWMClass=delightviewer
+Categories=Graphics;Viewer;AudioVideo;
+Keywords=image;photo;picture;video;audio;pdf;raw;model;stl;gcode;font;viewer;preview;
+Actions=Edit;Autoplay;
+# Derived from OPENABLE_EXTENSIONS in crates/dlv-doc/src/siblings.rs. The types
+# a stock shared-mime-info does not know (ply, y4m, caf, w64, and .gco/.g as
+# gcode) come from build/delightviewer.xml beside this file.
+MimeType=image/png;image/apng;image/jpeg;image/webp;image/gif;image/bmp;image/tiff;image/avif;image/heif;image/heic;image/vnd.microsoft.icon;image/qoi;image/x-tga;image/x-portable-anymap;image/x-portable-pixmap;image/x-portable-graymap;image/x-portable-bitmap;image/vnd.ms-dds;image/x-farbfeld;image/jxl;image/x-exr;image/x-hdr;image/vnd.radiance;image/svg+xml;image/svg+xml-compressed;application/pdf;application/illustrator;image/x-adobe-dng;image/x-canon-cr2;image/x-canon-cr3;image/x-nikon-nef;image/x-sony-arw;image/x-fuji-raf;image/x-olympus-orf;image/x-panasonic-rw2;image/x-pentax-pef;image/x-samsung-srw;video/mp4;video/quicktime;video/matroska;video/webm;video/vnd.avi;video/x-ms-wmv;video/x-flv;video/mpeg;video/mp2t;video/ogg;video/3gpp;video/3gpp2;video/x-yuv4mpeg;application/mxf;application/vnd.ms-asf;application/vnd.rn-realmedia;audio/mpeg;audio/flac;audio/vnd.wave;audio/ogg;audio/x-vorbis+ogg;audio/x-flac+ogg;audio/x-speex+ogg;audio/x-opus+ogg;audio/mp4;audio/aac;audio/x-ms-wma;audio/x-aiff;audio/x-ape;audio/matroska;audio/ac3;audio/vnd.dts;audio/AMR;audio/basic;audio/vnd.rn-realaudio;audio/x-caf;audio/x-w64;audio/x-tak;model/stl;model/obj;model/3mf;model/x-ply;text/x.gcode;font/ttf;font/otf;font/collection;
+
+[Desktop Action Edit]
+Name=Edit
+Icon=delightviewer
+Exec=delightviewer --edit %f
+
+[Desktop Action Autoplay]
+Name=Play
+Icon=delightviewer
+Exec=delightviewer --autoplay %f

@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  The handful of types the viewer opens that a stock shared-mime-info does not
+  name. Everything else in OPENABLE_EXTENSIONS (crates/dlv-doc/src/siblings.rs)
+  already has a type in freedesktop.org.xml — model/stl, model/obj,
+  model/3mf, image/jxl, image/x-exr, image/qoi, text/x.gcode and the ten camera
+  RAWs are all there in a current shared-mime-info, so they are not repeated
+  here. Only the gaps are.
+
+  Installed to /usr/share/mime/packages/delightviewer.xml (or the
+  ~/.local/share/mime/packages equivalent), then update-mime-database.
+-->
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+
+  <mime-type type="model/x-ply">
+    <comment>PLY 3D model</comment>
+    <acronym>PLY</acronym>
+    <expanded-acronym>Polygon File Format</expanded-acronym>
+    <glob pattern="*.ply"/>
+    <!-- Both the ASCII and the binary variants open with the same header. -->
+    <magic priority="60">
+      <match type="string" value="ply\n" offset="0"/>
+      <match type="string" value="ply\r" offset="0"/>
+    </magic>
+  </mime-type>
+
+  <mime-type type="video/x-yuv4mpeg">
+    <comment>YUV4MPEG2 video</comment>
+    <glob pattern="*.y4m"/>
+    <magic priority="60">
+      <match type="string" value="YUV4MPEG2" offset="0"/>
+    </magic>
+  </mime-type>
+
+  <mime-type type="audio/x-caf">
+    <comment>Core Audio Format audio</comment>
+    <acronym>CAF</acronym>
+    <expanded-acronym>Core Audio Format</expanded-acronym>
+    <glob pattern="*.caf"/>
+    <magic priority="60">
+      <match type="string" value="caff" offset="0"/>
+    </magic>
+  </mime-type>
+
+  <mime-type type="audio/x-w64">
+    <comment>Wave64 audio</comment>
+    <glob pattern="*.w64"/>
+    <!-- Wave64's header is a GUID whose first four bytes spell "riff" in
+         lowercase, which is what keeps it apart from a plain RIFF wav. -->
+    <magic priority="60">
+      <match type="string" value="riff\x2e\x91\xcf\x11" offset="0"/>
+    </magic>
+  </mime-type>
+
+  <!-- text/x.gcode exists upstream but only claims *.gcode. The other two
+       spellings the viewer indexes get added to it rather than to a type of
+       our own; globs from separate packages merge. `*.g` is weighted low
+       because a bare `.g` belongs to plenty of things that are not a sliced
+       print, and anything with a real claim on it should win. -->
+  <mime-type type="text/x.gcode">
+    <glob pattern="*.gco"/>
+    <glob pattern="*.g" weight="20"/>
+  </mime-type>
+
+</mime-info>
