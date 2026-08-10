@@ -103,7 +103,17 @@ commands! {
     ZoomFit,          "zoom-fit",         "Fit to window",             View;
     ZoomActual,       "zoom-actual",      "Zoom to 100%",              View;
     ZoomDouble,       "zoom-double",      "Zoom to 200%",              View;
+    // The rest of the row does what the first two do. `1` `2` alone left `3`
+    // and `4` looking unbound rather than reserved, and a pixel-peeping pass
+    // over a screenshot is exactly where 300% and 400% are the numbers you
+    // want without counting `=` presses.
+    ZoomTriple,       "zoom-triple",      "Zoom to 300%",              View;
+    ZoomQuadruple,    "zoom-quadruple",   "Zoom to 400%",              View;
     ToggleInfo,       "toggle-info",      "Info panel",                View;
+    // `I` — the same fact at the other length. The bar is one line you glance
+    // at; this is the table behind it, EXIF and all, for when the glance was
+    // the wrong question.
+    ToggleDetails,    "toggle-details",   "All the file's details",    View;
     // **Space, and the one rule that decides what it means**: it plays what
     // plays, and changes how everything else is *shown* — the background
     // behind a transparent picture, the wireframe on a model. One command
@@ -141,6 +151,14 @@ commands! {
     GradeNext,        "grade-next",       "Next grade slider, or page",     Edit;
     GradeLess,        "grade-less",       "Decrease grade slider",     Edit;
     GradeMore,        "grade-more",       "Increase grade slider",     Edit;
+    // §6 M15. Non-destructive, like everything else here: the edit carries an
+    // orientation and the pixels are never turned until a save turns them.
+    // Repeated presses accumulate, because the group they compose in says they
+    // do — `r r` is a half turn and `r r r r` is nothing at all.
+    RotateCw,         "rotate-cw",        "Rotate 90° clockwise",      Edit;
+    RotateCcw,        "rotate-ccw",       "Rotate 90° anticlockwise",  Edit;
+    FlipHorizontal,   "flip-horizontal",  "Flip left to right",        Edit;
+    FlipVertical,     "flip-vertical",    "Flip top to bottom",        Edit;
     CropTop,          "crop-top",         "Crop: top edge (Alt grows)",    Edit;
     CropBottom,       "crop-bottom",      "Crop: bottom edge (Alt grows)", Edit;
     CropLeft,         "crop-left",        "Crop: left edge (Alt grows)",   Edit;

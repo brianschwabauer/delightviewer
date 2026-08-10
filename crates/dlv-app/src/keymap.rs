@@ -354,11 +354,19 @@ impl Keymap {
 
     /// The binding to *advertise* for a command, in the help overlay.
     ///
-    /// The easiest one to press wins: fewest chords, then fewest modifiers,
-    /// and only then the Global one. A command bound both to `↑` in view mode
-    /// and to `Shift`+`↑` everywhere should be taught as `↑` — the shifted
-    /// form exists for the contexts where the plain key is spoken for, which
-    /// is not something a help sheet needs to explain.
+    /// The easiest one to press wins: fewest chords, then the cheapest
+    /// modifiers, and only then the Global one. A command bound both to `↑` in
+    /// view mode and to `Shift`+`↑` everywhere should be taught as `↑` — the
+    /// shifted form exists for the contexts where the plain key is spoken for,
+    /// which is not something a help sheet needs to explain.
+    ///
+    /// **Not all modifiers cost the same**, which is why the second key is a
+    /// weight and not a count. `Shift` on a letter is not a chord anybody
+    /// thinks of as one — it is a capital, one hand, the thing you do to type
+    /// your own name — while `Ctrl` and `Alt` are a reach and a claw. Counting
+    /// them alike taught `Ctrl`+`r` for the redo when `U` was sitting right
+    /// there next to the undo. So shift is 1 and the real modifiers are 2, and
+    /// a shifted letter now beats a control key at the same chord count.
     pub fn binding_label(&self, cmd: Command) -> Option<String> {
         let fmt = |e: &Entry| {
             e.seq
@@ -370,7 +378,7 @@ impl Keymap {
         let mods = |e: &Entry| {
             e.seq
                 .iter()
-                .map(|c| c.mods.ctrl as u8 + c.mods.shift as u8 + c.mods.alt as u8)
+                .map(|c| c.mods.shift as u8 + 2 * c.mods.ctrl as u8 + 2 * c.mods.alt as u8)
                 .sum::<u8>()
         };
         self.entries
@@ -525,7 +533,19 @@ impl Keymap {
         reg(View, vec![Chord::plain(Key::Z)], Command::ZoomFit);
         reg(View, vec![Chord::plain(Key::Num1)], Command::ZoomActual);
         reg(View, vec![Chord::plain(Key::Num2)], Command::ZoomDouble);
+        // The number row reads as a scale in view mode, so it goes as far as
+        // the row's meaning holds: `3` and `4` are the same fact as `1` and
+        // `2`. (`5` upward is not — MAX_SCALE is nowhere near 500% of source on
+        // anything but a thumbnail, and a key that usually clamps to the same
+        // place as the key beside it is a key that teaches nothing.)
+        reg(View, vec![Chord::plain(Key::Num3)], Command::ZoomTriple);
+        reg(View, vec![Chord::plain(Key::Num4)], Command::ZoomQuadruple);
         reg(View, vec![Chord::plain(Key::I)], Command::ToggleInfo);
+        // **`I` is `i` with the other hand's finger on Shift** — this keymap's
+        // own grammar for the shift of a key doing the same thing to the same
+        // object (`w`/`W` the cut, `y`/`Y` the picture and its path), and the
+        // long form of a file's facts is the same object as the short one.
+        reg(View, vec![Chord::shift(Key::I)], Command::ToggleDetails);
         // **`w` is what was left, and it is where the left hand already is**
         // (§6 M14). Every other plain letter in View is spoken for — the seven
         // tools, the transport, the file operations, the saves — and the
@@ -576,6 +596,12 @@ impl Keymap {
         reg(View, vec![Chord::plain(Key::R)], Command::Rename);
         reg(View, vec![Chord::shift(Key::R)], Command::RenameFresh);
         reg(View, vec![Chord::plain(Key::U)], Command::Undo);
+        // `U` is the shifted-is-more-of-the-same pattern applied to the pair
+        // that had no unmodified half: every redo was a `Ctrl` chord, so the
+        // one command you reach for *immediately after* an unmodified `u`
+        // needed the other hand. Now it is the same key with a finger on Shift,
+        // in both contexts `u` is bound in.
+        reg(View, vec![Chord::shift(Key::U)], Command::Redo);
         // The undo everyone's hands already know, alongside `u`: `Ctrl+z` in,
         // and *both* common redos back out — `Ctrl+Shift+z` and `Ctrl+y` are
         // rival conventions, and honouring only one means being wrong for half
@@ -719,7 +745,9 @@ impl Keymap {
         // the thing that is on screen", which in edit mode is an edit. The
         // redo and the Ctrl'd aliases are Global, registered above.
         reg(Edit, vec![Chord::plain(Key::U)], Command::Undo);
-        // The number row is the palette (§5), which is why `1`/`2` stop being
+        // …and `U` redoes it, wherever `u` undid it.
+        reg(Edit, vec![Chord::shift(Key::U)], Command::Redo);
+        // The number row is the palette (§5), which is why `1`–`4` stop being
         // zoom levels in edit mode.
         for (i, key) in [
             Key::Num1,
@@ -772,6 +800,29 @@ impl Keymap {
             vec![Chord::plain(Key::Backspace)],
             Command::DeleteAnnot,
         );
+        // …and the *letters* too, for the same reason and a sharper one:
+        // `d`/`D` are the trash and the deletion in view mode, and reaching
+        // them mid-markup is how you throw away the file you were annotating
+        // with a key you pressed meaning "get rid of that arrow". The one
+        // deletion an edit-mode key may perform is the deletion of an edit;
+        // `Tab` out first if it is the file you meant.
+        reg(Edit, vec![Chord::plain(Key::D)], Command::DeleteAnnot);
+        reg(Edit, vec![Chord::shift(Key::D)], Command::DeleteAnnot);
+        // Rotate and flip (§6 M15). `r` turns the picture a quarter clockwise
+        // and `R` turns it back, which costs view mode's `r`/`R` — the rename —
+        // for exactly as long as edit mode is on. **The same reasoning as `d`
+        // above, one notch milder**: mid-markup, `r` should not put a text field
+        // over the picture asking for a new file name, and the letter it wants
+        // is the letter every editor on the machine rotates with. `Tab` out
+        // first if renaming is what you meant.
+        //
+        // The flips are shifted because the plain letters are already tools:
+        // `h` is the highlighter and `v` is the hand, and neither may be taken
+        // away from a strip you are drawing on. `H`/`V` were unbound.
+        reg(Edit, vec![Chord::plain(Key::R)], Command::RotateCw);
+        reg(Edit, vec![Chord::shift(Key::R)], Command::RotateCcw);
+        reg(Edit, vec![Chord::shift(Key::H)], Command::FlipHorizontal);
+        reg(Edit, vec![Chord::shift(Key::V)], Command::FlipVertical);
         // The arrows drive the grade panel while it is open and fall through
         // to their View meanings when it is not (the router decides).
         reg(Edit, vec![Chord::plain(Key::ArrowUp)], Command::GradePrev);
@@ -1269,6 +1320,29 @@ mod tests {
         assert_eq!(km.binding_label(Command::FlipSection).as_deref(), Some("W"));
     }
 
+    /// The other pair the same grammar makes: `i` is the info bar and `I` is
+    /// the whole table behind it, which is the same object at the other length.
+    /// Both have to reach the help sheet, or the long form is a key nobody
+    /// could find out about.
+    #[test]
+    fn the_info_keys_are_a_letter_and_its_shift() {
+        let km = Keymap::default_bindings();
+        let view = [Context::View, Context::Global];
+        assert_eq!(
+            km.lookup(&view, &[], Chord::plain(Key::I)),
+            Lookup::Match(Command::ToggleInfo)
+        );
+        assert_eq!(
+            km.lookup(&view, &[], Chord::shift(Key::I)),
+            Lookup::Match(Command::ToggleDetails)
+        );
+        assert_eq!(km.binding_label(Command::ToggleInfo).as_deref(), Some("i"));
+        assert_eq!(
+            km.binding_label(Command::ToggleDetails).as_deref(),
+            Some("I")
+        );
+    }
+
     /// Up and down are the volume, plainly — the axis left/right does not use.
     /// The shifted forms stay bound globally for the contexts where the plain
     /// arrows already mean something (a PDF's pages, the grade panel's rows),
@@ -1650,8 +1724,19 @@ mod tests {
             km.lookup(&edit, &[], Chord::plain(Key::Delete)),
             Lookup::Match(Command::DeleteAnnot)
         );
-        // …and the help sheet still teaches the letters, which are shorter.
+        // …and so do the letters: no key in edit mode may take the *file*.
+        for chord in [Chord::plain(Key::D), Chord::shift(Key::D)] {
+            assert_eq!(
+                km.lookup(&edit, &[], chord),
+                Lookup::Match(Command::DeleteAnnot),
+                "{chord:?}"
+            );
+        }
+        // …and the help sheet still teaches the letters, which are shorter —
+        // as a pair, `d` and `D`, which is the whole of what the two commands
+        // are to each other. `Ctrl`+`Delete` is the alias, not the lesson.
         assert_eq!(km.binding_label(Command::Trash).as_deref(), Some("d"));
+        assert_eq!(km.binding_label(Command::Delete).as_deref(), Some("D"));
         // `0` is one command in both modes — "put back whatever is on screen"
         // — and the router decides whether that is the edits or the view.
         for ctxs in [view.as_slice(), edit.as_slice()] {
@@ -1671,6 +1756,78 @@ mod tests {
             );
         }
         assert_eq!(km.binding_label(Command::ZoomFit).as_deref(), Some("z"));
+    }
+
+    /// The number row is a scale in view mode and a palette in edit mode, all
+    /// four digits of it.
+    #[test]
+    fn the_zoom_row_is_four_deep_in_view_and_colours_in_edit() {
+        let km = Keymap::default_bindings();
+        let view = [Context::View, Context::Global];
+        let edit = [Context::Edit, Context::View, Context::Global];
+        for (key, cmd) in [
+            (Key::Num1, Command::ZoomActual),
+            (Key::Num2, Command::ZoomDouble),
+            (Key::Num3, Command::ZoomTriple),
+            (Key::Num4, Command::ZoomQuadruple),
+        ] {
+            assert_eq!(km.lookup(&view, &[], Chord::plain(key)), Lookup::Match(cmd));
+        }
+        for (key, cmd) in [
+            (Key::Num1, Command::Color1),
+            (Key::Num2, Command::Color2),
+            (Key::Num3, Command::Color3),
+            (Key::Num4, Command::Color4),
+        ] {
+            assert_eq!(km.lookup(&edit, &[], Chord::plain(key)), Lookup::Match(cmd));
+        }
+    }
+
+    /// §6 M15: `r` turns the picture in edit mode and renames the file in view
+    /// mode — the same shadowing `d` does, and for the same reason. The flips
+    /// are shifted because the plain letters are tools.
+    #[test]
+    fn rotate_and_flip_shadow_the_rename_only_in_edit_mode() {
+        let km = Keymap::default_bindings();
+        let view = [Context::View, Context::Global];
+        let edit = [Context::Edit, Context::View, Context::Global];
+        assert_eq!(
+            km.lookup(&edit, &[], Chord::plain(Key::R)),
+            Lookup::Match(Command::RotateCw)
+        );
+        assert_eq!(
+            km.lookup(&edit, &[], Chord::shift(Key::R)),
+            Lookup::Match(Command::RotateCcw)
+        );
+        assert_eq!(
+            km.lookup(&view, &[], Chord::plain(Key::R)),
+            Lookup::Match(Command::Rename)
+        );
+        assert_eq!(
+            km.lookup(&view, &[], Chord::shift(Key::R)),
+            Lookup::Match(Command::RenameFresh)
+        );
+        // The flips take the shifted letters, and the tools keep the plain ones.
+        assert_eq!(
+            km.lookup(&edit, &[], Chord::shift(Key::H)),
+            Lookup::Match(Command::FlipHorizontal)
+        );
+        assert_eq!(
+            km.lookup(&edit, &[], Chord::shift(Key::V)),
+            Lookup::Match(Command::FlipVertical)
+        );
+        assert_eq!(
+            km.lookup(&edit, &[], Chord::plain(Key::H)),
+            Lookup::Match(Command::ToolHighlight)
+        );
+        assert_eq!(
+            km.lookup(&edit, &[], Chord::plain(Key::V)),
+            Lookup::Match(Command::ToolPan)
+        );
+        // …and none of the four means anything in view mode.
+        for chord in [Chord::shift(Key::H), Chord::shift(Key::V)] {
+            assert_eq!(km.lookup(&view, &[], chord), Lookup::None, "{chord:?}");
+        }
     }
 
     /// Every command the help would advertise has to be reachable.
@@ -1730,9 +1887,20 @@ mod tests {
                 km.lookup(ctxs, &[], ctrl(false, Key::R)),
                 Lookup::Match(Command::Redo)
             );
+            // The unmodified pair, in both contexts: `u` out, `U` back.
+            assert_eq!(
+                km.lookup(ctxs, &[], Chord::plain(Key::U)),
+                Lookup::Match(Command::Undo)
+            );
+            assert_eq!(
+                km.lookup(ctxs, &[], Chord::shift(Key::U)),
+                Lookup::Match(Command::Redo)
+            );
         }
-        // …and the help sheet teaches Ctrl+r, not one of the aliases.
-        assert_eq!(km.binding_label(Command::Redo).as_deref(), Some("Ctrl+r"));
+        // …and the help sheet teaches `U`, the one that sits next to the undo,
+        // rather than any of the control-key aliases: a capital is cheaper
+        // than a `Ctrl` (`binding_label`).
+        assert_eq!(km.binding_label(Command::Redo).as_deref(), Some("U"));
         // `o` is two things, one per mode, and neither of them is the old
         // OpenWith: open *a file* in view mode, the out point of a trim in
         // edit mode. Edit is the more specific context, so it wins there.
@@ -1749,4 +1917,5 @@ mod tests {
         assert_eq!(km.lookup(&view, &[], Chord::shift(Key::G)), Lookup::None);
         assert_eq!(km.lookup(&edit, &[], Chord::shift(Key::X)), Lookup::None);
     }
+
 }
