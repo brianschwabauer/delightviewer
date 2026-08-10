@@ -1,21 +1,53 @@
 # delightviewer
 
-A native quick-look-style media viewer for Wayland (Arch/Hyprland), launched
-from yazi. Images, animated stills, video, audio, PDF and SVG, with a
-Carousel-style gesture system.
+A native quick-look-style media viewer for Wayland, written in Rust on winit,
+egui and wgpu. It opens stills (including camera RAW previews and JPEG XL, EXR
+and HDR), animated stills (gif, apng, webp, avif, jxl), video and audio through
+ffmpeg, PDF and SVG, 3D models (stl, obj, ply, 3mf) and sliced gcode, and fonts
+as a specimen sheet. Everything it does to a file is non-destructive —
+annotations, crop, pixelate, grade, trim and cut are an edit layer over the
+original until you save a new version or export. It is built around a cold
+start you do not wait for: the decode workers start before the window does, and
+yazi's own preview thumbnail stands in for the first frame when there is one.
+Navigation and zoom are a port of the delightstack Carousel's gesture system,
+so panning, pinching and the swipe-to-dismiss carry the same momentum they do
+on the web.
 
-`PLAN.md` is the source of truth for scope, architecture and progress.
+## Screenshots
 
-## Building
+![A photo in edit mode with the grade panel open](docs/screenshots/photo-grade.avif)
 
-```sh
-cargo build --release
-```
+![A PDF page, with the page strip and info bar showing](docs/screenshots/pdf.avif)
 
-The build is standalone — no sibling checkouts needed. `crates/dv-core`,
-`crates/dv-media` and `crates/dv-playback` are vendored from the delightvideo
-project (same author, also GPL-3.0-or-later); `dv-media`'s `transcribe` feature
-is off here, since the viewer never transcribes.
+![Video playback with the transport bar, chapter notches and trim marks](docs/screenshots/video-transport.avif)
+
+![An STL model on the turntable](docs/screenshots/model.avif)
+
+![Annotations — box, arrow and text — over a night photo in edit mode](docs/screenshots/edit-annotate.avif)
+
+![The `?` overlay listing the full keymap](docs/screenshots/help.avif)
+
+The demo media in these screenshots is CC-licensed — credits in
+[docs/screenshots/CREDITS.md](docs/screenshots/CREDITS.md).
+
+## Requirements
+
+- A **Wayland** compositor. Developed on Hyprland; nothing in the viewer is
+  Hyprland-specific.
+- A GPU wgpu can reach — **Vulkan** on Linux.
+- **ffmpeg 8.x** `libav*` libraries, at build and run time:
+  `libavcodec` (62), `libavformat`, `libavutil`, `libswscale`, `libswresample`,
+  `libavfilter`, `libavdevice`. `ffmpeg-next 8.1` pins the pairing.
+- **ALSA/PipeWire** for audio out (cpal).
+
+Optional, each degrading to a missing feature rather than a failure:
+
+- `libpdfium.so` for PDF — see below.
+- The `ffmpeg` **CLI** for video export and the model turntable export.
+- `wl-clipboard` (`wl-copy`) for copy-image and copy-path.
+- `gio` for `d` (trash) and its undo.
+- An XDG desktop portal implementing `org.freedesktop.portal.Desktop`
+  `FileChooser.OpenFile`, for `o` — the viewer never draws a picker of its own.
 
 ## PDF support: `libpdfium.so`
 
@@ -58,10 +90,192 @@ A newer pdfium works too — bump the `pdfium_NNNN` feature to match, or leave i
 where it is and accept that any API added after 7881 is invisible (the viewer
 uses page count, page size and page render, none of which move).
 
+## Building
+
+```sh
+cargo build --release
+```
+
+The binary is `target/release/delightviewer`.
+
+The build is standalone — no sibling checkouts needed. `crates/dv-core`,
+`crates/dv-media` and `crates/dv-playback` are vendored from the delightvideo
+project (same author, also GPL-3.0-or-later); `dv-media`'s `transcribe` feature
+is off here, since the viewer never transcribes.
+
+Tests are `cargo test --workspace`. `fixtures/` holds the generated files the
+viewer's own tests name — images and animated stills from `ffmpeg -f lavfi`, a
+three-page PDF, an SVG, a handful of models — and is checked in. The vendored
+`dv-*` crates instead generate their media fixtures on demand into
+`build/assets/` via `build/test-assets.sh` (needs the `ffmpeg` CLI; those tests
+skip cleanly without it). That directory is gitignored — run
+`bash build/test-assets.sh` once before `cargo test` if a parallel first run
+races on a half-written file.
+
+Code comments cite `§N.N` sections — those point into an internal design
+document, kept because the author navigates by them.
+
+## Usage
+
+```sh
+delightviewer <file>      # open a file; ←/→ walk its folder
+delightviewer -           # read an image from stdin — the screenshot pipe
+delightviewer             # open with nothing in it; press o for a file
+delightviewer --help | --version
+```
+
+One file at a time. A named file that does not exist is an error; no file at
+all is the blank window.
+
+In stdin mode nothing is saved unless you save it: `s s` / `Ctrl+s` write to
+the screenshots folder (`$SYSTEM_SCREENSHOT_DIR`, else `~/Pictures/Screenshots`),
+and `Enter` or `Ctrl+c` put the result on the clipboard and quit.
+
+Flags:
+
+| Flag | Effect |
+| --- | --- |
+| `--edit` | open in edit mode, ready to annotate |
+| `--info` | open with the info bar showing |
+| `--autoplay` | start playback on launch for a video or audio file (navigating to another file never autoplays) |
+
+## Keys
+
+The most-used bindings:
+
+| Key | Does |
+| --- | --- |
+| `?` | show the full keymap |
+| `q`, `Esc` | quit |
+| `o` | open a file — the desktop's own chooser |
+| `←` / `→`, `Home` / `End` | previous / next file, first / last |
+| `PgUp` / `PgDn` | back / forward 10 files |
+| `=` / `-`, `z`, `1`, `2` | zoom in / out, fit to window, 100%, 200% |
+| `k`, `Space` | play / pause |
+| `j` / `l`, `,` / `.` | shuttle, frame step |
+| `[` / `]` | previous / next mark — in, out, cut edges |
+| `↑` / `↓` | volume (in edit mode, the clip's own gain) |
+| `i` | info bar — name, format, size and dates |
+| `y` / `Y` | copy image / copy path |
+| `d` / `u`, `D` | trash / undo, delete permanently |
+| `r` / `R` | rename, rename from scratch (keeps the extension) |
+| `Tab` | toggle edit mode — any tool key enters it too |
+| `v a c x g` | pan, arrow, crop, pixelate, grade |
+| `b e h p t` | box, ellipse, highlight, pen, text |
+| `s` | save prefix — `s s` saves a new version, and the card lists the rest |
+| `Ctrl+s` | overwrite in place |
+
+Press `?` in the app for the complete, always-current map — the overlay is
+generated from the live keymap, so it shows your overrides rather than these
+defaults.
+
+### `keymap.toml`
+
+Overrides load from `$XDG_CONFIG_HOME/delightviewer/keymap.toml`, falling back
+to `~/.config/delightviewer/keymap.toml`. A missing file is the normal case.
+
+The file is `[context]` tables of `"chord" = "command"`:
+
+```toml
+[global]
+"ctrl+q" = "quit"
+
+[view]
+"g g" = "first-sibling"
+"n" = "next-sibling"
+
+[edit]
+"ctrl+s" = "save"
+```
+
+- Contexts are `global`, `view`, `edit` and `pdf`, matched most-specific-first
+  at lookup time.
+- A chord is `ctrl+`/`shift+`/`alt+` prefixes and a key name; modifier names
+  are case-insensitive but the key is **not** — `g` and `G` are different
+  bindings, and a capital letter carries Shift by itself.
+- A sequence is chords separated by spaces: `"g g"`.
+- Command names are the canonical hyphenated ones (`zoom-fit`, `next-sibling`,
+  `toggle-info`, `quit`, …).
+- A binding replaces the default for that sequence in that context.
+- `j k l [ ]` and their shifted forms are reserved for transport in every
+  context; overrides that try to take them are rejected.
+- Anything unparseable — an unknown context, an unknown command, a bad chord —
+  is reported as a warning at startup rather than silently dropped.
+
+## yazi integration
+
+Opening from yazi is the intended path, and it is also faster: the viewer looks
+up yazi's own preview thumbnail for the file and shows it while the real decode
+runs.
+
+Add an opener in `yazi.toml`:
+
+```toml
+[opener]
+delightviewer = [
+	{ run = 'setsid delightviewer --autoplay "$1" >/dev/null 2>&1', orphan = true, desc = "Open", for = "linux" },
+]
+delightviewer-edit = [
+	{ run = 'setsid delightviewer --edit "$1" >/dev/null 2>&1', orphan = true, desc = "Edit", for = "linux" },
+]
+```
+
+`setsid` and `orphan = true` are what keep the viewer alive after yazi's own
+process group goes away. On Hyprland with uwsm, wrap the command so the app
+lands in its own systemd scope instead:
+
+```toml
+{ run = 'setsid uwsm-app -- delightviewer --autoplay "$1" >/dev/null 2>&1', orphan = true, desc = "Open", for = "linux" },
+```
+
+Then point the mime rules at it:
+
+```toml
+# Models, gcode and fonts have to match by name and come before any "text/*"
+# rule: an .obj and a .ply are text/plain, an .stl and a .3mf are
+# application/octet-stream, a .gcode is text/plain to every detector on the
+# machine, and a .ttf is font/ttf to one and application/octet-stream to the
+# next.
+[[open.prepend_rules]]
+url = "*.{stl,STL,obj,OBJ,ply,PLY,3mf,3MF}"
+use = ["delightviewer", "reveal"]
+
+[[open.prepend_rules]]
+url = "*.{gcode,GCODE,gco,GCO}"
+use = ["delightviewer", "edit", "open", "reveal"]
+
+[[open.prepend_rules]]
+url = "*.{ttf,TTF,otf,OTF,ttc,TTC}"
+use = ["delightviewer", "open", "reveal"]
+
+[[open.prepend_rules]]
+mime = "image/*"
+use = ["delightviewer", "delightviewer-edit", "reveal"]
+
+[[open.prepend_rules]]
+mime = "video/*"
+use = ["delightviewer", "delightviewer-edit", "reveal"]
+
+[[open.prepend_rules]]
+mime = "audio/*"
+use = ["delightviewer", "delightviewer-edit", "reveal"]
+
+[[open.prepend_rules]]
+mime = "application/pdf"
+use = ["delightviewer", "delightviewer-edit", "reveal"]
+```
+
 ## Self-test hooks
 
 Three environment variables drive and inspect the viewer without an
-input-injection stack; see `PLAN.md` §8.
+input-injection stack — this is how the screenshots above are taken and how
+behaviour is verified in review.
+
+| Variable | Meaning |
+| --- | --- |
+| `DLV_DEBUG_CMDS` | a comma-separated script, one step per interval, run once the window is on screen |
+| `DLV_DEBUG_INTERVAL_MS` | milliseconds between steps (default 200) |
+| `DLV_DEBUG_SHOT` | a path prefix: one PNG of the real framebuffer per step |
 
 ```sh
 DLV_DEBUG_INTERVAL_MS=700 DLV_DEBUG_SHOT=/tmp/shot \
@@ -69,17 +283,18 @@ DLV_DEBUG_CMDS="zoom_in,zoom_in,page_down,zoom_fit,quit" \
   delightviewer fixtures/n-doc-3p.pdf
 ```
 
-## Fixtures
-
-`fixtures/` holds the generated files the tests assert against — images and
-animated stills from `ffmpeg -f lavfi`, a three-page PDF from `groff -Tpdf`, and
-a hand-written SVG. They are checked in because the tests name them.
-
-The vendored `dv-*` crates instead generate their media fixtures on demand into
-`build/assets/` via `build/test-assets.sh` (needs the `ffmpeg` CLI; those tests
-skip cleanly without it). It is gitignored — run `bash build/test-assets.sh`
-once before `cargo test` if a parallel first run races on a half-written file.
+A step is any command name — both the shell-friendly `zoom_in` and the
+canonical `zoom-in` that `keymap.toml` uses — optionally with `=arg` for the
+commands that open a field (`rename=new.png`, `type=hello`). Beyond commands
+there are steps for the things a keystroke cannot express: `tap`,
+`drag=x1,y1,x2,y2` and `handdrag=x1:y1:x2:y2`, `dismiss=<points>`,
+`pagedrag=`/`pagedrop=<points>`, `section=<0..1>`, `cutdrag=<dx>:<dy>`,
+`menu=x:y`, and `chord` to hold the `s` which-key card open. An unknown step
+warns and is skipped.
 
 ## License
 
-GPL-3.0-or-later.
+GPL-3.0-or-later. The vendored `dv-*` crates carry the same license.
+
+The Caveat typeface in `crates/dlv-doc/assets/fonts/caveat/` is under the SIL
+Open Font License 1.1 — see `OFL.txt` beside it.
