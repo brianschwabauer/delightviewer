@@ -8,8 +8,8 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
-# ffmpeg-next 8.1 pairs with system ffmpeg 8.1 / libavcodec 62 (§2 pins the
-# crate × system-ffmpeg major; verified building against this machine's 8.1).
+# ffmpeg-next 9.0 pairs with system ffmpeg 9 / libavcodec 63 (§2 pins the
+# crate × system-ffmpeg major; verified building against this machine's 9.0.1).
 # Default features give us codec/format/software-scaling/software-resampling —
 # exactly the demux/decode/swscale/swresample surface M1 needs.
 [dependencies]
@@ -17,7 +17,7 @@ anyhow.workspace = true
 thiserror.workspace = true
 log.workspace = true
 dv-core = { path = "../dv-core" }
-ffmpeg-next = "8.1"
+ffmpeg-next = "9.0"
 # Only the still-image codecs we accept (§9) + JPEG for thumbnail encode (§4.3).
 image = { version = "0.25", default-features = false, features = [
     "jpeg",
