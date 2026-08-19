@@ -99,6 +99,49 @@ pub enum MediaError {
 /// Result alias for this crate.
 pub type Result<T> = std::result::Result<T, MediaError>;
 
+/// Is this "path" really a live-stream URL (`rtsp://…`)? The demuxer opens
+/// URLs as happily as files, so streams ride the `Path` plumbing end to end —
+/// this predicate is how every layer that assumes a *file* (magic sniffing,
+/// stat, seeking, the sibling scan) knows to step aside. Scheme-sniffed here,
+/// once, rather than threading a `live` flag through every struct between
+/// `main` and the decoder.
+pub fn is_stream_url(path: &std::path::Path) -> bool {
+    let s = path.to_string_lossy();
+    s.starts_with("rtsp://") || s.starts_with("rtsps://")
+}
+
+/// `ffmpeg::format::input`, with the demuxer options a live stream needs.
+///
+/// * `rtsp_transport=tcp` — UDP on Wi-Fi drops packets and smears the picture;
+///   every consumer-camera vendor recommends TCP interleaved.
+/// * `fflags=nobuffer` + `flags=low_delay` — the viewer is a monitor, not a
+///   player; a second of demuxer buffering is a second of latency.
+/// * `stimeout` — socket I/O timeout in µs. Without it a dead camera blocks
+///   the calling thread in `packets()` indefinitely; with it a stall surfaces
+///   as EOF and the playback layer can reconnect.
+/// * `analyzeduration`/`probesize` — how much stream `find_stream_info` is
+///   allowed to swallow before the open returns. The defaults sit there for
+///   seconds; an h264 camera announces its parameters in the first packets,
+///   and this cap is most of the difference between a 5-second and a
+///   2-second open.
+///
+/// Plain files keep the bare open — an options dictionary on a local file is
+/// noise the demuxer has to ignore.
+pub(crate) fn open_input(path: &std::path::Path) -> std::result::Result<ffmpeg::format::context::Input, ffmpeg::Error> {
+    if is_stream_url(path) {
+        let mut opts = ffmpeg::Dictionary::new();
+        opts.set("rtsp_transport", "tcp");
+        opts.set("fflags", "nobuffer");
+        opts.set("flags", "low_delay");
+        opts.set("stimeout", "5000000");
+        opts.set("analyzeduration", "1000000");
+        opts.set("probesize", "1000000");
+        ffmpeg::format::input_with_dictionary(&path, opts)
+    } else {
+        ffmpeg::format::input(&path)
+    }
+}
+
 static FFMPEG_INIT: Once = Once::new();
 
 /// Initialize ffmpeg exactly once, process-wide (§ crate rules). Safe to call

@@ -58,6 +58,9 @@ delightviewer — view any media file
 
 usage:
   delightviewer <file>
+  delightviewer rtsp://…   watch a live stream (a camera): plays on open,
+                           view-only — no seeking, no edit, and it reconnects
+                           by itself when the stream drops
   delightviewer -          read an image from stdin (a screenshot pipe):
                            nothing is saved unless you save; s s / Ctrl+s
                            write to the screenshots folder, and Enter or
@@ -220,6 +223,10 @@ fn parse_args() -> Result<Args, i32> {
         return Ok(Args::Run(Source::Stdin, launch));
     }
     match file {
+        // A stream URL is opened as it was typed: it has no canonical form and
+        // nothing on disk to exist. `dv_media::is_stream_url` is the same
+        // predicate every downstream file assumption steps aside on.
+        Some(p) if dv_media::is_stream_url(&p) => Ok(Args::Run(Source::Open(p), launch)),
         // Canonicalized once, here, so that every later comparison — decode
         // results against the displayed file, the sibling list against its
         // members — is comparing the same spelling of the same path.

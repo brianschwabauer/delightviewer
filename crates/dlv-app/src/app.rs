@@ -2051,8 +2051,17 @@ impl App {
     /// The window title is the file name — that is what a quick look is
     /// about, and it is also what shows up before any pixels do.
     fn title(&self) -> String {
-        self.path()
-            .file_name()
+        let path = self.path();
+        // A stream's name is its host, never its full URL — an RTSP URL
+        // carries credentials, and the title bar is not where those go.
+        if dv_media::is_stream_url(&path) {
+            let s = path.to_string_lossy();
+            let rest = s.split_once("://").map_or("", |x| x.1);
+            let authority = rest.split('/').next().unwrap_or("");
+            let host = authority.rsplit('@').next().unwrap_or(authority);
+            return format!("Live — {host}");
+        }
+        path.file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "delightviewer".to_string())
     }
@@ -3733,6 +3742,11 @@ impl App {
         let path = self.path();
         let reason = match self.library.get(&path) {
             Some(Doc::Still(_)) => None,
+            // A live stream has no duration to trim and no file to save back
+            // to — there is nothing an edit could attach to.
+            Some(Doc::Temporal(_)) if dv_media::is_stream_url(&path) => {
+                Some("A live stream is view-only")
+            }
             // A clip and a sound file both have a *duration* to edit (§6 M5);
             // an audio file has only that, and the toolbar says so.
             Some(Doc::Temporal(_)) => None,
@@ -3843,6 +3857,13 @@ impl App {
         let kind = match self.library.get(&path) {
             Some(Doc::Still(_)) => DocKind::Still,
             Some(Doc::Animated(_)) => DocKind::AnimatedStill,
+            // Edit mode does not follow you into a live stream, for the
+            // compressed drawing's reason: there is nothing it could hold.
+            Some(Doc::Temporal(_)) if dv_media::is_stream_url(&path) => {
+                self.leave_edit();
+                self.toasts.notify("A live stream is view-only".to_string(), false);
+                return;
+            }
             Some(Doc::Temporal(info)) => info.kind,
             // A PDF and an SVG both keep the mode; a **compressed** drawing
             // ends it, rather than letting edit mode follow you into a file
@@ -3887,6 +3908,8 @@ impl App {
         let kind = match self.library.get(&path) {
             Some(Doc::Still(_)) => DocKind::Still,
             Some(Doc::Animated(_)) => DocKind::AnimatedStill,
+            // `s` on a live stream: nothing to save, silently — the PDF rule.
+            Some(Doc::Temporal(_)) if dv_media::is_stream_url(&path) => return,
             Some(Doc::Temporal(info)) => info.kind,
             Some(Doc::Vector(info)) if info.kind == DocKind::Pdf => DocKind::Pdf,
             Some(Doc::Vector(info)) if info.kind == DocKind::Svg && !is_compressed_svg(&path) => {
@@ -4367,6 +4390,11 @@ impl App {
     /// playhead is. Everything trim-related asks this one question first.
     fn edit_clip(&self) -> Option<(crate::state::TemporalInfo, i64)> {
         let path = &self.edit.as_ref()?.path;
+        // A live stream is never a clip: this one `None` is what disables the
+        // trim, the cuts, the marks, `[`/`]` and `save_clip` in a stroke.
+        if dv_media::is_stream_url(path) {
+            return None;
+        }
         let Some(Doc::Temporal(info)) = self.library.get(path) else {
             return None;
         };
@@ -8384,12 +8412,18 @@ impl App {
     /// A file the chooser handed back: open it, and take its folder with it so
     /// `←`/`→` walk the new directory rather than the one we arrived in.
     fn open_path(&mut self, path: PathBuf, now: Instant) {
-        if !path.exists() {
+        let live = dv_media::is_stream_url(&path);
+        if !live && !path.exists() {
             self.toasts
                 .notify(format!("{} does not exist", path.display()), true);
             return;
         }
-        let path = path.canonicalize().unwrap_or(path);
+        // A stream URL has no canonical form; it is opened as it was given.
+        let path = if live {
+            path
+        } else {
+            path.canonicalize().unwrap_or(path)
+        };
         if Some(path.as_path()) == self.siblings.current() {
             return;
         }

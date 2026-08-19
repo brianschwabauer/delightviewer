@@ -50,6 +50,11 @@ const WRAP_DEBOUNCE: Duration = Duration::from_millis(250);
 /// probe plus trial decode), short enough that a frame that never arrives
 /// costs a handful of wake-ups.
 const AWAIT_TIMEOUT: Duration = Duration::from_millis(500);
+/// The same wait, for a live stream: the first frame is behind an RTSP
+/// DESCRIBE/SETUP/PLAY negotiation with a camera, not a file open, and 500 ms
+/// gives up while that is still in flight — the event loop then sleeps and
+/// the connected stream paints only when something else wakes it.
+const AWAIT_TIMEOUT_LIVE: Duration = Duration::from_secs(10);
 /// One `↑`/`↓` step.
 pub const VOLUME_STEP: f32 = 0.1;
 /// How far past the source's own level `↑` will go — 200%.
@@ -176,6 +181,10 @@ pub struct TransportState {
     /// for the same reason the loop itself is the app's: it belongs to the
     /// sitting and both transports wear it.
     pub looping: bool,
+    /// A live stream: the strip trades its timecodes and seek bar for a LIVE
+    /// badge — a position on an endless present is not a number, and a bar
+    /// with no ends is not a control.
+    pub live: bool,
 }
 
 /// The file the controller currently has open.
@@ -183,6 +192,9 @@ struct Active {
     path: PathBuf,
     kind: DocKind,
     has_video: bool,
+    /// A live stream URL (`dv_media::is_stream_url`): the transport keeps
+    /// play/pause and the volume, and every seek-shaped command is a no-op.
+    live: bool,
 }
 
 /// The viewer's whole temporal-media side: a controller, the NV12→RGBA
@@ -357,12 +369,20 @@ impl Player {
         self.active.as_ref().is_some_and(|a| a.has_video)
     }
 
+    /// Is the open source a live stream? (False when nothing is open.)
+    pub fn live(&self) -> bool {
+        self.active.as_ref().is_some_and(|a| a.live)
+    }
+
     /// Open `path` — paused, at the first frame. A viewer opens a file the way
-    /// a quick look does: showing it, not playing it.
+    /// a quick look does: showing it, not playing it. The one exception is a
+    /// live stream, which plays on open: its first frame is the present, and
+    /// a paused monitor is a photograph.
     pub fn open(&mut self, path: &Path, info: &TemporalInfo, now: Instant) {
         if self.active.as_ref().is_some_and(|a| a.path == path) {
             return;
         }
+        let live = dv_media::is_stream_url(path);
         self.pb.set_source(
             SourceSpec {
                 path: path.to_path_buf(),
@@ -374,7 +394,7 @@ impl Player {
                 snap_fps: None,
             },
             0,
-            false,
+            live,
         );
         // No `set_rate(1.0)` here, however tempting: dv-playback's `SetRate`
         // *starts playback* as a side effect, and `SetSource` already resets
@@ -384,6 +404,7 @@ impl Player {
             path: path.to_path_buf(),
             kind: info.kind,
             has_video: info.has_video,
+            live,
         });
         self.activity_at = now;
         self.shown = None;
@@ -433,6 +454,7 @@ impl Player {
             muted: self.muted,
             volume: self.volume,
             looping: false,
+            live: self.live(),
         }
     }
 
@@ -467,7 +489,12 @@ impl Player {
     /// Stay awake for the frame just asked for — a source, a seek, a step.
     /// Audio-only has no frame coming, so it never waits for one.
     fn await_frame(&mut self) {
-        self.awaiting_until = self.has_video().then(|| Instant::now() + AWAIT_TIMEOUT);
+        let timeout = if self.live() {
+            AWAIT_TIMEOUT_LIVE
+        } else {
+            AWAIT_TIMEOUT
+        };
+        self.awaiting_until = self.has_video().then(|| Instant::now() + timeout);
     }
 
     /// The decoded frame, converted to something the view transform can draw.
@@ -566,6 +593,11 @@ impl Player {
 
     pub fn shuttle(&mut self, dir: f64, held: bool, now: Instant) {
         self.note_activity(now);
+        // A live stream plays at the world's rate: there is no footage ahead
+        // to shuttle through and none behind worth decoding backwards.
+        if self.live() {
+            return;
+        }
         let current = ladder_rung(self.pb.is_playing(), self.pb.rate(), self.off_ladder);
         self.off_ladder = false;
         // A shuttle is an unambiguous "run it": whatever pause was parked here
@@ -654,6 +686,11 @@ impl Player {
     /// `[` / `]` — a single file's "edges" are its start and its end.
     pub fn seek_edge(&mut self, end: bool, now: Instant) {
         self.note_activity(now);
+        // A live stream's only edge is the present, which is where it already
+        // is — and `[` computed against a 0 duration would be a real seek to 0.
+        if self.live() {
+            return;
+        }
         let to = if end {
             (self.pb.duration_us() - 40_000).max(0)
         } else {
@@ -664,6 +701,10 @@ impl Player {
 
     pub fn step(&mut self, frames: i64, now: Instant) {
         self.note_activity(now);
+        // No frame grid to step on a live source; `,`/`.` would only pause it.
+        if self.live() {
+            return;
+        }
         if self.pb.is_playing() {
             self.pb.pause();
         }
@@ -677,6 +718,11 @@ impl Player {
     }
 
     pub fn seek_to(&mut self, us: i64) {
+        // The last line of the seek-shaped commands: a live stream has no
+        // positions, whoever asked.
+        if self.live() {
+            return;
+        }
         let dur = self.pb.duration_us();
         self.await_frame();
         // **An unknown duration is not a duration of zero.** A container with

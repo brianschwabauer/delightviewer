@@ -111,7 +111,11 @@ impl VideoDecoder {
             match Self::open_inner(path, Some(dev)) {
                 Ok(mut d) => match d.next_frame() {
                     Ok(Some(_)) if d.hw_frames_seen => {
-                        d.seek(0)?;
+                        // A live stream cannot rewind past the trial frame —
+                        // and does not need to: the next frame is the present.
+                        if !crate::is_stream_url(path) {
+                            d.seek(0)?;
+                        }
                         return Ok(d);
                     }
                     Ok(_) => {
@@ -142,7 +146,7 @@ impl VideoDecoder {
     }
 
     fn open_inner(path: &Path, hw: Option<&HwDevice>) -> Result<VideoDecoder> {
-        let ictx = ffmpeg::format::input(&path)?;
+        let ictx = crate::open_input(path)?;
         let stream = ictx
             .streams()
             .best(ffmpeg::media::Type::Video)
@@ -410,7 +414,7 @@ pub struct AudioDecoder {
 impl AudioDecoder {
     pub fn open(path: &Path) -> Result<AudioDecoder> {
         ensure_ffmpeg();
-        let ictx = ffmpeg::format::input(&path)?;
+        let ictx = crate::open_input(path)?;
         let stream = ictx
             .streams()
             .best(ffmpeg::media::Type::Audio)

@@ -471,6 +471,11 @@ fn render_thread(
             ring.flush();
             st.pending.clear();
             st.step_phase = 0.0;
+            // "The stream has no audio" is a permanent answer even on a live
+            // source (`TemporalInfo.has_audio` is assumed true for streams,
+            // so a camera with no mic lands here); a failed *connection* is
+            // not — that camera is mid-reboot and worth another try.
+            let mut no_audio = false;
             if st.decoder.is_none() {
                 st.decoder = st
                     .source
@@ -478,17 +483,30 @@ fn render_thread(
                     .and_then(|p| match AudioDecoder::open(p) {
                         Ok(d) => Some(d),
                         Err(e) => {
+                            no_audio = matches!(e, dv_media::MediaError::NoAudio(_));
                             log::debug!("no audio for {}: {e}", p.display());
                             None
                         }
                     });
             }
+            let live = st.source.as_deref().is_some_and(dv_media::is_stream_url);
             let Some(dec) = st.decoder.as_mut() else {
+                // A live source that would not open is a camera mid-reboot,
+                // not a video-only file: keep trying, at a walk. The sleep
+                // throttles the (blocking) reopen; the pause it puts on
+                // command handling is a second of latency on a mute nobody
+                // can hear anyway.
+                if live && !no_audio {
+                    std::thread::sleep(Duration::from_secs(1));
+                    continue;
+                }
                 // Video-only source: stay inactive (wall clock drives video).
                 st.playing = false;
                 continue;
             };
-            if dec.seek(st.media_us).is_err() {
+            // A live stream has nowhere to seek — the socket is already at
+            // the present, and an RTSP seek would error the prime away.
+            if !live && dec.seek(st.media_us).is_err() {
                 st.playing = false;
                 continue;
             }
@@ -502,6 +520,12 @@ fn render_thread(
         // Keep the ring RENDER_AHEAD ahead of what's been consumed.
         let ahead_target = (RENDER_AHEAD.as_secs_f64() * AUDIO_RATE as f64 * 2.0) as usize;
         while ring.len() < ahead_target {
+            // A live source delivers in real time, so the ring can never get
+            // RENDER_AHEAD ahead of a real-time drain — without this check the
+            // fill loop is where the thread lives and commands starve.
+            if !rx.is_empty() {
+                break;
+            }
             if !st.pending.is_empty() {
                 let n = ring.push(&st.pending);
                 st.pending.drain(..n);
@@ -549,7 +573,13 @@ fn render_thread(
                 }
                 Ok(None) | Err(_) => {
                     // EOF: let the ring drain; the controller stops playback
-                    // when the clock reaches the duration.
+                    // when the clock reaches the duration. On a live source
+                    // EOF is a *stall* — drop the dead session and re-prime,
+                    // which reopens it (mirrors the video side's reconnect).
+                    if st.source.as_deref().is_some_and(dv_media::is_stream_url) {
+                        st.decoder = None;
+                        st.primed = false;
+                    }
                     break;
                 }
             }

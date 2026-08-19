@@ -836,6 +836,39 @@ struct Active {
     /// Real frames bought for a reverse shuttle, handed out backwards
     /// ([`ReverseCache`]). Empty whenever playback is not running in reverse.
     rev: ReverseCache,
+    /// A live stream (`dv_media::is_stream_url`): no timeline, no seeking —
+    /// [`service_live`] publishes frames as the camera sends them, and a stall
+    /// is a reconnect rather than an EOF.
+    live: bool,
+    /// Earliest moment [`service_live`] may try to reopen a dead stream, so a
+    /// down camera costs one blocked open every couple of seconds, not one per
+    /// service pass.
+    reconnect_at: Option<Instant>,
+    /// Last pass's `playing`, for live sources only: the pause→play edge
+    /// forces a reconnect, because "resume" on a monitor means "rejoin the
+    /// present", not "replay what the socket buffered while paused".
+    live_was_playing: bool,
+    /// Live pacing: the mapping from stream pts to wall clock — `(pts, wall)`
+    /// of the anchor frame, cushioned by [`LIVE_CUSHION`]. RTSP delivers in
+    /// bursts even when throughput is perfect, and publishing on *arrival*
+    /// puts every burst on screen as judder; frames are held until their pts
+    /// comes due against this anchor instead, which is how every player paces
+    /// a stream.
+    live_anchor: Option<(i64, Instant)>,
+    /// A live frame decoded ahead of its display time, waiting for it.
+    live_hold: Option<Nv12Frame>,
+    /// The pacing cushion in force. Starts at [`LIVE_CUSHION`] and grows by a
+    /// step on every stale re-anchor, because a re-anchor means the camera's
+    /// delivery bursts are wider than the cushion — the stutter the user just
+    /// saw is the measurement. Capped so a doorbell never lags by more than
+    /// [`LIVE_CUSHION_MAX`].
+    live_cushion: Duration,
+    /// Live delivery telemetry, logged every few seconds at debug level:
+    /// (window start, published, late, re-anchors, worst lateness).
+    live_stats: (Instant, u32, u32, u32, Duration),
+    /// Where the time goes: (next_frame calls, total decode time, total
+    /// publish time) in the same window.
+    live_times: (u32, Duration, Duration),
     /// **Is the decoder somewhere other than just after `cur_pts`?**
     ///
     /// The forward path decides whether to seek from `cur_pts` alone, which
@@ -936,6 +969,13 @@ fn retire_active(active: &mut Option<Active>, cache: &mut VidCache) {
     let (Some(dec), Some(path)) = (a.dec.take(), a.dec_path.take()) else {
         return;
     };
+    // A live decoder is a network session: parking it would keep the camera
+    // serving a stream nobody is watching until the LRU got around to it.
+    // Dropping closes the connection now, and a re-open is what "back to the
+    // live edge" means anyway.
+    if a.live {
+        return;
+    }
     cache.park(path, dec, a.index.take(), a.frame_dur);
 }
 
@@ -1189,11 +1229,14 @@ fn controller_thread(
                         None => (33_333, 0, 0),
                     };
                     shared.decode_path.store(path_code, Ordering::Relaxed);
+                    let live = dv_media::is_stream_url(&spec.path);
                     let _ = atx.send(AudioCmd::SetSource(
                         spec.has_audio.then(|| spec.path.clone()),
                     ));
-                    if duration == 0 && spec.has_audio {
-                        // Audio-only: get duration from the audio stream.
+                    if duration == 0 && spec.has_audio && !live {
+                        // Audio-only: get duration from the audio stream. A
+                        // live source has no duration to find, and this open
+                        // would be one more connection to the camera.
                         duration = dv_media::AudioDecoder::open(&spec.path)
                             .map(|d| d.duration_us())
                             .unwrap_or(0);
@@ -1219,6 +1262,14 @@ fn controller_thread(
                         last_kf: None,
                         eof: false,
                         rev: ReverseCache::default(),
+                        live,
+                        reconnect_at: None,
+                        live_was_playing: false,
+                        live_anchor: None,
+                        live_hold: None,
+                        live_cushion: LIVE_CUSHION,
+                        live_stats: (Instant::now(), 0, 0, 0, Duration::ZERO),
+                        live_times: (0, Duration::ZERO, Duration::ZERO),
                         dec_lost: false,
                     });
                     sync_audio(&shared, &atx);
@@ -1559,6 +1610,7 @@ fn controller_thread(
                 &atx,
                 &mut deferred,
                 &mut seek_born,
+                &hw,
             );
         } else if let Some(ts) = timeline.as_mut() {
             service_timeline_video(
@@ -1591,7 +1643,18 @@ fn service_video(
     atx: &Sender<AudioCmd>,
     deferred: &mut Vec<Cmd>,
     seek_born: &mut Option<Instant>,
+    hw: &[HwDevice],
 ) {
+    // ── Live sources ────────────────────────────────────────────────────────
+    // A live stream has no timeline to reconcile a clock against: the camera
+    // sets the pace, every frame is the newest there is, and none of the
+    // seek/cover/EOF machinery below can mean anything. It gets its own
+    // service pass.
+    if a.live {
+        service_live(a, shared, device, queue, hw);
+        return;
+    }
+
     let (pos, playing, rate) = {
         let c = shared.clock.lock();
         (c.position().max(0), c.playing, c.rate)
@@ -1751,6 +1814,218 @@ fn service_video(
     if published || a.eof {
         a.want = None;
     }
+}
+
+/// The *starting* pacing cushion for a live source: how far behind "just
+/// arrived" a frame is shown, which is the jitter the display absorbs without
+/// a stutter. RTSP cameras deliver in bursts — a Reolink batches most of a
+/// GOP's worth of packets — so arrival times are lumpy even at a rock-steady
+/// 1.0× throughput. A quarter second is invisible on a doorbell; cameras
+/// whose bursts are wider grow it ([`Active::live_cushion`]) instead of
+/// everyone paying the worst camera's latency up front.
+const LIVE_CUSHION: Duration = Duration::from_millis(250);
+/// Each stale re-anchor widens the cushion by this much…
+const LIVE_CUSHION_STEP: Duration = Duration::from_millis(250);
+/// …up to here. Past a second and a half of lag a doorbell stops being live.
+const LIVE_CUSHION_MAX: Duration = Duration::from_millis(1500);
+/// A frame later than this against the anchor means the mapping itself is
+/// stale (a stall, a camera clock hiccup) — re-anchor on it rather than
+/// fast-forwarding through a backlog forever.
+const LIVE_SLIP: Duration = Duration::from_millis(700);
+
+/// One service pass for a **live** source: decode at the camera's pace, show
+/// each frame when its *timestamp* comes due.
+///
+/// The rules are a monitor's, not a player's:
+/// * No target, no seeks: frames are published in arrival order, paced by a
+///   private pts→wall anchor ([`LIVE_CUSHION`]). Publishing on arrival was the
+///   first version, and it turned RTSP's bursty delivery straight into judder.
+/// * A stall or a decode error retires the session and reconnects after a
+///   beat. `stimeout` (dv-media's `open_input`) is what turns a dead socket
+///   into that EOF instead of a thread blocked forever.
+/// * The pause→play edge reconnects too: while paused nothing drains the
+///   socket, so whatever a resume would decode is stale footage — and a
+///   monitor resumes to *now*. The fresh session is the seek-to-live-edge.
+///
+/// The wall clock is left alone. Nothing in live mode reads a position — the
+/// strip shows a LIVE badge instead of timecodes — and slaving the clock to
+/// stream pts would only give the audio master-correction something to fight.
+fn service_live(
+    a: &mut Active,
+    shared: &Shared,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    hw: &[HwDevice],
+) {
+    // Live never has a pending exact seek; a Cmd::Seek that slipped through
+    // must not park the pass in a catch-up loop that cannot end.
+    a.want = None;
+
+    let playing = shared.clock.lock().playing;
+    let resumed = playing && !a.live_was_playing && a.cur_pts != i64::MIN;
+    a.live_was_playing = playing;
+    if !playing {
+        return;
+    }
+    if resumed {
+        a.dec = None;
+        a.reconnect_at = None;
+    }
+
+    if a.dec.is_none() {
+        a.live_anchor = None;
+        a.live_hold = None;
+        if a.reconnect_at.is_some_and(|at| Instant::now() < at) {
+            return;
+        }
+        match VideoDecoder::open_with(&a.spec.path, hw) {
+            Ok(dec) => {
+                a.frame_dur = dec.frame_duration_us();
+                shared.decode_path.store(
+                    match dec.decode_path() {
+                        DecodePath::Vaapi => 1,
+                        DecodePath::Nvdec => 2,
+                        DecodePath::Software => 3,
+                    },
+                    Ordering::Relaxed,
+                );
+                a.dec_path = Some(a.spec.path.clone());
+                a.dec = Some(dec);
+                a.reconnect_at = None;
+            }
+            Err(e) => {
+                log::warn!("live reopen {}: {e}", a.spec.path.display());
+                a.reconnect_at = Some(Instant::now() + Duration::from_secs(2));
+                return;
+            }
+        }
+    }
+
+    // A frame already decoded and waiting: publish it when it comes due, and
+    // do not touch the socket before then — the wait IS the cushion, and TCP
+    // holds the next burst meanwhile. The 3 ms service cadence bounds how
+    // late "due" can land.
+    let now = Instant::now();
+    if let Some(frame) = a.live_hold.take() {
+        if live_due(a, frame.pts_us).is_some_and(|due| now < due) {
+            a.live_hold = Some(frame);
+            return;
+        }
+        a.cur_pts = frame.pts_us;
+        publish(shared, device, queue, &frame, frame.pts_us, a.serial);
+        a.live_stats.1 += 1;
+        return;
+    }
+
+    let Some(dec) = a.dec.as_mut() else { return };
+    let decode_t0 = Instant::now();
+    let decoded = dec.next_frame();
+    let decode_dt = decode_t0.elapsed();
+    a.live_times.0 += 1;
+    a.live_times.1 += decode_dt;
+    match decoded {
+        Ok(Some(frame)) => {
+            let had_anchor = a.live_anchor.is_some();
+            match live_due(a, frame.pts_us) {
+                // A frame that would wait far past the cushion is not early,
+                // it is a camera clock running fast — holding ever longer
+                // would back the socket up without bound. Re-anchor, show it.
+                Some(due) if due.duration_since(now) > a.live_cushion + Duration::from_secs(1) => {
+                    a.live_anchor = Some((frame.pts_us, now + a.live_cushion));
+                }
+                // Early: hold it for its moment.
+                Some(due) if now < due => {
+                    a.live_hold = Some(frame);
+                    return;
+                }
+                // Late, by less than a stall: show it now, and widen the
+                // cushion by exactly the shortfall — a late frame IS the
+                // measurement of how much cushion this camera's bursts need,
+                // and the widening costs nothing visible (this frame appears
+                // immediately; the ones behind it become early, i.e. smooth).
+                // Within one burst cycle this converges on the camera's real
+                // batching period. Past the cap, a couple of milliseconds of
+                // slew still absorbs clock drift without unbounded latency.
+                Some(due) if now.duration_since(due) < LIVE_SLIP => {
+                    let late = now.duration_since(due);
+                    a.live_stats.2 += 1;
+                    a.live_stats.4 = a.live_stats.4.max(late);
+                    // A few milliseconds is pts quantisation and clock skew,
+                    // not a burst — invisible under a frame period, and
+                    // widening on it ratchets the cushion to the cap over a
+                    // minute. Skew gets the slew; only a *visible* shortfall
+                    // buys cushion.
+                    if late <= Duration::from_millis(30) {
+                        if let Some((_, awall)) = a.live_anchor.as_mut() {
+                            *awall += late.min(Duration::from_millis(2));
+                        }
+                    } else {
+                        let widen = late.min(LIVE_CUSHION_MAX.saturating_sub(a.live_cushion));
+                        a.live_cushion += widen;
+                        if let Some((_, awall)) = a.live_anchor.as_mut() {
+                            *awall += widen + (late - widen).min(Duration::from_millis(2));
+                        }
+                    }
+                }
+                // Very late, no anchor yet, or pts jumped backwards: the
+                // mapping is stale. Re-anchor on this frame, cushion and all —
+                // and if there WAS an anchor, the cushion just proved too
+                // narrow for this camera's bursts: widen it. The stutter that
+                // triggered this is the measurement.
+                _ => {
+                    if had_anchor {
+                        a.live_cushion = (a.live_cushion + LIVE_CUSHION_STEP).min(LIVE_CUSHION_MAX);
+                        a.live_stats.3 += 1;
+                    }
+                    a.live_anchor = Some((frame.pts_us, now + a.live_cushion));
+                }
+            }
+            a.cur_pts = frame.pts_us;
+            let publish_t0 = Instant::now();
+            publish(shared, device, queue, &frame, frame.pts_us, a.serial);
+            a.live_times.2 += publish_t0.elapsed();
+            a.live_stats.1 += 1;
+
+            // The delivery picture, every five seconds: how many frames, how
+            // many arrived after their moment, how often the mapping had to be
+            // rebuilt, and the worst lateness — the numbers cushion tuning
+            // needs, without a packet capture.
+            let (since, published, late, reanchors, worst) = a.live_stats;
+            if since.elapsed() > Duration::from_secs(5) {
+                let (calls, decode, upload) = a.live_times;
+                log::debug!(
+                    "live: {published} frames, {late} late (worst {worst:?}), {reanchors} re-anchors, cushion {:?}; {calls} decodes {decode:?}, uploads {upload:?}",
+                    a.live_cushion
+                );
+                a.live_stats = (now, 0, 0, 0, Duration::ZERO);
+                a.live_times = (0, Duration::ZERO, Duration::ZERO);
+            }
+        }
+        Ok(None) => {
+            // On a live source EOF *is* the stall — retire the session and
+            // rejoin. The gap between attempts is what keeps a dead camera
+            // from costing a blocked open per pass.
+            log::warn!("live stream stalled: {}", a.spec.path.display());
+            a.dec = None;
+            a.dec_path = None;
+            a.reconnect_at = Some(Instant::now() + Duration::from_secs(1));
+        }
+        Err(e) => {
+            log::warn!("live decode error: {e}");
+            a.dec = None;
+            a.dec_path = None;
+            a.reconnect_at = Some(Instant::now() + Duration::from_secs(1));
+        }
+    }
+}
+
+/// When `pts` should appear on screen, against the live anchor. `None` when
+/// there is no anchor yet, or when `pts` runs backwards past it (a new RTSP
+/// session restarts pts near zero) — both mean "re-anchor on this frame".
+fn live_due(a: &Active, pts: i64) -> Option<Instant> {
+    let (apts, awall) = a.live_anchor?;
+    let delta = pts.checked_sub(apts).filter(|d| *d >= 0)?;
+    awall.checked_add(Duration::from_micros(delta as u64))
 }
 
 /// Decode/publish work for one wake-up in **timeline** mode (§6.3). Mirrors

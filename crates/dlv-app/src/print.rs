@@ -167,6 +167,7 @@ impl PrintTransport {
             muted: false,
             volume: 1.0,
             looping: false,
+            live: false,
         }
     }
 

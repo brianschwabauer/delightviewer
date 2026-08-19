@@ -1305,6 +1305,25 @@ fn render_page(
 }
 
 fn probe_temporal(path: &Path, kind: DocKind) -> Result<TemporalInfo, String> {
+    // A live stream's info is synthesized, not probed: the probe is a full
+    // RTSP session against a camera that takes over a second per negotiation,
+    // for answers that are constants (no duration, no chapters) or that the
+    // real decoder learns seconds later anyway. Every consumer of the
+    // dimensions guards on `width > 0`; `has_audio: true` costs nothing when
+    // wrong — the audio thread reports "no audio" and stands down.
+    if dv_media::is_stream_url(path) {
+        return Ok(TemporalInfo {
+            kind,
+            duration_us: 0,
+            has_video: matches!(kind, DocKind::Video),
+            has_audio: true,
+            width: 0,
+            height: 0,
+            fps: (25, 1),
+            chapters: Vec::new().into(),
+            codecs: None,
+        });
+    }
     let info = dv_media::probe(path).map_err(|e| e.to_string())?;
     let has_video = info.video_codec.is_some() && matches!(kind, DocKind::Video);
     let has_audio = info.audio_codec.is_some();

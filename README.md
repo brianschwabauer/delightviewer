@@ -3,8 +3,10 @@
 A native quick-look-style media viewer for Wayland, written in Rust on winit,
 egui and wgpu. It opens stills (including camera RAW previews and JPEG XL, EXR
 and HDR), animated stills (gif, apng, webp, avif, jxl), video and audio through
-ffmpeg, PDF and SVG, 3D models (stl, obj, ply, 3mf) and sliced gcode, and fonts
-as a specimen sheet. Everything it does to a file is non-destructive —
+ffmpeg — including live RTSP streams (a security camera), which play on open,
+reconnect on their own and trade the transport bar for a LIVE badge — PDF and
+SVG, 3D models (stl, obj, ply, 3mf) and sliced gcode, and fonts as a specimen
+sheet. Everything it does to a file is non-destructive —
 annotations, crop, pixelate, grade, trim and cut are an edit layer over the
 original until you save a new version or export. It is built around a cold
 start you do not wait for: the decode workers start before the window does, and
@@ -207,6 +209,7 @@ overwrites in place.
 
 ```sh
 delightviewer <file>      # open a file; ←/→ walk its folder
+delightviewer rtsp://…    # watch a live stream; view-only, reconnects itself
 delightviewer -           # read an image from stdin — the screenshot pipe
 delightviewer             # open with nothing in it; press o for a file
 delightviewer --help | --version
@@ -214,6 +217,13 @@ delightviewer --help | --version
 
 One file at a time. A named file that does not exist is an error; no file at
 all is the blank window.
+
+A live stream is a monitor, not a clip: it plays on open (with sound — `m`
+mutes), play/pause and volume still work, and pausing freezes the frame while
+resume rejoins the *present* rather than replaying what was missed. Everything
+seek-shaped — the bar, `[`/`]`, `,`/`.`, jkl shuttle — is inert, edit mode is
+refused, and a dropped stream (a camera rebooting) reconnects by itself. The
+window title shows the host, never the URL's credentials.
 
 In stdin mode nothing is saved unless you save it: `s s` / `Ctrl+s` write to
 the screenshots folder (`$SYSTEM_SCREENSHOT_DIR`, else `~/Pictures/Screenshots`),

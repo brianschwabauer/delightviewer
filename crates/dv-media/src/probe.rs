@@ -44,8 +44,12 @@ pub struct Chapter {
 /// Classify `path`. Returns [`MediaError::Unsupported`] when the file is
 /// neither a still image nor a container with a decodable video/audio stream.
 pub fn probe(path: &Path) -> Result<ProbeInfo> {
-    if let Some(info) = probe_image(path)? {
-        return Ok(info);
+    // A stream URL is not a file the image crate can open; go straight to the
+    // demuxer, which speaks RTSP itself.
+    if !crate::is_stream_url(path) {
+        if let Some(info) = probe_image(path)? {
+            return Ok(info);
+        }
     }
     ensure_ffmpeg();
     probe_av(path)
@@ -90,7 +94,7 @@ fn probe_image(path: &Path) -> Result<Option<ProbeInfo>> {
 fn probe_av(path: &Path) -> Result<ProbeInfo> {
     // A container we can't even demux is a clean reject (§9), not a raw ffmpeg
     // error — e.g. a text file or an unknown format.
-    let ictx = ffmpeg::format::input(&path).map_err(|e| {
+    let ictx = crate::open_input(path).map_err(|e| {
         MediaError::Unsupported(format!(
             "{}: not a recognized media file ({e})",
             path.display()

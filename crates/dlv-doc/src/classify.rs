@@ -93,6 +93,14 @@ const HEAD_LEN: usize = 64 * 1024;
 /// Classify `path`. Errors only when the file cannot be read or is nothing we
 /// can open at all.
 pub fn classify(path: &Path) -> Result<DocKind> {
+    // A stream URL has no head to read — and no probe here either: answering
+    // "what is it" with an RTSP session costs a DESCRIBE/SETUP/PLAY round to a
+    // slow camera, and the probe that builds `TemporalInfo` runs right after
+    // this and opens its own. Call it Video; if the stream turns out to carry
+    // no video, that probe's `has_video` is what the player actually obeys.
+    if dv_media::is_stream_url(path) {
+        return Ok(DocKind::Video);
+    }
     let head = read_head(path)?;
     match sniff(&head, path) {
         Family::Pdf => Ok(DocKind::Pdf),

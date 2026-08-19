@@ -230,6 +230,10 @@ pub struct Marks<'a> {
 const BAND_H: f32 = 14.0;
 const CUT_COLOR: Color32 = Color32::from_rgb(146, 52, 52);
 
+/// The LIVE badge's dot: broadcast red, brighter than [`CUT_COLOR`] because it
+/// sits on the scrim rather than in the track.
+const LIVE_DOT: Color32 = Color32::from_rgb(235, 87, 87);
+
 /// The closest two layer ticks may be drawn, in pixels (see the draw).
 const LAYER_TICK_MIN: f32 = 3.0;
 
@@ -334,14 +338,22 @@ pub fn draw(
     let elapsed = timecode(state.position_us);
     let total = timecode(state.duration_us);
     let left_x = strip.left() + 22.0;
-    painter.text(
-        egui::pos2(left_x, mid),
-        Align2::LEFT_CENTER,
-        &elapsed,
-        font.clone(),
-        a(TEXT, 1.0),
-    );
-    let elapsed_w = crate::ui::text_width(painter, &elapsed, FONT_SIZE);
+    // A live stream has no position to number — the left slot stays empty and
+    // the duration slot carries the LIVE badge instead (below).
+    if !state.live {
+        painter.text(
+            egui::pos2(left_x, mid),
+            Align2::LEFT_CENTER,
+            &elapsed,
+            font.clone(),
+            a(TEXT, 1.0),
+        );
+    }
+    let elapsed_w = if state.live {
+        0.0
+    } else {
+        crate::ui::text_width(painter, &elapsed, FONT_SIZE)
+    };
 
     // Right-hand labels: total duration, plus the shuttle rate and the mute
     // state when they are not the boring answer.
@@ -378,6 +390,29 @@ pub fn draw(
         );
         right -= w + GAP;
     }
+    // ── LIVE ────────────────────────────────────────────────────────────────
+    // A stream's whole timeline is the word: a red dot and LIVE where the
+    // duration would be, no timecodes, and no bar — a track with no ends is
+    // not a control, so the pointer layer gets nothing to claim but the play
+    // glyph (which still pauses: a freeze-frame is the one transport act a
+    // monitor keeps).
+    if state.live {
+        let label = "LIVE";
+        let w = crate::ui::text_width(painter, label, FONT_SIZE);
+        painter.text(
+            egui::pos2(right, mid),
+            Align2::RIGHT_CENTER,
+            label,
+            font,
+            a(TEXT, 1.0),
+        );
+        painter.circle_filled(egui::pos2(right - w - 8.0, mid), 3.5, a(LIVE_DOT, 1.0));
+        return Some(Hits {
+            bar: Rect::NOTHING,
+            glyph: glyph_rect,
+        });
+    }
+
     // The shuttle rate **replaces** the duration rather than sitting beside
     // it, and the slot keeps the duration's width either way. It used to be an
     // extra label, which meant every `l` press shoved the whole position bar
@@ -847,6 +882,7 @@ mod tests {
             muted: false,
             volume: 1.0,
             looping: false,
+            live: false,
         };
         let ctx = egui::Context::default();
         let _ = ctx.run_ui(Default::default(), |ui| {
@@ -902,6 +938,7 @@ mod tests {
                 muted: true,
                 volume: 0.5,
                 looping: true,
+                live: false,
             };
             let hits = draw(
                 ui.painter(),
@@ -935,6 +972,7 @@ mod tests {
             muted: false,
             volume: 1.0,
             looping: false,
+            live: false,
         };
         let ctx = egui::Context::default();
         let _ = ctx.run_ui(Default::default(), |ui| {
@@ -1002,6 +1040,7 @@ mod tests {
             muted: false,
             volume: 1.0,
             looping: false,
+            live: false,
         };
         assert!((progress(&s) - 0.5).abs() < 1e-6);
         s.duration_us = 0;
