@@ -79,8 +79,15 @@ pub struct TemporalInfo {
     pub duration_us: i64,
     pub has_video: bool,
     pub has_audio: bool,
+    /// The decoded frame's size — what the player hands out, *before* the
+    /// container's turn.
     pub width: u32,
     pub height: u32,
+    /// The turn the container asks for (a phone's portrait clip carries a
+    /// display matrix, not turned pixels), in the same words a still's EXIF
+    /// tag is read in, so the texture path draws both the same way and never
+    /// rotates a buffer.
+    pub orientation: Orientation,
     /// The video frame rate as a rational — what M5's rawvideo export pipe
     /// has to be told, and the only place the source's timing is known.
     pub fps: (u32, u32),
@@ -819,9 +826,10 @@ fn warm_neighbour(path: &Path, kind: DocKind, tx: &Sender<Msg>, waker: &Arc<Once
             match probe_temporal(path, kind) {
                 Ok(info) => {
                     log::debug!(
-                        "warmed probe {}x{} {:.1}s  {}",
+                        "warmed probe {}x{} {:?} {:.1}s  {}",
                         info.width,
                         info.height,
+                        info.orientation,
                         info.duration_us as f32 / 1e6,
                         path.display()
                     );
@@ -1319,6 +1327,7 @@ fn probe_temporal(path: &Path, kind: DocKind) -> Result<TemporalInfo, String> {
             has_audio: true,
             width: 0,
             height: 0,
+            orientation: Orientation::Normal,
             fps: (25, 1),
             chapters: Vec::new().into(),
             codecs: None,
@@ -1348,12 +1357,31 @@ fn probe_temporal(path: &Path, kind: DocKind) -> Result<TemporalInfo, String> {
         has_audio,
         width: info.width.unwrap_or(0),
         height: info.height.unwrap_or(0),
+        orientation: container_orientation(info.rotation, info.mirrored),
         fps: match (info.fps_num, info.fps_den) {
             (Some(n), Some(d)) if n > 0 && d > 0 => (n, d),
             _ => (25, 1),
         },
         chapters: info.chapters.into(),
     })
+}
+
+/// The container's display matrix as an [`Orientation`]: the mirror first,
+/// then the clockwise quarter turns, which is the order the probe measured it
+/// in. Anything that is not a quarter turn was already snapped by the probe.
+fn container_orientation(rotation: u32, mirrored: bool) -> Orientation {
+    let flip = if mirrored {
+        Orientation::FlipH
+    } else {
+        Orientation::Normal
+    };
+    let turn = match rotation {
+        90 => Orientation::Rotate90,
+        180 => Orientation::Rotate180,
+        270 => Orientation::Rotate270,
+        _ => Orientation::Normal,
+    };
+    flip.then(turn)
 }
 
 /// The duration the *streams* report, for a container whose header has none —
@@ -1697,10 +1725,30 @@ mod tests {
             has_audio: false,
             width,
             height,
+            orientation: Orientation::Normal,
             fps: (25, 1),
             chapters: Vec::new().into(),
             codecs: None,
         }
+    }
+
+    /// A phone's portrait clip is a landscape frame with a `rotate=-90`, and
+    /// the viewer's word for that is the EXIF word.
+    #[test]
+    fn the_container_turn_is_an_orientation() {
+        assert_eq!(container_orientation(0, false), Orientation::Normal);
+        assert_eq!(container_orientation(90, false), Orientation::Rotate90);
+        assert_eq!(container_orientation(180, false), Orientation::Rotate180);
+        assert_eq!(container_orientation(270, false), Orientation::Rotate270);
+        assert_eq!(container_orientation(0, true), Orientation::FlipH);
+        assert_eq!(
+            container_orientation(90, true),
+            Orientation::FlipH.then(Orientation::Rotate90)
+        );
+        assert_eq!(
+            container_orientation(90, false).apply_to_size(1536, 2720),
+            (2720, 1536)
+        );
     }
 
     /// The warmed artifacts are pruned with the same `{0, ±1}` keep-set as

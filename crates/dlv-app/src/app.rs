@@ -2345,7 +2345,8 @@ impl App {
                 self.request_meta(
                     &path,
                     Some(info.kind),
-                    (info.width > 0).then_some((info.width, info.height)),
+                    (info.width > 0)
+                        .then(|| info.orientation.apply_to_size(info.width, info.height)),
                     info.codecs.clone(),
                 );
                 if !info.chapters.is_empty() {
@@ -2775,7 +2776,8 @@ impl App {
             }
             Doc::Animated(a) => Some(Vec2::new(a.width as f32, a.height as f32)),
             Doc::Temporal(info) if info.width > 0 && info.height > 0 => {
-                Some(Vec2::new(info.width as f32, info.height as f32))
+                let (w, h) = info.orientation.apply_to_size(info.width, info.height);
+                Some(Vec2::new(w as f32, h as f32))
             }
             Doc::Temporal(_) => None,
             // A model has no shape until a camera is pointed at it, so a ghost
@@ -4339,13 +4341,15 @@ impl App {
                 view.size.1 as f32,
             ));
         }
-        // A video frame carries no EXIF, so its display grid is its source grid
-        // through the edit's own rotation alone (§6 M15) — which is exactly what
-        // `Plan::display_size` computes on the export side, and why the crop
-        // rectangle there is taken back through the turn rather than used raw.
+        // A video frame's EXIF is the container's display matrix, and its
+        // display grid is its source grid through that turn and then the edit's
+        // (§6 M15) — the same composition `Plan::orient` carries on the export
+        // side, and why the crop rectangle there is taken back through the
+        // turn rather than used raw.
         match self.library.get(path) {
             Some(Doc::Temporal(info)) if info.has_video && info.width > 0 => {
-                turned(info.width, info.height)
+                let (w, h) = info.orientation.apply_to_size(info.width, info.height);
+                turned(w, h)
             }
             _ => None,
         }
@@ -7198,9 +7202,11 @@ impl App {
             segments,
             duration_us: info.duration_us,
             crop: doc.crop,
-            // A clip has no EXIF tag of its own, so the edit's rotation is the
-            // whole transform — nothing to compose it with.
-            orient: doc.orient,
+            // The container's turn with the edit's on top — the same
+            // composition the texture on screen draws through, so the frame
+            // that comes out is the frame that was previewed. The walk decodes
+            // the file itself, so nothing else applies the display matrix.
+            orient: info.orientation.then(doc.orient),
             grade: doc.grade,
             // Each one carries its own window, in source microseconds — the
             // same clock `segments` are cut on, so a frame that survives the
@@ -10493,6 +10499,12 @@ impl App {
         // rides in the frame shader's own uniforms (`video.rs`), so grading a
         // clip is WYSIWYG at full playback rate and by construction — the
         // export walks the file through the same call.
+        // The container's turn, restated onto every frame the way a still's
+        // EXIF tag is: the pixels stay as decoded and the quad turns.
+        let orientation = match self.library.get(&self.path()) {
+            Some(Doc::Temporal(info)) => info.orientation,
+            _ => Orientation::Normal,
+        };
         let Some(gfx) = &mut self.gfx else { return };
         let Some(player) = &mut self.player else {
             return;
@@ -10508,9 +10520,7 @@ impl App {
                 _handle: None,
                 id: frame.id,
                 size: (frame.width, frame.height),
-                // A video frame carries no EXIF; rotation metadata in a
-                // container is M5's problem, not the viewer's.
-                orientation: Orientation::Normal,
+                orientation,
                 user: Orientation::Normal,
             });
             // The frame the install deferred to (§4.1): now there are real

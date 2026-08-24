@@ -20,8 +20,18 @@ pub struct ProbeInfo {
     pub video_codec: Option<String>,
     /// e.g. `"aac"`; `None` when there is no (decodable) audio stream.
     pub audio_codec: Option<String>,
+    /// Coded frame size — the pixels the decoder hands out, *before* any
+    /// [`rotation`](Self::rotation) the container asks the player to apply.
     pub width: Option<u32>,
     pub height: Option<u32>,
+    /// The turn the container asks for, from the video stream's display
+    /// matrix (the `rotate` a phone writes into a portrait clip): degrees
+    /// **clockwise** the decoded frame must be turned to sit upright — one of
+    /// 0, 90, 180, 270. Exactly what ffmpeg's own autorotate would do.
+    pub rotation: u32,
+    /// The display matrix also mirrors, on the odd file. `true` when it does:
+    /// the frame is flipped left-to-right *before* the rotation.
+    pub mirrored: bool,
     /// `avg_frame_rate` numerator/denominator (§8.1). `None` for audio/images.
     pub fps_num: Option<u32>,
     pub fps_den: Option<u32>,
@@ -83,6 +93,8 @@ fn probe_image(path: &Path) -> Result<Option<ProbeInfo>> {
         audio_codec: None,
         width: Some(w),
         height: Some(h),
+        rotation: 0,
+        mirrored: false,
         fps_num: None,
         fps_den: None,
         sample_rate: None,
@@ -111,7 +123,10 @@ fn probe_av(path: &Path) -> Result<ProbeInfo> {
     let mut height = None;
     let mut fps_num = None;
     let mut fps_den = None;
+    let mut rotation = 0;
+    let mut mirrored = false;
     if let Some(stream) = video {
+        (rotation, mirrored) = display_orientation(&stream);
         let params = stream.parameters();
         if let Ok(ctx) = ffmpeg::codec::context::Context::from_parameters(params) {
             if let Ok(decoder) = ctx.decoder().video() {
@@ -165,12 +180,54 @@ fn probe_av(path: &Path) -> Result<ProbeInfo> {
         audio_codec,
         width,
         height,
+        rotation,
+        mirrored,
         fps_num,
         fps_den,
         sample_rate,
         has_audio,
         chapters,
     })
+}
+
+/// The turn a stream's display matrix asks for: `(degrees clockwise, mirrored)`.
+/// `(0, false)` when the stream carries no matrix, or a degenerate one.
+fn display_orientation(stream: &ffmpeg::format::stream::Stream) -> (u32, bool) {
+    stream
+        .side_data()
+        .find(|sd| sd.kind() == ffmpeg::codec::packet::side_data::Type::DisplayMatrix)
+        .map(|sd| display_matrix_orientation(sd.data()))
+        .unwrap_or((0, false))
+}
+
+/// Read a 3×3 display matrix (nine little-endian `i32`s, 16.16 fixed point in
+/// the rotation/scale quadrant) the way ffmpeg's autorotate does: the angle
+/// `av_display_rotation_get` measures is counter-clockwise, the player's turn
+/// is its negation, and the two minus signs cancel into the plain `atan2`
+/// below. Snapped to the nearest quarter turn, which is all a container ever
+/// writes. A negative determinant is a mirror.
+fn display_matrix_orientation(data: &[u8]) -> (u32, bool) {
+    if data.len() < 36 {
+        return (0, false);
+    }
+    let m = |i: usize| {
+        let mut b = [0u8; 4];
+        b.copy_from_slice(&data[i * 4..i * 4 + 4]);
+        i32::from_le_bytes(b) as f64
+    };
+    let (a, b, c, d) = (m(0), m(1), m(3), m(4));
+    let scale_x = a.hypot(c);
+    let scale_y = b.hypot(d);
+    if scale_x == 0.0 || scale_y == 0.0 {
+        return (0, false);
+    }
+    let mirrored = a * d - b * c < 0.0;
+    // Undo the mirror before measuring the angle, so a flipped-and-turned
+    // matrix reads as the turn it is rather than its reflection.
+    let (a, b) = if mirrored { (-a, -b) } else { (a, b) };
+    let theta = (b / scale_y).atan2(a / scale_x).to_degrees();
+    let quarter = ((theta / 90.0).round() as i64).rem_euclid(4) as u32;
+    (quarter * 90, mirrored)
 }
 
 /// Chapter start/end in a chapter's own time base, converted to microseconds.
@@ -231,6 +288,34 @@ fn duration_us(ictx: &ffmpeg::format::context::Input) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A display matrix as `av_display_rotation_set` writes it, for a turn of
+    /// `degrees` counter-clockwise (ffmpeg's sign convention).
+    fn matrix(degrees: f64, mirrored: bool) -> Vec<u8> {
+        let r = degrees.to_radians();
+        let (s, c) = (r.sin(), r.cos());
+        let fixed = |v: f64| ((v * 65536.0).round() as i32).to_le_bytes();
+        let flip = if mirrored { -1.0 } else { 1.0 };
+        [c * flip, -s * flip, 0.0, s, c, 0.0, 0.0, 0.0, 1.0]
+            .into_iter()
+            .flat_map(fixed)
+            .collect()
+    }
+
+    /// The phone's portrait clip: `rotate=-90` in ffprobe's words is a
+    /// quarter turn clockwise on the way to the screen.
+    #[test]
+    fn the_display_matrix_reads_as_a_clockwise_turn() {
+        assert_eq!(display_matrix_orientation(&matrix(0.0, false)), (0, false));
+        assert_eq!(display_matrix_orientation(&matrix(-90.0, false)), (90, false));
+        assert_eq!(display_matrix_orientation(&matrix(90.0, false)), (270, false));
+        assert_eq!(display_matrix_orientation(&matrix(180.0, false)), (180, false));
+        assert_eq!(display_matrix_orientation(&matrix(-270.0, false)), (270, false));
+        assert_eq!(display_matrix_orientation(&matrix(-90.0, true)), (90, true));
+        // Junk is upright, not a panic.
+        assert_eq!(display_matrix_orientation(&[0u8; 36]), (0, false));
+        assert_eq!(display_matrix_orientation(&[1u8; 7]), (0, false));
+    }
 
     #[test]
     fn chapter_times_convert_through_their_own_time_base() {
