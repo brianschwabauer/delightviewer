@@ -176,6 +176,19 @@ struct FieldPress {
     from: egui::Pos2,
 }
 
+/// The same press, on one of the document's links.
+///
+/// A separate type from [`FieldPress`] and not a shared one, because the two
+/// index different lists: a form has its fields and a page has its links, and
+/// a press remembered as "number three" has to know which three it meant. The
+/// bargain either one strikes with the pointer is identical, and written down
+/// above.
+struct LinkPress {
+    /// Index into the placed links of the page it went down on.
+    which: usize,
+    from: egui::Pos2,
+}
+
 /// One `↑`/`↓` step on a clip's gain, in decibels, and the range it is held
 /// to. A decibel is the unit the ear hears in; ±24 is as far as any sane
 /// recording needs pushing and −30 is quiet enough to be a fade to nothing.
@@ -565,6 +578,22 @@ impl DebugScript {
             prefix.display(),
             self.shots
         )))
+    }
+}
+
+/// What a toast calls a link: the host for a web address, the address itself
+/// for a `mailto:`.
+///
+/// The path is left off on purpose, and not only for width. A toast is
+/// answering "where did that just go", and the answer to that is a *site*; the
+/// whole URL was on the hint the pointer was sitting over a moment before, and
+/// a long path is the half of a URL somebody would hide a convincing-looking
+/// host in.
+fn link_host(uri: &str) -> &str {
+    match uri.split_once("//") {
+        Some((_, rest)) => rest.split(['/', '?', '#']).next().unwrap_or(rest),
+        // No authority to take — `mailto:`, whose whole point is the address.
+        None => uri.split_once(':').map(|(_, rest)| rest).unwrap_or(uri),
     }
 }
 
@@ -1855,6 +1884,12 @@ pub struct App {
     field_hot: Option<usize>,
     field_hovers: ui::hover::Hovers<usize>,
     field_press: Option<FieldPress>,
+    /// And the same three for the document's own links (`ui::links`), on their
+    /// own tracker: a link and a field are both keyed by where they are on the
+    /// page, so one shared tracker would let a link inherit a field's fade.
+    link_hot: Option<usize>,
+    link_hovers: ui::hover::Hovers<usize>,
+    link_press: Option<LinkPress>,
     /// The field being typed into, and the combo list that is open. Never both:
     /// they are two spellings of the same act, and each closes the other.
     field_entry: Option<FieldEntry>,
@@ -2003,6 +2038,9 @@ impl App {
             field_hot: None,
             field_hovers: ui::hover::Hovers::new(),
             field_press: None,
+            link_hot: None,
+            link_hovers: ui::hover::Hovers::new(),
+            link_press: None,
             field_entry: None,
             field_choices: None,
             synth_rest: None,
@@ -2686,6 +2724,9 @@ impl App {
         self.field_entry = None;
         self.field_choices = None;
         self.field_press = None;
+        // …and a press that went down on a link in the file being left is not
+        // a click on whatever is under the pointer in the next one.
+        self.link_press = None;
         self.close_grade();
         // Same reasoning as the player below: a page texture is freed here, so
         // a PDF cannot be the thing that slides away.
@@ -5004,11 +5045,12 @@ impl App {
     ///
     /// Whoever asks for it **consumes** it, so exactly one caller may: the edit
     /// layer takes it while edit mode or the export dialog is up, and `frame`
-    /// takes it in view mode and hands the same pointer to both view-mode
-    /// layers — the page number and the form (§6 M8). Two *callers* stepping
-    /// the same drag would each see half its phases; two *layers* reading one
-    /// stepped pointer is exactly what a real hand is, and which of them acts
-    /// on it is the same one-press-one-layer question a hand asks.
+    /// takes it in view mode and hands the same pointer to every view-mode
+    /// layer — the page number, the form (§6 M8) and the page's links. Two
+    /// *callers* stepping the same drag would each see half its phases; several
+    /// *layers* reading one stepped pointer is exactly what a real hand is, and
+    /// which of them acts on it is the same one-press-one-layer question a hand
+    /// asks.
     fn scripted_pointer(&mut self) -> Option<crate::edit::Pointer> {
         let (pointer, more) = self.synth.as_mut()?.step();
         if !more {
@@ -9070,6 +9112,7 @@ impl App {
             // events of its own; without this the trail freezes half-lit.
             || self.hovers.animating()
             || self.field_hovers.animating()
+            || self.link_hovers.animating()
             // The blank state's buttons keep their own, for the same reason.
             || self.blank_hovers.animating()
             // …and the menu's rows have fades of their own, on their own
@@ -9262,6 +9305,16 @@ impl App {
         // claimed — see `form_pointer`: a drag is a pan wherever it starts, and
         // what makes a click a fill is that it did not travel.
         let filling = to_view && !paging && self.form_pointer(area, &input, scripted);
+        // Then the document's own links, on the same terms and **after** the
+        // fields: where a link and a field overlap the field is the one that
+        // can be answered, and a click that filled a box and followed a link
+        // at once would be one click doing two things.
+        //
+        // Whoever got there first is passed *in* rather than short-circuited
+        // out, so the link layer is still entered and still puts its own hover
+        // down — a hint left glowing under an open combo list is a hint for a
+        // link nothing can reach.
+        let linking = to_view && self.link_pointer(area, &input, scripted, paging || filling);
         // **The print's strip claims the pointer before the orbit does** (the
         // review's third item). A press on the scrubber is a scrub, and a press
         // anywhere else on a model is an orbit — which is the same ordering the
@@ -9278,11 +9331,12 @@ impl App {
             && self.model_pointer(area, &input, scripted);
         // A press on a scrubber claims the pointer for the whole drag: a seek
         // is never also a swipe.
-        let scrubbing = to_view && !paging && !filling && self.media_pointer(area, &input);
+        let scrubbing =
+            to_view && !paging && !filling && !linking && self.media_pointer(area, &input);
         // The edit layer gets first refusal on the pointer: a drag with a tool
         // in hand is an annotation, not a pan (`edit/mod.rs`). The `Pan` tool
         // is what hands it back.
-        let claimed = paging || filling || (!modal && self.edit_pointer(area, &input));
+        let claimed = paging || filling || linking || (!modal && self.edit_pointer(area, &input));
         // The toolbar press is over once the button is up — including the case
         // where the click that ended it also left edit mode, and `edit_pointer`
         // will not run again to notice.
@@ -9414,6 +9468,12 @@ impl App {
         self.field_hovers.tick(
             self.field_hot,
             self.field_press.as_ref().map(|p| p.which),
+            input.now,
+        );
+        // The links keep a third, for the reason the second one exists.
+        self.link_hovers.tick(
+            self.link_hot,
+            self.link_press.as_ref().map(|p| p.which),
             input.now,
         );
 
@@ -10118,6 +10178,155 @@ impl App {
         false
     }
 
+    /// The links' share of the pointer — the hover, and the click that follows
+    /// one ([`ui::links`]).
+    ///
+    /// The same bargain [`App::form_pointer`] strikes, deliberately restated
+    /// rather than shared: **it does not claim the press**, because a drag on a
+    /// page is a pan wherever it starts, and what tells a click from a pan is
+    /// how far the pointer had travelled by the time the button came up
+    /// ([`gesture::DRAG_THRESHOLD`], the machine's own commit distance). A page
+    /// dragged across the window under a link does not open it.
+    ///
+    /// **The fields go first.** `taken` is what the page number and the form
+    /// already did with this pointer, and it stands the layer down without
+    /// standing it *out*: the hover is cleared either way, so a hint cannot be
+    /// left lit under something that has claimed the pointer since.
+    ///
+    /// Returns true when a link was followed.
+    fn link_pointer(
+        &mut self,
+        area: egui::Rect,
+        input: &gesture::Input,
+        scripted: Option<crate::edit::Pointer>,
+        taken: bool,
+    ) -> bool {
+        self.link_hot = None;
+        // Edit mode is for marking a document *up*, and a link followed from
+        // under a drawing tool would take the marks off screen mid-stroke. An
+        // open choice list is a thing on top of the page, and the page is not
+        // reachable through it.
+        if taken || self.edit_mode || self.vector.is_none() || self.field_choices.is_some() {
+            self.link_press = None;
+            return false;
+        }
+        // A field the pointer is already on has claimed this rectangle. It is
+        // read from `field_hot` rather than by hit-testing the fields a second
+        // time, so the two can never disagree about which is on top.
+        if self.field_hot.is_some() || self.field_entry.is_some() {
+            self.link_press = None;
+            return false;
+        }
+        let pointer = scripted.unwrap_or(crate::edit::Pointer {
+            pos: input
+                .pointer
+                .map(|p| area.center() + egui::vec2(p.x, p.y))
+                .or(self.synth_rest),
+            down: input.pointer_down,
+            pressed: input.pointer_pressed,
+            released: input.pointer_released,
+            double: input.pointer_double,
+            shift: input.shift,
+        });
+        let Some(pos) = pointer.pos else { return false };
+        let Some(mapping) = self.field_mapping(area, input.now) else {
+            return false;
+        };
+        let (page, spots) = {
+            let Some(view) = &self.vector else {
+                return false;
+            };
+            (
+                view.page,
+                ui::links::spots(&mapping, view.info.links_on(view.page)),
+            )
+        };
+        // Where the links landed, on demand — `DLV_DEBUG_FIELDS`' switch, for
+        // the reason that one exists (§8): a scripted `drag=` is aimed in
+        // egui's own space, so the only honest way to click a link from a
+        // script is to read its rectangle out of a live session first.
+        if std::env::var_os("DLV_DEBUG_LINKS").is_some() {
+            log::info!("links: area={area:?} pointer={pos:?} {spots:?}");
+        }
+        let over = ui::links::hit(&spots, pos);
+        self.link_hot = over;
+        if over.is_some() {
+            // The hand, for both kinds: a link is pressed, never typed into.
+            self.cursor = Some(egui::CursorIcon::PointingHand);
+        }
+        if pointer.pressed {
+            self.link_press = over.map(|which| LinkPress { which, from: pos });
+        }
+        if pointer.released {
+            if let Some(press) = self.link_press.take() {
+                let moved = (pos - press.from).length() >= gesture::DRAG_THRESHOLD;
+                // Up on the same link it went down on, having stayed put — the
+                // definition of a click everywhere else in the app.
+                if !moved && Some(press.which) == over {
+                    if let Some(spot) = spots.get(press.which).copied() {
+                        self.follow_link(page, spot.index, input);
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Go wherever the link that was just clicked goes.
+    ///
+    /// A page jump takes the **page machinery** rather than the page index —
+    /// `jump_to_page` is the same door the typed number and the scrub come
+    /// through, so a link lands on a page that has already rendered and the
+    /// view never blinks.
+    fn follow_link(&mut self, page: usize, index: usize, input: &gesture::Input) {
+        let Some(target) = self
+            .vector
+            .as_ref()
+            .and_then(|v| v.info.links_on(page).find(|l| l.index == index))
+            .map(|l| l.target.clone())
+        else {
+            return;
+        };
+        match target {
+            dlv_doc::link::Target::Page(to) => self.jump_to_page(to, input),
+            dlv_doc::link::Target::Uri(uri) => self.open_link(&uri),
+        }
+    }
+
+    /// Hand a link's URI to the desktop, if it is one of the three the viewer
+    /// will hand over (`fileops::openable_uri`).
+    ///
+    /// **The refusal is spoken.** A click that quietly did nothing would read
+    /// as a viewer that is broken rather than one that has declined, and the
+    /// links this catches — a `file://` into the reader's home, a scheme with
+    /// a program behind it — are exactly the ones somebody should be told
+    /// about.
+    ///
+    /// Opening runs on a thread for `reveal_file`'s reason: starting a browser
+    /// is a second or two of somebody else's process, and the event loop is
+    /// not going to wait for it.
+    fn open_link(&mut self, uri: &str) {
+        if !fileops::openable_uri(uri) {
+            log::info!("link: declined {uri}");
+            self.toasts
+                .notify("That link does not go anywhere this viewer opens", true);
+            return;
+        }
+        // Said out loud because nothing else on screen changes: the window the
+        // browser is about to put up is not this app's, and it can be seconds
+        // away. By **host**, not by URL: a toast is as wide as its message and
+        // a link with a hundred characters of query string on it would be a
+        // notice wider than the window.
+        self.toasts.notify(format!("Opening {}", link_host(uri)), false);
+        let uri = uri.to_string();
+        std::thread::spawn(move || {
+            if let Err(e) = fileops::open_uri(&uri) {
+                log::warn!("open link: {e}");
+            }
+        });
+    }
+
     /// Answer the field that was just clicked — by opening an editor over it,
     /// by turning it over, or by offering the author's list.
     fn open_field(&mut self, page: usize, spot: ui::formfill::Spot) {
@@ -10789,6 +10998,22 @@ impl App {
                     warmth,
                     open,
                 );
+            }
+        }
+
+        // The document's own links, on the same terms and over the top: only
+        // the one under the pointer is drawn, and only while it is warm
+        // (`ui::links`). It goes after the fields because it is the layer the
+        // pointer reaches last, and a hint plate belongs over everything it is
+        // pointing at.
+        if !self.edit_mode {
+            if let (Some(mapping), Some(view)) = (self.field_mapping(area, now), &self.vector) {
+                let placed = ui::links::place(&mapping, view.info.links_on(view.page));
+                let (hot, warmth) = match self.link_hot {
+                    Some(i) => (Some(i), self.link_hovers.hover(i)),
+                    None => (None, 0.0),
+                };
+                ui::links::draw(painter, area, &placed, hot, warmth);
             }
         }
 
@@ -11983,6 +12208,23 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
     use dlv_doc::AnimFrame;
+
+    /// The toast for a followed link names the site and not the path — a long
+    /// query string is a notice wider than the window, and a long path is
+    /// where a convincing-looking host would be hidden.
+    #[test]
+    fn a_links_toast_names_the_site() {
+        assert_eq!(link_host("https://example.com/docs/a?b=1#c"), "example.com");
+        assert_eq!(link_host("http://example.com"), "example.com");
+        assert_eq!(link_host("https://example.com:8443/x"), "example.com:8443");
+        assert_eq!(link_host("mailto:someone@example.com"), "someone@example.com");
+        // The host is what is shown even when the path is doing its best to
+        // look like one.
+        assert_eq!(
+            link_host("https://evil.example/https://bank.example/login"),
+            "evil.example"
+        );
+    }
 
     /// A texture handle-free stand-in, for the sizing arithmetic that never
     /// touches the GPU.

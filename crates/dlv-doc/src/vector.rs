@@ -66,6 +66,18 @@ pub trait VectorDoc {
         Vec::new()
     }
 
+    /// The document's own links, if it has any ([`crate::link`]). Read once
+    /// for the same reason the fields are: where a page points is the author's
+    /// decision and cannot change while the file is open, and the answer has
+    /// to be `Send` enough to travel to a thread that has no document.
+    ///
+    /// A drawing has none — an SVG's `<a>` is a thing this viewer has never
+    /// been asked to follow — so the default is the honest answer everywhere
+    /// but pdfium's.
+    fn links(&self) -> Vec<crate::link::Link> {
+        Vec::new()
+    }
+
     /// The document's own user space, when it has one that is not simply its
     /// page size (§6 M12): an SVG's `viewBox`, which is the space its marks
     /// are stored in. A page is measured in points from its own corner and has
@@ -154,6 +166,10 @@ pub struct VectorInfo {
     /// Empty for everything without an AcroForm, which is most documents and
     /// every drawing.
     pub fields: Vec<crate::form::Field>,
+    /// The document's own links ([`crate::link`]), in page then annotation
+    /// order. Empty for a document nobody made clickable, and for every
+    /// drawing.
+    pub links: Vec<crate::link::Link>,
     /// The user space annotations are stored in, when it is not the page's own
     /// (§6 M12) — an SVG's `viewBox`. `None` for a PDF, whose points *are* the
     /// space.
@@ -169,6 +185,12 @@ impl VectorInfo {
     /// order a keyboard walk through a form would take, if this ever grows one.
     pub fn fields_on(&self, page: usize) -> impl Iterator<Item = &crate::form::Field> {
         self.fields.iter().filter(move |f| f.page == page)
+    }
+
+    /// The links on `page`, in the order the file lists them — which is the
+    /// order they are drawn in, so the last one is the one on top.
+    pub fn links_on(&self, page: usize) -> impl Iterator<Item = &crate::link::Link> {
+        self.links.iter().filter(move |l| l.page == page)
     }
 
     /// Does this document ask any questions the viewer can answer?
@@ -195,6 +217,7 @@ pub fn info(doc: &dyn VectorDoc, kind: DocKind) -> VectorInfo {
             .map(|i| doc.page_size(i).unwrap_or((612.0, 792.0)))
             .collect(),
         fields: doc.fields(),
+        links: doc.links(),
         view_box: doc.view_box(),
     }
 }
@@ -359,6 +382,7 @@ mod tests {
             kind: DocKind::Pdf,
             pages: vec![(100.0, 200.0)],
             fields: Vec::new(),
+            links: Vec::new(),
             view_box: None,
         };
         assert_eq!(info.page_count(), 1);

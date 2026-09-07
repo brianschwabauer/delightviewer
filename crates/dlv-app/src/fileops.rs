@@ -229,6 +229,61 @@ pub fn reveal(path: &Path) -> Result<(), String> {
     }
 }
 
+/// The only schemes a *document* is allowed to steer the desktop at.
+///
+/// A link in a PDF is a string somebody else wrote, and `xdg-open` will open
+/// very nearly anything: a `file://` walks the reader's disk, and a scheme a
+/// desktop has registered a handler for can be a program with an argument in
+/// it. So this is an allowlist rather than a denylist — three schemes that go
+/// to a browser or a mail client and nowhere else — and it is short because
+/// the list of things that could be added to it safely is short.
+const LINK_SCHEMES: [&str; 3] = ["http://", "https://", "mailto:"];
+
+/// Will the viewer hand this URI to the desktop?
+///
+/// Whitespace and control characters disqualify it outright, before the scheme
+/// is even looked at: a URI that needs trimming to be recognized is a URI with
+/// a second one hidden behind the newline, and `xdg-open` is not the place to
+/// find out which half wins. Nothing is normalized here for the same reason —
+/// what is checked has to be exactly what is spawned.
+pub fn openable_uri(uri: &str) -> bool {
+    if uri.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    // Case-insensitive on the scheme alone, which is the part the RFC says is
+    // case-insensitive; the rest of the string is never touched.
+    let lower = uri.to_ascii_lowercase();
+    LINK_SCHEMES
+        .iter()
+        .any(|scheme| lower.strip_prefix(scheme).is_some_and(|rest| !rest.is_empty()))
+}
+
+/// Follow a document's link with whatever the desktop opens it with (`§6 M8`'s
+/// neighbour — a link is read, not edited).
+///
+/// The allowlist is checked **here** as well as at the call site, so there is
+/// no path to `xdg-open` that skipped it. Blocking, like everything else in
+/// this module — the caller runs it on a thread.
+pub fn open_uri(uri: &str) -> Result<(), String> {
+    if !openable_uri(uri) {
+        return Err(format!("{uri}: not a scheme this viewer opens"));
+    }
+    // No `--` guard, and none is needed: xdg-open has no end-of-options
+    // marker (its argument loop rejects *anything* starting with a dash), and
+    // the allowlist above has already established that this one starts with a
+    // scheme. The two facts have to be read together, which is why they are
+    // written down together.
+    let status = Command::new("xdg-open")
+        .arg(uri)
+        .status()
+        .map_err(|e| format!("xdg-open: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("xdg-open exited with {status}"))
+    }
+}
+
 /// A trash that can be put back (§5 `d` + undo toast).
 #[derive(Debug, Clone)]
 pub struct Trashed {
@@ -417,6 +472,36 @@ fn stderr_or(stderr: &[u8], fallback: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The fence in front of `xdg-open`. Three schemes go through and the
+    /// interesting failures are the ones that *look* like they should:
+    /// a `file://` walking the reader's disk, a handler-registered scheme with
+    /// a program behind it, and a URI with a second one hidden after a
+    /// newline.
+    #[test]
+    fn only_three_schemes_reach_the_desktop() {
+        assert!(openable_uri("https://example.com/docs"));
+        assert!(openable_uri("http://example.com"));
+        assert!(openable_uri("mailto:someone@example.com"));
+        // The scheme is the case-insensitive part, and only it.
+        assert!(openable_uri("HTTPS://Example.com/A"));
+
+        assert!(!openable_uri("file:///etc/passwd"));
+        assert!(!openable_uri("javascript:alert(1)"));
+        assert!(!openable_uri("smb://host/share"));
+        assert!(!openable_uri("/etc/passwd"));
+        assert!(!openable_uri(""));
+        // A scheme with nothing after it opens nothing and says nothing.
+        assert!(!openable_uri("https://"));
+        assert!(!openable_uri("mailto:"));
+        // Whitespace disqualifies before the scheme is even read, so a leading
+        // space cannot smuggle one past and a newline cannot carry a second.
+        assert!(!openable_uri(" https://example.com"));
+        assert!(!openable_uri("https://example.com\nfile:///etc/passwd"));
+        assert!(!openable_uri("https://example.com/a b"));
+        // …and the one function that spawns anything checks it again.
+        assert!(open_uri("file:///etc/passwd").is_err());
+    }
 
     #[test]
     fn rename_moves_the_file_and_reports_the_new_path() {

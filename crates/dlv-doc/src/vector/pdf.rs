@@ -216,6 +216,21 @@ impl VectorDoc for PdfDoc {
         }
     }
 
+    /// The document's links, read once at open beside the fields and carried
+    /// on the same [`crate::vector::VectorInfo`] ([`crate::link`]).
+    ///
+    /// The walk is a second pass over the pages rather than a share of the
+    /// first, and deliberately: a form is read only when there is an AcroForm
+    /// to read, which most documents have not got, and folding the two
+    /// together would make every document pay for the one that has both.
+    fn links(&self) -> Vec<crate::link::Link> {
+        let _guard = lock();
+        match &self.document {
+            Some(document) => crate::link::read(document),
+            None => Vec::new(),
+        }
+    }
+
     fn render(&self, page: usize, width: u32, height: u32) -> Result<PageImage> {
         let index = i32::try_from(page)
             .map_err(|_| DocError::Decode(format!("pdf: no page {page}")))?;

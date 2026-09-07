@@ -21,6 +21,7 @@ pub mod gradepanel;
 pub mod help;
 pub mod hover;
 pub mod info;
+pub mod links;
 pub mod menu;
 pub mod pagejump;
 pub mod rename;
