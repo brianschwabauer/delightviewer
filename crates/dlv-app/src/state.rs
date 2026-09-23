@@ -101,6 +101,13 @@ pub struct TemporalInfo {
     /// a second ffmpeg open of a file this probe had already opened, for a
     /// string this probe already had. It rides here instead.
     pub codecs: Option<String>,
+    /// The file has a sleeve: embedded artwork the audio view draws above the
+    /// waveform (§4.6). Rides along from the probe for the same reason
+    /// [`codecs`](Self::codecs) does — the alternative is opening the file a
+    /// second time to ask a question the first open already answered — and it
+    /// is what decides the audio view's *layout*, so the waveform can take its
+    /// band immediately and nothing jumps when the picture arrives.
+    pub has_cover_art: bool,
 }
 
 /// A decoded document, whatever kind it turned out to be.
@@ -178,6 +185,10 @@ pub enum Msg {
     /// An audio file's peaks, which take a full decode pass and so arrive
     /// after the file itself is already on screen (§4.6).
     Waveform(PathBuf, Arc<Waveform>),
+    /// A song's sleeve, decoded to RGBA. Same shape as [`Waveform`](Msg::Waveform)
+    /// and for the same reason: a picture nobody can show until it is decoded,
+    /// decoded somewhere that is not the frame.
+    Cover(PathBuf, Arc<dv_media::CoverArt>),
     /// A vector page, rasterized at the size the app asked for (§4.4).
     Page(PathBuf, PageRaster),
     /// The folder this file lives in, listed and sorted off the event loop.
@@ -444,6 +455,9 @@ pub struct Library {
     /// Stand-ins for the files with no pixels here — see [`ThumbCache`].
     thumbs: ThumbCache,
     waveforms: HashMap<PathBuf, Arc<Waveform>>,
+    /// Sleeves, on exactly the waveform's terms: same key, same eviction, same
+    /// "arrives late and the view redraws when it does".
+    covers: HashMap<PathBuf, Arc<dv_media::CoverArt>>,
     /// Requested and not yet answered — so a repeated navigation does not
     /// queue the same decode twice. Main-thread only, like the rest of this
     /// bookkeeping: the workers own no state but the queues, which is what
@@ -499,6 +513,7 @@ impl Library {
             ready: HashMap::new(),
             thumbs: ThumbCache::default(),
             waveforms: HashMap::new(),
+            covers: HashMap::new(),
             in_flight: HashSet::new(),
             deferred: HashMap::new(),
             failed: HashMap::new(),
@@ -624,6 +639,7 @@ impl Library {
         self.ready.remove(path);
         self.thumbs.forget(path);
         self.waveforms.remove(path);
+        self.covers.remove(path);
         self.failed.remove(path);
         self.deferred.remove(path);
         self.in_flight.remove(path);
@@ -655,6 +671,11 @@ impl Library {
         self.waveforms.get(path)
     }
 
+    /// The decoded sleeve for `path`, once its thread has answered.
+    pub fn cover(&self, path: &Path) -> Option<&Arc<dv_media::CoverArt>> {
+        self.covers.get(path)
+    }
+
     pub fn error(&self, path: &Path) -> Option<&str> {
         self.failed.get(path).map(|s| s.as_str())
     }
@@ -681,6 +702,13 @@ impl Library {
                 Msg::Waveform(path, w) => {
                     self.waveforms.insert(path.clone(), w.clone());
                     out.push(Msg::Waveform(path, w));
+                }
+                // Filed, then forwarded: the redraw reads the pixels back out
+                // of here, but the app still wants the message — it is what
+                // starts the fade.
+                Msg::Cover(path, c) => {
+                    self.covers.insert(path.clone(), c.clone());
+                    out.push(Msg::Cover(path, c));
                 }
                 // Rasters are GPU-bound and large; they go straight through to
                 // the app, which owns the page-texture cache (§4.4).
@@ -712,6 +740,7 @@ impl Library {
     /// is three entries; this is a retain, not an LRU.
     pub fn prune(&mut self, keep: &[PathBuf]) {
         self.waveforms.retain(|p, _| keep.contains(p));
+        self.covers.retain(|p, _| keep.contains(p));
         // The warm artifacts follow the same keep-set as the textures made from
         // them: a stand-in for a file two away is a picture nothing can reveal.
         self.thumbs.retain(keep);
@@ -997,10 +1026,23 @@ fn spawn_worker(
             };
             let wants_waveform =
                 matches!(kind, DocKind::Audio) && matches!(msg, Msg::Loaded(_, Doc::Temporal(_)));
+            // The probe already looked; nothing speculative opens a file to
+            // find out whether it has a sleeve.
+            let wants_cover = matches!(
+                &msg,
+                Msg::Loaded(_, Doc::Temporal(t)) if matches!(kind, DocKind::Audio) && t.has_cover_art
+            );
             if tx.send(msg).is_err() {
                 return; // the app is gone
             }
             wake(&waker);
+
+            // The sleeve first, because it is the shorter of the two jobs and
+            // the one there is a hole on screen waiting for. They are separate
+            // threads, so this is an ordering of *starts*, not a queue.
+            if wants_cover {
+                spawn_cover(path.clone(), tx.clone(), waker.clone());
+            }
 
             // The waveform is a full **second** decode pass over the whole
             // file (§4.6), and it used to run right here, on the worker, with
@@ -1037,6 +1079,44 @@ fn spawn_waveform(path: PathBuf, tx: Sender<Msg>, waker: Arc<OnceLock<Waker>>) {
         }
         Err(e) => log::warn!("waveform {}: {e}", path.display()),
     });
+}
+
+/// How large a sleeve is worth keeping. A 3000×3000 cover is 36 MB of RGBA for
+/// a picture that will never be drawn above about 600 points, and the decode
+/// has a swscale pass in it either way, so the cap costs nothing and is taken
+/// there rather than here.
+const COVER_MAX_SIDE: u32 = 2048;
+
+/// **The cover-art thread** — one per audio file that turns out to have a
+/// sleeve, on exactly [`spawn_waveform`]'s terms.
+///
+/// Its own thread and not the decode worker's: this is an ffmpeg open plus a
+/// JPEG decode plus a scale, which is short but not free, and the worker pool
+/// is the thing the *next* arrow key is waiting on. Certainly not the frame —
+/// the whole point of the flag on `TemporalInfo` is that the layout can settle
+/// before any of this has run.
+fn spawn_cover(path: PathBuf, tx: Sender<Msg>, waker: Arc<OnceLock<Waker>>) {
+    std::thread::spawn(
+        move || match dv_media::cover_art(&path, Some(COVER_MAX_SIDE)) {
+            Ok(Some(art)) => {
+                log::info!(
+                    "t+{:>6.1}ms  cover  {}×{}  {}",
+                    crate::since_start_ms(),
+                    art.width,
+                    art.height,
+                    path.display()
+                );
+                if tx.send(Msg::Cover(path, Arc::new(art))).is_ok() {
+                    wake(&waker);
+                }
+            }
+            // The probe said there was art and the decoder disagreed — a
+            // truncated or unreadable sleeve. The view simply keeps its empty
+            // slot; there is nothing to tell anyone.
+            Ok(None) => log::debug!("cover {}: no decodable art", path.display()),
+            Err(e) => log::warn!("cover {}: {e}", path.display()),
+        },
+    );
 }
 
 /// **The scan worker** — `read_dir` plus a Unicode-fold sort of every name in
@@ -1331,6 +1411,9 @@ fn probe_temporal(path: &Path, kind: DocKind) -> Result<TemporalInfo, String> {
             fps: (25, 1),
             chapters: Vec::new().into(),
             codecs: None,
+            // A camera has no album. Hard `false` rather than a probe: this
+            // whole branch exists to avoid opening the stream at all.
+            has_cover_art: false,
         });
     }
     let info = dv_media::probe(path).map_err(|e| e.to_string())?;
@@ -1363,6 +1446,7 @@ fn probe_temporal(path: &Path, kind: DocKind) -> Result<TemporalInfo, String> {
             _ => (25, 1),
         },
         chapters: info.chapters.into(),
+        has_cover_art: info.has_cover_art,
     })
 }
 
@@ -1598,6 +1682,50 @@ mod tests {
         assert!(lib.take_ready(&path).is_none(), "taken, not borrowed");
     }
 
+    /// A sleeve is filed exactly where a waveform is, keyed the same way and
+    /// thrown away on the same two events — so the audio view never draws one
+    /// song's picture over another's peaks.
+    #[test]
+    fn a_sleeve_is_filed_forwarded_and_evicted_like_a_waveform() {
+        let mut lib = Library::start(None);
+        let path = p("/tmp/does-not-need-to-exist.mp3");
+        let art = Arc::new(dv_media::CoverArt {
+            width: 2,
+            height: 1,
+            rgba: vec![255, 0, 0, 255, 0, 0, 255, 255],
+        });
+        lib.sender()
+            .send(Msg::Cover(path.clone(), art))
+            .expect("send");
+
+        let (messages, got) = lib.poll();
+        assert!(got);
+        assert_eq!(lib.cover(&path).map(|c| (c.width, c.height)), Some((2, 1)));
+        // Forwarded as well as filed: the message is what starts the fade.
+        assert!(matches!(messages.as_slice(), [Msg::Cover(_, _)]));
+
+        // A prune that does not keep the file drops the picture with it.
+        lib.prune(&[p("/tmp/somewhere-else.mp3")]);
+        assert!(lib.cover(&path).is_none());
+
+        // …and so does forgetting the file outright, which is what a rename or
+        // an edit does.
+        lib.sender()
+            .send(Msg::Cover(
+                path.clone(),
+                Arc::new(dv_media::CoverArt {
+                    width: 1,
+                    height: 1,
+                    rgba: vec![0, 0, 0, 255],
+                }),
+            ))
+            .expect("send");
+        lib.poll();
+        assert!(lib.cover(&path).is_some());
+        lib.forget(&path);
+        assert!(lib.cover(&path).is_none());
+    }
+
     fn thumb_frame(width: u32, height: u32) -> Arc<Frame> {
         Arc::new(opaque_frame(width, height))
     }
@@ -1729,6 +1857,7 @@ mod tests {
             fps: (25, 1),
             chapters: Vec::new().into(),
             codecs: None,
+            has_cover_art: false,
         }
     }
 

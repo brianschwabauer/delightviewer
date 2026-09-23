@@ -279,6 +279,34 @@ impl Texture {
     }
 }
 
+/// How long a sleeve takes to arrive, once its pixels are on the GPU.
+///
+/// Longer than [`CROSSFADE`], and on purpose: that one is a *swap*, where two
+/// pictures of the same thing trade places and the job is to hide the seam.
+/// This is an arrival into an empty slot, where there is no seam to hide and a
+/// snap would read as a glitch. 200 ms is the length of a thing appearing
+/// because it just finished, rather than a thing being revealed.
+const COVER_FADE: Duration = Duration::from_millis(200);
+
+/// A song's sleeve, on the GPU (§4.6).
+///
+/// Not a [`Texture`]: that type carries the view transform — the file's EXIF
+/// tag, the edit's rotation — and a sleeve has neither. It is drawn in its own
+/// slot, aspect-fit, and it does not slide, zoom or fall with the gestures,
+/// because the waveform beside it does not either and the two must not come
+/// apart mid-swipe.
+struct Cover {
+    /// Which song this belongs to. Checked every frame, so navigating away
+    /// drops the texture rather than drawing it over the next file.
+    path: PathBuf,
+    /// Held, not read — it is what keeps egui's texture alive.
+    handle: egui::TextureHandle,
+    /// Source pixel size, for the aspect fit.
+    size: (u32, u32),
+    /// When it reached the GPU, which is when its fade starts.
+    shown_at: Instant,
+}
+
 /// The `DLV_DEBUG_CMDS` self-test hook (§8): a comma-separated command script
 /// executed one step per interval once the window is on screen, so a milestone
 /// can be driven for real without an input-injection stack.
@@ -1743,6 +1771,9 @@ pub struct App {
 
     /// When the real image started fading in.
     swapped_at: Option<Instant>,
+    /// The sleeve of the song on screen, once its thread has answered and the
+    /// frame has had a chance to upload it (§4.6).
+    cover: Option<Cover>,
     error: Option<String>,
 
     gestures: Gestures,
@@ -2009,6 +2040,7 @@ impl App {
             scrub_overshoot: 0.0,
             scrub_spring: None,
             swapped_at: None,
+            cover: None,
             error: None,
             gestures: Gestures::new(),
             keymap,
@@ -2232,6 +2264,10 @@ impl App {
                 // The waveform is cached in the Library; the redraw picks it up
                 // from there, so there is nothing to do but come back awake.
                 Msg::Waveform(_, _) => {}
+                // The sleeve is cached there too, and the upload that takes it
+                // out has to happen inside a frame — so, again, the message's
+                // whole job is to bring one.
+                Msg::Cover(_, _) => {}
                 Msg::Page(path, raster) => {
                     if path == current {
                         self.pending_pages.push((path, raster));
@@ -2344,6 +2380,7 @@ impl App {
             }
         }
         self.upload_pending_pages();
+        self.upload_pending_cover(ctx);
         let Some((path, doc)) = self.pending_doc.take() else {
             return;
         };
@@ -2511,6 +2548,57 @@ impl App {
         self.swapped_at = Some(Instant::now());
         log::info!("t+{:>6.1}ms  real-frame-swapped", crate::since_start_ms());
         self.apply_launch(temporal);
+    }
+
+    /// Keep [`App::cover`] pointing at the sleeve of whatever is on screen.
+    ///
+    /// Driven off the Library rather than off a pending slot, which is what
+    /// makes it self-correcting: arrowing away drops the texture, arrowing
+    /// *back* to a song whose art is still cached puts it up again without
+    /// another decode, and a file with no art can never be left holding the
+    /// previous one's picture.
+    ///
+    /// Inside a frame because every upload in this app is (see
+    /// [`App::upload_pending`]) — egui only knows the device's real maximum
+    /// texture side once the frame's raw input is installed.
+    fn upload_pending_cover(&mut self, ctx: &egui::Context) {
+        let path = self.path();
+        if self.cover.as_ref().is_some_and(|c| c.path == path) {
+            return;
+        }
+        let Some(art) = self.library.cover(&path) else {
+            // Either this file has no sleeve or it has not been decoded yet;
+            // either way the slot is empty, not stale.
+            self.cover = None;
+            return;
+        };
+        // `dv_media::cover_art` was asked for at most `COVER_MAX_SIDE` on a
+        // side, but the device has the last word — wgpu answers an oversized
+        // texture with a validation panic rather than an error. Shrunk rather
+        // than refused, exactly as `upload` does it: refusing would leave the
+        // library holding art this frame is going to reconsider on the next
+        // one, forever.
+        let max = ctx.input(|i| i.max_texture_side).max(1) as u32;
+        let shrunk = crate::state::fit_within(art.width, art.height, &art.rgba, max);
+        let (size, pixels) = match &shrunk {
+            Some(img) => ((img.width(), img.height()), img.as_raw().as_slice()),
+            None => ((art.width, art.height), art.rgba.as_slice()),
+        };
+        let image =
+            egui::ColorImage::from_rgba_unmultiplied([size.0 as usize, size.1 as usize], pixels);
+        let handle = ctx.load_texture("cover", image, egui::TextureOptions::LINEAR);
+        log::info!(
+            "t+{:>6.1}ms  cover-drawn  {}×{}",
+            crate::since_start_ms(),
+            size.0,
+            size.1
+        );
+        self.cover = Some(Cover {
+            path,
+            handle,
+            size,
+            shown_at: Instant::now(),
+        });
     }
 
     /// Turn finished rasters into page textures (§4.4's atomic swap: the new
@@ -9095,7 +9183,16 @@ impl App {
         let springing = self
             .scrub_spring
             .is_some_and(|(_, at)| now.saturating_duration_since(at) < SCRUB_SPRING);
+        // A sleeve arriving. Bounded by its own length, so it stops asking for
+        // frames the moment it is fully up — the picture does not move again
+        // after that, and an audio file is otherwise one of the quietest
+        // things this viewer draws.
+        let cover_fading = self
+            .cover
+            .as_ref()
+            .is_some_and(|c| now.saturating_duration_since(c.shown_at) < COVER_FADE);
         fading
+            || cover_fading
             || playing
             || strip_awake
             || printing
@@ -9745,6 +9842,51 @@ impl App {
         self.player
             .as_ref()
             .is_some_and(|p| p.kind() == Some(DocKind::Audio))
+    }
+
+    /// Does the song on screen have a sleeve — i.e. does the audio view lay
+    /// itself out as picture-over-band rather than as one big waveform?
+    ///
+    /// The **probe's** answer, not the texture's. Asking "is the art uploaded
+    /// yet" would put the waveform across the whole rect for as long as the
+    /// decode took and then drop it into its band underneath the pointer, and
+    /// a seek target that moves while you are aiming at it is worse than a
+    /// slot that stays empty for a moment.
+    fn has_cover_art(&self) -> bool {
+        self.is_audio_view()
+            && matches!(
+                self.library.get(&self.path()),
+                Some(Doc::Temporal(info)) if info.has_cover_art
+            )
+    }
+
+    /// Draw the sleeve inside the slot [`ui::waveform::rects`] left for it.
+    ///
+    /// Nothing at all until the texture exists, which is the point of giving
+    /// the waveform its band up front: the slot is empty for a moment and then
+    /// has a picture in it, and neither event moves anything else.
+    fn draw_cover(&self, painter: &egui::Painter, slot: egui::Rect, now: Instant) {
+        let Some(cover) = self.cover.as_ref() else {
+            return;
+        };
+        let rect = ui::waveform::art_fit(slot, cover.size);
+        if rect.width() < 1.0 || rect.height() < 1.0 {
+            return;
+        }
+        // Out-quad, the same curve the play flash leaves on: most of the alpha
+        // spent early, so it reads as having arrived rather than as having
+        // been slowly turned up.
+        let t = (now.saturating_duration_since(cover.shown_at).as_secs_f32()
+            / COVER_FADE.as_secs_f32())
+        .clamp(0.0, 1.0);
+        let alpha = 1.0 - (1.0 - t) * (1.0 - t);
+        let tint = egui::Color32::from_white_alpha((alpha * 255.0).round() as u8);
+        painter.add(
+            egui::epaint::RectShape::filled(rect, ui::waveform::ART_CORNER, tint).with_texture(
+                cover.handle.id(),
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            ),
+        );
     }
 
     /// One MPRIS action as the command it stands for (`mpris.rs`).
@@ -10560,6 +10702,10 @@ impl App {
             return false;
         }
         let edit_mode = self.edit_mode;
+        // Read before the player is borrowed, and read from the same place the
+        // drawing reads it, so the band a click is measured against is the band
+        // that is on screen.
+        let has_art = self.has_cover_art();
         let moved = input.pointer_delta.x.abs() + input.pointer_delta.y.abs() > 0.1;
         let Some(player) = self.player.as_mut() else {
             self.scrub = None;
@@ -10606,7 +10752,7 @@ impl App {
                 && bar.is_some_and(|b| b.expand2(egui::vec2(4.0, 10.0)).contains(pos))
             {
                 Some(Scrub::Transport)
-            } else if audio && ui::waveform::rect(area).contains(pos) {
+            } else if audio && ui::waveform::rect(area, has_art).contains(pos) {
                 Some(Scrub::Waveform)
             } else {
                 None
@@ -10623,9 +10769,9 @@ impl App {
                     .transport_hits
                     .map(|h| ((pos.x - h.bar.left()) / h.bar.width().max(1.0)).clamp(0.0, 1.0)),
                 Scrub::Waveform => {
-                    let r = ui::waveform::rect(area).shrink(1.0);
+                    let r = ui::waveform::rect(area, has_art).shrink(1.0);
                     let p = egui::pos2(pos.x.clamp(r.left(), r.right()), r.center().y);
-                    ui::waveform::seek_fraction(area, p)
+                    ui::waveform::seek_fraction(area, has_art, p)
                 }
             };
             if let Some(f) = f {
@@ -10908,9 +11054,22 @@ impl App {
             }
             (Some(p), None) => draw_item(painter, area, p, view, x, dismiss, 1.0, None),
             (None, Some(i)) => draw_item(painter, area, i, view, x, dismiss, 1.0, crop),
-            // An audio file's picture is its waveform (§4.6).
+            // An audio file's picture is its waveform (§4.6) — unless the file
+            // brought a picture of its own, in which case the sleeve takes the
+            // top of the rect and the waveform takes a band under it.
+            //
+            // Deliberately outside `draw_item`'s world, like the waveform
+            // always has been: neither of them slides with `x`, falls with
+            // `dismiss`, or zooms with `view`. That is a decision about the
+            // *pair* — a sleeve that swiped away from a waveform that stayed
+            // would tear the view in half — so the art follows the waveform
+            // rather than the pictures.
             (None, None) if self.is_audio_view() => {
                 let path = self.path();
+                let has_art = self.has_cover_art();
+                if let Some(slot) = ui::waveform::rects(area, has_art).0 {
+                    self.draw_cover(painter, slot, now);
+                }
                 match self.library.waveform(&path) {
                     Some(w) => {
                         let progress = self
@@ -10918,9 +11077,9 @@ impl App {
                             .as_mut()
                             .map(|p| ui::transport::progress(&p.state_at(now)))
                             .unwrap_or(0.0);
-                        ui::waveform::draw(painter, area, w, progress);
+                        ui::waveform::draw(painter, area, has_art, w, progress);
                     }
-                    None => ui::waveform::draw_pending(painter, area),
+                    None => ui::waveform::draw_pending(painter, area, has_art),
                 }
             }
             // A vector document whose shape is known but whose first page has

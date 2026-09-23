@@ -590,6 +590,12 @@ mod tests {
             // …and the same thing behind a real slicer's header, which is what
             // the review pass's "unknown" bug was made of.
             ("zd-orca-3l.gcode", DocKind::Model),
+            // A song with a sleeve. Its cover art is a one-frame video stream
+            // by the letter of the container, so `classify_av` used to call it
+            // a Video, the player opened a decoder on the picture, and the
+            // timeline jumped to the end before a note played. Audio, and the
+            // sleeve is something the audio view draws.
+            ("ze-tone-cover-3s.mp3", DocKind::Audio),
         ] {
             let path = dir.join(name);
             assert_eq!(
