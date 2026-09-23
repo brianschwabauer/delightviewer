@@ -1,5 +1,6 @@
-//! The audio view (§4.6): `dv_media::generate_waveform` peaks as one filled
-//! path across the content area, with the playhead over it.
+//! The audio view (§4.6): `dv_media::generate_waveform` peaks as two filled
+//! bands across the content area — the loudest thing in each column behind the
+//! *average* of each column — with the playhead over both.
 //!
 //! A bare audio file has no picture, so the waveform *is* the picture — it
 //! gets the whole content rect the way an image would, letterboxed by nothing.
@@ -29,6 +30,29 @@ const MAX_COLUMNS: usize = 1200;
 /// a meter: a -18 dBFS recording must not draw as a hairline just because a
 /// louder file exists somewhere. Capped, so near-silence stays near-silent.
 const MAX_NORMALIZE: f32 = 8.0;
+
+/// The shape of the height curve, applied to every value both layers draw.
+///
+/// A loud master lives at the top of the range, and the peaks are quantised to
+/// ±127, so anything at or over full scale lands on the same number: on the
+/// song this was tuned against, three quarters of the columns peak at 1.0. Draw
+/// that straight and the result is a block with a song hidden inside it.
+///
+/// An exponent above 1 is monotone — louder is never shorter, and nothing is
+/// invented — but it spreads the *top* of the range, so the gap between a verse
+/// at 0.8 and a chorus at 1.0 becomes a gap the eye can see. It pays for that
+/// by squashing the quiet end, which is exactly what the envelope layer behind
+/// the body is for: a passage the curve flattens here still draws its true
+/// height there.
+const CURVE: f32 = 2.0;
+
+/// The body: the mean of each column, and the layer that carries the dynamics.
+const BODY: Color32 = Color32::from_rgb(62, 74, 96);
+/// The envelope behind it — the same colour, faint enough to read as the reach
+/// of the loudest sample in the column rather than as the fill itself. A
+/// brickwalled master still shows as brickwalled; it just no longer swallows
+/// the shape in front of it.
+const ENVELOPE_ALPHA: u8 = 72;
 
 /// How much of the audio view the waveform keeps when it is sharing with a
 /// sleeve. A third reads as "the picture, with its sound underneath"; the
@@ -120,8 +144,10 @@ pub fn draw(painter: &Painter, area: Rect, has_art: bool, waveform: &Waveform, p
     let gain = normalize_gain(peaks);
     if !peaks.is_empty() {
         let columns = peaks.len().clamp(2, MAX_COLUMNS);
-        let mut top: Vec<Pos2> = Vec::with_capacity(columns);
-        let mut bottom: Vec<Pos2> = Vec::with_capacity(columns);
+        let mut env_top: Vec<Pos2> = Vec::with_capacity(columns);
+        let mut env_bottom: Vec<Pos2> = Vec::with_capacity(columns);
+        let mut body_top: Vec<Pos2> = Vec::with_capacity(columns);
+        let mut body_bottom: Vec<Pos2> = Vec::with_capacity(columns);
         for c in 0..columns {
             // Each column summarises the bucket range it covers, so zooming
             // the window never invents detail or drops a transient.
@@ -129,27 +155,23 @@ pub fn draw(painter: &Painter, area: Rect, has_art: bool, waveform: &Waveform, p
             let hi = ((c + 1) * peaks.len() / columns)
                 .max(lo + 1)
                 .min(peaks.len());
-            let mut min = 0i32;
-            let mut max = 0i32;
-            for &(a, b) in &peaks[lo..hi] {
-                min = min.min(a as i32);
-                max = max.max(b as i32);
-            }
+            let column = column_summary(peaks, lo, hi);
             let x = rect.left() + rect.width() * (c as f32 / (columns - 1) as f32);
-            let scale = amp * gain / 127.0;
-            top.push(egui::pos2(x, mid - (max as f32 * scale).clamp(-amp, amp)));
-            bottom.push(egui::pos2(x, mid - (min as f32 * scale).clamp(-amp, amp)));
+            env_top.push(egui::pos2(x, mid - height(column.env_max, gain, amp)));
+            env_bottom.push(egui::pos2(x, mid - height(column.env_min, gain, amp)));
+            body_top.push(egui::pos2(x, mid - height(column.mean_max, gain, amp)));
+            body_bottom.push(egui::pos2(x, mid - height(column.mean_min, gain, amp)));
         }
-        // One closed path: the positive envelope out, the negative envelope
-        // back. `convex_polygon` is a misnomer in egui — it fills any simple
-        // polygon — and it is one shape rather than a thousand rectangles.
-        let mut points = top;
-        points.extend(bottom.into_iter().rev());
-        painter.add(Shape::convex_polygon(
-            points,
-            Color32::from_rgb(62, 74, 96),
-            egui::Stroke::NONE,
-        ));
+        // The reach goes down first and the body over it: every column's mean
+        // sits inside its own extremes, so the body is always contained and the
+        // pale layer only ever shows as a halo around it.
+        let faint = Color32::from_rgba_unmultiplied(BODY.r(), BODY.g(), BODY.b(), ENVELOPE_ALPHA);
+        // One screen pixel of ramp, in points — the width egui's own fills
+        // feather by, so the two layers' edges sit as softly as everything
+        // else drawn in this window.
+        let feather = 0.5 / painter.ctx().pixels_per_point().max(1.0);
+        painter.add(Shape::mesh(ribbon(&env_top, &env_bottom, faint, feather)));
+        painter.add(Shape::mesh(ribbon(&body_top, &body_bottom, BODY, feather)));
     }
 
     // The played part of the waveform is tinted, and the playhead is a hairline
@@ -165,6 +187,118 @@ pub fn draw(painter: &Painter, area: Rect, has_art: bool, waveform: &Waveform, p
         egui::Stroke::new(1.5, ACCENT),
     );
     painter.circle_filled(egui::pos2(x, rect.top()), 3.0, ACCENT);
+}
+
+/// The band between two edges as a mesh: each neighbouring pair of columns
+/// becomes two triangles, in file order.
+///
+/// **Not [`Shape::convex_polygon`]**, which is what this drew before the body
+/// layer existed. egui fills a closed path with a *triangle fan from its first
+/// point*, and a fan is only faithful to a convex outline. A waveform is the
+/// opposite of convex — every quiet passage is a dip — and each fan triangle
+/// spans from the left edge of the file straight over those dips, filling them
+/// in. On a single full-scale envelope that is invisible, which is why it
+/// survived this long; on a layer whose whole job is the dips it draws exactly
+/// the block this view exists to stop drawing. A strip only ever fills between
+/// two adjacent columns, so what lands on screen is what was summarised.
+///
+/// What a mesh does not get for free is egui's antialiasing, so `feather` adds
+/// it back where this shape needs it: a strip of vertices `feather` points
+/// above the top edge and below the bottom one, fading to transparent, which is
+/// the same trick epaint's own fill uses. Vertical rather than perpendicular
+/// because the edge that stair-steps is the near-horizontal one — a column's
+/// top against its neighbour's — and a vertical ramp is exactly the correction
+/// for that. Passed in rather than assumed, so the ramp can be one screen pixel
+/// wide whatever the window's scale is.
+///
+/// Six triangles per column gap, two of them the fill the fan would have drawn.
+fn ribbon(top: &[Pos2], bottom: &[Pos2], color: Color32, feather: f32) -> egui::Mesh {
+    let mut mesh = egui::Mesh::default();
+    let n = top.len().min(bottom.len());
+    if n < 2 {
+        return mesh;
+    }
+    mesh.reserve_vertices(n * 4);
+    mesh.reserve_triangles((n - 1) * 6);
+    for i in 0..n {
+        // Four per column, outside in: the two ramps and the two real edges.
+        mesh.colored_vertex(top[i] - egui::vec2(0.0, feather), Color32::TRANSPARENT);
+        mesh.colored_vertex(top[i], color);
+        mesh.colored_vertex(bottom[i], color);
+        mesh.colored_vertex(bottom[i] + egui::vec2(0.0, feather), Color32::TRANSPARENT);
+    }
+    for i in 0..n as u32 - 1 {
+        let a = i * 4;
+        // The ramp above, the fill, the ramp below — each a quad between this
+        // column and the next, and never reaching past either of them.
+        for (lo, hi) in [(a, a + 1), (a + 1, a + 2), (a + 2, a + 3)] {
+            mesh.add_triangle(lo, hi, lo + 4);
+            mesh.add_triangle(hi, hi + 4, lo + 4);
+        }
+    }
+    mesh
+}
+
+/// What one drawn column knows about the buckets under it, in raw peak units.
+///
+/// Four numbers rather than two because the view draws two layers from the same
+/// data: the extremes are how far the column *reached*, and the means are what
+/// it mostly *did*. On a quiet recording the two nearly coincide; on a
+/// brickwalled one they are the whole difference between a picture and a block.
+struct Column {
+    /// The loudest positive sample in the range — today's shape, drawn pale.
+    env_max: f32,
+    /// The loudest negative sample in the range.
+    env_min: f32,
+    /// The mean of the buckets' positive peaks — the body's top.
+    mean_max: f32,
+    /// The mean of the buckets' negative peaks — the body's bottom.
+    mean_min: f32,
+}
+
+/// Summarise `peaks[lo..hi]` into the four numbers one column draws.
+///
+/// Pure, and separate from the painting, because this is the part with an
+/// opinion in it: which arithmetic turns twenty-six buckets into one column is
+/// the whole of why a loud song looks like a song.
+fn column_summary(peaks: &[(i8, i8)], lo: usize, hi: usize) -> Column {
+    let hi = hi.min(peaks.len());
+    if lo >= hi {
+        return Column {
+            env_max: 0.0,
+            env_min: 0.0,
+            mean_max: 0.0,
+            mean_min: 0.0,
+        };
+    }
+    let slice = &peaks[lo..hi];
+    let mut env_min = i32::MAX;
+    let mut env_max = i32::MIN;
+    let mut sum_min = 0i32;
+    let mut sum_max = 0i32;
+    for &(a, b) in slice {
+        env_min = env_min.min(a as i32);
+        env_max = env_max.max(b as i32);
+        sum_min += a as i32;
+        sum_max += b as i32;
+    }
+    let n = slice.len() as f32;
+    Column {
+        env_max: env_max as f32,
+        env_min: env_min as f32,
+        mean_max: sum_max as f32 / n,
+        mean_min: sum_min as f32 / n,
+    }
+}
+
+/// A raw peak value, in ±127 units, as a signed height in points from the zero
+/// line: normalised, clamped to full scale, bent by [`CURVE`] and scaled.
+///
+/// Sign is carried around the curve rather than through it, so the two halves
+/// of the ribbon are mirror images and a silent column is a flat line.
+fn height(peak: f32, gain: f32, amp: f32) -> f32 {
+    let v = (peak * gain / 127.0).clamp(-1.0, 1.0);
+    v.abs().powf(CURVE) * amp * if v.is_sign_negative() { -1.0 } else { 1.0 }
 }
 
 /// Display gain for a set of peaks: enough to fill the ribbon, never more than
@@ -278,6 +412,127 @@ mod tests {
         // …and dither is left alone.
         assert_eq!(normalize_gain(&[(-1, 1)]), 1.0);
         assert_eq!(normalize_gain(&[]), 1.0);
+    }
+
+    /// A column that is full scale the whole way through has nothing to say
+    /// about dynamics, and both layers agree: the ribbon is simply full.
+    #[test]
+    fn a_column_pinned_at_full_scale_draws_both_layers_full() {
+        let peaks = vec![(-127i8, 127i8); 26];
+        let c = column_summary(&peaks, 0, peaks.len());
+        assert_eq!((c.env_max, c.mean_max), (127.0, 127.0));
+        assert_eq!((c.env_min, c.mean_min), (-127.0, -127.0));
+        let amp = 100.0;
+        for v in [c.env_max, c.mean_max] {
+            assert!((height(v, 1.0, amp) - amp).abs() < 1e-3);
+        }
+        for v in [c.env_min, c.mean_min] {
+            assert!((height(v, 1.0, amp) + amp).abs() < 1e-3);
+        }
+    }
+
+    /// The case the two layers exist for: a column that is loud *some* of the
+    /// time. The envelope still reaches full scale — the transient is real and
+    /// is not hidden — but the body draws the average, well inside it.
+    #[test]
+    fn a_column_that_is_only_sometimes_loud_draws_a_body_inside_its_envelope() {
+        let mut peaks = vec![(0i8, 0i8); 13];
+        peaks.extend(std::iter::repeat_n((-127i8, 127i8), 13));
+        let c = column_summary(&peaks, 0, peaks.len());
+        assert_eq!((c.env_max, c.env_min), (127.0, -127.0));
+        assert!((c.mean_max - 63.5).abs() < 1e-3, "{}", c.mean_max);
+        assert!((c.mean_min + 63.5).abs() < 1e-3, "{}", c.mean_min);
+        let amp = 100.0;
+        let (env, body) = (height(c.env_max, 1.0, amp), height(c.mean_max, 1.0, amp));
+        assert!(body < env, "body {body} should sit inside envelope {env}");
+        assert!(body > 0.0, "and still be visible: {body}");
+        // Mirrored below the line, so the ribbon is symmetric.
+        assert!((height(c.mean_min, 1.0, amp) + body).abs() < 1e-3);
+        // And a column is summarised from its own slice, not the whole file.
+        let quiet = column_summary(&peaks, 0, 13);
+        assert_eq!((quiet.env_max, quiet.mean_max), (0.0, 0.0));
+        // A degenerate range is flat, not a panic.
+        let none = column_summary(&peaks, 5, 5);
+        assert_eq!((none.env_max, none.env_min), (0.0, 0.0));
+    }
+
+    /// The fill is a strip and not a fan, which is the difference between a
+    /// dip being drawn and a dip being paved over. Two triangles per column
+    /// gap, every index pointing at a vertex that exists, and a quiet column
+    /// in the middle left as a gap in the band rather than spanned by a
+    /// triangle reaching from the first point.
+    #[test]
+    fn the_fill_spans_neighbours_and_nothing_further() {
+        let top = [
+            egui::pos2(0.0, 0.0),
+            egui::pos2(10.0, 8.0),
+            egui::pos2(20.0, 0.0),
+        ];
+        let bottom = [
+            egui::pos2(0.0, 20.0),
+            egui::pos2(10.0, 12.0),
+            egui::pos2(20.0, 20.0),
+        ];
+        let mesh = ribbon(&top, &bottom, BODY, 0.5);
+        assert!(mesh.is_valid());
+        // Four vertices a column — two ramps, two edges — and six triangles a
+        // gap, of which two are the fill and four are the antialiasing.
+        assert_eq!(mesh.vertices.len(), 3 * 4);
+        assert_eq!(mesh.indices.len(), 2 * 6 * 3);
+        // Every triangle is built from two adjacent columns — the widest span
+        // any of them covers is one gap, so the dip at x=10 stays a dip.
+        for tri in mesh.indices.chunks(3) {
+            let columns: Vec<u32> = tri.iter().map(|i| i / 4).collect();
+            let (lo, hi) = (
+                columns.iter().min().copied().expect("a triangle"),
+                columns.iter().max().copied().expect("a triangle"),
+            );
+            assert_eq!(hi - lo, 1, "triangle {tri:?} spans {lo}..{hi}");
+        }
+        // The ramps hang outside the edges they soften and fade out there,
+        // and the edges themselves are where the summary put them.
+        let v = &mesh.vertices;
+        assert_eq!(v[0].pos, egui::pos2(0.0, -0.5));
+        assert_eq!(v[0].color, Color32::TRANSPARENT);
+        assert_eq!((v[1].pos, v[1].color), (top[0], BODY));
+        assert_eq!((v[2].pos, v[2].color), (bottom[0], BODY));
+        assert_eq!(v[3].pos, egui::pos2(0.0, 20.5));
+        assert_eq!(v[3].color, Color32::TRANSPARENT);
+        // A ribbon with no ramp is the bare fill, and still valid.
+        let hard = ribbon(&top, &bottom, BODY, 0.0);
+        assert!(hard.is_valid());
+        assert_eq!(hard.vertices[0].pos, top[0]);
+        // Too little to fill is an empty mesh, not a panic or a stray triangle.
+        assert!(ribbon(&top[..1], &bottom[..1], BODY, 0.5)
+            .indices
+            .is_empty());
+        assert!(ribbon(&[], &[], BODY, 0.5).indices.is_empty());
+    }
+
+    /// The curve is allowed to redistribute height; it is not allowed to lie.
+    /// Louder is never shorter, silence is the zero line and full scale is the
+    /// full ribbon — everything it does happens strictly between those ends.
+    #[test]
+    fn the_curve_is_monotone_and_keeps_both_ends_where_they_are() {
+        let amp = 100.0;
+        assert_eq!(height(0.0, 1.0, amp), 0.0);
+        assert!((height(127.0, 1.0, amp) - amp).abs() < 1e-3);
+        assert!((height(-127.0, 1.0, amp) + amp).abs() < 1e-3);
+        let mut last = f32::NEG_INFINITY;
+        for step in 0..=254 {
+            let peak = step as f32 - 127.0;
+            let h = height(peak, 1.0, amp);
+            assert!(h >= last, "{peak} drew {h}, below {last}");
+            assert!(h.abs() <= amp + 1e-3, "{peak} drew past the ribbon: {h}");
+            last = h;
+        }
+        // Over full scale is clamped, not extrapolated, and the gain is applied
+        // before the bend so a lifted quiet file uses the same curve.
+        assert!((height(200.0, 1.0, amp) - amp).abs() < 1e-3);
+        assert!((height(16.0, 8.0, amp) - amp).abs() < 1e-3);
+        // Between the ends it is the bend, not a straight line: half scale
+        // draws at a quarter of the height, which is what buys the top room.
+        assert!((height(63.5, 1.0, amp) - amp * 0.25).abs() < 1e-3);
     }
 
     #[test]
