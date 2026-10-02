@@ -24,6 +24,7 @@ pub mod info;
 pub mod links;
 pub mod menu;
 pub mod pagejump;
+pub mod printdialog;
 pub mod rename;
 pub mod saveas;
 pub mod signature;

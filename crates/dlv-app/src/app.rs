@@ -1722,6 +1722,10 @@ pub struct App {
     pending_bake: Option<crate::export::BakeDone>,
     /// The Save-as dialog (§5 `S`), when it is up.
     saveas: Option<ui::saveas::SaveAs>,
+    /// The Print card (`Ctrl`+`p`), when it is up. Its sibling in every way
+    /// that matters: modal, keyboard and pointer both, and never up at the
+    /// same time as Save-as.
+    print_dialog: Option<ui::printdialog::PrintDialog>,
     /// The adopt-a-signature modal (§6 M9), when it is up.
     sigpad: Option<ui::signature::Pad>,
     /// Every adopted signature, oldest first — read from the XDG data
@@ -2024,6 +2028,7 @@ impl App {
             baker: None,
             pending_bake: None,
             saveas: None,
+            print_dialog: None,
             sigpad: None,
             signatures: None,
             nav_confirm: None,
@@ -2240,6 +2245,11 @@ impl App {
             }
         }
         got |= self.poll_picker();
+        // The Print card's printers and their options, asked on a thread of
+        // its own and rung in on the same doorbell.
+        if let Some(d) = &mut self.print_dialog {
+            got |= d.poll();
+        }
         // Media keys and playerctl. Parked rather than run: `execute` wants the
         // frame's `Input`, and the frame is what this wakeup is asking for.
         if let Some(actions) = self.mpris.as_mut().map(crate::mpris::Mpris::poll) {
@@ -2807,6 +2817,8 @@ impl App {
         self.edit = None;
         self.preview_bake = None;
         self.saveas = None;
+        // A print card is about the file it was opened on, like Save-as.
+        self.print_dialog = None;
         // The form's questions belong to the document that asked them, so a
         // half-typed answer does not follow the viewer to the next file.
         self.field_entry = None;
@@ -3066,6 +3078,7 @@ impl App {
                         | Command::SaveFrame
                         | Command::SaveFrameAs
                         | Command::SaveOverwrite
+                        | Command::Print
                         | Command::ToggleEdit
                         | Command::ToolPan
                         | Command::ToolArrow
@@ -3385,6 +3398,7 @@ impl App {
             Command::CopyImage => self.copy_image(),
             Command::CopyQuit => self.copy_quit(),
             Command::OpenFile => self.open_picker(),
+            Command::Print => self.open_print_dialog(),
             Command::CopyPath => self.copy_path(),
             // `d` means the trash and nothing else. It used to double as the
             // unsaved-edits discard while that question was up — and the
@@ -4326,6 +4340,10 @@ impl App {
             self.commit_save_as();
             return;
         }
+        if self.print_dialog.is_some() {
+            self.send_to_printer();
+            return;
+        }
         // A form field is the innermost thing that can be waiting for an
         // answer, and it lives in view mode where none of the rest of this
         // function applies (§6 M8).
@@ -5072,6 +5090,7 @@ impl App {
             && self.rename.is_none()
             && !self.help.open
             && self.saveas.is_none()
+            && self.print_dialog.is_none()
             // In edit mode only the hand is free: every other tool's press is
             // the start of an annotation.
             && (!self.edit_mode || self.edit.as_ref().is_some_and(|s| !s.tool.claims_drag()));
@@ -5163,7 +5182,11 @@ impl App {
         // there, which is the whole point of preview mode showing them — so
         // the modal has to be able to take the pointer with edit mode off.
         // Everything past its branch is genuinely edit-only.
-        if !self.edit_mode && self.saveas.is_none() && self.sigpad.is_none() {
+        if !self.edit_mode
+            && self.saveas.is_none()
+            && self.sigpad.is_none()
+            && self.print_dialog.is_none()
+        {
             return false;
         }
         // A scripted drag replaces the real pointer wholesale (§8).
@@ -5189,6 +5212,9 @@ impl App {
         }
         if self.saveas.is_some() {
             return self.save_as_pointer(area, &pointer, input.now);
+        }
+        if self.print_dialog.is_some() {
+            return self.print_dialog_pointer(area, &pointer);
         }
 
         // The chrome first: a click on the toolbar is not a click on the
@@ -6118,6 +6144,348 @@ impl App {
             .then(|| self.copy_block())
             .flatten();
         Some(d)
+    }
+
+    // ── Printing (`Ctrl`+`p`) ──────────────────────────────────────────────
+
+    /// Why there is nothing to put on paper, or `None` when there is.
+    ///
+    /// A picture, a page, a drawing and a frame of a clip print. A sound has
+    /// no picture at all; a model, a toolpath and a specimen sheet have one
+    /// only as a view the app composed, which `s` already writes out. Asked
+    /// by the key and by the menu, so the row is never offered for a file the
+    /// key would refuse.
+    fn print_refusal(&self) -> Option<&'static str> {
+        match self.view_kind() {
+            None => Some("Nothing to print yet"),
+            Some(DocKind::Audio) => Some("Nothing to print for audio"),
+            Some(DocKind::Font) => Some("Nothing to print for a font"),
+            Some(DocKind::Model)
+                if self.model.as_ref().is_some_and(|v| {
+                    matches!(v.scene.as_ref(), dlv_doc::model::Scene::Path(_))
+                }) =>
+            {
+                Some("Nothing to print for G-code")
+            }
+            Some(DocKind::Model) => Some("Nothing to print for a model"),
+            // A frame is pulled back out of the *file*, and a stream has none.
+            Some(DocKind::Video) if dv_media::is_stream_url(&self.path()) => {
+                Some("Nothing to print for a live stream")
+            }
+            Some(
+                DocKind::Still
+                | DocKind::AnimatedStill
+                | DocKind::Video
+                | DocKind::Pdf
+                | DocKind::Svg,
+            ) => None,
+        }
+    }
+
+    /// `Ctrl`+`p`: the Print card, for whatever is on screen.
+    ///
+    /// The only card up once it is: anything else that was asking a question
+    /// is put away first. A `Ctrl`+`p` cannot normally arrive while another
+    /// card has the keyboard — each one swallows it — but the menu and a debug
+    /// script both reach `execute` directly.
+    fn open_print_dialog(&mut self) {
+        if let Some(why) = self.print_refusal() {
+            self.toasts.notify(why, false);
+            return;
+        }
+        let path = self.path();
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        // A PDF whose pages have not been counted yet is still a PDF: it gets
+        // the Scale row, and a page list once it has pages to list.
+        let pdf = (self.view_kind() == Some(DocKind::Pdf)).then(|| {
+            self.vector
+                .as_ref()
+                .map(|v| (v.page_count(), v.page))
+                .unwrap_or((1, 0))
+        });
+        self.saveas = None;
+        self.rename = None;
+        self.sigpad = None;
+        self.menu = None;
+        if self.help.open {
+            self.help.close();
+        }
+        // What prints is what is on screen, so a half-typed text mark is
+        // committed rather than lost under the card — the signature card's
+        // rule, for the same reason.
+        if let Some(state) = &mut self.edit {
+            state.close_menus();
+            annotate::commit_text(state);
+            state.close_duration_field(true);
+        }
+        let waker = self.library.waker_handle();
+        self.print_dialog = Some(ui::printdialog::PrintDialog::open(
+            name,
+            pdf,
+            Arc::new(move || {
+                if let Some(w) = waker.get() {
+                    w();
+                }
+            }),
+        ));
+    }
+
+    /// What goes to the printer: the document on screen, gathered the way the
+    /// matching save gathers it — `save_edits`, `save_current_frame`,
+    /// `save_document`, `save_drawing_image`, `save_video_frame` — edits and
+    /// all. `None`, with the reason said, when there is nothing to send yet.
+    fn print_source(&mut self) -> Option<crate::export::PrintSource> {
+        use crate::export::PrintSource;
+
+        // Every save opens a session first (`execute`), and a print reads its
+        // document out of the same place. An untouched file's is empty, which
+        // prints the file as it is.
+        self.ensure_save_session();
+        let path = self.path();
+        let edit = self
+            .edit
+            .as_ref()
+            .filter(|s| s.path == path)
+            .map(|s| s.doc.clone())
+            .unwrap_or_default();
+        match self.view_kind()? {
+            DocKind::Still => {
+                let Some(frame) = self.library.still(&path).cloned() else {
+                    self.toasts.notify("Nothing to print yet", true);
+                    return None;
+                };
+                Some(PrintSource::Still { frame, edit })
+            }
+            // The frame the loop is on, as `save_current_frame` takes it: a
+            // gif prints as the picture you are looking at, not its first one.
+            DocKind::AnimatedStill => {
+                let Some(anim) = self.library.animation(&path).cloned() else {
+                    self.toasts.notify("Nothing to print yet", true);
+                    return None;
+                };
+                let index = self
+                    .anim
+                    .as_ref()
+                    .map(|a| anim.frame_at(a.elapsed(Instant::now())))
+                    .unwrap_or(0);
+                let Some(frame) = anim.frames.get(index) else {
+                    self.toasts.notify("Nothing to print yet", true);
+                    return None;
+                };
+                Some(PrintSource::Still {
+                    frame: Arc::new(Frame {
+                        width: anim.width,
+                        height: anim.height,
+                        rgba: frame.rgba.clone(),
+                        orientation: Orientation::Normal,
+                        kind: DocKind::Still,
+                    }),
+                    edit,
+                })
+            }
+            DocKind::Pdf => Some(PrintSource::Pdf { src: path, edit }),
+            DocKind::Svg => {
+                // The region that will be rendered, in the drawing's own
+                // units — the crop, if there is one — which is what the scale
+                // multiplies. A drawing whose tree has not loaded has no size
+                // yet, and a guess at one is a guess at the scale.
+                let Some(view_box) = self.vector.as_ref().map(|v| {
+                    v.info.view_box.unwrap_or_else(|| {
+                        let (w, h) = v.info.page_size(0);
+                        dlv_doc::edit::Rect {
+                            x0: 0.0,
+                            y0: 0.0,
+                            x1: w,
+                            y1: h,
+                        }
+                    })
+                }) else {
+                    self.toasts.notify("Nothing to print yet", true);
+                    return None;
+                };
+                let region = match edit.crop {
+                    Some(crop) => crop.clamped_to(view_box),
+                    None => view_box,
+                };
+                let scale = print_scale(Some((region.width(), region.height())));
+                Some(PrintSource::Svg {
+                    src: path,
+                    edit,
+                    scale,
+                })
+            }
+            // The playhead is read here, on the event loop, for
+            // `save_video_frame`'s reason: what prints is the frame that was
+            // showing when the key went down, with the marks visible then.
+            DocKind::Video => {
+                let Some((_, at)) = self.edit_clip() else {
+                    self.toasts.notify("Nothing to print yet", true);
+                    return None;
+                };
+                let mut edit = edit;
+                edit.annots.retain(|a| a.visible_at(Some(at)));
+                let Some((device, queue)) = self
+                    .gfx
+                    .as_ref()
+                    .map(|g| (g.device.clone(), g.queue.clone()))
+                else {
+                    self.toasts.notify("Nothing to print yet", true);
+                    return None;
+                };
+                Some(PrintSource::VideoFrame {
+                    src: path,
+                    at_us: at,
+                    edit,
+                    device,
+                    queue,
+                })
+            }
+            DocKind::Audio | DocKind::Model | DocKind::Font => None,
+        }
+    }
+
+    /// Enter on the Print card: hand the job to the save worker and put the
+    /// card away. Nothing at all while the card is not ready — no printer yet,
+    /// its options still on their way, a page range `lp` would refuse — which
+    /// is the same thing the greyed button says.
+    fn send_to_printer(&mut self) {
+        let Some(request) = self.print_dialog.as_ref().and_then(|d| d.request()) else {
+            return;
+        };
+        let name = request.title.clone();
+        let printer = request.printer.clone();
+        // The card stays up when there is nothing to send yet: `print_source`
+        // has said why, and the choices on it are still the ones to print with.
+        let Some(source) = self.print_source() else {
+            return;
+        };
+        self.print_dialog = None;
+        self.ensure_saver();
+        let Some(saver) = &mut self.saver else { return };
+        saver.submit(crate::export::Job::Print(Box::new(
+            crate::export::PrintJob {
+                source,
+                request,
+                display_name: name.clone(),
+            },
+        )));
+        // Sticky and cancellable like a save's, because until `lp` has it the
+        // job is a bake on the save worker like any other.
+        self.saving_toast(format!("Sending {name} to {printer}…"));
+    }
+
+    /// The pointer, while the Print card is up. Modal, like Save-as: clicks
+    /// land on it and on nothing else, a segment or an arrow acts on the
+    /// press, the button waits for a release over itself, and a click off the
+    /// card closes it.
+    fn print_dialog_pointer(&mut self, area: egui::Rect, pointer: &crate::edit::Pointer) -> bool {
+        use ui::printdialog::Target;
+
+        let Some(pos) = pointer.pos else { return true };
+        let Some(d) = &self.print_dialog else {
+            return true;
+        };
+        let target = ui::printdialog::hit(area, d, pos);
+        let covers = ui::printdialog::covers(area, d, pos);
+        let key = |t: Target| ui::editbar::Hit::ExportRow(ui::printdialog::hover_id(t));
+        self.bar_hot = target.map(key);
+        if covers {
+            self.cursor = Some(match target {
+                Some(Target::Range) => egui::CursorIcon::Text,
+                Some(_) => egui::CursorIcon::PointingHand,
+                None => egui::CursorIcon::Default,
+            });
+        }
+        if pointer.pressed {
+            // The field takes egui's own caret placement from the click, so it
+            // wears no press of its own.
+            if let Some(t) = target.filter(|t| *t != Target::Range) {
+                self.bar_press = Some((key(t), Instant::now(), false));
+            }
+            match target {
+                // The button commits on release, not on press — the press
+                // only moves the focus onto it, which is all `press` does
+                // with the button.
+                Some(t) => {
+                    if let Some(d) = &mut self.print_dialog {
+                        d.press(t);
+                    }
+                }
+                None if !covers => self.print_dialog = None,
+                None => {}
+            }
+        }
+        if pointer.released {
+            if let Some((pressed, _, _)) = self.bar_press.take() {
+                if target == Some(Target::Print) && pressed == key(Target::Print) {
+                    self.send_to_printer();
+                }
+            }
+        }
+        true
+    }
+
+    /// The Print card's own keyboard — `route_save_as`'s grammar. `↑`/`↓`
+    /// (and `Tab`) walk the rows, `←`/`→` move within one, Space presses
+    /// whatever is focused, Enter prints from anywhere, Esc closes.
+    ///
+    /// While the range field has the keyboard the arrows and Space are the
+    /// caret's, Esc steps back out to the row instead of closing the card, and
+    /// `↑`/`↓` leave the field for the next row — it is a one-line field, and
+    /// they have nothing to do in it.
+    fn route_print_dialog(&mut self, ctx: &egui::Context) {
+        use egui::Key;
+        use ui::printdialog::Stop;
+
+        let (down, up, left, right, space, enter, esc) = ctx.input(|i| {
+            (
+                i.key_pressed(Key::ArrowDown) || (i.key_pressed(Key::Tab) && !i.modifiers.shift),
+                i.key_pressed(Key::ArrowUp) || (i.key_pressed(Key::Tab) && i.modifiers.shift),
+                i.key_pressed(Key::ArrowLeft),
+                i.key_pressed(Key::ArrowRight),
+                i.key_pressed(Key::Space),
+                i.key_pressed(Key::Enter),
+                i.key_pressed(Key::Escape),
+            )
+        });
+        let Some(d) = &mut self.print_dialog else {
+            return;
+        };
+        let mut print = enter;
+        if d.typing {
+            if esc {
+                d.typing = false;
+                return;
+            }
+            if down || up {
+                d.step_focus(if down { 1 } else { -1 });
+            }
+        } else {
+            if esc {
+                self.print_dialog = None;
+                return;
+            }
+            if down {
+                d.step_focus(1);
+            } else if up {
+                d.step_focus(-1);
+            } else if left {
+                d.step_value(-1);
+            } else if right {
+                d.step_value(1);
+            } else if space {
+                match d.focus {
+                    Stop::Print => print = true,
+                    _ => d.step_value(1),
+                }
+            }
+        }
+        if print {
+            self.send_to_printer();
+        }
     }
 
     // ── Signatures (§6 M9) ─────────────────────────────────────────────────
@@ -7421,8 +7789,9 @@ impl App {
             return false;
         }
         saver.cancel_all();
-        // The worker answers with `Cancelled` and that is what writes the
-        // toast; saying so here as well would be two messages for one press.
+        // The worker answers with `Cancelled` (or `PrintCancelled`) and that
+        // is what writes the toast; saying so here as well would be two
+        // messages for one press.
         true
     }
 
@@ -7449,6 +7818,19 @@ impl App {
             return;
         }
         self.toasts.notify(done.message(), done.is_error());
+        // A print wrote nothing the app has to know about: no file to index,
+        // no edits it has made permanent, no session it has cleaned. The toast
+        // is the whole of it — and the same goes for one that failed or was
+        // called off, which must not disarm a pending `s o` or mark the
+        // session unsaved on the way out.
+        if matches!(
+            done,
+            crate::export::Done::Printed { .. }
+                | crate::export::Done::PrintFailed(_)
+                | crate::export::Done::PrintCancelled { .. }
+        ) {
+            return;
+        }
         // Cancelled is neither a save nor a failure: nothing was written, so
         // there is no file to re-read and no edit state to reconcile — but the
         // session is still dirty, because the save that would have cleaned it
@@ -8148,6 +8530,12 @@ impl App {
                 rows.push(Row::Separator);
                 rows.push(Row::Cmd(Command::Save, "Save a new version".into()));
                 rows.push(Row::Cmd(Command::SaveAs, "Save as…".into()));
+                // Beside Save as, and only where `Ctrl`+`p` would open the
+                // card: a row that answers with "nothing to print" is the menu
+                // offering something it does not have.
+                if self.print_refusal().is_none() {
+                    rows.push(Row::Cmd(Command::Print, "Print…".into()));
+                }
             }
         } else {
             rows.push(Row::Cmd(Command::ToggleEdit, "Edit…".into()));
@@ -8308,6 +8696,9 @@ impl App {
             return;
         }
         if self.saveas.take().is_some() {
+            return;
+        }
+        if self.print_dialog.take().is_some() {
             return;
         }
         if self.help.open {
@@ -8906,6 +9297,12 @@ impl App {
             self.route_save_as(ctx);
             return out;
         }
+        // The Print card, for the same reason: it has a field in it, and its
+        // arrows mean one thing per row.
+        if self.print_dialog.is_some() {
+            self.route_print_dialog(ctx);
+            return out;
+        }
         // The signature card, which has a field of *words* in it on one tab and
         // a canvas on the other — and is modal either way, so it reads its own
         // three keys and lets nothing through (§6 M9).
@@ -9334,6 +9731,7 @@ impl App {
         let modal_up = self.help.open
             || self.rename.is_some()
             || self.saveas.is_some()
+            || self.print_dialog.is_some()
             || self.sigpad.is_some()
             || self.nav_confirm.is_some();
         // **On a model the right button is the camera's**, so the menu cannot
@@ -9772,6 +10170,15 @@ impl App {
                 } else if !dialog.select(&arg) {
                     log::warn!("DLV_DEBUG_CMDS: unknown save-as format '{arg}'");
                 }
+            }
+        }
+        // `print=1-2` puts a page range in the card the step just opened —
+        // the one thing on it a command cannot reach. A later `confirm` is
+        // what prints, and only once the printers have answered.
+        if let Some(Step::Cmd(Command::Print, Some(range))) = &scripted {
+            let range = range.clone();
+            if let Some(dialog) = &mut self.print_dialog {
+                dialog.set_range(range);
             }
         }
 
@@ -11889,6 +12296,10 @@ impl App {
             self.draw_save_as(ui, &painter, area);
         }
 
+        if let Some(d) = &mut self.print_dialog {
+            ui::printdialog::draw(ui, &painter, area, d, &self.hovers);
+        }
+
         if self.sigpad.is_some() {
             self.draw_signature_pad(ui, &painter, area);
         }
@@ -12362,11 +12773,46 @@ fn push_oriented_quad(
         .extend_from_slice(&[idx, idx + 1, idx + 2, idx, idx + 2, idx + 3]);
 }
 
+/// The scale a drawing is rendered at for paper: enough that its long edge
+/// covers the long edge of an A4 sheet at 300 dpi, since it is about to be
+/// fitted to one — and never past what the rasterizer will make
+/// (`MAX_RASTER_SIDE`) or the export's own 16× ceiling.
+///
+/// `size` is the region that will be rendered, in the drawing's own units.
+/// Save-as's 2× default is a size for a screen: a 64-point icon printed at it
+/// is 128 pixels stretched across a page.
+fn print_scale(size: Option<(f32, f32)>) -> u32 {
+    /// A4's long edge, 297 mm, at 300 dpi — the longer of the two sheets
+    /// nearly every printer is loaded with, so Letter is covered too.
+    const LONG_EDGE_PX: f32 = 3508.0;
+    let (w, h) = size.unwrap_or((1.0, 1.0));
+    let long = w.max(h).max(1.0);
+    let ceiling = (dlv_doc::vector::MAX_RASTER_SIDE as f32 / long)
+        .floor()
+        .clamp(1.0, 16.0);
+    (LONG_EDGE_PX / long).ceil().clamp(1.0, ceiling) as u32
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
     use dlv_doc::AnimFrame;
+
+    /// A drawing prints at paper resolution, not at Save-as's screen one —
+    /// and a big one is never scaled past what the rasterizer will make.
+    #[test]
+    fn a_drawing_is_rendered_big_enough_for_paper() {
+        // An icon: as far as the export goes.
+        assert_eq!(print_scale(Some((64.0, 64.0))), 16);
+        // A 1000-unit drawing covers 3508 px at 4×.
+        assert_eq!(print_scale(Some((1000.0, 600.0))), 4);
+        // 3000 units would want 2×, and 2× is 6000 — under the limit.
+        assert_eq!(print_scale(Some((3000.0, 100.0))), 2);
+        // 5000 units at 2× is past 8192, so 1× it is.
+        assert_eq!(print_scale(Some((5000.0, 5000.0))), 1);
+        assert_eq!(print_scale(None), 16);
+    }
 
     /// The toast for a followed link names the site and not the path — a long
     /// query string is a notice wider than the window, and a long path is

@@ -65,6 +65,17 @@ pub enum Job {
     /// into ffmpeg. It carries the *scene* rather than pixels — the frames do
     /// not exist yet — and the app's device, because they are made on the GPU.
     Turntable(Box<TurntableJob>),
+    /// Paper (`Ctrl`+`p`): the bake, render or PDF write one of the jobs above
+    /// would do, into a temp file, and that file handed to `lp`. On this
+    /// worker for the same reason they are — a bake is a bake whoever asked
+    /// for it — and in the same queue, so a print asked for straight after a
+    /// save prints what the save wrote rather than racing it.
+    ///
+    /// It is the one job that leaves **nothing behind**: `lp` copies the file
+    /// into the spool before it exits and the temp file goes straight after.
+    /// So there is no destination to reserve a name for and nothing to fold
+    /// back into the folder's index.
+    Print(Box<PrintJob>),
 }
 
 impl Job {
@@ -82,6 +93,9 @@ impl Job {
             // file's name is a poor description of forty, and the message says
             // how many there were beside it.
             Job::PdfImages(j) => j.dests.first().map(|p| p.as_path()).unwrap_or(&j.src),
+            // A print has no destination on disk. What stands in for one is
+            // the name the toast and the log call it by — the source's.
+            Job::Print(j) => Path::new(&j.display_name),
         }
     }
 
@@ -91,6 +105,8 @@ impl Job {
     fn dests(&self) -> Vec<PathBuf> {
         match self {
             Job::PdfImages(j) => j.dests.clone(),
+            // Nothing written, so nothing claimed and nothing to index.
+            Job::Print(_) => Vec::new(),
             other => vec![other.dest().to_path_buf()],
         }
     }
@@ -113,8 +129,48 @@ impl Job {
             Job::VideoFrame(_) => false,
             // Nor is a turn of a model the model it turns.
             Job::Turntable(_) => false,
+            // A print writes no file at all.
+            Job::Print(_) => false,
         }
     }
+}
+
+/// One print: what goes on the paper, and the `lp` call that puts it there.
+pub struct PrintJob {
+    pub source: PrintSource,
+    pub request: crate::cups::LpRequest,
+    /// The source file's name — what the toast says was sent, and the stem
+    /// the temp file is named after.
+    pub display_name: String,
+}
+
+/// What a print bakes before `lp` sees it. Each variant is the matching save
+/// job's own fields, less the two a print decides for itself: the destination
+/// (a temp file) and the format (PNG, for anything that is pixels — lossless,
+/// and every CUPS image filter reads it).
+pub enum PrintSource {
+    /// A baked still — a photograph, or the frame an animation is on. The
+    /// pixels and document a [`StillJob`] would carry.
+    Still { frame: Arc<Frame>, edit: EditDoc },
+    /// A PDF. **An untouched one is handed to `lp` as itself** — it is already
+    /// exactly what would come out of a save. One with marks, fills or a crop
+    /// is written to a temp copy first, exactly as a [`PdfJob`] writes a save.
+    Pdf { src: PathBuf, edit: EditDoc },
+    /// A drawing, rendered the way an [`SvgImageJob`] renders one.
+    Svg {
+        src: PathBuf,
+        edit: EditDoc,
+        scale: u32,
+    },
+    /// One decoded frame of a clip, pulled out the way a [`VideoFrameJob`]
+    /// pulls it.
+    VideoFrame {
+        src: PathBuf,
+        at_us: i64,
+        edit: EditDoc,
+        device: egui_wgpu::wgpu::Device,
+        queue: egui_wgpu::wgpu::Queue,
+    },
 }
 
 /// One frame of a clip, saved as a picture.
@@ -280,6 +336,24 @@ pub enum Done {
     Cancelled {
         name: String,
     },
+    /// A print the scheduler took. Not an `Ok`: nothing was written that the
+    /// app has to know about, and "sent" is all that can honestly be said —
+    /// whether the paper comes out is the printer's business from here.
+    Printed {
+        name: String,
+        printer: String,
+        /// The queue's id for it (`brother-12`), when `lp` said one.
+        job_id: Option<String>,
+    },
+    /// A print that did not go. Not a `Failed`: a failed save leaves the
+    /// session it was meant to clean still dirty, but a print writes nothing
+    /// the app has to reconcile, so a failed one has nothing to undo either.
+    PrintFailed(String),
+    /// A print stopped before `lp` had it. Not a `Cancelled`, for the same
+    /// reason: the document is exactly as it was, and so is the session.
+    PrintCancelled {
+        name: String,
+    },
     Failed(String),
 }
 
@@ -321,12 +395,24 @@ impl Done {
                 format!("Saving {name}… {}%", (fraction * 100.0).round() as i32)
             }
             Done::Cancelled { name } => format!("Cancelled {name} — nothing was written"),
+            Done::Printed {
+                name,
+                printer,
+                job_id,
+            } => match job_id {
+                Some(id) => format!("Sent {name} to {printer} (job {id})"),
+                None => format!("Sent {name} to {printer}"),
+            },
+            Done::PrintFailed(e) => format!("Print failed: {e}"),
+            Done::PrintCancelled { name } => {
+                format!("Cancelled printing {name} — nothing was sent")
+            }
             Done::Failed(e) => format!("Save failed: {e}"),
         }
     }
 
     pub fn is_error(&self) -> bool {
-        matches!(self, Done::Failed(_))
+        matches!(self, Done::Failed(_) | Done::PrintFailed(_))
     }
 }
 
@@ -408,30 +494,33 @@ impl Saver {
                 // carry the whole set, and by then there is no job to ask.
                 let dests = job.dests();
                 let overwrite = job.overwrite();
+                // A print ends in its own `Done`s, failures included: the app
+                // must not read one as a save that did not happen.
+                let is_print = matches!(job, Job::Print(_));
                 let name = file_name(&dest);
                 // A cancel that arrives while this job is still queued costs
                 // nothing at all: it never starts.
                 if worker_cancel.is_cancelled(seq) {
-                    if done_tx.send((seq, Done::Cancelled { name })).is_err() {
+                    let done = if is_print {
+                        Done::PrintCancelled { name }
+                    } else {
+                        Done::Cancelled { name }
+                    };
+                    if done_tx.send((seq, done)).is_err() {
                         return;
                     }
                     waker();
                     continue;
                 }
                 let stop = worker_cancel.clone();
+                // Which printer took it and what it called the job — set only
+                // by a print, and what tells its `Ok` apart from a save's.
+                let mut printed: Option<(String, Option<String>)> = None;
                 let result: Result<Option<i64>, String> = match job {
-                    Job::Still(j) => save::save_cancellable(
-                        &j.dest,
-                        j.format,
-                        j.frame.width,
-                        j.frame.height,
-                        &j.frame.rgba,
-                        j.frame.orientation,
-                        &j.edit,
-                        &|| stop.is_cancelled(seq),
-                    )
-                    .map(|_| None)
-                    .map_err(|e| e.to_string()),
+                    Job::Still(j) => write_still(&j.dest, j.format, &j.frame, &j.edit, &|| {
+                        stop.is_cancelled(seq)
+                    })
+                    .map(|()| None),
                     Job::Animated(j) => {
                         // Every frame is a full bake and an encode, so this is
                         // the second job kind that has to count itself out
@@ -521,25 +610,23 @@ impl Saver {
                         .map(|_| None)
                         .map_err(|e| e.to_string())
                     }
-                    Job::VideoFrame(j) => {
-                        crate::videoexport::grab_frame(&j.src, j.at_us, &j.device, &j.queue)
-                            .and_then(|(w, h, rgba)| {
-                                save::save_cancellable(
-                                    &j.dest,
-                                    j.format,
-                                    w,
-                                    h,
-                                    &rgba,
-                                    // A decoded video frame is upright: rotation
-                                    // metadata in a container is M5's problem, and the
-                                    // preview does not apply one either.
-                                    dlv_doc::Orientation::Normal,
-                                    &j.edit,
-                                    &|| stop.is_cancelled(seq),
-                                )
-                                .map_err(|e| e.to_string())
-                            })
-                            .map(|_| None)
+                    Job::VideoFrame(j) => write_video_frame(
+                        &j.src,
+                        j.at_us,
+                        &j.device,
+                        &j.queue,
+                        j.format,
+                        &j.dest,
+                        &j.edit,
+                        &|| stop.is_cancelled(seq),
+                    )
+                    .map(|()| None),
+                    Job::Print(j) => {
+                        let printer = j.request.printer.clone();
+                        print(*j, &|| stop.is_cancelled(seq)).map(|job_id| {
+                            printed = Some((printer, job_id));
+                            None
+                        })
                     }
                     Job::Turntable(j) => {
                         // A turn is a hundred renders and an encode, so it
@@ -595,8 +682,21 @@ impl Saver {
                         .map(|o| o.snap_us)
                     }
                 };
-                let done = match result {
-                    Ok(snap_us) => {
+                let done = match (result, printed) {
+                    (Ok(_), Some((printer, job_id))) => {
+                        log::info!(
+                            "t+{:>6.1}ms  printed  {name} on {printer} as {} in {:.0}ms",
+                            crate::since_start_ms(),
+                            job_id.as_deref().unwrap_or("an unnamed job"),
+                            t.elapsed().as_secs_f32() * 1e3
+                        );
+                        Done::Printed {
+                            name,
+                            printer,
+                            job_id,
+                        }
+                    }
+                    (Ok(snap_us), None) => {
                         let bytes = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
                         log::info!(
                             "t+{:>6.1}ms  saved  {} ({bytes} bytes) in {:.0}ms",
@@ -616,13 +716,23 @@ impl Saver {
                     // A cancel unwinds through the same `Err` every real
                     // failure does — the two paths are told apart here, once,
                     // rather than by every writer growing a second return type.
-                    Err(e) if crate::videoexport::is_cancelled(&e) || e == "cancelled" => {
-                        log::info!("save {} cancelled", dest.display());
-                        Done::Cancelled { name }
+                    (Err(e), _) if crate::videoexport::is_cancelled(&e) || e == "cancelled" => {
+                        if is_print {
+                            log::info!("print {} cancelled", dest.display());
+                            Done::PrintCancelled { name }
+                        } else {
+                            log::info!("save {} cancelled", dest.display());
+                            Done::Cancelled { name }
+                        }
                     }
-                    Err(e) => {
-                        log::warn!("save {}: {e}", dest.display());
-                        Done::Failed(e)
+                    (Err(e), _) => {
+                        if is_print {
+                            log::warn!("print {}: {e}", dest.display());
+                            Done::PrintFailed(e)
+                        } else {
+                            log::warn!("save {}: {e}", dest.display());
+                            Done::Failed(e)
+                        }
                     }
                 };
                 if done_tx.send((seq, done)).is_err() {
@@ -764,6 +874,147 @@ impl Saver {
         }
         out
     }
+}
+
+/// The still bake and encode, into `dest` — the whole of a [`StillJob`], and
+/// the first half of a print of a picture.
+fn write_still(
+    dest: &Path,
+    format: Format,
+    frame: &Frame,
+    edit: &EditDoc,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(), String> {
+    save::save_cancellable(
+        dest,
+        format,
+        frame.width,
+        frame.height,
+        &frame.rgba,
+        frame.orientation,
+        edit,
+        cancelled,
+    )
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
+/// Pull one frame out of a clip and bake it into `dest` — the whole of a
+/// [`VideoFrameJob`], and the first half of a print of one.
+#[allow(clippy::too_many_arguments)] // a VideoFrameJob, unpacked: a print has no job struct to pass
+fn write_video_frame(
+    src: &Path,
+    at_us: i64,
+    device: &egui_wgpu::wgpu::Device,
+    queue: &egui_wgpu::wgpu::Queue,
+    format: Format,
+    dest: &Path,
+    edit: &EditDoc,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(), String> {
+    let (w, h, rgba) = crate::videoexport::grab_frame(src, at_us, device, queue)?;
+    save::save_cancellable(
+        dest,
+        format,
+        w,
+        h,
+        &rgba,
+        // A decoded video frame is upright: rotation metadata in a container
+        // is M5's problem, and the preview does not apply one either.
+        dlv_doc::Orientation::Normal,
+        edit,
+        cancelled,
+    )
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
+/// A print, start to finish: make the file `lp` is going to read, hand it
+/// over, and take the file away again however that went.
+///
+/// The temp file lives in a directory of this process's own under the system
+/// temp dir, named after the source (`photo.png` for `photo.jpg`), because the
+/// name is what `lp` would otherwise show in places the title does not reach.
+/// It goes the moment `lp` returns: by then the spool has its own copy, or
+/// there was never going to be one.
+fn print(job: PrintJob, cancelled: &dyn Fn() -> bool) -> Result<Option<String>, String> {
+    use std::os::unix::fs::DirBuilderExt;
+
+    let PrintJob {
+        source,
+        request,
+        display_name,
+    } = job;
+    if let PrintSource::Pdf { src, edit } = &source {
+        if edit.is_clean() {
+            // Already exactly what would be printed: nothing to write, and
+            // nothing to clean up.
+            if cancelled() {
+                return Err("cancelled".into());
+            }
+            return crate::cups::send(&request, src);
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("delightviewer-print-{}", std::process::id()));
+    // A render of a possibly private document must not sit world-readable in /tmp, even briefly.
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)
+        .map_err(|e| format!("{}: {e}", dir.display()))?;
+    let stem = Path::new(&display_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("print");
+    let ext = match source {
+        PrintSource::Pdf { .. } => "pdf",
+        _ => "png",
+    };
+    let temp = dir.join(format!("{stem}.{ext}"));
+    let written = match &source {
+        PrintSource::Still { frame, edit } => {
+            write_still(&temp, Format::Png, frame, edit, cancelled)
+        }
+        // A save's own write — `s` never flattens, so neither does this.
+        PrintSource::Pdf { src, edit } => {
+            dlv_doc::pdfsave::save_with(src, &temp, edit, dlv_doc::pdfsave::Options::default())
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        }
+        PrintSource::Svg { src, edit, scale } => {
+            dlv_doc::svgsave::export_image(src, edit, *scale, Format::Png, &temp, cancelled)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        }
+        PrintSource::VideoFrame {
+            src,
+            at_us,
+            edit,
+            device,
+            queue,
+        } => write_video_frame(
+            src,
+            *at_us,
+            device,
+            queue,
+            Format::Png,
+            &temp,
+            edit,
+            cancelled,
+        ),
+    };
+    // The last moment a cancel still means nothing happened: after `lp`, the
+    // job is the scheduler's.
+    let result = written.and_then(|()| match cancelled() {
+        true => Err("cancelled".to_string()),
+        false => crate::cups::send(&request, &temp),
+    });
+    let _ = std::fs::remove_file(&temp);
+    // Empty now — this worker prints one thing at a time — and the next print
+    // makes it again.
+    let _ = std::fs::remove_dir(&dir);
+    result
 }
 
 // ── The preview bake ────────────────────────────────────────────────────────
@@ -1146,6 +1397,154 @@ mod tests {
                 .unwrap_or_else(|| "nothing came back".into())
         );
         assert!(dest.exists());
+    }
+
+    #[test]
+    fn a_print_says_where_it_went() {
+        let done = Done::Printed {
+            name: "photo.jpg".into(),
+            printer: "brother".into(),
+            job_id: Some("brother-12".into()),
+        };
+        assert_eq!(done.message(), "Sent photo.jpg to brother (job brother-12)");
+        assert!(!done.is_error());
+        let done = Done::Printed {
+            name: "photo.jpg".into(),
+            printer: "brother".into(),
+            job_id: None,
+        };
+        assert_eq!(done.message(), "Sent photo.jpg to brother");
+    }
+
+    /// A print that did not go says so as a print, not as a save.
+    #[test]
+    fn a_print_that_did_not_go_says_so() {
+        let done = Done::PrintFailed("lp: no such printer".into());
+        assert_eq!(done.message(), "Print failed: lp: no such printer");
+        assert!(done.is_error());
+        let done = Done::PrintCancelled {
+            name: "photo.jpg".into(),
+        };
+        assert_eq!(
+            done.message(),
+            "Cancelled printing photo.jpg — nothing was sent"
+        );
+        assert!(!done.is_error());
+    }
+
+    /// Prints through the real worker, one after another — they share the
+    /// process's temp directory, so they are one test rather than several
+    /// that could race each other for it. `lp` is never reached: a test build
+    /// is always a dry run (`cups::send`).
+    #[test]
+    fn a_print_is_baked_sent_and_leaves_nothing_behind() {
+        let mut saver = Saver::new(Arc::new(|| {}));
+        let request = crate::cups::LpRequest {
+            printer: "brother".into(),
+            copies: 1,
+            pages: None,
+            page_size: Some("Letter".into()),
+            orientation: crate::cups::Orientation::Auto,
+            fit_to_page: true,
+            color_model: None,
+            duplex: None,
+            quality: None,
+            title: "shot.png".into(),
+        };
+        let wait = |saver: &mut Saver| {
+            let deadline = Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                let results: Vec<Done> = saver
+                    .poll()
+                    .into_iter()
+                    .filter(|d| !matches!(d, Done::Progress { .. }))
+                    .collect();
+                if !results.is_empty() || Instant::now() > deadline {
+                    return results;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+
+        // A still: baked to a temp PNG, sent, and the PNG gone again.
+        saver.submit(Job::Print(Box::new(PrintJob {
+            source: PrintSource::Still {
+                frame: Arc::new(Frame {
+                    width: 8,
+                    height: 8,
+                    rgba: [90u8, 90, 90, 255].repeat(8 * 8),
+                    orientation: dlv_doc::Orientation::Normal,
+                    kind: dlv_doc::DocKind::Still,
+                }),
+                edit: EditDoc::default(),
+            },
+            request: request.clone(),
+            display_name: "shot.png".into(),
+        })));
+        let results = wait(&mut saver);
+        assert_eq!(results.len(), 1);
+        assert!(
+            matches!(
+                &results[0],
+                Done::Printed { name, printer, job_id }
+                    if name == "shot.png" && printer == "brother" && job_id.as_deref() == Some("dry-run")
+            ),
+            "{}",
+            results[0].message()
+        );
+        let dir = std::env::temp_dir().join(format!("delightviewer-print-{}", std::process::id()));
+        assert!(!dir.join("shot.png").exists(), "the temp file outlived lp");
+        assert!(!saver.is_busy());
+        // Nothing was reserved, so nothing is still claimed.
+        assert!(saver.claimed().is_empty());
+
+        // An untouched PDF goes to `lp` as itself — nothing is opened or
+        // written, which is why a path that is not there still prints here.
+        saver.submit(Job::Print(Box::new(PrintJob {
+            source: PrintSource::Pdf {
+                src: PathBuf::from("/nonexistent/doc.pdf"),
+                edit: EditDoc::default(),
+            },
+            request: request.clone(),
+            display_name: "doc.pdf".into(),
+        })));
+        let results = wait(&mut saver);
+        assert!(
+            matches!(&results[0], Done::Printed { name, .. } if name == "doc.pdf"),
+            "{}",
+            results[0].message()
+        );
+
+        // …and an edited one is written first, through the save's own path —
+        // which fails, here, on the same missing file a save would.
+        let mut edit = EditDoc::default();
+        edit.crop = Some(dlv_doc::edit::Rect {
+            x0: 0.0,
+            y0: 0.0,
+            x1: 100.0,
+            y1: 100.0,
+        });
+        saver.submit(Job::Print(Box::new(PrintJob {
+            source: PrintSource::Pdf {
+                src: PathBuf::from("/nonexistent/doc.pdf"),
+                edit,
+            },
+            request,
+            display_name: "doc.pdf".into(),
+        })));
+        let results = wait(&mut saver);
+        assert!(
+            matches!(&results[0], Done::PrintFailed(_)),
+            "{}",
+            results[0].message()
+        );
+        assert!(results[0].is_error());
+        assert!(
+            results[0].message().starts_with("Print failed:"),
+            "{}",
+            results[0].message()
+        );
+        assert!(!dir.join("doc.pdf").exists());
     }
 
     /// Two saves in a row, before either finishes, must not both be `-v1`.

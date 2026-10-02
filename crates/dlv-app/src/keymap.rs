@@ -646,6 +646,23 @@ impl Keymap {
             }],
             Command::CopyQuit,
         );
+        // `Ctrl`+`p` is what every application on the machine means by
+        // "print", so it is the one key this gets. Global, because a page is
+        // printed from wherever it is being read — preview, edit mode, a
+        // PDF's own context — and plain `p` is already two other things (the
+        // pen, and `s p`'s PNG), neither of which a `Ctrl` can be mistaken for.
+        reg(
+            Global,
+            vec![Chord {
+                mods: Mods {
+                    ctrl: true,
+                    shift: false,
+                    alt: false,
+                },
+                key: Key::P,
+            }],
+            Command::Print,
+        );
         reg(
             Global,
             vec![Chord {
@@ -1518,6 +1535,39 @@ mod tests {
             km.binding_label(Command::SaveOverwrite).as_deref(),
             Some("Ctrl+s")
         );
+        assert_eq!(km.binding_label(Command::Print).as_deref(), Some("Ctrl+p"));
+    }
+
+    /// `Ctrl`+`p` prints from every context a document can be read in, and
+    /// takes nothing from the plain `p` it shares a key with.
+    #[test]
+    fn ctrl_p_prints_everywhere_and_plain_p_is_untouched() {
+        let km = Keymap::default_bindings();
+        let ctrl_p = Chord {
+            mods: Mods {
+                ctrl: true,
+                shift: false,
+                alt: false,
+            },
+            key: Key::P,
+        };
+        for ctxs in [
+            vec![Context::View, Context::Global],
+            vec![Context::Edit, Context::View, Context::Global],
+            vec![Context::Pdf, Context::View, Context::Global],
+            vec![Context::Edit, Context::Pdf, Context::View, Context::Global],
+        ] {
+            assert_eq!(
+                km.lookup(&ctxs, &[], ctrl_p),
+                Lookup::Match(Command::Print),
+                "{ctxs:?}"
+            );
+            assert_eq!(
+                km.lookup(&ctxs, &[], Chord::plain(Key::P)),
+                Lookup::Match(Command::ToolPen),
+                "{ctxs:?}"
+            );
+        }
     }
 
     /// `z` is fit-to-window with no argument about it, whatever `0` is busy

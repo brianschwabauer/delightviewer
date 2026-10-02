@@ -217,6 +217,10 @@ commands! {
 
     // File operations (§5, §6 M1).
     OpenFile,         "open-file",        "Open a file…",              File;
+    // Paper, through CUPS (`cups.rs`). A card of its own rather than a save
+    // format: the questions — which printer, how many, which pages, what
+    // paper — are about the printer, and none of them is a question `s` asks.
+    Print,            "print",            "Print…",                    File;
     CopyImage,        "copy-image",       "Copy image to clipboard",   File;
     // Enter, and only in a stdin screenshot session (§the screenshot pipe):
     // the satty muscle memory — accept what is on screen, edits baked in, put

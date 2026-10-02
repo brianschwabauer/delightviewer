@@ -48,6 +48,8 @@ Optional, each degrading to a missing feature rather than a failure:
 - The `ffmpeg` **CLI** for video export and the model turntable export.
 - `wl-clipboard` (`wl-copy`) for copy-image and copy-path.
 - `gio` for `d` (trash) and its undo.
+- CUPS's client tools (`lpstat`, `lpoptions`, `lp`) for `Ctrl+p` — the viewer
+  prints to whatever printers CUPS already has set up.
 - An XDG desktop portal implementing `org.freedesktop.portal.Desktop`
   `FileChooser.OpenFile`, for `o` — the viewer never draws a picker of its own.
 - A **session bus**, for MPRIS — see below.
@@ -262,6 +264,7 @@ The most-used bindings:
 | `b e h p t` | box, ellipse, highlight, pen, text |
 | `s` | save prefix — `s s` saves a new version, and the card lists the rest |
 | `Ctrl+s` | overwrite in place |
+| `Ctrl+p` | print — printer, copies, pages, paper, two-sided; what prints is what is on screen, edits included |
 
 Press `?` in the app for the complete, always-current map — the overlay is
 generated from the live keymap, so it shows your overrides rather than these

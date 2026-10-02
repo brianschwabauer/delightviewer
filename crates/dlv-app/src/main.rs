@@ -8,6 +8,7 @@
 mod app;
 mod chapters;
 mod command;
+mod cups;
 mod dbus;
 mod edit;
 mod export;
