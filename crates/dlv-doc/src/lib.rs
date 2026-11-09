@@ -67,6 +67,7 @@ pub mod model;
 pub mod naming;
 pub(crate) mod par;
 pub mod pdfsave;
+pub mod printpdf;
 pub mod raw;
 pub mod save;
 pub mod signature;
