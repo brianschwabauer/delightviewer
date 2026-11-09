@@ -669,6 +669,18 @@ impl PrintDialog {
         }
     }
 
+    /// Whether a PDF's pages should be drawn in grey: greyscale was chosen,
+    /// or the printer's colour modes are all grey ones. A printer whose
+    /// options could not be read is drawn for in colour, which every printer
+    /// can print.
+    fn grey(&self) -> bool {
+        if self.colour_values().is_some() {
+            return !self.colour;
+        }
+        self.option("ColorModel")
+            .is_some_and(|o| !o.values.is_empty() && o.values.iter().all(|v| is_grey(v)))
+    }
+
     /// The `lp` call the card describes, once it is [`ready`](Self::ready).
     pub fn request(&self) -> Option<LpRequest> {
         if !self.ready() {
@@ -697,6 +709,7 @@ impl PrintDialog {
             color_model: self
                 .colour_values()
                 .map(|(grey, colour)| if self.colour { colour } else { grey }),
+            grey: self.grey(),
             duplex: (duplex.len() > 1)
                 .then(|| duplex.get(self.duplex).map(|(v, _)| v.to_string()))
                 .flatten(),

@@ -937,24 +937,20 @@ fn write_video_frame(
 /// name is what `lp` would otherwise show in places the title does not reach.
 /// It goes the moment `lp` returns: by then the spool has its own copy, or
 /// there was never going to be one.
+///
+/// **A PDF is never handed over as itself.** Its pages are drawn by pdfium,
+/// as the viewer draws them, into a PDF of pictures ([`print_pages`]), so
+/// what comes out of the printer is what was on screen whatever CUPS's own
+/// PDF code can read (`dlv_doc::printpdf` says why that matters). An edited
+/// one is written first, through the save's own path, and drawn from that.
 fn print(job: PrintJob, cancelled: &dyn Fn() -> bool) -> Result<Option<String>, String> {
     use std::os::unix::fs::DirBuilderExt;
 
     let PrintJob {
         source,
-        request,
+        mut request,
         display_name,
     } = job;
-    if let PrintSource::Pdf { src, edit } = &source {
-        if edit.is_clean() {
-            // Already exactly what would be printed: nothing to write, and
-            // nothing to clean up.
-            if cancelled() {
-                return Err("cancelled".into());
-            }
-            return crate::cups::send(&request, src);
-        }
-    }
     let dir = std::env::temp_dir().join(format!("delightviewer-print-{}", std::process::id()));
     // A render of a possibly private document must not sit world-readable in /tmp, even briefly.
     std::fs::DirBuilder::new()
@@ -972,15 +968,30 @@ fn print(job: PrintJob, cancelled: &dyn Fn() -> bool) -> Result<Option<String>, 
         _ => "png",
     };
     let temp = dir.join(format!("{stem}.{ext}"));
+    // The edited copy a PDF's pages are drawn from, removed with the rest.
+    let mut edited: Option<PathBuf> = None;
     let written = match &source {
         PrintSource::Still { frame, edit } => {
             write_still(&temp, Format::Png, frame, edit, cancelled)
         }
-        // A save's own write — `s` never flattens, so neither does this.
         PrintSource::Pdf { src, edit } => {
-            dlv_doc::pdfsave::save_with(src, &temp, edit, dlv_doc::pdfsave::Options::default())
-                .map(|_| ())
-                .map_err(|e| e.to_string())
+            let from = match edit.is_clean() {
+                true => Ok(src.clone()),
+                // A save's own write — `s` never flattens, so neither does this.
+                false => {
+                    let copy = dir.join(format!("{stem}-edited.pdf"));
+                    edited = Some(copy.clone());
+                    dlv_doc::pdfsave::save_with(
+                        src,
+                        &copy,
+                        edit,
+                        dlv_doc::pdfsave::Options::default(),
+                    )
+                    .map(|_| copy)
+                    .map_err(|e| e.to_string())
+                }
+            };
+            from.and_then(|from| print_pages(&from, &temp, &mut request, cancelled))
         }
         PrintSource::Svg { src, edit, scale } => {
             dlv_doc::svgsave::export_image(src, edit, *scale, Format::Png, &temp, cancelled)
@@ -1011,10 +1022,47 @@ fn print(job: PrintJob, cancelled: &dyn Fn() -> bool) -> Result<Option<String>, 
         false => crate::cups::send(&request, &temp),
     });
     let _ = std::fs::remove_file(&temp);
+    if let Some(edited) = edited {
+        let _ = std::fs::remove_file(edited);
+    }
     // Empty now — this worker prints one thing at a time — and the next print
     // makes it again.
     let _ = std::fs::remove_dir(&dir);
     result
+}
+
+/// The dots a PDF's pages are drawn at: 600, the resolution of the laser
+/// printers this is for, and 300 for a draft, which is what a draft is for.
+fn print_dpi(quality: Option<&str>) -> f32 {
+    match quality {
+        Some(q) if q.eq_ignore_ascii_case("draft") => 300.0,
+        _ => 600.0,
+    }
+}
+
+/// Draw `from`'s pages into `out` for the printer: the pages `request`
+/// names, or all of them, in grey when it says grey. The page list is taken
+/// off the request, since `out` holds those pages and no others, and a list
+/// `lp` read again would count into the wrong ones.
+fn print_pages(
+    from: &Path,
+    out: &Path,
+    request: &mut crate::cups::LpRequest,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(), String> {
+    // The dialog checked the list against the page count; the drawing checks
+    // every page it is asked for again.
+    let pages = request
+        .pages
+        .take()
+        .map(|list| crate::cups::page_list(&list, usize::MAX));
+    let raster = dlv_doc::printpdf::Raster {
+        dpi: print_dpi(request.quality.as_deref()),
+        grey: request.grey,
+    };
+    dlv_doc::printpdf::write(from, out, pages.as_deref(), raster, cancelled)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
 // ── The preview bake ────────────────────────────────────────────────────────
@@ -1432,6 +1480,41 @@ mod tests {
         assert!(!done.is_error());
     }
 
+    /// A one-page letter PDF whose page draws `content`, with a correct
+    /// cross-reference table.
+    fn tiny_pdf(content: &str) -> Vec<u8> {
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >>".to_string(),
+            format!(
+                "<< /Length {} >>\nstream\n{content}\nendstream",
+                content.len() + 1
+            ),
+        ];
+        let mut out = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, body) in objects.iter().enumerate() {
+            offsets.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", i + 1).as_bytes());
+        }
+        let xref = out.len();
+        out.extend_from_slice(
+            format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+        );
+        for offset in offsets {
+            out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+                objects.len() + 1
+            )
+            .as_bytes(),
+        );
+        out
+    }
+
     /// Prints through the real worker, one after another — they share the
     /// process's temp directory, so they are one test rather than several
     /// that could race each other for it. `lp` is never reached: a test build
@@ -1447,6 +1530,7 @@ mod tests {
             orientation: crate::cups::Orientation::Auto,
             fit_to_page: true,
             color_model: None,
+            grey: true,
             duplex: None,
             quality: None,
             title: "shot.png".into(),
@@ -1498,8 +1582,8 @@ mod tests {
         // Nothing was reserved, so nothing is still claimed.
         assert!(saver.claimed().is_empty());
 
-        // An untouched PDF goes to `lp` as itself — nothing is opened or
-        // written, which is why a path that is not there still prints here.
+        // A PDF is drawn before it is sent, edited or not, so one that is
+        // not there fails here rather than reaching `lp`.
         saver.submit(Job::Print(Box::new(PrintJob {
             source: PrintSource::Pdf {
                 src: PathBuf::from("/nonexistent/doc.pdf"),
@@ -1510,10 +1594,35 @@ mod tests {
         })));
         let results = wait(&mut saver);
         assert!(
-            matches!(&results[0], Done::Printed { name, .. } if name == "doc.pdf"),
+            matches!(&results[0], Done::PrintFailed(_)),
             "{}",
             results[0].message()
         );
+
+        // One that is there is drawn and sent, and its pictures are gone
+        // again — where this machine has pdfium to draw with.
+        let real = tempfile::tempdir().expect("tempdir");
+        let page = "q 0 0 0 rg 72 72 200 200 re f Q";
+        let pdf = real.path().join("square.pdf");
+        std::fs::write(&pdf, tiny_pdf(page)).expect("write a pdf");
+        saver.submit(Job::Print(Box::new(PrintJob {
+            source: PrintSource::Pdf {
+                src: pdf,
+                edit: EditDoc::default(),
+            },
+            request: crate::cups::LpRequest {
+                pages: Some("1".into()),
+                ..request.clone()
+            },
+            display_name: "square.pdf".into(),
+        })));
+        let results = wait(&mut saver);
+        match &results[0] {
+            Done::Printed { name, .. } => assert_eq!(name, "square.pdf"),
+            Done::PrintFailed(e) => assert!(e.contains("libpdfium"), "{e}"),
+            other => panic!("{}", other.message()),
+        }
+        assert!(!dir.join("square.pdf").exists(), "the pictures outlived lp");
 
         // …and an edited one is written first, through the save's own path —
         // which fails, here, on the same missing file a save would.

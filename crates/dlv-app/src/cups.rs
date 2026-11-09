@@ -80,6 +80,10 @@ pub struct LpRequest {
     pub orientation: Orientation,
     pub fit_to_page: bool,
     pub color_model: Option<String>,
+    /// Draw a PDF's pages in grey (`dlv_doc::printpdf`): the printer has no
+    /// colour, or greyscale was chosen. Not an `lp` option — it is how the
+    /// pictures `lp` is handed are made.
+    pub grey: bool,
     pub duplex: Option<String>,
     pub quality: Option<String>,
     /// The source file's name — what the queue shows, rather than the temp
@@ -398,6 +402,31 @@ pub fn pages_arg(s: &str) -> String {
     s.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
+/// The pages a list [`validate_pages`] accepted names, zero-based and in the
+/// order typed — what a PDF's pictures are drawn for, so only those pages are
+/// drawn. A piece that does not read as pages is skipped rather than guessed
+/// at; the dialog never lets one through.
+pub fn page_list(s: &str, page_count: usize) -> Vec<usize> {
+    let page = |t: &str| {
+        t.trim()
+            .parse::<usize>()
+            .ok()
+            .filter(|n| (1..=page_count).contains(n))
+    };
+    let mut out = Vec::new();
+    for part in s.split(',') {
+        match part.split_once('-') {
+            Some((a, b)) => {
+                if let (Some(a), Some(b)) = (page(a), page(b)) {
+                    out.extend((a..=b).map(|n| n - 1));
+                }
+            }
+            None => out.extend(page(part).map(|n| n - 1)),
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -519,6 +548,7 @@ OutputBin/OutputBin: *FaceDown\n";
             orientation: Orientation::Auto,
             fit_to_page: false,
             color_model: None,
+            grey: false,
             duplex: None,
             quality: None,
             title: "photo.jpg".into(),
@@ -638,6 +668,15 @@ OutputBin/OutputBin: *FaceDown\n";
             ..request()
         };
         assert_eq!(argv(&req, "/tmp/a.png")[3], "99");
+    }
+
+    /// The pages a list names, counted from zero, in the order typed.
+    #[test]
+    fn a_page_list_names_its_pages_from_zero() {
+        assert_eq!(page_list("1-3,5", 6), vec![0, 1, 2, 4]);
+        assert_eq!(page_list(" 2 , 1 ", 3), vec![1, 0]);
+        assert_eq!(page_list("4", 4), vec![3]);
+        assert!(page_list("9", 4).is_empty());
     }
 
     #[test]
