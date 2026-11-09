@@ -264,7 +264,7 @@ The most-used bindings:
 | `b e h p t` | box, ellipse, highlight, pen, text |
 | `s` | save prefix — `s s` saves a new version, and the card lists the rest |
 | `Ctrl+s` | overwrite in place |
-| `Ctrl+p` | print — printer, copies, pages, paper, two-sided; what prints is what is on screen, edits included |
+| `Ctrl+p` | print — printer, copies, pages, paper, two-sided; actual size unless Fit page is chosen; a PDF's pages are drawn as they are on screen, edits included, and the printer gets those pictures |
 
 Press `?` in the app for the complete, always-current map — the overlay is
 generated from the live keymap, so it shows your overrides rather than these

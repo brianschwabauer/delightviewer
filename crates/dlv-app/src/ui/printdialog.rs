@@ -4,7 +4,9 @@
 //! **Save-as's grammar, kept and shrunk** (`ui::saveas` says why each rule is
 //! there). `↑`/`↓` walk the rows and wrap, `←`/`→` move within the focused
 //! one, Enter prints from anywhere on the card, Esc closes it, and every row
-//! is a mouse target as well as a keyboard one. Rows that would do nothing are
+//! is a mouse target as well as a keyboard one — the ✕ in the corner too,
+//! which is Esc as a thing to click. The keys are not written on the card:
+//! the button and the ✕ say what there is to do. Rows that would do nothing are
 //! not drawn: no Pages row for a picture or a one-page PDF, no Scale row for
 //! anything that is not a PDF (a picture always fits the page), no Colour row
 //! on a printer that only has grey, no Duplex row on one that cannot turn the
@@ -53,8 +55,8 @@ const ROW_GAP: f32 = 8.0;
 /// The footnote's band, between the last row and the button: the line, and
 /// clear air under it — a hint resting on the button reads as part of it.
 const NOTE_H: f32 = 28.0;
-/// The message and its footnote, on a card with no rows yet.
-const MESSAGE_H: f32 = 42.0;
+/// The message, on a card with no rows yet.
+const MESSAGE_H: f32 = 24.0;
 const BTN_H: f32 = 34.0;
 /// The button's corner, and — with [`PAD`] added — the card's own: the button
 /// sits in the card's bottom corners with the same margin on every side, so
@@ -64,6 +66,12 @@ const PANEL_ROUNDING: u8 = BTN_ROUNDING + PAD as u8;
 const SEG_ROUNDING: u8 = 9;
 /// A cycler's two arrows.
 const ARROW_W: f32 = 30.0;
+/// The ✕'s box, its grab margin and its hover wash — Save-as's
+/// (`ui::saveas`'s `CLOSE`, `CLOSE_GRAB` and `CLOSE_WASH` say why each is the
+/// size it is).
+const CLOSE: f32 = TITLE_LINE;
+const CLOSE_GRAB: f32 = 6.0;
+const CLOSE_WASH: f32 = 3.5;
 /// The page-range field, and the gap between it and the Pages segments.
 const FIELD_W: f32 = 100.0;
 const FIELD_GAP: f32 = 8.0;
@@ -73,7 +81,6 @@ const FOCUS: Color32 = Color32::from_rgb(96, 124, 172);
 const PLATE: Color32 = Color32::from_rgb(26, 26, 32);
 const EDGE: Color32 = Color32::from_rgb(56, 56, 66);
 const INERT: Color32 = Color32::from_rgb(78, 78, 88);
-const HINT: Color32 = Color32::from_rgb(104, 104, 116);
 const BAD_EDGE: Color32 = Color32::from_rgb(152, 112, 112);
 
 /// One row of the card — a stop on the vertical walk.
@@ -147,14 +154,18 @@ pub enum Target {
     /// The page-range field.
     Range,
     Print,
+    /// The ✕ in the title's corner: Esc.
+    Close,
 }
 
 impl Target {
-    pub fn stop(self) -> Stop {
+    /// The row a press on this lands on. The ✕ is on none of them.
+    pub fn stop(self) -> Option<Stop> {
         match self {
-            Target::Step(stop, _) | Target::Seg(stop, _) => stop,
-            Target::Range => Stop::Pages,
-            Target::Print => Stop::Print,
+            Target::Step(stop, _) | Target::Seg(stop, _) => Some(stop),
+            Target::Range => Some(Stop::Pages),
+            Target::Print => Some(Stop::Print),
+            Target::Close => None,
         }
     }
 }
@@ -169,6 +180,7 @@ pub fn hover_id(target: Target) -> usize {
         Target::Seg(stop, i) => BASE + stop as usize * 8 + i.min(7),
         Target::Range => BASE + 96,
         Target::Print => BASE + 97,
+        Target::Close => BASE + 98,
     }
 }
 
@@ -208,7 +220,8 @@ pub struct PrintDialog {
     pub typing: bool,
     paper: usize,
     pub orientation: Orientation,
-    /// Fit the page to the paper (a PDF's Scale row). Pictures always fit.
+    /// Fit the page to the paper (a PDF's Scale row; off, actual size, to
+    /// start with). Pictures always fit.
     pub fit: bool,
     colour: bool,
     duplex: usize,
@@ -258,7 +271,10 @@ impl PrintDialog {
             typing: false,
             paper: 0,
             orientation: Orientation::Auto,
-            fit: true,
+            // Actual size: a PDF is almost always laid out for the paper
+            // already, and fitting it shrinks every page a little for the
+            // printer's margins.
+            fit: false,
             colour: true,
             duplex: 0,
             quality: 0,
@@ -560,7 +576,9 @@ impl PrintDialog {
     /// row of alternatives is one decision, so a segment acts on the press —
     /// Save-as's rule — and the button waits for the release (the app's).
     pub fn press(&mut self, target: Target) {
-        self.focus = target.stop();
+        if let Some(stop) = target.stop() {
+            self.focus = stop;
+        }
         self.typing = false;
         match target {
             Target::Step(stop, delta) => {
@@ -576,7 +594,7 @@ impl PrintDialog {
             Target::Seg(Stop::Colour, i) => self.colour = i == 0,
             Target::Seg(Stop::Duplex, i) => self.duplex = i,
             Target::Seg(Stop::Quality, i) => self.quality = i,
-            Target::Seg(..) | Target::Print => {}
+            Target::Seg(..) | Target::Print | Target::Close => {}
             Target::Range => self.typing = true,
         }
     }
@@ -650,22 +668,22 @@ impl PrintDialog {
     }
 
     /// The line between the rows and the button, and its colour: what is
-    /// wrong with the card, else what it is still waiting for, else what the
-    /// keys do. A printer whose settings could not be read is said here
-    /// rather than left to look like one with nothing to choose.
-    fn footnote(&self) -> (String, Color32) {
+    /// wrong with the card, else what it is still waiting for — and nothing
+    /// once it is ready. A printer whose settings could not be read is said
+    /// here rather than left to look like one with nothing to choose.
+    fn footnote(&self) -> Option<(String, Color32)> {
         if let Some(e) = self.error() {
-            return (e, DANGER);
+            return Some((e, DANGER));
         }
         let printer = self.printer_name().unwrap_or("the printer");
         let unread = self.option_errors.iter().any(|(n, _)| n == printer);
         match self.current_options() {
-            None => (format!("Reading {printer}’s settings…"), TEXT_DIM),
-            Some(_) if unread => (
+            None => Some((format!("Reading {printer}’s settings…"), TEXT_DIM)),
+            Some(_) if unread => Some((
                 format!("Couldn't read {printer}'s settings — printing on its defaults"),
                 TEXT_DIM,
-            ),
-            Some(_) => ("Enter to print · Esc to cancel".to_string(), HINT),
+            )),
+            Some(_) => None,
         }
     }
 
@@ -746,6 +764,8 @@ pub struct Layout {
     /// Where the footnote goes — or, on a card with no rows, the message.
     pub note: egui::Pos2,
     pub button: Option<Rect>,
+    /// The ✕, in the title line's right end.
+    pub close: Rect,
 }
 
 pub fn layout(area: Rect, d: &PrintDialog) -> Layout {
@@ -795,6 +815,10 @@ pub fn layout(area: Rect, d: &PrintDialog) -> Layout {
             Vec2::new(WIDTH - PAD * 2.0, BTN_H),
         )
     });
+    let close = Rect::from_min_size(
+        egui::pos2(panel.right() - PAD - CLOSE, panel.top() + PAD),
+        Vec2::splat(CLOSE),
+    );
     Layout {
         panel,
         header_y,
@@ -802,6 +826,7 @@ pub fn layout(area: Rect, d: &PrintDialog) -> Layout {
         field,
         note: egui::pos2(x, y + 3.0),
         button,
+        close,
     }
 }
 
@@ -832,6 +857,9 @@ fn arrows(ctrl: Rect) -> (Rect, Rect) {
 /// What `pos` is over, if anything.
 pub fn hit(area: Rect, d: &PrintDialog, pos: egui::Pos2) -> Option<Target> {
     let l = layout(area, d);
+    if l.close.expand(CLOSE_GRAB).contains(pos) {
+        return Some(Target::Close);
+    }
     if l.button.is_some_and(|b| b.contains(pos)) {
         // A greyed button is no target: no pointing hand and no hover for a
         // click that would do nothing, as Enter would do nothing.
@@ -896,7 +924,7 @@ pub fn draw(
         TEXT,
     );
     let name_x = title_x + text_width(painter, "Print", TITLE_SIZE) + 8.0;
-    let room = l.panel.right() - PAD - name_x;
+    let room = l.close.left() - 8.0 - name_x;
     painter.text(
         egui::pos2(name_x, l.header_y + 1.0),
         Align2::LEFT_CENTER,
@@ -935,18 +963,20 @@ pub fn draw(
             }
         }
         draw_field(ui, painter, &l, d, hovers);
-        let (note, colour) = d.footnote();
-        painter.text(
-            l.note,
-            Align2::LEFT_TOP,
-            elide(painter, &note, 11.0, WIDTH - PAD * 2.0),
-            FontId::proportional(11.0),
-            colour,
-        );
+        if let Some((note, colour)) = d.footnote() {
+            painter.text(
+                l.note,
+                Align2::LEFT_TOP,
+                elide(painter, &note, 11.0, WIDTH - PAD * 2.0),
+                FontId::proportional(11.0),
+                colour,
+            );
+        }
         if let Some(button) = l.button {
             draw_button(painter, button, d, hovers);
         }
     }
+    draw_close(painter, l.close, hovers);
 
     painter.rect_stroke(
         l.panel,
@@ -959,14 +989,10 @@ pub fn draw(
 
 /// The card before there are rows: still looking, or nothing to look at.
 fn draw_message(painter: &Painter, l: &Layout, d: &PrintDialog) {
-    let (message, colour, foot) = match &d.printers {
-        None => (
-            "Looking for printers…".to_string(),
-            TEXT_DIM,
-            "Esc to cancel",
-        ),
-        Some(Ok(_)) => ("No printers are set up".to_string(), DANGER, "Esc to close"),
-        Some(Err(e)) => (e.clone(), DANGER, "Esc to close"),
+    let (message, colour) = match &d.printers {
+        None => ("Looking for printers…".to_string(), TEXT_DIM),
+        Some(Ok(_)) => ("No printers are set up".to_string(), DANGER),
+        Some(Err(e)) => (e.clone(), DANGER),
     };
     painter.text(
         l.note,
@@ -975,13 +1001,36 @@ fn draw_message(painter: &Painter, l: &Layout, d: &PrintDialog) {
         FontId::proportional(FONT_SIZE + 1.0),
         colour,
     );
-    painter.text(
-        l.note + Vec2::new(0.0, 28.0),
-        Align2::LEFT_TOP,
-        foot,
-        FontId::proportional(11.0),
-        HINT,
-    );
+}
+
+/// The ✕: the signature card's, drawn rather than typed so it sits on its
+/// box's centre whatever the font's `×` looks like.
+fn draw_close(painter: &Painter, r: Rect, hovers: &Hovers) {
+    let key = Hit::ExportRow(hover_id(Target::Close));
+    let (hover, press) = (hovers.hover(key), hovers.press(key));
+    let r = pressed_rect(r, press);
+    if hover > 0.0 {
+        // Wider than the glyph's own box, so the `×` sits in the wash rather
+        // than wearing it — still inside `CLOSE_GRAB`, so nothing about the
+        // target moves.
+        painter.circle_filled(
+            r.center(),
+            r.width() / 2.0 + CLOSE_WASH,
+            Color32::from_rgba_unmultiplied(255, 255, 255, (26.0 * hover) as u8),
+        );
+    }
+    let ink = mix(TEXT_DIM, TEXT, hover);
+    let c = r.center();
+    let d = 4.5;
+    for (dx, dy) in [(-d, -d), (-d, d)] {
+        painter.line_segment(
+            [
+                egui::pos2(c.x + dx, c.y + dy),
+                egui::pos2(c.x - dx, c.y - dy),
+            ],
+            Stroke::new(1.4, ink),
+        );
+    }
 }
 
 /// The range field: a plate in the pickers' own shape, and egui's `TextEdit`
@@ -1256,7 +1305,7 @@ mod tests {
             typing: false,
             paper: 0,
             orientation: Orientation::Auto,
-            fit: true,
+            fit: false,
             colour: true,
             duplex: 0,
             quality: 0,
@@ -1352,9 +1401,12 @@ Duplex/Duplex: *None DuplexNoTumble DuplexTumble\n",
         assert_eq!(req.pages, None);
         assert_eq!(req.page_size.as_deref(), Some("Letter"));
         assert_eq!(req.orientation, Orientation::Auto);
-        assert!(req.fit_to_page);
-        // Grey is the only mode, so nothing is said about it.
+        // Actual size: a PDF is laid out for its paper already.
+        assert!(!req.fit_to_page);
+        // Grey is the only mode, so nothing is said about it — and the pages
+        // are drawn grey, which is all it can print.
         assert_eq!(req.color_model, None);
+        assert!(req.grey);
         assert_eq!(req.duplex.as_deref(), Some("None"));
         assert_eq!(req.quality.as_deref(), Some("Normal"));
         assert_eq!(req.title, "doc.pdf");
@@ -1438,11 +1490,13 @@ Duplex/Duplex: *None DuplexNoTumble DuplexTumble\n",
             d.request().and_then(|r| r.color_model).as_deref(),
             Some("RGB")
         );
+        assert_eq!(d.request().map(|r| r.grey), Some(false));
         d.press(Target::Seg(Stop::Colour, 1));
         assert_eq!(
             d.request().and_then(|r| r.color_model).as_deref(),
             Some("Gray")
         );
+        assert_eq!(d.request().map(|r| r.grey), Some(true));
     }
 
     /// A second printer's options are its own: switching resets the
@@ -1492,10 +1546,7 @@ Duplex/Duplex: *None DuplexNoTumble DuplexTumble\n",
             "printer brother is idle.  enabled since x\nprinter office is idle.  enabled since y\n",
         );
         answer(&mut d, two, brother_options());
-        assert_eq!(
-            d.footnote(),
-            ("Enter to print · Esc to cancel".to_string(), HINT)
-        );
+        assert_eq!(d.footnote(), None, "a ready card says nothing");
         // Stand-in for the thread `step_printer` would start, as above.
         d.asked.push("office".into());
         d.step_value(1);
@@ -1511,18 +1562,19 @@ Duplex/Duplex: *None DuplexNoTumble DuplexTumble\n",
         assert_eq!(req.page_size, None, "nothing is said for it");
         assert_eq!(
             d.footnote(),
-            (
+            Some((
                 "Couldn't read office's settings — printing on its defaults".to_string(),
                 TEXT_DIM
-            )
+            ))
         );
+        assert!(!req.grey, "an unread printer is drawn for in colour");
         d.step_value(1);
         assert_eq!(d.printer_name(), Some("brother"));
-        assert_eq!(d.footnote().0, "Enter to print · Esc to cancel");
+        assert_eq!(d.footnote(), None);
         // Back on the unread one, a page that is not there outranks it.
         d.step_value(1);
         d.set_range("9".into());
-        assert_eq!(d.footnote().1, DANGER);
+        assert_eq!(d.footnote().map(|(_, c)| c), Some(DANGER));
     }
 
     /// A greyed button is not a target, so it neither lights nor shows the
@@ -1567,6 +1619,7 @@ Duplex/Duplex: *None DuplexNoTumble DuplexTumble\n",
         }
         keys.push(hover_id(Target::Range));
         keys.push(hover_id(Target::Print));
+        keys.push(hover_id(Target::Close));
         let n = keys.len();
         keys.sort_unstable();
         keys.dedup();
@@ -1596,7 +1649,7 @@ Duplex/Duplex: *None DuplexNoTumble DuplexTumble\n",
         );
         for (stop, ctrl) in &l.rows {
             let t = hit(area, &d, ctrl.right_center() - Vec2::new(4.0, 0.0));
-            assert_eq!(t.map(Target::stop), Some(*stop), "{stop:?}");
+            assert_eq!(t.and_then(Target::stop), Some(*stop), "{stop:?}");
         }
         let button = l.button.expect("a button");
         assert_eq!(hit(area, &d, button.center()), Some(Target::Print));
@@ -1604,6 +1657,27 @@ Duplex/Duplex: *None DuplexNoTumble DuplexTumble\n",
         // round it — the condition the concentric corners depend on.
         assert!((l.panel.bottom() - button.bottom() - PAD).abs() < 0.01);
         assert!((button.left() - l.panel.left() - PAD).abs() < 0.01);
+    }
+
+    /// The ✕ is a target with a little grace round it, on a card with rows
+    /// and on one still looking for printers, and pressing it moves no focus.
+    #[test]
+    fn the_close_button_is_hit_where_it_is_drawn() {
+        let area = Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(875.0, 600.0));
+        let mut d = card(Some((3, 0)));
+        let looking = layout(area, &d).close;
+        assert_eq!(hit(area, &d, looking.center()), Some(Target::Close));
+        answer(&mut d, brother(), brother_options());
+        let l = layout(area, &d);
+        assert_eq!(hit(area, &d, l.close.center()), Some(Target::Close));
+        let grace = l.close.left_top() - Vec2::splat(CLOSE_GRAB - 1.0);
+        assert_eq!(hit(area, &d, grace), Some(Target::Close));
+        assert!(l.panel.contains_rect(l.close));
+        // In the card's corner with the card's padding round it.
+        assert!((l.panel.right() - l.close.right() - PAD).abs() < 0.01);
+        d.focus = Stop::Duplex;
+        d.press(Target::Close);
+        assert_eq!(d.focus, Stop::Duplex);
     }
 
     /// Choosing Range does not move the segments the pointer just pressed.

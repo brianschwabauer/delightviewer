@@ -6420,8 +6420,14 @@ impl App {
         }
         if pointer.released {
             if let Some((pressed, _, _)) = self.bar_press.take() {
-                if target == Some(Target::Print) && pressed == key(Target::Print) {
-                    self.send_to_printer();
+                // The button and the ✕ both wait for a release over
+                // themselves, so a press dragged off either does nothing.
+                match target {
+                    Some(Target::Print) if pressed == key(Target::Print) => self.send_to_printer(),
+                    Some(Target::Close) if pressed == key(Target::Close) => {
+                        self.print_dialog = None
+                    }
+                    _ => {}
                 }
             }
         }
