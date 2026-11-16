@@ -5,15 +5,19 @@
 //! cargo run --release -p dlv-doc --example bake -- <in> <out.jpg> \
 //!     [--exposure v --contrast v --temperature v --tint v --saturation v \
 //!      --vibrance v --highlights v --shadows v --vignette v --pop v] \
-//!     [--straighten deg] [--crop x0,y0,x1,y1] [--box x0,y0,x1,y1] [--max-edge N]
+//!     [--straighten deg] [--vertical k] [--horizontal k] \
+//!     [--crop x0,y0,x1,y1] [--box x0,y0,x1,y1] [--max-edge N]
 //! ```
 //!
 //! The pixels are `decode_still`'s and the bake is `save::bake` — exactly what
 //! `s` writes — then box-downsized so the long edge is at most N, if one is
 //! given. Any slider left out stays neutral. `--crop` and `--box` (a red box
-//! annotation) are fractions, 0–1, of the frame the straighten leaves — the
-//! whole picture when there is no straighten — so one command line means the
-//! same part of the picture at any angle.
+//! annotation) are fractions, 0–1, of the frame the straighten and the
+//! keystones (`--vertical`, `--horizontal`, −100…100) leave — the whole
+//! picture when there are none — so one command line means the same part of
+//! the picture at any angle. A crop's fractions may run past 0–1, out of the
+//! frame and across the rest of the corrected picture; one that runs off the
+//! picture is brought back onto it as a change of geometry would bring it.
 //!
 //! A RAW that `rawdev::decode` can develop is baked the way edit mode bakes
 //! it: from its camera data, through the RAW front end (`save::bake_source`
@@ -39,7 +43,8 @@ struct Args {
 fn usage() -> String {
     "usage: bake <in> <out.jpg> [--exposure v --contrast v --temperature v --tint v \
      --saturation v --vibrance v --highlights v --shadows v --vignette v --pop v] \
-     [--straighten deg] [--crop x0,y0,x1,y1] [--box x0,y0,x1,y1] [--max-edge N]"
+     [--straighten deg] [--vertical k] [--horizontal k] [--crop x0,y0,x1,y1] \
+     [--box x0,y0,x1,y1] [--max-edge N]"
         .to_string()
 }
 
@@ -90,6 +95,8 @@ fn parse() -> Result<Args, String> {
             "vignette" => f.vignette = v,
             "pop" => f.pop = v,
             "straighten" => edit.straighten = dlv_doc::edit::straighten_clamped(v),
+            "vertical" => edit.keystone_v = dlv_doc::edit::keystone_clamped(v),
+            "horizontal" => edit.keystone_h = dlv_doc::edit::keystone_clamped(v),
             _ => return Err(format!("unknown option --{name}\n{}", usage())),
         }
     }
@@ -177,7 +184,11 @@ fn run(args: Args) -> Result<(), String> {
         x1: frame.x0 + r[2] * frame.width(),
         y1: frame.y0 + r[3] * frame.height(),
     };
-    edit.crop = args.crop.map(place);
+    // A fraction past 0–1 reaches past the frame, which a turned or
+    // keystoned picture allows as far as its outline: held there, as the
+    // crop tool holds it.
+    let outline = edit.straightening(dw as f32, dh as f32).outline();
+    edit.crop = args.crop.map(|r| outline.carry(place(r)));
     if let Some(r) = args.mark {
         edit.annots.push(
             dlv_doc::edit::AnnotOp::Rect {

@@ -32,7 +32,11 @@
 //!    off, which is the same picture as drawing and then cropping. Level,
 //!    the step is skipped outright and the bake is byte for byte what it was
 //!    before the straighten existed. Its vignette is measured against the
-//!    turned crop (`grade::Frame::straightened`).
+//!    turned crop (`grade::Frame::straightened`). The **keystones**
+//!    (`EditDoc::keystone_v`/`_h`) ride in the same step: with either off
+//!    zero the turn becomes a homography (`edit::homography`), resampled the
+//!    same way with a perspective divide per pixel, and with both at zero the
+//!    step is the turn's exactly.
 //! 3. **Annotations**, in display-oriented source pixels (`edit.rs`), in the
 //!    order they were drawn.
 //! 4. **Crop**, last, so annotations can be trimmed by it exactly as the
@@ -174,12 +178,12 @@ pub fn bake_source(
     // toward the corners of the frame being saved. It belongs here rather
     // than after step 4 because the annotations go on top of it: a vignette
     // is a property of the photograph, not of the arrow drawn on it.
-    let frame = crate::grade::Frame::straightened(
+    let frame = crate::grade::Frame::corrected(
         width,
         height,
         orientation,
         edit.crop,
-        edit.straighten,
+        edit.geometry(),
     );
     let pixels = crate::grade::grade_still(source, width, height, &edit.grade, &edit.finish, frame);
 
@@ -192,12 +196,17 @@ pub fn bake_source(
     // the rectangle's origin, which is step 3 and step 4 together: the same
     // thing `annotate_region` already is for the video walk. Level, the step
     // does not exist, and everything below is the bake it always was.
+    //
+    // The rectangle is rounded in the straightened grid without being held
+    // to it: a keystone that widens the top puts picture past the grid's own
+    // edge, a crop is anywhere inside that picture, and it can start at a
+    // negative pixel. A crop inside the grid rounds as `to_pixels` would.
     let turn = edit.straightening(w as f32, h as f32);
     if !turn.is_identity() {
-        let (x, y, cw, ch) = edit.crop_or_full(w, h).to_pixels(w, h);
+        let (x, y, cw, ch) = edit.crop_or_full(w, h).to_grid_pixels();
         let out = straighten_into(w, h, &pixels, &turn, (x, y, cw, ch));
         drop(pixels);
-        let out = annotate_region(cw, ch, out, x, y, &edit.ops_at(None))?;
+        let out = annotate_offset(cw, ch, out, x as f32, y as f32, &edit.ops_at(None))?;
         return Ok(Baked {
             width: cw,
             height: ch,
@@ -626,7 +635,7 @@ fn straighten_into(
     h: u32,
     rgba: &[u8],
     turn: &crate::edit::Straighten,
-    (x, y, cw, ch): (u32, u32, u32, u32),
+    (x, y, cw, ch): (i64, i64, u32, u32),
 ) -> Vec<u8> {
     let (cwu, chu) = (cw as usize, ch as usize);
     let mut out = vec![0u8; cwu * chu * 4];
@@ -634,6 +643,9 @@ fn straighten_into(
         return out;
     }
     let (wu, hu) = (w as usize, h as usize);
+    if turn.is_projective() {
+        return keystone_into(rgba, (wu, hu), turn, (x, y, cwu, chu), out);
+    }
     let ((ax, ay), _) = turn.steps();
     crate::par::for_bands(&mut out, cwu * 4, cwu * chu, |start, band| {
         for (row, line) in band.chunks_mut(cwu * 4).enumerate() {
@@ -641,13 +653,45 @@ fn straighten_into(
             // The row's first pixel centre, in the display grid, less the
             // half pixel that turns a position into a sample coordinate; the
             // rest of the row is steps along the turned x axis.
-            let (dx, dy) =
-                turn.to_display_f64(x as f64 + 0.5, (y as usize + oy) as f64 + 0.5);
+            let (dx, dy) = turn.to_display_f64(x as f64 + 0.5, (y + oy as i64) as f64 + 0.5);
             let (mut fx, mut fy) = (dx - 0.5, dy - 0.5);
             for px in line.as_chunks_mut::<4>().0 {
                 *px = catmull_rom(rgba, wu, hu, fx, fy);
                 fx += ax;
                 fy += ay;
+            }
+        }
+    });
+    out
+}
+
+/// [`straighten_into`] through a keystone: the same walk, the same
+/// Catmull-Rom, but a homography rather than a turn, so every pixel centre
+/// gets its own perspective divide. The row is still walked by steps — of the
+/// homogeneous point, `(X, Y, W)` moving by the matrix's first column per
+/// pixel — and divided out per pixel, which is the exact map and costs one
+/// division more than the turn's walk.
+fn keystone_into(
+    rgba: &[u8],
+    (wu, hu): (usize, usize),
+    turn: &crate::edit::Straighten,
+    (x, y, cwu, chu): (i64, i64, usize, usize),
+    mut out: Vec<u8>,
+) -> Vec<u8> {
+    let m = turn.to_display_matrix();
+    crate::par::for_bands(&mut out, cwu * 4, cwu * chu, |start, band| {
+        for (row, line) in band.chunks_mut(cwu * 4).enumerate() {
+            let gy = (y + (start + row) as i64) as f64 + 0.5;
+            let gx = x as f64 + 0.5;
+            let mut hx = m[0] * gx + m[1] * gy + m[2];
+            let mut hy = m[3] * gx + m[4] * gy + m[5];
+            let mut hw = m[6] * gx + m[7] * gy + m[8];
+            for px in line.as_chunks_mut::<4>().0 {
+                let (fx, fy) = (hx / hw - 0.5, hy / hw - 0.5);
+                *px = catmull_rom(rgba, wu, hu, fx, fy);
+                hx += m[0];
+                hy += m[3];
+                hw += m[6];
             }
         }
     });
@@ -739,6 +783,12 @@ pub fn annotate_region(
     y: u32,
     ops: &[&AnnotOp],
 ) -> Result<Vec<u8>> {
+    annotate_offset(w, h, rgba, x as f32, y as f32, ops)
+}
+
+/// [`annotate_region`] for a region whose origin may be anywhere — a crop
+/// of a corrected picture can start left of the grid or above it.
+fn annotate_offset(w: u32, h: u32, rgba: Vec<u8>, x: f32, y: f32, ops: &[&AnnotOp]) -> Result<Vec<u8>> {
     if ops.is_empty() {
         return Ok(rgba);
     }
@@ -746,7 +796,7 @@ pub fn annotate_region(
         .iter()
         .map(|op| {
             let mut op = (*op).clone();
-            op.translate(-(x as f32), -(y as f32));
+            op.translate(-x, -y);
             op
         })
         .collect();
@@ -1614,6 +1664,96 @@ mod tests {
         assert!(edge > 0, "the edge was resampled");
     }
 
+    /// Catmull-Rom overshoots a hard edge — by up to 9/32 of the step in two
+    /// dimensions, past white on the bright side and past black on the dark —
+    /// and the overshoot is **clamped**, never wrapped: a bright edge that
+    /// came out as a black speck beside it (or a dark one as a white speck)
+    /// is what a byte cast without the clamp would make, and a JPEG's own
+    /// ringing would hide it in the file while a lossless preview showed it.
+    ///
+    /// The source is all edges: blocks of 20 and 250 with lone bright pixels
+    /// in the dark ones, and green the inverse of red. Every output pixel is
+    /// checked against an independent sum of its sixteen taps — the same
+    /// mapping, weights written out again here — and against the bounds of
+    /// those taps.
+    #[test]
+    fn a_hard_edge_resampled_at_an_angle_is_clamped_not_wrapped() {
+        let (w, h) = (160u32, 120u32);
+        let mut src = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let block = (x / 7 + y / 5) % 2 == 0;
+                let dot = x % 11 == 5 && y % 9 == 4;
+                let v: u8 = if block || dot { 250 } else { 20 };
+                src.extend_from_slice(&[v, 255 - v + 15, 128, 255]);
+            }
+        }
+        let weights = |t: f64| {
+            [
+                (-t * t * t + 2.0 * t * t - t) / 2.0,
+                (3.0 * t * t * t - 5.0 * t * t + 2.0) / 2.0,
+                (-3.0 * t * t * t + 4.0 * t * t + t) / 2.0,
+                (t * t * t - t * t) / 2.0,
+            ]
+        };
+        let (mut over, mut under) = (0, 0);
+        for g in [
+            crate::edit::Geometry {
+                degrees: 7.3,
+                ..Default::default()
+            },
+            crate::edit::Geometry {
+                degrees: -2.0,
+                vertical: 60.0,
+                horizontal: 0.0,
+            },
+        ] {
+            let mut doc = EditDoc::default();
+            doc.set_geometry(g, w as f32, h as f32);
+            let baked = bake(w, h, &src, Orientation::Normal, &doc).unwrap();
+            let m = doc.straightening(w as f32, h as f32).to_display_matrix();
+            let (x0, y0, cw, ch) = doc.crop_or_full(w, h).to_grid_pixels();
+            assert_eq!((baked.width, baked.height), (cw, ch), "{g:?}");
+            for oy in 0..ch {
+                for ox in 0..cw {
+                    let (gx, gy) = ((x0 + ox as i64) as f64 + 0.5, (y0 + oy as i64) as f64 + 0.5);
+                    let hw = m[6] * gx + m[7] * gy + m[8];
+                    let fx = (m[0] * gx + m[1] * gy + m[2]) / hw - 0.5;
+                    let fy = (m[3] * gx + m[4] * gy + m[5]) / hw - 0.5;
+                    let (wx, wy) = (weights(fx - fx.floor()), weights(fy - fy.floor()));
+                    let tap = |i: usize, j: usize| {
+                        let x = (fx.floor() as i64 - 1 + i as i64).clamp(0, w as i64 - 1);
+                        let y = (fy.floor() as i64 - 1 + j as i64).clamp(0, h as i64 - 1);
+                        ((y * w as i64 + x) * 4) as usize
+                    };
+                    let got = px(&baked, ox, oy);
+                    for c in 0..3 {
+                        let (mut sum, mut lo, mut hi) = (0.0, 255.0f64, 0.0f64);
+                        for j in 0..4 {
+                            for i in 0..4 {
+                                let v = src[tap(i, j) + c] as f64;
+                                sum += wx[i] * wy[j] * v;
+                                lo = lo.min(v);
+                                hi = hi.max(v);
+                            }
+                        }
+                        let v = got[c] as f64;
+                        let at = format!("{g:?} at {ox},{oy} channel {c}: {got:?}, the taps sum to {sum:.1}");
+                        // The overshoot is the filter's, never more.
+                        let slack = (hi - lo) * 9.0 / 32.0 + 1.0;
+                        assert!(v >= lo - slack && v <= hi + slack, "{at}");
+                        // …and past either end it is the end.
+                        assert!((v - sum.round().clamp(0.0, 255.0)).abs() <= 1.0, "{at}");
+                        over += (sum > 255.5) as usize;
+                        under += (sum < -0.5) as usize;
+                    }
+                }
+            }
+        }
+        // The edges really were hard enough to overshoot both ends.
+        assert!(over > 0 && under > 0, "{over} past white, {under} past black");
+    }
+
     /// A mark is drawn in the straightened grid and lands in the output at
     /// its place less the frame's origin — upright, over the turned picture.
     #[test]
@@ -1642,6 +1782,302 @@ mod tests {
         let outside = px(&baked, 90 - x0, 100 - y0);
         assert!(inside[2] > inside[0], "the mark is not where it was drawn: {inside:?}");
         assert_eq!(outside, [255, 255, 255, 255]);
+    }
+
+    // ── Keystone ────────────────────────────────────────────────────────────
+
+    /// A smooth picture — two gradients and a slow ripple — that a resample
+    /// reproduces to within its rounding wherever its samples fall the same.
+    fn smooth(w: u32, h: u32) -> Vec<u8> {
+        let mut out = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let (u, v) = (x as f64 / w as f64, y as f64 / h as f64);
+                let r = 128.0 + 100.0 * (u * 7.0).sin() * (v * 5.0).cos();
+                out.extend_from_slice(&[r as u8, (u * 255.0) as u8, (v * 255.0) as u8, 255]);
+            }
+        }
+        out
+    }
+
+    /// The perspective walk is the turn's walk when it is handed a turn: the
+    /// same samples, to the rounding — so the general path cannot have
+    /// drifted from the one every straightened bake has gone through.
+    #[test]
+    fn the_keystone_resample_of_a_turn_is_the_turns() {
+        let (w, h) = (240u32, 160u32);
+        let src = busy(w, h);
+        for deg in [3.0, -17.5, 45.0] {
+            let turn = crate::edit::Straighten::new(deg, w as f32, h as f32);
+            let (x, y, cw, ch) = turn.frame().to_grid_pixels();
+            let walked = straighten_into(w, h, &src, &turn, (x, y, cw, ch));
+            let general = keystone_into(
+                &src,
+                (w as usize, h as usize),
+                &turn,
+                (x, y, cw as usize, ch as usize),
+                vec![0u8; (cw * ch * 4) as usize],
+            );
+            let worst = walked.iter().zip(&general).map(|(a, b)| a.abs_diff(*b)).max();
+            assert!(worst <= Some(1), "{deg}°: {worst:?}");
+        }
+    }
+
+    /// Converging verticals — a facade photographed with the camera tilted
+    /// up, drawn as anti-aliased dark lines that are vertical in the corrected
+    /// picture — come out of the bake parallel and plumb, to 0.2°, at the
+    /// keystone they were photographed with; the frame has no blank corner.
+    #[test]
+    fn converging_verticals_bake_plumb() {
+        let (w, h) = (600u32, 400u32);
+        for truth in [
+            crate::edit::Geometry {
+                vertical: 35.0,
+                ..Default::default()
+            },
+            crate::edit::Geometry {
+                degrees: 2.0,
+                vertical: -20.0,
+                horizontal: 15.0,
+            },
+        ] {
+            let t = crate::edit::Straighten::of(truth, w as f32, h as f32);
+            let lines = [150.0f64, 300.0, 450.0];
+            let mut photo = vec![0u8; (w * h * 4) as usize];
+            for y in 0..h {
+                for x in 0..w {
+                    let (qx, _) = t.to_straight_f64(x as f64 + 0.5, y as f64 + 0.5);
+                    let d = lines.iter().map(|l| (qx - l).abs()).fold(f64::MAX, f64::min);
+                    let v = (255.0 * (1.0 - (-(d * d) / 4.0).exp())).round() as u8;
+                    let i = ((y * w + x) * 4) as usize;
+                    photo[i..i + 4].copy_from_slice(&[v, v, v, 255]);
+                }
+            }
+            // Measured on the photo, the outer lines lean, and not alike.
+            let lean = |img: &Baked, at: f64| {
+                let points: Vec<(f64, f64)> = (img.height / 10..img.height - img.height / 10)
+                    .filter_map(|y| {
+                        let (mut sum, mut weight) = (0.0, 0.0);
+                        let lo = (at - 40.0).max(0.0) as u32;
+                        let hi = ((at + 40.0) as u32).min(img.width);
+                        for x in lo..hi {
+                            let ink = 255.0 - px(img, x, y)[0] as f64;
+                            if ink > 40.0 {
+                                sum += x as f64 * ink;
+                                weight += ink;
+                            }
+                        }
+                        (weight > 0.0).then(|| (y as f64, sum / weight))
+                    })
+                    .collect();
+                slope_degrees(&points)
+            };
+            let raw = Baked {
+                width: w,
+                height: h,
+                rgba: photo.clone(),
+            };
+            assert!((lean(&raw, 150.0) - lean(&raw, 450.0)).abs() > 1.0, "{truth:?}");
+            let mut doc = EditDoc::default();
+            doc.set_geometry(truth, w as f32, h as f32);
+            let baked = bake(w, h, &photo, Orientation::Normal, &doc).unwrap();
+            let f = doc.straightening(w as f32, h as f32).frame();
+            let (x0, _, fw, fh) = f.to_pixels(w, h);
+            assert_eq!((baked.width, baked.height), (fw, fh));
+            for l in lines {
+                let angle = lean(&baked, l - x0 as f64);
+                assert!(angle.abs() < 0.2, "{truth:?}: the line at {l} leans {angle}°");
+            }
+            assert!(baked.rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
+        }
+    }
+
+    /// The bake of a keystoned picture is the frame, at the frame's size, with
+    /// no blank corner — and a crop in it is the crop, at its own size.
+    #[test]
+    fn a_keystoned_bake_is_the_frame_or_the_crop_with_no_blank_corners() {
+        let (w, h) = (300u32, 200u32);
+        for (deg, v, k) in [(0.0, 40.0, 0.0), (0.0, 0.0, -30.0), (3.0, 25.0, 0.0), (-8.0, -60.0, 45.0)] {
+            let mut doc = EditDoc::default();
+            let g = crate::edit::Geometry {
+                degrees: deg,
+                vertical: v,
+                horizontal: k,
+            };
+            doc.set_geometry(g, w as f32, h as f32);
+            let baked = bake(w, h, &canvas(w, h, 90), Orientation::Normal, &doc).unwrap();
+            let f = doc.straightening(w as f32, h as f32).frame();
+            let (_, _, fw, fh) = f.to_pixels(w, h);
+            assert_eq!((baked.width, baked.height), (fw, fh), "{g:?}");
+            assert!(fw < w && fh < h, "{g:?}: never more pixels than the source");
+            for p in baked.rgba.as_chunks::<4>().0 {
+                assert_eq!(*p, [90, 90, 90, 255], "{g:?}: a blank pixel");
+            }
+            doc.crop = Some(Rect {
+                x0: f.x0 + 10.0,
+                y0: f.y0 + 5.0,
+                x1: f.x0 + 110.0,
+                y1: f.y0 + 65.0,
+            });
+            let cropped = bake(w, h, &canvas(w, h, 90), Orientation::Normal, &doc).unwrap();
+            assert_eq!((cropped.width, cropped.height), (100, 60), "{g:?}");
+        }
+    }
+
+    /// A crop pushed off the centre of a strongly keystoned picture — into
+    /// a corner of the outline, and along its top past the grid's own edge —
+    /// bakes the part of the source the outline says it covers: every output
+    /// pixel centre goes back to a point on the source, and reads what is
+    /// there. The source is a ramp whose red is its column and whose green is
+    /// its row, which Catmull-Rom reproduces exactly, so each pixel names
+    /// where it was read from.
+    #[test]
+    fn an_off_centre_crop_of_a_keystoned_picture_bakes_what_it_covers() {
+        let (w, h) = (256u32, 192u32);
+        let mut ramp = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                ramp.extend_from_slice(&[x as u8, y as u8, 128, 255]);
+            }
+        }
+        for g in [
+            crate::edit::Geometry {
+                vertical: 60.0,
+                ..Default::default()
+            },
+            crate::edit::Geometry {
+                degrees: 10.0,
+                vertical: 60.0,
+                horizontal: -25.0,
+            },
+        ] {
+            let t = crate::edit::Straighten::of(g, w as f32, h as f32);
+            let o = t.outline();
+            // Pushed as far as it goes toward the top left, and a wide strip
+            // along the top.
+            let (hw, hh) = (40.0, 22.0);
+            let corner = crate::edit::nearest_in(&o.centres(hw, hh), (-1e4, -1e4)).unwrap();
+            let top = o.bounds().y0 as f64;
+            let strip = crate::edit::nearest_in(&o.centres(110.0, 12.0), (128.0, top)).unwrap();
+            for ((cx, cy), (ex, ey)) in [(corner, (hw, hh)), (strip, (110.0, 12.0))] {
+                let crop = Rect {
+                    x0: (cx - ex) as f32,
+                    y0: (cy - ey) as f32,
+                    x1: (cx + ex) as f32,
+                    y1: (cy + ey) as f32,
+                };
+                assert!(o.holds(crop), "{g:?}: {crop:?}");
+                let doc = EditDoc {
+                    crop: Some(crop),
+                    straighten: g.degrees,
+                    keystone_v: g.vertical,
+                    keystone_h: g.horizontal,
+                    ..EditDoc::default()
+                };
+                let baked = bake(w, h, &ramp, Orientation::Normal, &doc).unwrap();
+                let (x0, y0, cw, ch) = crop.to_grid_pixels();
+                assert_eq!((baked.width, baked.height), (cw, ch), "{g:?}");
+                for j in 0..ch {
+                    for i in 0..cw {
+                        let (gx, gy) = ((x0 + i as i64) as f64 + 0.5, (y0 + j as i64) as f64 + 0.5);
+                        let (sx, sy) = t.to_display_f64(gx, gy);
+                        let slack = 0.05;
+                        assert!(
+                            sx >= -slack && sy >= -slack && sx <= w as f64 + slack && sy <= h as f64 + slack,
+                            "{g:?}: output ({i}, {j}) reads ({sx}, {sy}), off the source"
+                        );
+                        let p = px(&baked, i, j);
+                        assert_eq!(p[3], 255, "{g:?}: a blank pixel at ({i}, {j})");
+                        // Away from the source's edge, where the taps are
+                        // clamped, the ramp says where the sample was.
+                        let (fx, fy) = (sx - 0.5, sy - 0.5);
+                        if fx > 2.0 && fy > 2.0 && fx < w as f64 - 3.0 && fy < h as f64 - 3.0 {
+                            assert!((p[0] as f64 - fx).abs() <= 1.0, "{g:?}: ({i}, {j}) red {} for {fx}", p[0]);
+                            assert!((p[1] as f64 - fy).abs() <= 1.0, "{g:?}: ({i}, {j}) green {} for {fy}", p[1]);
+                        }
+                    }
+                }
+            }
+            // Unturned, the strip is above the grid: the crop overhangs it,
+            // as it may.
+            if g.degrees == 0.0 {
+                assert!(strip.1 - 12.0 < 0.0, "{g:?}: {strip:?}");
+            }
+        }
+    }
+
+    /// Level, the bake of a crop is the pixels under it, copied — the path a
+    /// crop has always taken, which nothing about the outline touches.
+    #[test]
+    fn a_level_crop_bakes_the_pixels_under_it() {
+        let (w, h) = (120u32, 80u32);
+        let src = busy(w, h);
+        let crop = Rect {
+            x0: 13.0,
+            y0: 7.0,
+            x1: 101.0,
+            y1: 66.0,
+        };
+        let doc = EditDoc {
+            crop: Some(crop),
+            ..EditDoc::default()
+        };
+        let baked = bake(w, h, &src, Orientation::Normal, &doc).unwrap();
+        let mut want = Vec::new();
+        for y in 7..66u32 {
+            let start = ((y * w + 13) * 4) as usize;
+            want.extend_from_slice(&src[start..start + 88 * 4]);
+        }
+        assert_eq!((baked.width, baked.height), (88, 59));
+        assert_eq!(baked.rgba, want);
+    }
+
+    /// A picture keystoned and then turned or flipped bakes to the picture
+    /// baked and then turned or flipped, to the resample's rounding.
+    #[test]
+    fn a_keystoned_picture_turned_then_baked_is_baked_then_turned() {
+        let (w, h) = (180u32, 120u32);
+        let src = smooth(w, h);
+        let start = EditDoc {
+            straighten: 3.0,
+            keystone_v: 30.0,
+            keystone_h: -20.0,
+            ..EditDoc::default()
+        };
+        let first = bake(w, h, &src, Orientation::Normal, &start).unwrap();
+        for o in [Orientation::Rotate90, Orientation::Rotate180, Orientation::FlipH, Orientation::Transpose] {
+            let (tw, th, want) = orient(first.width, first.height, &first.rgba, o);
+            let mut doc = start.clone();
+            doc.reorient(o, w as f32, h as f32);
+            let got = bake(w, h, &src, Orientation::Normal, &doc).unwrap();
+            assert_eq!((got.width, got.height), (tw, th), "{o:?}");
+            let worst = got.rgba.iter().zip(&want).map(|(a, b)| a.abs_diff(*b)).max();
+            assert!(worst <= Some(2), "{o:?}: {worst:?}");
+        }
+    }
+
+    /// Keystones set and taken back to zero leave a document whose bake is
+    /// the bake it had before, to the byte.
+    #[test]
+    fn a_keystone_taken_back_to_zero_bakes_as_before() {
+        let (w, h) = (90u32, 70u32);
+        let src = busy(w, h);
+        let mut doc = EditDoc::default();
+        doc.set_straighten(6.0, w as f32, h as f32);
+        let before = bake(w, h, &src, Orientation::Normal, &doc).unwrap();
+        let mut keyed = doc.clone();
+        keyed.set_geometry(
+            crate::edit::Geometry {
+                degrees: 6.0,
+                vertical: 50.0,
+                horizontal: -10.0,
+            },
+            w as f32,
+            h as f32,
+        );
+        assert_ne!(bake(w, h, &src, Orientation::Normal, &keyed).unwrap().rgba, before.rgba);
+        keyed.set_geometry(crate::edit::Geometry::rotation(6.0), w as f32, h as f32);
+        assert!(bake(w, h, &src, Orientation::Normal, &keyed).unwrap().rgba == before.rgba);
     }
 
     /// The video bake's entry point: annotating a *region* of the picture must

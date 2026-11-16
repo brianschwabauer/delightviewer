@@ -36,9 +36,10 @@
 //! a white-balanced neutral land on neutral: camera (1, 1, 1) after white
 //! balance is sRGB (1, 1, 1).
 //!
-//! **The tone curve** is a fitted one ([`tone`]): a smooth shoulder that puts
-//! sensor white exactly on display white and was fitted, over a set of real
-//! files, to the luma of the camera's own JPEG. It is what makes a neutral
+//! **The tone curve** is a fitted one ([`tone`]): fitted, over a set of real
+//! files, to the luma of the camera's own JPEG, with a shoulder above 0.75
+//! encoded that rolls the light up to 1.8 times the reference white off into
+//! display white rather than meeting it at a step. It is what makes a neutral
 //! develop look like the picture the camera showed rather than like linear
 //! data, which is darker and flatter than anyone expects.
 //!
@@ -269,8 +270,9 @@ fn invert3(m: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
 // ── The front end ───────────────────────────────────────────────────────────
 
 /// The scale from linear sRGB to the tone curve's input, at exposure 0. Fitted
-/// (see [`tone`]); it is also the input that lands on display white, so a
-/// sensor-white pixel at exposure 0 is exactly 1.0.
+/// (see [`tone`]); it is also the input at which the fitted curve, without
+/// its shoulder, would reach display white — the reference white at
+/// exposure 0.
 pub const BASE_GAIN: f32 = 2.067;
 /// The tone curve's contrast exponent, constrained to 1…2 when fitted.
 pub const TONE_C: f32 = 1.525;
@@ -282,24 +284,65 @@ pub const TONE_K: f32 = 0.504;
 pub const TONE_KC: f32 = 0.351_727_7;
 pub const TONE_W: f32 = 1.116_228_4;
 
-/// The tone curve: `W · x^C / (x^C + K^C)`, clamped to 0…1.
+/// Where [`tone`] leaves the fitted curve for its shoulder, in the curve's
+/// input units (scene × [`BASE_GAIN`]): the input at which the fitted curve
+/// reaches 0.75 sRGB-encoded, 0.224 of the reference white. Below it the
+/// curve is the fitted one, untouched.
+pub const TONE_KNEE: f32 = 0.463_509;
+/// The fitted curve's value at [`TONE_KNEE`]…
+pub const TONE_KNEE_Y: f32 = 0.522_521_6;
+/// …and its slope there, which the shoulder starts with.
+pub const TONE_KNEE_D: f32 = 0.914_397_2;
+/// The shoulder's reach above [`TONE_KNEE_Y`]: it heads for
+/// `TONE_KNEE_Y + TONE_SHOULDER`, a little over 1, and so meets 1 at
+/// [`TONE_WHITE`] already all but flat.
+pub const TONE_SHOULDER: f32 = 0.568_643_7;
+/// The input at which the shoulder reaches display white: 1.8 times the
+/// reference white at exposure 0 ([`SCENE_WHITE`]). Follows from the four
+/// constants above; a test pins it to them.
+pub const TONE_WHITE: f32 = 3.720_6;
+/// [`TONE_WHITE`] in scene units, reference white 1.0: the brightest light
+/// [`tone`] still tells apart from the light above it, and where the
+/// highlight recovery puts the brightest the file holds at `highlights = −1`.
+pub const SCENE_WHITE: f32 = 1.8;
+
+/// The tone curve: the fitted `W · x^C / (x^C + K^C)` up to [`TONE_KNEE`],
+/// and above it a shoulder that rolls off into white, clamped to 0…1.
 ///
-/// A Hill function — a smooth S in log exposure with a toe set by `C` and a
-/// shoulder at `K` — scaled by `W` so that `x = BASE_GAIN`, which is sensor
-/// white at exposure 0, is exactly 1. Anything brighter (a positive exposure)
-/// clamps there.
+/// The fitted part is a Hill function — a smooth S in log exposure with a
+/// toe set by `C` and a shoulder at `K` — scaled by `W` so that `x =
+/// BASE_GAIN`, the reference white at exposure 0, would be exactly 1. Its own
+/// shoulder reaches white there still climbing steeply, which draws the edge
+/// of a blown area as a step; so from the knee up the curve is instead
 ///
-/// The three constants were fitted against the camera's own JPEGs: over a set
-/// of varied CR2s, each developed at neutral settings, sRGB-encoded and
+/// `KNEE_Y + D·u / (1 + D·u / SHOULDER)`, `u = x − KNEE`
+///
+/// — a hyperbola with the fitted curve's value and slope at the knee (`D`),
+/// so the join has no corner, that heads for `KNEE_Y + SHOULDER` (1.09) and
+/// is clamped at 1, which it reaches at [`TONE_WHITE`], 1.8 times the
+/// reference white, with a fortieth of its slope at the knee. The reference
+/// white itself lands at 247 of 255 rather than on 255, and the light the
+/// sensor clipped (the as-shot ceiling is 2.0–2.6 times the reference) is
+/// white at exposure 0 and comes back into range on the curve's flat top when
+/// exposure or the highlight recovery pull it down.
+///
+/// The fitted constants come from the camera's own JPEGs: over a set of
+/// varied CR2s, each developed at neutral settings, sRGB-encoded and
 /// box-downsampled alongside its embedded JPEG, minimizing the mean absolute
 /// difference of the two pictures' sRGB luma (`tests::fit_the_tone_curve`).
 /// On sixteen EOS 60D frames that difference is 6.5 steps of 255 on average,
 /// and nearly all of what is left is per picture — the camera brightening a
 /// dim frame or holding back a bright one — which no single curve can follow.
 /// The same fit found no base saturation worth adding: the camera's chroma is
-/// matched best at exactly 1.
+/// matched best at exactly 1. The shoulder costs the fit 0.04 of a step on
+/// average over sixteen backlit frames (5.30 → 5.34), all of it in the
+/// brightest cells, where the camera's JPEG clips harder.
 #[inline]
 pub fn tone(x: f32) -> f32 {
+    if x > TONE_KNEE {
+        let u = x - TONE_KNEE;
+        return (TONE_KNEE_Y + TONE_KNEE_D * u / (1.0 + TONE_KNEE_D * u / TONE_SHOULDER)).min(1.0);
+    }
     let xc = x.powf(TONE_C);
     (TONE_W * xc / (xc + TONE_KC)).clamp(0.0, 1.0)
 }
@@ -396,6 +439,19 @@ pub fn linear_srgb(cam: [f32; 3], wb: [f32; 3], m: &[[f32; 3]; 3]) -> [f32; 3] {
 /// (reference white is 1.0). Below this, recovery never touches a pixel.
 pub const RECOVERY_KNEE: f32 = 0.5;
 
+/// How far the sliders must pull a bright pixel down — its luminance after
+/// exposure and recovery over its luminance at neutral — before the
+/// desaturation toward the ceiling lets go of what was measured entirely. At
+/// 1 (nothing pulled down) it holds as it always has; see [`develop_front`].
+pub const REVEAL_FULL: f32 = 0.5;
+
+/// The nearness to the ceiling from which light counts as clipped and is
+/// brought up, by 1 ([`develop_front`]), to at least [`SCENE_WHITE`] before
+/// exposure. A pixel's nearness is its binding channel's — the one the
+/// ceiling holds at its clip — over that clip, so 1 is that channel clipped,
+/// and nothing the sensor measured whole is past it.
+pub const CLIPPED_FROM: f32 = 0.95;
+
 /// Everything [`develop_front`] needs, worked out once per picture from the
 /// file and the four sliders that reach into the front end. These are the RAW
 /// front end's uniforms, as the shader is handed them.
@@ -426,10 +482,14 @@ pub struct Develop {
 /// (temperature and tint −3…+3, exposure in stops, highlights −1…+1 — only
 /// its negative half reaches the front end).
 ///
-/// The recovery reach `d` is chosen so that the ceiling — a fully clipped
-/// pixel, desaturated, at this white balance and exposure — lands exactly on
-/// reference white at `highlights = −1`: with `k` = [`RECOVERY_KNEE`] and
-/// `Le` that ceiling's luminance, `d = (1 − k)(Le − k) / (Le − 1)`.
+/// The recovery reach `d` is chosen so that the brightest the reconstruction
+/// makes of a blown area — the ceiling, desaturated, lifted by
+/// [`FILL_LIFT`], and no dimmer than [`SCENE_WHITE`] — lands exactly on
+/// [`SCENE_WHITE`], where the tone curve reaches display white, at
+/// `highlights = −1`: with `k` = [`RECOVERY_KNEE`], `W` = [`SCENE_WHITE`] and
+/// `L` that lifted ceiling's luminance at this white balance and exposure,
+/// `d = (W − k)(L − k) / (L − W)`. Everything the file holds then sits under
+/// white, on the tone curve's shoulder.
 pub fn develop_params(
     raw: &RawImage,
     temperature: f32,
@@ -465,10 +525,12 @@ pub fn develop_params_for(
     let e = exposure.exp2();
     let x = [top[0] * wb[0], top[1] * wb[1], top[2] * wb[2]];
     let lin = m.map(|r| r[0] * x[0] + r[1] * x[1] + r[2] * x[2]);
-    let le = (lin[0] * LUMA[0] + lin[1] * LUMA[1] + lin[2] * LUMA[2]) * e;
+    let le0 = lin[0] * LUMA[0] + lin[1] * LUMA[1] + lin[2] * LUMA[2];
+    let le = (le0 * (1.0 + FILL_LIFT)).max(SCENE_WHITE) * e;
     let k = RECOVERY_KNEE;
-    let inv_reach = if le > 1.0 + 1e-4 {
-        (le - 1.0) / ((1.0 - k) * (le - k))
+    let white = SCENE_WHITE;
+    let inv_reach = if le > white + 1e-4 {
+        (le - white) / ((white - k) * (le - k))
     } else {
         0.0
     };
@@ -486,37 +548,72 @@ pub fn develop_params_for(
 /// Rec. 709 luma weights, as `grade` has them.
 const LUMA: [f32; 3] = [0.2126, 0.7152, 0.0722];
 
+/// How much of a [`RawImage::cam`] pixel's colour [`reconstruct`] made up
+/// rather than measured, 0…1, from the alpha sample it keeps it in: 0 for
+/// anything the sensor measured (alpha 65535, as the demosaic leaves it).
+#[inline(always)]
+pub fn invented(alpha: u16) -> f32 {
+    1.0 - alpha as f32 * (1.0 / 65535.0)
+}
+
 /// One pixel through the develop's front end: camera RGB in reference-white
-/// units ([`RawImage::cam`] over [`CAM_ONE`], so up to [`CAM_MAX`]) to
+/// units ([`RawImage::cam`] over [`CAM_ONE`], so up to [`CAM_MAX`]), and how
+/// much of its colour was invented ([`invented`] of its alpha), to
 /// display-referred linear RGB, 0…1. For WGSL, statement by statement:
 ///
 /// ```text
 /// x    = cam * wb                                  // white balance, no clip
 /// lin  = m * x                                     // to linear sRGB
 /// t    = max3(cam * inv_ceiling)                   // nearness to the top, camera space
-/// s    = smoothstep(desat_from, 1, t)
-/// lin  = mix(lin, vec3(dot(lin, LUMA)), s)         // desaturate toward the top
+/// if t > desat_from:
+///   y  = dot(lin, LUMA)
+///   q  = recovered(max(y * exposure, 0)) / y       // how far the sliders pull it down
+///   r  = smoothstep(REVEAL_FULL, 1, q)             // 1 when they do not
+///   s  = smoothstep(desat_from, 1, t) * mix(invented, 1, r)
+///   lin = mix(lin, vec3(y), s)                     // desaturate toward the top
+///   f  = SCENE_WHITE * smoothstep(CLIPPED_FROM, 1, t)
+///   lin = select(lin, lin * f / y, 0 < y < f)      // clipped light is white
 /// e    = max(lin * exposure, 0)
-/// f    = k + (e - k) / (1 + (e - k) * inv_reach)   // per channel, where e > k
-/// e    = select(e, mix(e, f, recover), e > k)      // highlight recovery
+/// e    = recovered(e)                              // per channel
 /// out  = tone(e * BASE_GAIN)                       // per channel
 /// ```
 ///
-/// with `k` = [`RECOVERY_KNEE`]. Nothing clips before the tone curve, so light
-/// above the reference white survives as far as the shoulder — which a
-/// negative exposure or the recovery bring back into range. The
-/// desaturation is measured in camera space, against the ceiling, so it does
-/// not depend on the white balance: a blown area is rebuilt at decode as the
-/// as-shot neutral at the clip, and whatever temperature and tint then do to
-/// it, its nearness to the ceiling is the same and it is drawn to the same
-/// neutral, never to magenta or cyan.
+/// with `recovered(v) = v > k ? mix(v, k + (v − k) / (1 + (v − k) ·
+/// inv_reach), recover) : v` and `k` = [`RECOVERY_KNEE`]; with `y` at or
+/// under 0, `q` is 1. Nothing clips before the tone curve, so light above the
+/// reference white survives as far as the shoulder — which a negative
+/// exposure or the recovery bring back into range.
+///
+/// **The desaturation** is measured in camera space, against the ceiling, so
+/// it does not depend on the white balance. Its job is at the top of the
+/// range: where the light outran the sensor, whatever temperature and tint
+/// then do to what was rebuilt there, its nearness to the ceiling is the
+/// same, and at neutral settings it is drawn to the same white, never to
+/// magenta or cyan. When exposure or the recovery pull a pixel down, though,
+/// its colour is in range again and the desaturation lets go — by `r`, which
+/// is exactly 1 when nothing is pulled down — of everything but what
+/// [`reconstruct`] invented: a measured pixel shows its own colour, a blown
+/// area the colour diffused in from its edge, and the deep middle of one,
+/// whose colour is the as-shot neutral and nothing more, stays as grey as it
+/// always was at every white balance.
+///
+/// **Clipped light is white** at exposure 0. A pixel whose binding channel
+/// reached its clip is light the sensor could not measure, and however the
+/// white balance weighs its channels it is brought up to at least
+/// [`SCENE_WHITE`], where the tone curve is white. At the as-shot balance
+/// the ceiling is 2.0–2.6 times the reference and this does nothing; it is
+/// for the far corners of the temperature and tint sliders, where the
+/// multipliers leave the ceiling as dim as 1.4 times the reference and a
+/// blown sky's blue edge dimmer still — grey under the shoulder without it.
 ///
 /// On a pixel whose white-balanced channels are all below the reference
 /// white at the as-shot balance, with exposure 0 and recovery 0, every step
 /// but the matrix and the tone is the identity, bit for bit — and those two
-/// are [`front`]'s own statements, so the two agree exactly there.
+/// are [`front`]'s own statements, so the two agree exactly there. At
+/// exposure 0 and recovery 0, `r` is 1 bit for bit and the desaturation is
+/// the one this front end always had.
 #[inline(always)]
-pub fn develop_front(cam: [f32; 3], p: &Develop) -> [f32; 3] {
+pub fn develop_front(cam: [f32; 3], invented: f32, p: &Develop) -> [f32; 3] {
     let x = [cam[0] * p.wb[0], cam[1] * p.wb[1], cam[2] * p.wb[2]];
     let row = |r: &[f32; 3]| r[0] * x[0] + r[1] * x[1] + r[2] * x[2];
     let mut lin = [row(&p.m[0]), row(&p.m[1]), row(&p.m[2])];
@@ -524,27 +621,40 @@ pub fn develop_front(cam: [f32; 3], p: &Develop) -> [f32; 3] {
         .max(cam[1] * p.inv_ceiling[1])
         .max(cam[2] * p.inv_ceiling[2]);
     if t > p.desat_from {
-        let s = smoothstep(p.desat_from, 1.0, t);
         let y = lin[0] * LUMA[0] + lin[1] * LUMA[1] + lin[2] * LUMA[2];
+        let q = if y > 0.0 {
+            recovered((y * p.exposure).max(0.0), p) / y
+        } else {
+            1.0
+        };
+        let r = smoothstep(REVEAL_FULL, 1.0, q);
+        let s = smoothstep(p.desat_from, 1.0, t) * (r + (1.0 - r) * invented);
         lin = lin.map(|c| c + (y - c) * s);
+        let floor = SCENE_WHITE * smoothstep(CLIPPED_FROM, 1.0, t);
+        if y > 0.0 && y < floor {
+            lin = lin.map(|c| c * (floor / y));
+        }
     }
-    let mut e = lin.map(|c| (c * p.exposure).max(0.0));
-    if p.recover > 0.0 {
-        let k = RECOVERY_KNEE;
-        e = e.map(|v| {
-            if v > k {
-                let f = k + (v - k) / (1.0 + (v - k) * p.recover_inv_reach);
-                v + (f - v) * p.recover
-            } else {
-                v
-            }
-        });
-    }
+    let e = lin.map(|c| recovered((c * p.exposure).max(0.0), p));
     [
         tone(e[0] * BASE_GAIN),
         tone(e[1] * BASE_GAIN),
         tone(e[2] * BASE_GAIN),
     ]
+}
+
+/// The highlight recovery on one exposed value: above [`RECOVERY_KNEE`], a
+/// hyperbola that bends the light above it toward a ceiling, mixed in by
+/// `recover`; the identity at `recover = 0` and under the knee.
+#[inline(always)]
+fn recovered(v: f32, p: &Develop) -> f32 {
+    let k = RECOVERY_KNEE;
+    if p.recover > 0.0 && v > k {
+        let f = k + (v - k) / (1.0 + (v - k) * p.recover_inv_reach);
+        v + (f - v) * p.recover
+    } else {
+        v
+    }
 }
 
 /// WGSL `smoothstep`.
@@ -838,17 +948,33 @@ const RECON_CONFIDENT: f32 = 4.0;
 ///    still measured, `k = Σ u_c x_c / Σ u_c e_c`, and `k · e` is the estimate
 ///    for the clipped ones.
 /// 3. **Wholly clipped pixels.** As the unclipped weight left, `U = Σ u_c`,
-///    runs out the estimate gives way (`smoothstep(0, 1, U)`) to the as-shot
-///    neutral at the clip, [`ceiling`] — so a blown area is neutral white at
-///    the balance the camera chose.
+///    runs out the estimate gives way, by `a = 1 − smoothstep(0, 1, U)`, to
+///    the **fill** ([`fill_field`]): the colour of the blown area's edge
+///    diffused in across it, fading to the as-shot neutral with distance from
+///    the edge, at a level at or above the clip that rises gently toward the
+///    middle. How much of that colour is made up rather than carried in from
+///    the edge — `a · (1 − ν)`, `ν` the fill's nearness to the edge — goes in
+///    the pixel's alpha sample ([`invented`]), which the develop's
+///    desaturation reads.
 ///
 /// Each channel ends at `mix(x_c, max(rebuilt_c, x_c), w_c)`: a measured
 /// channel is never moved, and a clipped one is never lowered below what the
-/// sensor said. Nothing is rebuilt past [`CAM_MAX`].
+/// sensor said. Nothing is rebuilt past [`CAM_MAX`]. A pixel with `a = 0`
+/// comes out exactly as the estimate alone makes it, its alpha untouched, so
+/// everything away from the wholly clipped areas is what it would be without
+/// the fill, sample for sample.
 ///
 /// A picture with no channel anywhere near its clip is left alone without
 /// building the map.
 pub fn reconstruct(cam: &mut [u16], w: usize, h: usize, clip: [f32; 3], as_shot: [f32; 3]) {
+    rebuild(cam, w, h, clip, as_shot, true);
+}
+
+/// [`reconstruct`], or with `fill` false what it was before the fill: the
+/// wholly clipped part rebuilt as the as-shot neutral at the clip,
+/// [`ceiling`], and no alpha written — kept so the tests can hold everything
+/// the fill should not touch to that, sample for sample.
+fn rebuild(cam: &mut [u16], w: usize, h: usize, clip: [f32; 3], as_shot: [f32; 3], fill: bool) {
     if w == 0 || h == 0 || cam.len() < w * h * 4 {
         return;
     }
@@ -864,9 +990,10 @@ pub fn reconstruct(cam: &mut [u16], w: usize, h: usize, clip: [f32; 3], as_shot:
     let inv_clip = clip.map(|c| 1.0 / (c * CAM_ONE));
     let clipped = |v: u16, c: usize| smoothstep(RECON_FROM, RECON_TO, v as f32 * inv_clip[c]);
 
-    // 1. Cell sums: weighted chromaticity (three) and the weight.
+    // 1. Cell sums: weighted chromaticity (three) and the weight — and, for
+    // the fill, whether anything in the cell is wholly clipped.
     let (cw, ch) = (w.div_ceil(RECON_CELL), h.div_ceil(RECON_CELL));
-    let mut cells = vec![[0f32; 4]; cw * ch];
+    let mut cells = vec![[0f32; 5]; cw * ch];
     {
         let cam: &[u16] = cam;
         crate::par::for_bands(&mut cells, cw, w * h, |start, band| {
@@ -881,7 +1008,11 @@ pub fn reconstruct(cam: &mut [u16], w: usize, h: usize, clip: [f32; 3], as_shot:
                         if near < 0.1 {
                             continue;
                         }
-                        let u = 1.0 - (0..3).map(|c| clipped(p[c], c)).fold(0.0f32, f32::max);
+                        let wc = [clipped(p[0], 0), clipped(p[1], 1), clipped(p[2], 2)];
+                        if 3.0 - wc[0] - wc[1] - wc[2] < 1.0 {
+                            row[x / RECON_CELL][4] = 1.0;
+                        }
+                        let u = 1.0 - wc[0].max(wc[1]).max(wc[2]);
                         let wt = u * near * near;
                         let sum = p[0] as f32 + p[1] as f32 + p[2] as f32;
                         if wt <= 0.0 || sum <= 0.0 {
@@ -897,35 +1028,511 @@ pub fn reconstruct(cam: &mut [u16], w: usize, h: usize, clip: [f32; 3], as_shot:
             }
         });
     }
+    // The cells within two of one with anything wholly clipped: where the
+    // fill's sources can be.
+    let near_blown: Vec<bool> = (0..cw * ch)
+        .map(|i| {
+            let (x, y) = ((i % cw) as isize, (i / cw) as isize);
+            (-2..=2).any(|dy| {
+                (-2..=2).any(|dx| {
+                    let (u, v) = (x + dx, y + dy);
+                    u >= 0
+                        && v >= 0
+                        && (u as usize) < cw
+                        && (v as usize) < ch
+                        && cells[v as usize * cw + u as usize][4] > 0.0
+                })
+            })
+        })
+        .collect();
+    let blown_anywhere = cells.iter().any(|c| c[4] > 0.0);
+    let cells = cells
+        .into_iter()
+        .map(|c| [c[0], c[1], c[2], c[3]])
+        .collect();
     let map = push_pull(cells, cw, ch, neutral_chroma(as_shot));
 
-    // 2 and 3, per pixel, each reading only its own samples and the map.
+    // 2, per pixel: each channel's clipped weight, the estimate from the
+    // map, and how wholly clipped the pixel is. `None` where nothing is.
     let top = ceiling(clip, as_shot).map(|v| v * CAM_ONE);
-    crate::par::for_bands(cam, w * 4, w * h, |start, band| {
+    let estimate = |p: &[u16], x: usize, y: usize| -> Option<([f32; 3], [f32; 3], f32)> {
+        let wc = [clipped(p[0], 0), clipped(p[1], 1), clipped(p[2], 2)];
+        if wc[0] <= 0.0 && wc[1] <= 0.0 && wc[2] <= 0.0 {
+            return None;
+        }
+        let v = [p[0] as f32, p[1] as f32, p[2] as f32];
+        let e = map.at(x, y);
+        let u = wc.map(|w| 1.0 - w);
+        let num = u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
+        let den = u[0] * e[0] + u[1] * e[1] + u[2] * e[2];
+        let total = u[0] + u[1] + u[2];
+        let a = 1.0 - smoothstep(0.0, 1.0, total);
+        let est = std::array::from_fn(|c| if den > 1e-6 { num / den * e[c] } else { top[c] });
+        Some((wc, est, a))
+    };
+
+    // 3. The fill, where anything is wholly clipped.
+    let field = if fill && blown_anywhere {
+        let sources = |x: usize, y: usize| near_blown[(y / RECON_CELL) * cw + x / RECON_CELL];
+        fill_field(cam, w, h, clip, as_shot, &sources, &estimate)
+    } else {
+        None
+    };
+    let lam_top = (top[0] + top[1] + top[2]) / CAM_ONE * (1.0 + FILL_LIFT);
+    let neutral = neutral_chroma(as_shot);
+    let fill = |x: usize, y: usize, a: f32| -> ([f32; 3], u16) {
+        let Some(field) = &field else {
+            return (top, u16::MAX);
+        };
+        let f = field.at(x, y);
+        let nu = f[3].clamp(0.0, 1.0);
+        let e = [0, 1, 2].map(|c| (neutral[c] + f[c]).max(1e-3));
+        let sum = e[0] + e[1] + e[2];
+        let e = e.map(|v| v / sum);
+        let lowest = (0..3).map(|c| clip[c] / e[c]).fold(0.0f32, f32::max);
+        // The larger of the dimmest level this colour can be wholly clipped
+        // at and the edge's level lifted, the lift held under the top —
+        // each a smooth max or min, never on the wrong side of the hard one,
+        // so the level has no crease where one gives way to the other.
+        let soft = 0.05 * lam_top;
+        let smooth = |a: f32, b: f32| ((a - b) * (a - b) + soft * soft).sqrt();
+        let lifted = f[4] * (1.0 + FILL_LIFT * (1.0 - nu));
+        let held = 0.5 * (lifted + lam_top - smooth(lifted, lam_top));
+        let lam = 0.5 * (lowest + held + smooth(lowest, held));
+        let mut out = e.map(|v| v * lam * CAM_ONE);
+        let big = out[0].max(out[1]).max(out[2]);
+        if big > 65535.0 {
+            out = out.map(|v| v * (65535.0 / big));
+        }
+        let made_up = a * (1.0 - nu);
+        (out, ((1.0 - made_up) * 65535.0 + 0.5) as u16)
+    };
+
+    // The pixels, each reading only its own samples, the map and the field.
+    for_rows(cam, w * 4, w * h, |start, band| {
         for (r, line) in band.chunks_mut(w * 4).enumerate() {
             let y = start + r;
             for (x, p) in line.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                let wc = [clipped(p[0], 0), clipped(p[1], 1), clipped(p[2], 2)];
-                if wc[0] <= 0.0 && wc[1] <= 0.0 && wc[2] <= 0.0 {
+                let Some((wc, est, a)) = estimate(&p[..], x, y) else {
                     continue;
-                }
+                };
                 let v = [p[0] as f32, p[1] as f32, p[2] as f32];
-                let e = map.at(x, y);
-                let u = wc.map(|w| 1.0 - w);
-                let num = u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
-                let den = u[0] * e[0] + u[1] * e[1] + u[2] * e[2];
-                let total = u[0] + u[1] + u[2];
-                let a = 1.0 - smoothstep(0.0, 1.0, total);
-                let rebuilt: [f32; 3] = std::array::from_fn(|c| {
-                    let est = if den > 1e-6 { num / den * e[c] } else { top[c] };
-                    est + (top[c] - est) * a
-                });
+                let rebuilt = if a > 0.0 {
+                    let (f, alpha) = fill(x, y, a);
+                    if alpha < u16::MAX {
+                        p[3] = alpha;
+                    }
+                    std::array::from_fn(|c| est[c] + (f[c] - est[c]) * a)
+                } else {
+                    est
+                };
                 for c in 0..3 {
                     let target = rebuilt[c].max(v[c]);
                     let out = v[c] + (target - v[c]) * wc[c];
                     p[c] = (out.clamp(0.0, 65535.0) + 0.5) as u16;
                 }
             }
+        }
+    });
+}
+
+// ── The fill ────────────────────────────────────────────────────────────────
+
+/// The side of the cells the fill is solved on, in pixels.
+const FILL_CELL: usize = 4;
+/// How far the colour of a blown area's edge carries into it before it has
+/// faded most of the way to the as-shot neutral — the fill's screening
+/// length — as a fraction of the picture's long edge: 104 pixels on a
+/// 5184-pixel frame.
+pub const FILL_REACH: f32 = 0.02;
+/// How much the fill lifts a blown area's level, at most, deep inside it,
+/// over the level at its edge: so that pulling the highlights down shows a
+/// blown sun as a soft rise rather than a flat plateau. Never past the
+/// ceiling lifted by as much — the recovery's top ([`develop_params`]).
+pub const FILL_LIFT: f32 = 0.4;
+/// A pixel starts to count as a source of colour for the fill at this
+/// nearness to the clip (its brightest channel over that channel's clip)…
+const FILL_SRC_FROM: f32 = 0.6;
+/// …and counts fully from this one.
+const FILL_SRC_TO: f32 = 0.95;
+/// The steepness of the picture, per pixel in nearness to the clip, at which
+/// a source counts half: a blown sky's edge rises over tens of pixels, and the
+/// edge of hair or a branch against it in one or two.
+const FILL_EDGE: f32 = 0.03;
+/// Relaxation sweeps per level of the pyramid.
+const FILL_SWEEPS: usize = 8;
+
+/// One level of the fill's pyramid: per cell the sums — weighted chroma
+/// offset from the neutral (three), weighted edge level, source weight, and
+/// how much of it is wholly clipped (Σ `a`) — and whether anything in it is
+/// wholly clipped (a *hole*) or the cell takes part at all (a hole, or
+/// holding sources).
+struct FillLevel {
+    w: usize,
+    h: usize,
+    src: Vec<[f32; 6]>,
+    hole: Vec<bool>,
+    dom: Vec<bool>,
+}
+
+impl FillLevel {
+    /// The cell's sources as values `[δ_r, δ_g, δ_b, ν = 1, Λ]`, or `None`.
+    fn source(&self, i: usize) -> Option<[f32; 5]> {
+        let s = self.src[i];
+        (s[4] > 0.0).then(|| [s[0] / s[4], s[1] / s[4], s[2] / s[4], 1.0, s[3] / s[4]])
+    }
+
+    /// The values `v` (one per cell of this level) read bilinearly between
+    /// cell centres at `(fx, fy)`, in cells, from the cells that take part;
+    /// `fallback` where none of the four does.
+    fn bilinear(&self, v: &[[f32; 5]], fx: f32, fy: f32, fallback: [f32; 5]) -> [f32; 5] {
+        let fx = fx.clamp(0.0, (self.w - 1) as f32);
+        let fy = fy.clamp(0.0, (self.h - 1) as f32);
+        let (x0, y0) = (fx as usize, fy as usize);
+        let (x1, y1) = ((x0 + 1).min(self.w - 1), (y0 + 1).min(self.h - 1));
+        let (tx, ty) = (fx - x0 as f32, fy - y0 as f32);
+        let mut acc = [0f32; 5];
+        let mut wsum = 0f32;
+        for (x, y, wt) in [
+            (x0, y0, (1.0 - tx) * (1.0 - ty)),
+            (x1, y0, tx * (1.0 - ty)),
+            (x0, y1, (1.0 - tx) * ty),
+            (x1, y1, tx * ty),
+        ] {
+            let i = y * self.w + x;
+            if wt > 0.0 && self.dom[i] {
+                for k in 0..5 {
+                    acc[k] += wt * v[i][k];
+                }
+                wsum += wt;
+            }
+        }
+        if wsum <= 0.0 {
+            return fallback;
+        }
+        acc.map(|a| a / wsum)
+    }
+
+    /// The next level up: 2 × 2 blocks summed.
+    fn coarser(&self) -> FillLevel {
+        let (w, h) = (self.w.div_ceil(2), self.h.div_ceil(2));
+        let mut out = FillLevel {
+            w,
+            h,
+            src: vec![[0.0; 6]; w * h],
+            hole: vec![false; w * h],
+            dom: vec![false; w * h],
+        };
+        for y in 0..self.h {
+            for x in 0..self.w {
+                let (i, o) = (y * self.w + x, (y / 2) * w + x / 2);
+                for k in 0..6 {
+                    out.src[o][k] += self.src[i][k];
+                }
+                out.hole[o] |= self.hole[i];
+                out.dom[o] |= self.dom[i];
+            }
+        }
+        out
+    }
+}
+
+/// The fill's solved field, at the finest level: per cell `[δ_r, δ_g, δ_b,
+/// ν, Λ]` — the chroma's offset from the as-shot neutral, the nearness to the
+/// edge (1 at it, falling toward 0 inside), and the edge's blown level.
+struct FillField {
+    level: FillLevel,
+    val: Vec<[f32; 5]>,
+    fallback: [f32; 5],
+}
+
+impl FillField {
+    /// The field at pixel `(x, y)`: a cubic B-spline over the 4 × 4 cells
+    /// round it, from the cells that take part — smooth to its second
+    /// derivative, so the grid leaves no crease in a gradient that bilinear
+    /// reading would bend at every cell centre.
+    fn at(&self, x: usize, y: usize) -> [f32; 5] {
+        let l = &self.level;
+        let taps = |p: usize, n: usize| {
+            let f = (p as f32 + 0.5) / FILL_CELL as f32 - 0.5;
+            let i = f.floor();
+            let t = f - i;
+            let (t2, t3) = (t * t, t * t * t);
+            let wt = [
+                (1.0 - t) * (1.0 - t) * (1.0 - t) / 6.0,
+                (3.0 * t3 - 6.0 * t2 + 4.0) / 6.0,
+                (-3.0 * t3 + 3.0 * t2 + 3.0 * t + 1.0) / 6.0,
+                t3 / 6.0,
+            ];
+            let at = |k: isize| (i as isize + k - 1).clamp(0, n as isize - 1) as usize;
+            [
+                (at(0), wt[0]),
+                (at(1), wt[1]),
+                (at(2), wt[2]),
+                (at(3), wt[3]),
+            ]
+        };
+        let (xs, ys) = (taps(x, l.w), taps(y, l.h));
+        let mut acc = [0f32; 5];
+        let mut wsum = 0f32;
+        for &(j, wy) in &ys {
+            for &(i, wx) in &xs {
+                let c = j * l.w + i;
+                if l.dom[c] {
+                    let wt = wx * wy;
+                    for k in 0..5 {
+                        acc[k] += wt * self.val[c][k];
+                    }
+                    wsum += wt;
+                }
+            }
+        }
+        if wsum <= 0.0 {
+            return self.fallback;
+        }
+        acc.map(|a| a / wsum)
+    }
+}
+
+/// Work out the fill for the wholly clipped areas of `cam` — `None` when
+/// there are none. All in camera space, at the as-shot neutral, so nothing
+/// here depends on the white balance a develop later asks for.
+///
+/// **Sources.** Every pixel that is not wholly clipped (`1 − a`), weighted by
+/// its nearness to the clip (`smoothstep(FILL_SRC_FROM, FILL_SRC_TO, …)`) and
+/// by how gently the picture changes around it (`1 / (1 + (g /
+/// FILL_EDGE)²)`, `g` the central-difference gradient of its mean nearness),
+/// gives its chromaticity — as the reconstruction leaves it, partly clipped
+/// channels rebuilt from the map — and the level `Λ = max_c(clip_c / e_c)`
+/// at which that chromaticity has every channel at its clip: the dimmest a
+/// wholly clipped pixel of that colour can be. The weighting is what keeps a
+/// strand of hair or a branch in front of a blown sky from colouring it: the
+/// sky's own edge is bright and smooth, the strand's is neither.
+///
+/// **The solve.** On a grid of [`FILL_CELL`]-pixel cells, coarse to fine
+/// over a pyramid, a few Gauss–Seidel sweeps a level of a screened Laplace
+/// equation over the hole cells, with the sources held where they are: the
+/// chroma offset and a nearness `ν` (1 at the sources) each decay toward 0 —
+/// the as-shot neutral, and "far from any edge" — with a screening length of
+/// [`FILL_REACH`] of the long edge, and `Λ` relaxes without decay, so the
+/// edge's level carries across. Cells that are neither holes nor sources —
+/// anything dark or busy next to a blown area — are walls the relaxation
+/// neither reads nor writes (zero flux), so colour does not leak around them
+/// either. Each level starts from the one above it read bilinearly, so the
+/// pyramid leaves no blocks.
+fn fill_field(
+    cam: &[u16],
+    w: usize,
+    h: usize,
+    clip: [f32; 3],
+    as_shot: [f32; 3],
+    sources: &(impl Fn(usize, usize) -> bool + Sync),
+    estimate: &(impl Fn(&[u16], usize, usize) -> Option<([f32; 3], [f32; 3], f32)> + Sync),
+) -> Option<FillField> {
+    let inv_clip = clip.map(|c| 1.0 / (c * CAM_ONE));
+    let neutral = neutral_chroma(as_shot);
+    let (gw, gh) = (w.div_ceil(FILL_CELL), h.div_ceil(FILL_CELL));
+    // Per cell: the five source sums and the wholly clipped weight.
+    let mut grid = vec![[0f32; 6]; gw * gh];
+    let mean_near = |i: usize| {
+        let p = &cam[i * 4..][..3];
+        (p[0] as f32 * inv_clip[0] + p[1] as f32 * inv_clip[1] + p[2] as f32 * inv_clip[2]) / 3.0
+    };
+    for_rows(&mut grid, gw, w * h, |start, band| {
+        for (r, row) in band.chunks_mut(gw).enumerate() {
+            let cy = start + r;
+            for y in cy * FILL_CELL..((cy + 1) * FILL_CELL).min(h) {
+                for x in 0..w {
+                    if !sources(x, y) {
+                        continue;
+                    }
+                    let p = &cam[(y * w + x) * 4..][..3];
+                    let near = (0..3)
+                        .map(|c| p[c] as f32 * inv_clip[c])
+                        .fold(0.0f32, f32::max);
+                    if near < FILL_SRC_FROM {
+                        continue;
+                    }
+                    let v = [p[0] as f32, p[1] as f32, p[2] as f32];
+                    let cell = &mut row[x / FILL_CELL];
+                    let (got, a) = match estimate(p, x, y) {
+                        None => (v, 0.0),
+                        Some((wc, est, a)) => {
+                            cell[5] += a;
+                            (
+                                std::array::from_fn(|c| v[c] + (est[c].max(v[c]) - v[c]) * wc[c]),
+                                a,
+                            )
+                        }
+                    };
+                    let bright = smoothstep(FILL_SRC_FROM, FILL_SRC_TO, near) * (1.0 - a);
+                    let sum = got[0] + got[1] + got[2];
+                    if bright <= 0.0 || sum <= 0.0 {
+                        continue;
+                    }
+                    let gx = mean_near(y * w + (x + 1).min(w - 1))
+                        - mean_near(y * w + x.saturating_sub(1));
+                    let gy = mean_near((y + 1).min(h - 1) * w + x)
+                        - mean_near(y.saturating_sub(1) * w + x);
+                    let g2 = (gx * gx + gy * gy) * 0.25;
+                    let wt = bright / (1.0 + g2 / (FILL_EDGE * FILL_EDGE));
+                    let e = got.map(|c| (c / sum).max(1e-3));
+                    let lowest = (0..3).map(|c| clip[c] / e[c]).fold(0.0f32, f32::max);
+                    for c in 0..3 {
+                        cell[c] += wt * (e[c] - neutral[c]);
+                    }
+                    cell[3] += wt * lowest;
+                    cell[4] += wt;
+                }
+            }
+        }
+    });
+    if !grid.iter().any(|c| c[5] > 0.0) {
+        return None;
+    }
+
+    let lam_neutral = (0..3).map(|c| clip[c] / neutral[c]).fold(0.0f32, f32::max);
+    let fallback = [0.0, 0.0, 0.0, 0.0, lam_neutral];
+    let mut levels = vec![FillLevel {
+        w: gw,
+        h: gh,
+        hole: grid.iter().map(|c| c[5] > 0.0).collect(),
+        dom: grid.iter().map(|c| c[5] > 0.0 || c[4] > 0.0).collect(),
+        src: grid,
+    }];
+    while levels.last().is_some_and(|l| l.w > 1 || l.h > 1) {
+        let next = levels.last().expect("a level").coarser();
+        levels.push(next);
+    }
+    let reach = FILL_REACH * w.max(h) as f32;
+
+    let mut val: Vec<[f32; 5]> = Vec::new();
+    for depth in (0..levels.len()).rev() {
+        let level = &levels[depth];
+        let n = level.w * level.h;
+        let mut v = vec![fallback; n];
+        for (i, out) in v.iter_mut().enumerate() {
+            if !level.dom[i] {
+                continue;
+            }
+            let fixed = if level.hole[i] { None } else { level.source(i) };
+            *out = match fixed {
+                Some(s) => s,
+                None if depth + 1 < levels.len() => {
+                    let (x, y) = (i % level.w, i / level.w);
+                    let f = |p: usize| (p as f32 + 0.5) / 2.0 - 0.5;
+                    levels[depth + 1].bilinear(&val, f(x), f(y), fallback)
+                }
+                None => level.source(i).unwrap_or(fallback),
+            };
+        }
+        relax(level, &mut v, depth, reach);
+        val = v;
+    }
+    let level = levels.swap_remove(0);
+    Some(FillField {
+        level,
+        val,
+        fallback,
+    })
+}
+
+/// [`FILL_SWEEPS`] Gauss–Seidel sweeps over `level`'s hole cells, alternately
+/// forward and backward: each takes the mean of its neighbours that take
+/// part, with the chroma offset and `ν` screened by `1 / (1 + μ/4)`, `μ =
+/// (cell / reach)²`, and blends its own sources back in by their weight
+/// against its wholly clipped weight — the share of the cell each stands
+/// for, so that a coarse cell across a blown area's edge is the edge's value
+/// only as far as the edge is what it holds.
+fn relax(level: &FillLevel, v: &mut [[f32; 5]], depth: usize, reach: f32) {
+    let cell = (FILL_CELL << depth) as f32;
+    let mu = (cell / reach) * (cell / reach);
+    let decay = 1.0 / (1.0 + 0.25 * mu);
+    let holes: Vec<usize> = (0..level.w * level.h).filter(|&i| level.hole[i]).collect();
+    let (w, h) = (level.w, level.h);
+    for sweep in 0..FILL_SWEEPS {
+        let mut step = |i: usize| {
+            let (x, y) = (i % w, i / w);
+            let mut acc = [0f32; 5];
+            let mut n = 0.0f32;
+            let mut take = |j: usize| {
+                if level.dom[j] {
+                    for k in 0..5 {
+                        acc[k] += v[j][k];
+                    }
+                    n += 1.0;
+                }
+            };
+            if x > 0 {
+                take(i - 1);
+            }
+            if x + 1 < w {
+                take(i + 1);
+            }
+            if y > 0 {
+                take(i - w);
+            }
+            if y + 1 < h {
+                take(i + w);
+            }
+            if n == 0.0 {
+                return;
+            }
+            let mut rel = acc.map(|a| a / n);
+            for r in &mut rel[..4] {
+                *r *= decay;
+            }
+            v[i] = match level.source(i) {
+                Some(s) => {
+                    let (wt, blown) = (level.src[i][4], level.src[i][5]);
+                    std::array::from_fn(|k| (wt * s[k] + blown * rel[k]) / (wt + blown))
+                }
+                None => rel,
+            };
+        };
+        if sweep % 2 == 0 {
+            holes.iter().for_each(|&i| step(i));
+        } else {
+            holes.iter().rev().for_each(|&i| step(i));
+        }
+    }
+}
+
+/// [`crate::par::for_bands`] with every core taking a few rows at a time
+/// from a queue rather than one band each: a picture's blown areas are
+/// bunched — a sky at the top — and equal bands would leave most cores
+/// waiting on the ones that hold them. `f` is handed each chunk and the
+/// index of its first `unit` (a row); small pictures stay on this thread.
+fn for_rows<T: Send>(
+    data: &mut [T],
+    unit: usize,
+    pixels: usize,
+    f: impl Fn(usize, &mut [T]) + Sync,
+) {
+    const ROWS: usize = 16;
+    let chunk = (unit * ROWS).max(1);
+    let threads = if pixels < 1 << 20 {
+        1
+    } else {
+        std::thread::available_parallelism().map_or(1, |n| n.get())
+    }
+    .min(data.len().div_ceil(chunk));
+    if threads <= 1 {
+        for (i, c) in data.chunks_mut(chunk).enumerate() {
+            f(i * ROWS, c);
+        }
+        return;
+    }
+    let queue = std::sync::Mutex::new(data.chunks_mut(chunk).enumerate());
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| loop {
+                // Nothing in the queue is worth keeping past a panic in `f`,
+                // which the scope rethrows anyway.
+                let next = queue.lock().unwrap_or_else(|e| e.into_inner()).next();
+                let Some((i, c)) = next else { break };
+                f(i * ROWS, c);
+            });
         }
     });
 }
@@ -1181,9 +1788,10 @@ pub(crate) mod tests {
     /// A developed-looking RAW made up for tests elsewhere: the 60D's real
     /// matrix, as-shot multipliers well away from one, soft blobs of light
     /// and colour with a per-pixel grain, a band that is blown — rebuilt, as
-    /// `reconstruct` leaves one, at the ceiling — and a band bright enough in
-    /// red alone that the white balance takes it past the reference white, so
-    /// every branch of the front end has something to do.
+    /// `reconstruct` leaves the middle of a large one, at the ceiling and
+    /// marked wholly invented — and a band bright enough in red alone that
+    /// the white balance takes it past the reference white, so every branch
+    /// of the front end has something to do.
     pub(crate) fn synthetic(w: u32, h: u32, orientation: Orientation) -> RawImage {
         let body = crate::cr2::find_body(0x8000_0287, "Canon EOS 60D").expect("60D");
         let as_shot = [2.1, 1.0, 1.6];
@@ -1212,7 +1820,7 @@ pub(crate) mod tests {
                 for c in px {
                     cam.push((c * CAM_ONE + 0.5) as u16);
                 }
-                cam.push(u16::MAX);
+                cam.push(if y < h / 12 { 0 } else { u16::MAX });
             }
         }
         RawImage {
@@ -1311,28 +1919,89 @@ pub(crate) mod tests {
         assert!((TONE_KC - TONE_K.powf(TONE_C)).abs() < 1e-6, "TONE_KC");
         let w = (BASE_GAIN.powf(TONE_C) + TONE_KC) / BASE_GAIN.powf(TONE_C);
         assert!((TONE_W - w).abs() < 1e-5, "TONE_W should be {w}");
-        assert!((tone(BASE_GAIN) - 1.0).abs() < 1e-5);
+        assert!((tone_with(BASE_GAIN, TONE_C, TONE_K, BASE_GAIN) - 1.0).abs() < 1e-5);
         assert_eq!(tone(0.0), 0.0);
         assert_eq!(tone(BASE_GAIN * 4.0), 1.0, "brighter than white clamps");
         // Monotonic over the range a pixel can reach.
         let mut last = 0.0;
-        for i in 1..=1000 {
+        for i in 1..=4000 {
             let v = tone(BASE_GAIN * i as f32 / 1000.0);
             assert!(v >= last);
             last = v;
         }
     }
 
-    /// The fitted front end's clip: a reference-white pixel is display white
-    /// at exposure 0, whatever the white balance.
+    /// The fitted curve in `f64`, and its slope.
+    fn hill(x: f64) -> f64 {
+        let (c, kc, w) = (TONE_C as f64, TONE_KC as f64, TONE_W as f64);
+        let xc = x.powf(c);
+        w * xc / (xc + kc)
+    }
+
+    fn hill_slope(x: f64) -> f64 {
+        let (c, kc, w) = (TONE_C as f64, TONE_KC as f64, TONE_W as f64);
+        let xc = x.powf(c);
+        w * c * x.powf(c - 1.0) * kc / ((xc + kc) * (xc + kc))
+    }
+
+    /// The shoulder: the fitted curve exactly below the knee, which is where
+    /// that curve reaches 0.75 encoded; the fitted curve's value and slope at
+    /// the knee; display white at `TONE_WHITE` = `SCENE_WHITE · BASE_GAIN`,
+    /// reached nearly flat; and the constants the shader is handed agree
+    /// with each other.
     #[test]
-    fn reference_white_is_display_white_in_the_fitted_front_end() {
+    fn the_shoulder_joins_the_fitted_curve_and_reaches_white_flat() {
+        let k = TONE_KNEE as f64;
+        assert!((crate::grade::linear_to_srgb(TONE_KNEE_Y) - 0.75).abs() < 1e-4);
+        assert!((hill(k) - TONE_KNEE_Y as f64).abs() < 1e-6, "{}", hill(k));
+        assert!(
+            (hill_slope(k) - TONE_KNEE_D as f64).abs() < 1e-5,
+            "{}",
+            hill_slope(k)
+        );
+        // Where the hyperbola meets 1: D·u / (1 + D·u/A) = 1 − Y.
+        let (y, d, a) = (TONE_KNEE_Y as f64, TONE_KNEE_D as f64, TONE_SHOULDER as f64);
+        let white = k + (1.0 - y) * a / (d * (a - (1.0 - y)));
+        assert!(
+            (white - TONE_WHITE as f64).abs() < 1e-4,
+            "TONE_WHITE should be {white}"
+        );
+        assert!((TONE_WHITE - SCENE_WHITE * BASE_GAIN).abs() < 1e-4);
+        assert_eq!(tone(TONE_WHITE + 1e-3), 1.0);
+        assert!(tone(TONE_WHITE * 0.99) < 1.0);
+        // Under the knee, the fitted curve exactly.
+        for i in 0..=1000 {
+            let x = TONE_KNEE * i as f32 / 1000.0;
+            let fitted = (TONE_W * x.powf(TONE_C) / (x.powf(TONE_C) + TONE_KC)).clamp(0.0, 1.0);
+            assert_eq!(tone(x), fitted, "{x}");
+        }
+        // No step and no corner at the knee: the slopes either side agree.
+        let h = 1e-3f32;
+        let below = (tone(TONE_KNEE) - tone(TONE_KNEE - h)) / h;
+        let above = (tone(TONE_KNEE + h) - tone(TONE_KNEE)) / h;
+        assert!((tone(TONE_KNEE + 1e-6) - tone(TONE_KNEE)).abs() < 1e-5);
+        assert!((below - above).abs() < 0.01, "{below} vs {above}");
+        // Flat at white: under a fortieth of the knee's slope just before it.
+        let end = (tone(TONE_WHITE - h) - tone(TONE_WHITE - 2.0 * h)) / h;
+        assert!(end < TONE_KNEE_D / 30.0, "{end}");
+        // The reference white is a little under display white now: 247 of
+        // 255 encoded.
+        let r = crate::grade::linear_to_srgb(tone(BASE_GAIN)) * 255.0;
+        assert!((246.5..247.5).contains(&r), "{r}");
+    }
+
+    /// The fitted front end's clip: a reference-white pixel is the same
+    /// neutral at exposure 0 whatever the white balance — the tone curve's
+    /// value at the reference white, a little under display white since the
+    /// shoulder.
+    #[test]
+    fn reference_white_is_neutral_in_the_fitted_front_end() {
         let m = matrix_60d();
         for (t, g) in [(0.0, 0.0), (-3.0, 0.0), (3.0, 2.0), (1.0, -3.0)] {
             let wb = white_balance([2.0, 1.0, 1.7], t, g);
             let out = front([1.0, 1.0, 1.0], wb, &m, 0.0);
             for v in out {
-                assert!((v - 1.0).abs() < 1e-5, "{t} {g}: {out:?}");
+                assert!((v - tone(BASE_GAIN)).abs() < 1e-5, "{t} {g}: {out:?}");
             }
         }
         // Black is black.
@@ -1388,7 +2057,11 @@ pub(crate) mod tests {
             if (0..3).any(|c| cam[c] * wb[c] >= 1.0) {
                 continue;
             }
-            assert_eq!(develop_front(cam, &dev), front(cam, wb, &m, 0.0), "{cam:?}");
+            assert_eq!(
+                develop_front(cam, 0.0, &dev),
+                front(cam, wb, &m, 0.0),
+                "{cam:?}"
+            );
             checked += 1;
         }
         assert!(checked > 100_000);
@@ -1410,55 +2083,80 @@ pub(crate) mod tests {
         assert!((0..3).all(|c| top[c] >= clip[c] - 1e-6));
     }
 
-    /// A blown pixel — rebuilt at the ceiling — is neutral at every white
-    /// balance in the sliders' range, white at exposure 0, and lands on
-    /// reference white exactly at highlights −1. Pixels on the way up to it
-    /// never turn magenta or cyan: their colour only ever closes on grey.
+    /// A blown pixel is neutral at every white balance in the sliders' range
+    /// and white at exposure 0 — rebuilt at the ceiling, and also rebuilt
+    /// with an edge's colour (a pale sky, a low sun) at the dimmest level
+    /// that colour can be wholly clipped at, however little of that colour
+    /// was invented. At highlights −1 the ceiling lifted by `FILL_LIFT` lands
+    /// on display white exactly and the ceiling itself just under it. Far
+    /// enough down the invented middle of a blown area is grey, and pixels
+    /// climbing to it never turn magenta or cyan: their colour only ever
+    /// closes on grey.
     #[test]
     fn a_blown_pixel_is_neutral_at_any_white_balance() {
         let m = matrix_60d();
         let as_shot = [2.1, 1.0, 1.6];
         let clip = [1.1068; 3];
         let top = ceiling(clip, as_shot);
+        let lifted = top.map(|v| v * (1.0 + FILL_LIFT));
+        let at_level = |e: [f32; 3]| {
+            let s = e[0] + e[1] + e[2];
+            let e = e.map(|v| v / s);
+            let lowest = (0..3).map(|c| clip[c] / e[c]).fold(0.0f32, f32::max);
+            e.map(|v| v * lowest)
+        };
+        // Chromaticities read off real 60D frames: a blue sky and the warm
+        // ring around a low sun.
+        let edges = [at_level([0.20, 0.44, 0.36]), at_level([0.32, 0.49, 0.18])];
         let steps = [-3.0, -1.5, 0.0, 1.5, 3.0];
         for t in steps {
             for g in steps {
                 let dev = develop_params_for(as_shot, clip, m, t, g, 0.0, 0.0);
-                let out = develop_front(top, &dev);
-                assert!(out.iter().all(|&v| v == 1.0), "{t} {g}: {out:?}");
+                for invented in [0.0, 0.5, 1.0] {
+                    for cam in [top, lifted, edges[0], edges[1]] {
+                        let out = develop_front(cam, invented, &dev);
+                        assert!(out.iter().all(|&v| v == 1.0), "{t} {g} {cam:?}: {out:?}");
+                    }
+                }
                 let rec = develop_params_for(as_shot, clip, m, t, g, 0.0, -1.0);
                 let lin = {
-                    let x = [0, 1, 2].map(|c| top[c] * rec.wb[c]);
+                    let x = [0, 1, 2].map(|c| lifted[c] * rec.wb[c]);
                     let l = rec.m.map(|r| r[0] * x[0] + r[1] * x[1] + r[2] * x[2]);
                     l[0] * LUMA[0] + l[1] * LUMA[1] + l[2] * LUMA[2]
                 };
-                let out = develop_front(top, &rec);
+                let out = develop_front(lifted, 1.0, &rec);
                 assert!(
                     (out[0] - out[1]).abs() < 1e-5 && (out[1] - out[2]).abs() < 1e-5,
                     "{t} {g}: {out:?}"
                 );
-                // Recovery puts the ceiling on reference white, which the
-                // tone curve puts on display white.
-                if lin > 1.0 {
+                // Recovery puts the lifted ceiling on the tone curve's white.
+                if lin > SCENE_WHITE {
                     assert!((out[0] - 1.0).abs() < 1e-4, "{t} {g}: {out:?}");
                 }
-                // Far enough down, the ceiling is grey, not tinted. (At
-                // three on both sliders it is six times the reference.)
+                let out = develop_front(top, 1.0, &rec);
+                assert!(out[0] < 1.0 && out[0] > 0.97, "{t} {g}: {out:?}");
+                assert!(
+                    (out[0] - out[1]).abs() < 1e-5 && (out[1] - out[2]).abs() < 1e-5,
+                    "{t} {g}: {out:?}"
+                );
+                // Far enough down, the invented ceiling is grey, not tinted.
+                // (At three on both sliders it is six times the reference.)
                 let dark = develop_params_for(as_shot, clip, m, t, g, -4.0, 0.0);
-                let out = develop_front(top, &dark);
+                let out = develop_front(top, 1.0, &dark);
                 assert!(out[0] < 1.0, "{t} {g}: {out:?}");
                 assert!(
                     (out[0] - out[1]).abs() < 1e-5 && (out[1] - out[2]).abs() < 1e-5,
                     "{t} {g}: {out:?}"
                 );
-                // A pixel climbing from a pale colour to the ceiling: its
-                // spread between channels never grows on the way.
+                // A pixel climbing from a pale colour to the invented
+                // ceiling: its spread between channels never grows on the
+                // way.
                 let pale = [top[0] * 0.5, top[1] * 0.45, top[2] * 0.5];
                 let mut last = f32::MAX;
                 for k in 0..=20 {
                     let f = k as f32 / 20.0;
                     let cam = [0, 1, 2].map(|c| pale[c] + (top[c] - pale[c]) * f);
-                    let out = develop_front(cam, &dark);
+                    let out = develop_front(cam, 1.0, &dark);
                     let spread = out[0].max(out[1]).max(out[2]) - out[0].min(out[1]).min(out[2]);
                     if f > 0.6 {
                         assert!(
@@ -1486,8 +2184,8 @@ pub(crate) mod tests {
         for k in 0..=400 {
             let l = k as f32 / 400.0 * 2.4;
             let cam = n.map(|v| v * l);
-            let a = develop_front(cam, &plain);
-            let b = develop_front(cam, &rec);
+            let a = develop_front(cam, 0.0, &plain);
+            let b = develop_front(cam, 0.0, &rec);
             if l * as_shot[0] / 1.0 <= RECOVERY_KNEE * 0.99 {
                 assert_eq!(a, b, "{l}");
             }
@@ -1495,6 +2193,66 @@ pub(crate) mod tests {
             assert!(b[1] <= a[1] + 1e-6);
             last = b[1];
         }
+    }
+
+    /// With nothing pulled down — exposure 0 or above, no recovery — how much
+    /// of a pixel was invented changes nothing, bit for bit: the
+    /// desaturation is the one the front end always had. Pulled down, a
+    /// measured pixel near the top gets its own colour back, and an invented
+    /// one stays as grey as it was.
+    #[test]
+    fn pulling_down_lets_measured_colour_back() {
+        let m = matrix_60d();
+        let as_shot = [2.1, 1.0, 1.6];
+        let clip = [1.1068; 3];
+        let top = ceiling(clip, as_shot);
+        let spread = |o: [f32; 3]| o[0].max(o[1]).max(o[2]) - o[0].min(o[1]).min(o[2]);
+        let mut r = rng(11);
+        let mut near_top = 0;
+        for (t, g) in [(0.0, 0.0), (-2.0, 1.0), (2.5, -3.0)] {
+            for exposure in [0.0, 0.5, 1.5] {
+                let dev = develop_params_for(as_shot, clip, m, t, g, exposure, 0.0);
+                for _ in 0..20_000 {
+                    let cam = top.map(|v| v * (0.3 + 0.9 * r()));
+                    let a = develop_front(cam, 0.0, &dev);
+                    assert_eq!(a, develop_front(cam, 1.0, &dev), "{cam:?}");
+                    assert_eq!(a, develop_front(cam, 0.37, &dev), "{cam:?}");
+                    if (0..3).any(|c| cam[c] / top[c] > dev.desat_from) {
+                        near_top += 1;
+                    }
+                }
+            }
+        }
+        assert!(near_top > 10_000);
+        // A warm pixel the sensor measured, bright enough to be desaturated
+        // at neutral: pulled down a stop and a half, the measured one keeps
+        // its colour and the invented one does not.
+        let warm = [top[0] * 0.95, top[1] * 0.4, top[2] * 0.3];
+        let neutral = develop_params_for(as_shot, clip, m, 0.0, 0.0, 0.0, 0.0);
+        let down = develop_params_for(as_shot, clip, m, 0.0, 0.0, -1.5, -1.0);
+        let at_neutral = develop_front(warm, 0.0, &neutral);
+        let measured = develop_front(warm, 0.0, &down);
+        let invented = develop_front(warm, 1.0, &down);
+        let undesaturated = develop_front(
+            warm,
+            0.0,
+            &Develop {
+                desat_from: 0.999,
+                ..down
+            },
+        );
+        assert!(
+            (spread(measured) - spread(undesaturated)).abs() < 1e-5,
+            "{measured:?} vs {undesaturated:?}"
+        );
+        assert!(
+            spread(invented) < spread(measured) * 0.5,
+            "{invented:?} vs {measured:?}"
+        );
+        assert!(
+            spread(measured) > spread(at_neutral),
+            "{measured:?} vs {at_neutral:?}"
+        );
     }
 
     /// A pile of photosites at the top of each channel's histogram is the
@@ -1540,8 +2298,10 @@ pub(crate) mod tests {
 
     /// Reconstruction: a green channel clipped across the middle of a smooth
     /// pale-blue gradient is rebuilt from red and blue at the gradient's own
-    /// colour; a wholly clipped patch becomes the as-shot neutral at the
-    /// ceiling; nothing measured moves, and nothing clipped goes down.
+    /// colour; a wholly clipped patch is filled at or above the clip, with
+    /// the gradient's colour at its edge fading to the as-shot neutral at
+    /// the ceiling or above inside it; nothing measured moves, and nothing
+    /// clipped goes down.
     #[test]
     fn clipped_channels_are_rebuilt_from_the_ones_that_were_not() {
         let (w, h) = (96usize, 64usize);
@@ -1568,6 +2328,18 @@ pub(crate) mod tests {
         let before = cam.clone();
         reconstruct(&mut cam, w, h, clip, as_shot);
         let top = ceiling(clip, as_shot);
+        let neutral = neutral_chroma(as_shot);
+        let chroma = |v: [f32; 3]| {
+            let s = v[0] + v[1] + v[2];
+            v.map(|c| c / s)
+        };
+        let sky = chroma(colour);
+        let off = |v: [f32; 3], from: [f32; 3]| {
+            let q = chroma(v);
+            (0..3)
+                .map(|c| (q[c] - from[c]).abs())
+                .fold(0.0f32, f32::max)
+        };
         for y in 0..h {
             for x in 0..w {
                 let i = (y * w + x) * 4;
@@ -1584,18 +2356,233 @@ pub(crate) mod tests {
                 }
                 let t = truth[y * w + x];
                 if y >= 48 && x >= 72 {
+                    // Inside the blown patch: every channel at its clip or
+                    // above, and no brighter than the ceiling lifted.
                     for c in 0..3 {
+                        assert!(got[c] >= clip[c] - 2e-3, "({x},{y}): {got:?}");
                         assert!(
-                            (got[c] - top[c]).abs() < 2e-3,
-                            "({x},{y}): {got:?} vs {top:?}"
+                            got[c] <= top[c] * (1.0 + FILL_LIFT) * 1.3,
+                            "({x},{y}): {got:?}"
                         );
                     }
-                } else if y < 40 && t[1] > clip[1] && t[0] < clip[0] * RECON_FROM {
+                    let from_neutral = off(got, neutral);
+                    if x >= 86 && y >= 58 {
+                        // Far from the edge: the as-shot neutral, at the
+                        // ceiling or above, and almost all made up.
+                        assert!(from_neutral < 0.01, "({x},{y}): {got:?}");
+                        assert!(got[1] >= top[1] - 2e-3, "({x},{y}): {got:?} vs {top:?}");
+                        assert!(cam[i + 3] < 16384, "({x},{y}): alpha {}", cam[i + 3]);
+                    } else if y >= 54 && x < 80 {
+                        // From the edge in, the sky's colour fades: each
+                        // pixel at least as near the neutral as the one
+                        // before it, and the edge itself well off it, toward
+                        // the sky.
+                        let before = [0, 1, 2].map(|c| cam[i - 4 + c] as f32 / CAM_ONE);
+                        if x > 72 {
+                            assert!(from_neutral <= off(before, neutral) + 1e-3, "({x},{y})");
+                        } else {
+                            let q = chroma(got);
+                            let toward: f32 = (0..3)
+                                .map(|c| (q[c] - neutral[c]) * (sky[c] - neutral[c]))
+                                .sum();
+                            assert!(from_neutral > 0.008 && toward > 0.0, "({x},{y}): {got:?}");
+                        }
+                    }
+                } else if y < 46 || x < 70 {
+                    assert_eq!(cam[i + 3], u16::MAX, "({x},{y}) is not blown");
+                }
+                if y < 40 && t[1] > clip[1] && t[0] < clip[0] * RECON_FROM {
                     // Only green clipped: rebuilt close to the truth.
                     assert!(
                         (got[1] - t[1]).abs() / t[1] < 0.03,
                         "({x},{y}): {got:?} vs {t:?}"
                     );
+                }
+            }
+        }
+    }
+
+    /// A made-up backlit scene, `w × h`: a sky rising smoothly to a blown sun
+    /// in the upper middle (a disc of radius about `sun` where every channel
+    /// clips, with a warm ring round it a fifth as wide where red and green
+    /// have and blue has not), and a dark, saturated red-brown head of hair
+    /// across the bottom left whose top edge cuts into the blown disc.
+    /// Camera space, clipped at `clip`, alpha 65535 — what the demosaic hands
+    /// over.
+    fn backlit(w: usize, h: usize, sun: f32, clip: f32) -> Vec<u16> {
+        let (cx, cy) = (w as f32 * 0.5, h as f32 * 0.4);
+        let mut cam = vec![0u16; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let d = ((x as f32 - cx).powi(2) + (y as f32 - cy).powi(2)).sqrt();
+                // Sky: light that rises like 1/d toward the sun, warm near it.
+                let l = 0.35 + 2.4 * sun / (d + sun * 0.5);
+                let warm = (1.0 - d / (sun * 4.0)).clamp(0.0, 1.0);
+                let mut v = [
+                    l * (0.45 + 0.25 * warm),
+                    l * (0.95 + 0.05 * warm),
+                    l * (0.75 - 0.25 * warm),
+                ];
+                // The hair: below a line through the sun's lower edge, left
+                // of the middle.
+                if (y as f32) > cy + sun * 0.9 && (x as f32) < cx {
+                    v = [0.22, 0.12, 0.06];
+                }
+                let i = (y * w + x) * 4;
+                for c in 0..3 {
+                    cam[i + c] = (v[c].min(clip) * CAM_ONE + 0.5) as u16;
+                }
+                cam[i + 3] = u16::MAX;
+            }
+        }
+        cam
+    }
+
+    /// The fill changes nothing it should not: every pixel whose clipped
+    /// weights leave it not wholly clipped comes out sample for sample —
+    /// alpha included — as the reconstruction before the fill made it; and
+    /// a wholly clipped one is never made dimmer than the clip.
+    #[test]
+    fn the_fill_touches_only_what_clipped_everywhere() {
+        let (w, h) = (240usize, 160usize);
+        let clip = [1.1068; 3];
+        let as_shot = [2.1, 1.0, 1.6];
+        let cam = backlit(w, h, 24.0, clip[0]);
+        let mut with = cam.clone();
+        let mut without = cam.clone();
+        rebuild(&mut with, w, h, clip, as_shot, true);
+        rebuild(&mut without, w, h, clip, as_shot, false);
+        let inv_clip = clip.map(|c| 1.0 / (c * CAM_ONE));
+        let (mut kept, mut filled) = (0, 0);
+        for i in 0..w * h {
+            let p = &cam[i * 4..][..3];
+            let total: f32 = (0..3)
+                .map(|c| 1.0 - smoothstep(RECON_FROM, RECON_TO, p[c] as f32 * inv_clip[c]))
+                .sum();
+            if smoothstep(0.0, 1.0, total) >= 1.0 {
+                assert_eq!(with[i * 4..][..4], without[i * 4..][..4], "pixel {i}");
+                kept += 1;
+            } else {
+                for c in 0..3 {
+                    assert!(with[i * 4 + c] as f32 >= p[c] as f32 - 1.0, "pixel {i}");
+                }
+                filled += 1;
+            }
+        }
+        assert!(kept > 1000 && filled > 500, "{kept} {filled}");
+    }
+
+    /// The blown sun is filled with the warm ring's colour at its edge and
+    /// the as-shot neutral in its middle, smoothly — no step between
+    /// neighbouring pixels anywhere in it bigger than a slow gradient makes
+    /// — and the dark hair hard against it lends it none of its colour.
+    #[test]
+    fn a_blown_sun_takes_the_colour_of_its_edge_and_not_of_the_hair() {
+        let (w, h) = (480usize, 320usize);
+        let clip = [1.1068; 3];
+        let as_shot = [2.1, 1.0, 1.6];
+        let sun = 60.0;
+        let mut cam = backlit(w, h, sun, clip[0]);
+        let before = cam.clone();
+        reconstruct(&mut cam, w, h, clip, as_shot);
+        let neutral = neutral_chroma(as_shot);
+        let chroma = |i: usize| {
+            let p = [0, 1, 2].map(|c| cam[i * 4 + c] as f32);
+            let s = p[0] + p[1] + p[2];
+            p.map(|c| c / s)
+        };
+        let blown = |i: usize| (0..3).all(|c| before[i * 4 + c] as f32 >= clip[c] * CAM_ONE - 1.0);
+        let (cx, cy) = (w / 2, (h as f32 * 0.4) as usize);
+        // The middle of the sun is the neutral.
+        let mid = chroma(cy * w + cx);
+        assert!(
+            (0..3).all(|c| (mid[c] - neutral[c]).abs() < 0.01),
+            "{mid:?} vs {neutral:?}"
+        );
+        // Just inside its upper edge, the colour of the ring just outside it
+        // as the reconstruction rebuilt it — warm, more red than the
+        // neutral — or more than half the way there from the neutral.
+        let mut y = cy;
+        while y > 0 && blown((y - 1) * w + cx) {
+            y -= 1;
+        }
+        let (edge, ring) = (chroma((y + 2) * w + cx), chroma((y - 3) * w + cx));
+        let off =
+            |a: [f32; 3], b: [f32; 3]| (0..3).map(|c| (a[c] - b[c]).abs()).fold(0.0, f32::max);
+        assert!(edge[0] > neutral[0] + 0.01, "{edge:?}");
+        assert!(
+            off(edge, ring) < off(ring, neutral) * 0.5,
+            "{edge:?} {ring:?}"
+        );
+        // Along the hair's top edge, the blown sky just above it is no
+        // redder than the sun's own edge at the same height on the right,
+        // away from the hair.
+        let hair_top = (cy as f32 + sun * 0.9) as usize + 1;
+        for x in (cx - 40..cx - 4).step_by(6) {
+            let above = (hair_top - 2) * w + x;
+            if !blown(above) {
+                continue;
+            }
+            let mirror = (hair_top - 2) * w + (2 * cx - x);
+            let (a, b) = (chroma(above), chroma(mirror));
+            assert!(a[0] <= b[0] + 0.01, "({x}): {a:?} vs {b:?}");
+        }
+        // Smooth: neighbouring blown pixels differ by little in chroma and
+        // level — past the pixel or two at the edge where the estimate hands
+        // over to the fill.
+        for y in 3..h - 3 {
+            for x in 3..w - 3 {
+                let i = y * w + x;
+                if ![i, i - 3, i + 3, i - 3 * w, i + 3 * w]
+                    .iter()
+                    .all(|&j| blown(j))
+                {
+                    continue;
+                }
+                // Slopes no steeper than the fade and the lift over the
+                // reach make them (the chroma here is at most 0.1 off the
+                // neutral), and no kink: the pyramid's cells would show as a
+                // jump in the second difference at their edges.
+                // (The kinks are looked for only out of reach of the walls,
+                // two cells, where the spline reads nothing but the field.)
+                let reach = FILL_REACH * w as f32;
+                let inside = x >= 8 && y >= 8 && x + 8 < w && y + 8 < h && {
+                    let k = 8 * w;
+                    [
+                        i - 8,
+                        i + 8,
+                        i - k,
+                        i + k,
+                        i - k - 8,
+                        i - k + 8,
+                        i + k - 8,
+                        i + k + 8,
+                    ]
+                    .iter()
+                    .all(|&j| blown(j))
+                };
+                for step in [1, w] {
+                    let (a, b, n) = (chroma(i), chroma(i - step), chroma(i + step));
+                    for c in 0..3 {
+                        assert!(
+                            (a[c] - b[c]).abs() < 0.15 / reach,
+                            "({x},{y}): {a:?} vs {b:?}"
+                        );
+                        let at = |j: usize| cam[j * 4 + c] as f32;
+                        let (p, q, m) = (at(i), at(i - step), at(i + step));
+                        assert!(
+                            (p - q).abs() / p < FILL_LIFT / reach,
+                            "({x},{y}) {c}: {p} vs {q}"
+                        );
+                        if inside {
+                            let bend = b[c] - 2.0 * a[c] + n[c];
+                            assert!(bend.abs() < 0.002, "({x},{y}): {b:?} {a:?} {n:?}");
+                            assert!(
+                                (q - 2.0 * p + m).abs() / p < 0.004,
+                                "({x},{y}) {c}: {q} {p} {m}"
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -1850,7 +2837,10 @@ pub(crate) mod tests {
                 asked.get() >= stop_at
             };
             let got = decode_cancellable(&path, &cancelled);
-            assert!(matches!(got, Err(crate::DocError::Cancelled)), "{stop_at}: {got:?}");
+            assert!(
+                matches!(got, Err(crate::DocError::Cancelled)),
+                "{stop_at}: {got:?}"
+            );
             assert_eq!(asked.get(), stop_at, "stopped at the first yes");
         }
         let asked = std::cell::Cell::new(0);
@@ -1861,12 +2851,19 @@ pub(crate) mod tests {
         let raw = decode_cancellable(&path, &never).expect("decode");
         assert_eq!(asked.get(), 3);
         assert_eq!((raw.width, raw.height), (36, 20));
-        assert_eq!(raw.cam, decode(&path).expect("decode").cam, "the same develop");
+        assert_eq!(
+            raw.cam,
+            decode(&path).expect("decode").cam,
+            "the same develop"
+        );
         // A file that is no CR2 is still refused, not cancelled, when nobody
         // asked it to stop.
         let jpeg = dir.path().join("not.cr2");
         std::fs::write(&jpeg, b"\xff\xd8 not a tiff at all").expect("write");
-        assert!(!matches!(decode_cancellable(&jpeg, &|| false), Err(crate::DocError::Cancelled)));
+        assert!(!matches!(
+            decode_cancellable(&jpeg, &|| false),
+            Err(crate::DocError::Cancelled)
+        ));
     }
 
     // ── Real files (`DLV_RAW_DIR`) ──────────────────────────────────────────
@@ -2053,6 +3050,52 @@ pub(crate) mod tests {
             checked += 1;
         }
         assert!(checked > 0);
+    }
+
+    /// On real frames, the fill touches only what clipped everywhere: every
+    /// pixel the clipped weights leave not wholly clipped comes out of the
+    /// reconstruction, alpha included, as it did before the fill; and how
+    /// long the reconstruction takes with the fill and without it.
+    #[test]
+    #[ignore = "needs DLV_RAW_DIR; run with --release"]
+    fn the_fill_touches_only_what_clipped_everywhere_in_real_files() {
+        for path in chosen(8) {
+            let raw = crate::cr2::read(&path).expect("read");
+            let (clip, cam) = demosaiced(&raw);
+            let (w, h) = (raw.active.width as usize, raw.active.height as usize);
+            let (mut with, mut without) = (cam.clone(), cam.clone());
+            let t = std::time::Instant::now();
+            rebuild(&mut with, w, h, clip, raw.wb_as_shot, true);
+            let filled = t.elapsed();
+            let t = std::time::Instant::now();
+            rebuild(&mut without, w, h, clip, raw.wb_as_shot, false);
+            let plain = t.elapsed();
+            let inv_clip = clip.map(|c| 1.0 / (c * CAM_ONE));
+            let (mut kept, mut changed) = (0usize, 0usize);
+            for i in 0..w * h {
+                let p = &cam[i * 4..][..3];
+                let total: f32 = (0..3)
+                    .map(|c| 1.0 - smoothstep(RECON_FROM, RECON_TO, p[c] as f32 * inv_clip[c]))
+                    .sum();
+                if smoothstep(0.0, 1.0, total) >= 1.0 {
+                    assert_eq!(
+                        with[i * 4..][..4],
+                        without[i * 4..][..4],
+                        "{} pixel {i}",
+                        name(&path)
+                    );
+                    kept += 1;
+                } else {
+                    changed += 1;
+                }
+            }
+            println!(
+                "{}: {kept} pixels as before, {changed} ({:.2}%) wholly clipped and filled; \
+                 reconstruct {filled:.1?} with the fill, {plain:.1?} without",
+                name(&path),
+                changed as f64 * 100.0 / (w * h) as f64
+            );
+        }
     }
 
     /// `exiftool -s3 -n` of one tag, as numbers.
@@ -2556,6 +3599,38 @@ pub(crate) mod tests {
         out
     }
 
+    /// The fit's cells of the develop itself — `develop_still` at neutral,
+    /// sharpen and denoise off — sRGB-encoded as it writes them.
+    fn cells_developed(f: &FitFile) -> Vec<[f32; 3]> {
+        let raw = &decode(&f.path).expect("decode");
+        let w = raw.width as usize;
+        let flat = crate::grade::Finish {
+            sharpen: -1.0,
+            denoise: -1.0,
+            ..Default::default()
+        };
+        let out = crate::grade::develop_still(
+            raw,
+            &crate::grade::GradeParams::default(),
+            &flat,
+            crate::grade::Frame::whole(raw.width, raw.height),
+        );
+        let mut cells = vec![[0f32; 3]; f.cells_w * f.cells_h];
+        for (i, cell) in cells.iter_mut().enumerate() {
+            let (cx, cy) = (i % f.cells_w, i / f.cells_w);
+            let mut s = [0f32; 3];
+            for y in cy * CELL..(cy + 1) * CELL {
+                for x in cx * CELL..(cx + 1) * CELL {
+                    for k in 0..3 {
+                        s[k] += out[(y * w + x) * 4 + k] as f32 / 255.0;
+                    }
+                }
+            }
+            *cell = s.map(|v| v / (CELL * CELL) as f32);
+        }
+        cells
+    }
+
     /// Mean absolute difference of sRGB luma, in 8-bit steps.
     fn luma_mad(a: &[[f32; 3]], b: &[[f32; 3]]) -> f64 {
         let l = |p: &[f32; 3]| (p[0] * LUMA[0] + p[1] * LUMA[1] + p[2] * LUMA[2]) as f64;
@@ -2705,21 +3780,27 @@ pub(crate) mod tests {
         println!("fitted: BASE_GAIN {gain:.4} TONE_C {c:.4} TONE_K {k:.4} (TONE_KC {kc:.6} TONE_W {w:.6}); search cost {v:.3}");
 
         // Exact residuals per file, at the fitted constants, and the current
-        // constants for comparison.
+        // constants for comparison; and the develop as it ships — the
+        // shoulder, the headroom, the reconstruction — at neutral with the
+        // detail off.
         let exact = per_file(&files, |f| luma_mad(&cells_exact(f, c, k, gain), &f.jpeg));
         let shipped = per_file(&files, |f| {
             luma_mad(&cells_exact(f, TONE_C, TONE_K, BASE_GAIN), &f.jpeg)
         });
+        let developed = per_file(&files, |f| luma_mad(&cells_developed(f), &f.jpeg));
         for (i, f) in files.iter().enumerate() {
             println!(
-                "  {}: luma MAD {:.2} (shipped constants {:.2})",
-                f.name, exact[i], shipped[i]
+                "  {}: luma MAD {:.2} (shipped constants {:.2}, the develop {:.2})",
+                f.name, exact[i], shipped[i], developed[i]
             );
         }
+        let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
         println!(
-            "  mean luma MAD {:.3} (shipped constants {:.3}) in 8-bit steps",
-            exact.iter().sum::<f64>() / exact.len() as f64,
-            shipped.iter().sum::<f64>() / shipped.len() as f64
+            "  mean luma MAD {:.3} (shipped constants {:.3}, the develop with its shoulder {:.3}) \
+             in 8-bit steps",
+            mean(&exact),
+            mean(&shipped),
+            mean(&developed)
         );
 
         // Base saturation: the one scalar that minimizes the chroma error.

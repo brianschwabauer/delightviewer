@@ -105,6 +105,29 @@ impl Rect {
         let y1 = (self.y1.round().max(0.0) as u32).clamp(y0 + 1, h);
         (x0, y0, x1 - x0, y1 - y0)
     }
+
+    /// [`Rect::to_pixels`] in the **straightened grid**, which the crop of a
+    /// corrected picture may overhang: a keystone that widens the top puts
+    /// picture above and beside the grid, and a crop there starts at a
+    /// negative pixel. Rounded the same way and never empty, but not clamped
+    /// — a crop inside the grid comes out exactly as `to_pixels` has it.
+    pub fn to_grid_pixels(&self) -> (i64, i64, u32, u32) {
+        let finite = |v: f32| if v.is_finite() { v.round() as i64 } else { 0 };
+        let (x0, y0) = (finite(self.x0), finite(self.y0));
+        let x1 = finite(self.x1).max(x0 + 1);
+        let y1 = finite(self.y1).max(y0 + 1);
+        (x0, y0, (x1 - x0) as u32, (y1 - y0) as u32)
+    }
+
+    /// The same rectangle as `other` to within `tolerance` on every side —
+    /// how a crop tells it is still the frame it started as after a trip
+    /// through floating point.
+    pub fn near(&self, other: Rect, tolerance: f32) -> bool {
+        (self.x0 - other.x0).abs() < tolerance
+            && (self.y0 - other.y0).abs() < tolerance
+            && (self.x1 - other.x1).abs() < tolerance
+            && (self.y1 - other.y1).abs() < tolerance
+    }
 }
 
 /// One turn-or-flip of the annotation grid, ready to apply to a mark.
@@ -188,52 +211,313 @@ impl Reorient {
 /// ([`Orientation`]), not a straighten's.
 pub const STRAIGHTEN_MAX: f64 = 45.0;
 
+/// The furthest a keystone goes, either way, on its ruler.
+pub const KEYSTONE_MAX: f64 = 100.0;
+/// The camera tilt a keystone of ±[`KEYSTONE_MAX`] takes out, in degrees,
+/// with the focal length taken to be the half diagonal — showandtour's
+/// `KEYSTONE_MAX_TILT_DEG`, so a value means the same thing in both.
+pub const KEYSTONE_TILT: f64 = 30.0;
+
+/// A keystone held to ±[`KEYSTONE_MAX`] and to whole steps — the ruler, the
+/// keys and the guided level all land on the same grid of values, as the
+/// angle's tenths do ([`straighten_clamped`]).
+pub fn keystone_clamped(v: f64) -> f64 {
+    if !v.is_finite() {
+        return 0.0;
+    }
+    let k = v.clamp(-KEYSTONE_MAX, KEYSTONE_MAX).round();
+    // Never a negative zero, for the same reason as the angle's.
+    if k == 0.0 {
+        0.0
+    } else {
+        k
+    }
+}
+
+/// The three numbers that move the picture's geometry on a still: the
+/// straighten, in degrees, and the two keystones, −100…100 each.
+///
+/// - `degrees` + turns the picture clockwise on screen (`EditDoc::straighten`).
+/// - `vertical` + makes the top of the result wider — what straightens the
+///   verticals of a building shot with the camera tilted up.
+/// - `horizontal` + makes the right side of the result taller.
+///
+/// showandtour's conventions, sign for sign. `From<f64>` is a turn alone, so
+/// everything that only ever asked about an angle still can.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Geometry {
+    pub degrees: f64,
+    pub vertical: f64,
+    pub horizontal: f64,
+}
+
+impl Geometry {
+    pub fn rotation(degrees: f64) -> Geometry {
+        Geometry {
+            degrees,
+            ..Geometry::default()
+        }
+    }
+
+    pub fn is_identity(&self) -> bool {
+        self.degrees == 0.0 && !self.is_keystoned()
+    }
+
+    /// Is either keystone off zero — is the map a perspective one rather than
+    /// a turn?
+    pub fn is_keystoned(&self) -> bool {
+        self.vertical != 0.0 || self.horizontal != 0.0
+    }
+
+    /// Each number held to its control's range and step.
+    pub fn clamped(self) -> Geometry {
+        Geometry {
+            degrees: straighten_clamped(self.degrees),
+            vertical: keystone_clamped(self.vertical),
+            horizontal: keystone_clamped(self.horizontal),
+        }
+    }
+}
+
+impl From<f64> for Geometry {
+    fn from(degrees: f64) -> Geometry {
+        Geometry::rotation(degrees)
+    }
+}
+
+/// A 3×3, row-major.
+pub type Mat3 = [f64; 9];
+
+pub fn mat3_mul(a: &Mat3, b: &Mat3) -> Mat3 {
+    let mut out = [0.0; 9];
+    for r in 0..3 {
+        for c in 0..3 {
+            out[r * 3 + c] = a[r * 3] * b[c] + a[r * 3 + 1] * b[3 + c] + a[r * 3 + 2] * b[6 + c];
+        }
+    }
+    out
+}
+
+/// The inverse by the adjugate. Every map here is a homography that keeps the
+/// picture's centre where it is, so none is anywhere near singular.
+pub fn mat3_inverse(m: &Mat3) -> Mat3 {
+    let [a, b, c, d, e, f, g, h, i] = *m;
+    let (ca, cb, cc) = (e * i - f * h, f * g - d * i, d * h - e * g);
+    let inv = 1.0 / (a * ca + b * cb + c * cc);
+    [
+        ca * inv,
+        (c * h - b * i) * inv,
+        (b * f - c * e) * inv,
+        cb * inv,
+        (a * i - c * g) * inv,
+        (c * d - a * f) * inv,
+        cc * inv,
+        (b * g - a * h) * inv,
+        (a * e - b * d) * inv,
+    ]
+}
+
+/// `m` applied to the point `(x, y)`, with the perspective divide.
+pub fn mat3_point(m: &Mat3, x: f64, y: f64) -> (f64, f64) {
+    let w = m[6] * x + m[7] * y + m[8];
+    ((m[0] * x + m[1] * y + m[2]) / w, (m[3] * x + m[4] * y + m[5]) / w)
+}
+
+/// The homography `H = K·R` of showandtour's `buildGeometry`, in its
+/// centred coordinates normalised by the half diagonal (y down): `R` the turn,
+/// applied first so the keystone's axes are the straightened picture's, then
+/// `K = [1, 0, 0; 0, 1, 0; b, a, 1]`, a pure projective row that keeps the
+/// centre fixed, with `a = tan(v/100 · 30°)` and `b = −tan(h/100 · 30°)`.
+/// Source → result.
+pub fn homography(g: Geometry) -> Mat3 {
+    let (s, c) = g.degrees.to_radians().sin_cos();
+    let tilt = KEYSTONE_TILT.to_radians();
+    let a = (g.vertical / KEYSTONE_MAX * tilt).tan();
+    let b = -(g.horizontal / KEYSTONE_MAX * tilt).tan();
+    let r = [c, -s, 0.0, s, c, 0.0, 0.0, 0.0, 1.0];
+    let k = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, b, a, 1.0];
+    mat3_mul(&k, &r)
+}
+
+/// How many halvings the frame's binary search takes: 2⁻⁴⁰ of the grid, far
+/// under anything an `f32` rectangle can say.
+const FIT_ITERATIONS: usize = 40;
+
+/// The largest scale `s ≤ 1` at which the centred rectangle of half extents
+/// `(s·hw, s·hh)` lies inside the outline the source's own rectangle
+/// `(±hw, ±hh)` makes under `h` — showandtour's `autoFit`, by binary search on
+/// the scale.
+///
+/// A homography takes a straight edge to a straight edge, so the warped
+/// outline is exactly the quadrilateral of the four warped corners: no
+/// sampling along the edges is needed, and it is convex (the keystone's
+/// projective row never reaches zero over the picture at these angles). A
+/// rectangle lies inside a convex outline exactly when its four corners do.
+pub fn fit_scale(h: &Mat3, hw: f64, hh: f64) -> f64 {
+    let quad = [(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)].map(|(x, y)| mat3_point(h, x, y));
+    // The outline's winding: the sign every corner's cross product must share.
+    let mut area = 0.0;
+    for i in 0..4 {
+        let (a, b) = (quad[i], quad[(i + 1) % 4]);
+        area += a.0 * b.1 - b.0 * a.1;
+    }
+    let inside = |x: f64, y: f64| {
+        (0..4).all(|i| {
+            let (a, b) = (quad[i], quad[(i + 1) % 4]);
+            let cross = (b.0 - a.0) * (y - a.1) - (b.1 - a.1) * (x - a.0);
+            cross * area >= 0.0
+        })
+    };
+    let fits = |s: f64| {
+        let (ex, ey) = (s * hw, s * hh);
+        inside(-ex, -ey) && inside(ex, -ey) && inside(ex, ey) && inside(-ex, ey)
+    };
+    if fits(1.0) {
+        return 1.0;
+    }
+    let (mut lo, mut hi) = (0.0, 1.0);
+    for _ in 0..FIT_ITERATIONS {
+        let mid = (lo + hi) / 2.0;
+        if fits(mid) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+/// The perspective half of a [`Straighten`]: the keystoned map in pixels,
+/// both ways, and the frame's scale.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Warp {
+    /// Straightened-grid pixel → display-grid pixel, and back.
+    to_display: Mat3,
+    to_grid: Mat3,
+    scale: f64,
+}
+
 /// The straightened picture's grid, as the arithmetic needs it: the display
 /// grid turned by `degrees` about its own centre (positive = clockwise on
-/// screen), and the **frame** — the largest rectangle with the grid's own
-/// aspect, centred, that lies wholly inside the turned picture.
+/// screen) and, when there is a keystone, put through its perspective too
+/// ([`homography`]); and the **frame** — the largest rectangle with the
+/// grid's own aspect, centred, that lies wholly inside the corrected picture.
 ///
 /// **The straightened grid is the coordinate space.** It is the display grid's
 /// size, its centre is the display grid's centre, and every mark and the crop
-/// are stored in it — axis-aligned, at the source's own pixel scale. The frame
-/// is the part of it the turned picture covers everywhere, so a crop held
-/// inside the frame can never reach a blank corner. At zero the frame is the
-/// whole grid and the map is the identity, which is what keeps every edit made
-/// before this existed exactly what it was.
+/// are stored in it — axis-aligned, at the source's own pixel scale (exactly
+/// so at the centre, where the keystone's map has no stretch). The corrected
+/// picture covers the part of it inside its [`Outline`], which a turn or a
+/// keystone can carry past the grid's own edges, and a crop is good wherever
+/// its four corners are inside that outline. The frame is the crop nobody
+/// has drawn: the centred one, at the grid's aspect. At zero the frame and
+/// the outline are the whole grid and the map is the identity, which is what
+/// keeps every edit made before this existed exactly what it was; a turn
+/// with no keystone is the closed-form turn it always was, to the bit.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Straighten {
     pub degrees: f64,
+    pub vertical: f64,
+    pub horizontal: f64,
     /// The display grid, which is also the straightened grid.
     pub w: f64,
     pub h: f64,
     cos: f64,
     sin: f64,
+    warp: Option<Warp>,
 }
 
 impl Straighten {
+    /// A turn alone.
     pub fn new(degrees: f64, w: f32, h: f32) -> Straighten {
-        let (sin, cos) = degrees.to_radians().sin_cos();
+        Straighten::of(Geometry::rotation(degrees), w, h)
+    }
+
+    /// The turn and the keystones of `g`, on a `w × h` display grid.
+    pub fn of(g: Geometry, w: f32, h: f32) -> Straighten {
+        let (sin, cos) = g.degrees.to_radians().sin_cos();
+        let (w, h) = (w.max(1.0) as f64, h.max(1.0) as f64);
+        let warp = g.is_keystoned().then(|| {
+            let (cx, cy) = (w / 2.0, h / 2.0);
+            let d = cx.hypot(cy);
+            let hom = homography(g);
+            // Pixels → the centred, normalised coordinates and back, so the
+            // map in pixels is one matrix each way.
+            let norm = [1.0 / d, 0.0, -cx / d, 0.0, 1.0 / d, -cy / d, 0.0, 0.0, 1.0];
+            let denorm = [d, 0.0, cx, 0.0, d, cy, 0.0, 0.0, 1.0];
+            let to_grid = mat3_mul(&denorm, &mat3_mul(&hom, &norm));
+            let to_display = mat3_mul(&denorm, &mat3_mul(&mat3_inverse(&hom), &norm));
+            Warp {
+                to_display,
+                to_grid,
+                scale: fit_scale(&hom, cx / d, cy / d),
+            }
+        });
         Straighten {
-            degrees,
-            w: w.max(1.0) as f64,
-            h: h.max(1.0) as f64,
+            degrees: g.degrees,
+            vertical: g.vertical,
+            horizontal: g.horizontal,
+            w,
+            h,
             cos,
             sin,
+            warp,
+        }
+    }
+
+    pub fn geometry(&self) -> Geometry {
+        Geometry {
+            degrees: self.degrees,
+            vertical: self.vertical,
+            horizontal: self.horizontal,
         }
     }
 
     pub fn is_identity(&self) -> bool {
-        self.degrees == 0.0
+        self.degrees == 0.0 && self.warp.is_none()
     }
 
-    /// The frame's size as a fraction of the grid's: `1 / cover_scale` of the
-    /// grid against itself — `min(w / (w·c + h·s), h / (w·s + h·c))`, the scale
-    /// at which the turned picture still covers a frame of its own aspect.
+    /// Is there a keystone — a map a quad's two triangles cannot carry, and
+    /// [`Straighten::steps`] cannot walk?
+    pub fn is_projective(&self) -> bool {
+        self.warp.is_some()
+    }
+
+    /// The frame's size as a fraction of the grid's. A turn alone is the
+    /// closed form, `1 / cover_scale` of the grid against itself —
+    /// `min(w / (w·c + h·s), h / (w·s + h·c))`, the scale at which the turned
+    /// picture still covers a frame of its own aspect; with a keystone it is
+    /// [`fit_scale`]'s search, which comes to the same number for a turn.
     pub fn scale(&self) -> f64 {
+        if let Some(warp) = &self.warp {
+            return warp.scale;
+        }
         if self.is_identity() {
             return 1.0;
         }
         1.0 / dv_core::framing::cover_scale(self.w, self.h, self.w, self.h, self.degrees)
+    }
+
+    /// The straightened-grid → display-grid map in pixels as one matrix,
+    /// whichever kind of map it is — for the vignette's frame, which carries
+    /// it into source pixels.
+    pub fn to_display_matrix(&self) -> Mat3 {
+        if let Some(warp) = &self.warp {
+            return warp.to_display;
+        }
+        let (cx, cy) = (self.w / 2.0, self.h / 2.0);
+        let (c, s) = (self.cos, self.sin);
+        [
+            c,
+            s,
+            cx - c * cx - s * cy,
+            -s,
+            c,
+            cy + s * cx - c * cy,
+            0.0,
+            0.0,
+            1.0,
+        ]
     }
 
     /// The frame, in the straightened grid. Exactly the whole grid at zero —
@@ -265,6 +549,9 @@ impl Straighten {
     /// tens of millions of these and must not lose a pixel to `f32` across a
     /// 5000-pixel grid.
     pub fn to_display_f64(&self, x: f64, y: f64) -> (f64, f64) {
+        if let Some(warp) = &self.warp {
+            return mat3_point(&warp.to_display, x, y);
+        }
         let (cx, cy) = (self.w / 2.0, self.h / 2.0);
         let (dx, dy) = (x - cx, y - cy);
         (
@@ -273,48 +560,369 @@ impl Straighten {
         )
     }
 
-    /// Where a display-grid point lands once the picture is turned: the
+    /// Where a display-grid point lands once the picture is corrected: the
     /// inverse of [`Straighten::to_display`].
     pub fn to_straight(&self, p: Point) -> Point {
+        let (x, y) = self.to_straight_f64(p.x as f64, p.y as f64);
+        Point::new(x as f32, y as f32)
+    }
+
+    /// [`Straighten::to_straight`] in `f64`.
+    pub fn to_straight_f64(&self, x: f64, y: f64) -> (f64, f64) {
+        if let Some(warp) = &self.warp {
+            return mat3_point(&warp.to_grid, x, y);
+        }
         let (cx, cy) = (self.w / 2.0, self.h / 2.0);
-        let (dx, dy) = (p.x as f64 - cx, p.y as f64 - cy);
-        Point::new(
-            (cx + dx * self.cos - dy * self.sin) as f32,
-            (cy + dx * self.sin + dy * self.cos) as f32,
+        let (dx, dy) = (x - cx, y - cy);
+        (
+            cx + dx * self.cos - dy * self.sin,
+            cy + dx * self.sin + dy * self.cos,
         )
     }
 
     /// How far one step along each axis of the straightened grid moves in the
     /// display grid: `(c, −s)` along x and `(s, c)` along y. The resampler
-    /// walks a row with these rather than mapping every pixel afresh.
+    /// walks a row with these rather than mapping every pixel afresh. A turn's
+    /// alone: with a keystone the step changes along the row, and the
+    /// resampler walks [`Straighten::to_display_matrix`] instead.
     pub fn steps(&self) -> ((f64, f64), (f64, f64)) {
         ((self.cos, -self.sin), (self.sin, self.cos))
     }
+
+    /// The corrected picture's outline in the straightened grid: the display
+    /// grid's four corners carried forward through the map. Exactly the grid
+    /// at zero, so a level picture's crop is held to the rectangle it always
+    /// was, not to a float that rounds to it.
+    pub fn outline(&self) -> Outline {
+        if self.is_identity() {
+            return Outline::of_rect(Rect::from_size(self.w as f32, self.h as f32));
+        }
+        let (w, h) = (self.w, self.h);
+        Outline {
+            corners: [(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)].map(|(x, y)| self.to_straight_f64(x, y)),
+        }
+    }
 }
 
-/// `r`, which sits somewhere in `from`, moved to the same place in `to`: the
-/// same fraction of the way across and down, the same fraction of the width
-/// and height. What a crop does when the frame it was drawn in grows or
-/// shrinks under a change of angle — it scales with the frame, so it can never
-/// be left pointing at a corner the picture no longer covers.
-pub fn refit(r: Rect, from: Rect, to: Rect) -> Rect {
-    if from == to {
-        return r;
+/// How far past the outline a point may be and still count as on it, in grid
+/// pixels: the `f32` a rectangle is kept in, and the frame's own search, each
+/// leave a corner a few ten-thousandths out, and a hundredth is still far
+/// under anything a resample at pixel centres could reach.
+const OUTLINE_SLACK: f64 = 1e-2;
+
+/// The corrected picture's edge in the straightened grid ([`Straighten::outline`]):
+/// the quadrilateral of the source's four warped corners — a homography takes
+/// a straight edge to a straight edge, so the four are the whole of it — and
+/// convex, since the keystone's projective row never reaches zero over the
+/// picture at these angles.
+///
+/// **What a crop may be.** A rectangle lies inside a convex outline exactly
+/// when its four corners do ([`Outline::holds`]), and then every pixel of it
+/// shows picture. Everything a crop does — a move, a resize, a change of
+/// geometry under it — is held to that and nothing tighter, which is what
+/// lets a strong keystone, which zooms in and leaves a choice of where to
+/// crop, be cropped anywhere the picture reaches rather than only in the
+/// middle.
+///
+/// The arithmetic is in half-planes: each edge is a line with the picture on
+/// one side, a point is inside when it is on that side of all four, and the
+/// rows and columns the outline covers ([`Outline::span_x`]) and the centres a
+/// rectangle can have inside it ([`Outline::centres`]) are those four lines
+/// read another way — so no two of these questions can disagree about where
+/// the edge is.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Outline {
+    /// The display grid's top-left, top-right, bottom-right and bottom-left,
+    /// where the correction puts them.
+    pub corners: [(f64, f64); 4],
+}
+
+impl Outline {
+    /// A rectangle's own outline — a level picture's.
+    pub fn of_rect(r: Rect) -> Outline {
+        let (x0, y0, x1, y1) = (r.x0 as f64, r.y0 as f64, r.x1 as f64, r.y1 as f64);
+        Outline {
+            corners: [(x0, y0), (x1, y0), (x1, y1), (x0, y1)],
+        }
     }
-    // The whole frame is the whole frame, exactly — not a product that rounds
-    // a hair inside it and reads as a crop.
-    if r == from {
-        return to;
+
+    /// Moved by `(dx, dy)` — for a grid whose origin is not at zero.
+    pub fn translated(self, dx: f64, dy: f64) -> Outline {
+        Outline {
+            corners: self.corners.map(|(x, y)| (x + dx, y + dy)),
+        }
     }
-    let kx = to.width() / from.width().max(1e-6);
-    let ky = to.height() / from.height().max(1e-6);
-    Rect {
-        x0: to.x0 + (r.x0 - from.x0) * kx,
-        y0: to.y0 + (r.y0 - from.y0) * ky,
-        x1: to.x0 + (r.x1 - from.x0) * kx,
-        y1: to.y0 + (r.y1 - from.y0) * ky,
+
+    /// The four edges as inward half-planes ([`half_planes`]).
+    fn planes(&self) -> [((f64, f64), f64); 4] {
+        let planes = half_planes(&self.corners);
+        std::array::from_fn(|i| planes[i])
     }
-    .clamped_to(to)
+
+    /// Is `(x, y)` on the picture?
+    pub fn contains(&self, x: f64, y: f64) -> bool {
+        self.planes()
+            .iter()
+            .all(|&((nx, ny), k)| nx * x + ny * y - k >= -OUTLINE_SLACK)
+    }
+
+    /// Is all of `r` on the picture — its four corners inside?
+    pub fn holds(&self, r: Rect) -> bool {
+        let (x0, y0, x1, y1) = (r.x0 as f64, r.y0 as f64, r.x1 as f64, r.y1 as f64);
+        self.contains(x0, y0) && self.contains(x1, y0) && self.contains(x1, y1) && self.contains(x0, y1)
+    }
+
+    /// The box round it.
+    pub fn bounds(&self) -> Rect {
+        let xs = self.corners.map(|c| c.0);
+        let ys = self.corners.map(|c| c.1);
+        let lo = |v: [f64; 4]| v.iter().copied().fold(f64::INFINITY, f64::min) as f32;
+        let hi = |v: [f64; 4]| v.iter().copied().fold(f64::NEG_INFINITY, f64::max) as f32;
+        Rect {
+            x0: lo(xs),
+            y0: lo(ys),
+            x1: hi(xs),
+            y1: hi(ys),
+        }
+    }
+
+    /// The corners as a polygon, in order.
+    pub fn polygon(&self) -> Vec<(f64, f64)> {
+        self.corners.to_vec()
+    }
+
+    /// The stretch of the row at `y` that is on the picture, or `None` when
+    /// the row misses it. Two rows' stretches, overlapped, are where a
+    /// rectangle between them may have its sides.
+    pub fn span_x(&self, y: f64) -> Option<(f64, f64)> {
+        self.span(|(nx, ny)| (nx, ny * y))
+    }
+
+    /// The stretch of the column at `x` that is on the picture.
+    pub fn span_y(&self, x: f64) -> Option<(f64, f64)> {
+        self.span(|(nx, ny)| (ny, nx * x))
+    }
+
+    /// One line through the outline: each half-plane, with the fixed
+    /// coordinate folded into its constant, bounds the free one from one side.
+    ///
+    /// **Exact, with no slack**, like [`Outline::centres`]: these two are
+    /// where a crop is *put*, and a side put exactly on the edge is still
+    /// inside the slack the predicates allow once it has been through `f32`.
+    /// A side put on the slack's own edge would be outside it.
+    fn span(&self, split: impl Fn((f64, f64)) -> (f64, f64)) -> Option<(f64, f64)> {
+        let (mut lo, mut hi) = (f64::NEG_INFINITY, f64::INFINITY);
+        for (n, k) in self.planes() {
+            let (along, fixed) = split(n);
+            let rest = k - fixed;
+            if along > 1e-12 {
+                lo = lo.max(rest / along);
+            } else if along < -1e-12 {
+                hi = hi.min(rest / along);
+            } else if rest > 0.0 {
+                return None;
+            }
+        }
+        (lo <= hi).then_some((lo, hi))
+    }
+
+    /// Where the centre of a rectangle of half extents `(hw, hh)` may be for
+    /// the whole rectangle to be on the picture: each edge moved in by the
+    /// rectangle's reach toward it, which leaves a convex polygon — empty when
+    /// no rectangle that size fits anywhere.
+    pub fn centres(&self, hw: f64, hh: f64) -> Vec<(f64, f64)> {
+        let b = self.bounds();
+        let mut poly = vec![
+            (b.x0 as f64 - 1.0, b.y0 as f64 - 1.0),
+            (b.x1 as f64 + 1.0, b.y0 as f64 - 1.0),
+            (b.x1 as f64 + 1.0, b.y1 as f64 + 1.0),
+            (b.x0 as f64 - 1.0, b.y1 as f64 + 1.0),
+        ];
+        for ((nx, ny), k) in self.planes() {
+            poly = clip_half(&poly, (nx, ny), k + nx.abs() * hw + ny.abs() * hh);
+        }
+        poly
+    }
+
+    /// The point on the picture nearest `(x, y)` — itself when it is on it.
+    pub fn nearest(&self, x: f64, y: f64) -> (f64, f64) {
+        if self.contains(x, y) {
+            return (x, y);
+        }
+        nearest_in(&self.polygon(), (x, y)).unwrap_or((x, y))
+    }
+
+    /// The largest copy of `r`, about its own centre and at its own aspect,
+    /// that is on the picture — `r` itself when it already is.
+    pub fn fit(&self, r: Rect) -> Rect {
+        if self.holds(r) {
+            return r;
+        }
+        let c = r.center();
+        let (hw, hh) = (r.width() / 2.0, r.height() / 2.0);
+        let at = |s: f32| Rect {
+            x0: c.x - hw * s,
+            y0: c.y - hh * s,
+            x1: c.x + hw * s,
+            y1: c.y + hh * s,
+        };
+        let (mut lo, mut hi) = (0.0f32, 1.0f32);
+        for _ in 0..FIT_ITERATIONS {
+            let mid = (lo + hi) / 2.0;
+            if self.holds(at(mid)) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        at(lo)
+    }
+
+    /// What a crop becomes when the geometry under it changes and this is
+    /// the new outline: the same rectangle, if it is still on the picture;
+    /// shrunk about its centre at its own aspect until it is, if its centre
+    /// still is; and otherwise moved — the centre to the nearest place a
+    /// rectangle of its shape fits, at the largest size up to its own that
+    /// fits anywhere — so a crop left hanging off a keystone that was taken
+    /// away comes back onto the picture at the edge it was nearest, rather
+    /// than as a sliver.
+    pub fn carry(&self, r: Rect) -> Rect {
+        if self.holds(r) {
+            return r;
+        }
+        let c = r.center();
+        if self.contains(c.x as f64, c.y as f64) {
+            return self.fit(r);
+        }
+        let (hw, hh) = (r.width() as f64 / 2.0, r.height() as f64 / 2.0);
+        let fits = |s: f64| !self.centres(hw * s, hh * s).is_empty();
+        let s = match fits(1.0) {
+            true => 1.0,
+            false => {
+                let (mut lo, mut hi) = (0.0, 1.0);
+                for _ in 0..FIT_ITERATIONS {
+                    let mid = (lo + hi) / 2.0;
+                    if fits(mid) {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                lo
+            }
+        };
+        let (ex, ey) = (hw * s, hh * s);
+        let (cx, cy) = nearest_in(&self.centres(ex, ey), (c.x as f64, c.y as f64)).unwrap_or((c.x as f64, c.y as f64));
+        Rect {
+            x0: (cx - ex) as f32,
+            y0: (cy - ey) as f32,
+            x1: (cx + ex) as f32,
+            y1: (cy + ey) as f32,
+        }
+    }
+}
+
+/// A convex polygon's edges as inward half-planes `(n, k)`, `n` a unit
+/// normal: the polygon is where `n · p ≥ k` for every one. Read off the
+/// winding, so a polygon wound either way — a mirrored map winds the other
+/// way — is inside on the same side.
+pub fn half_planes(poly: &[(f64, f64)]) -> Vec<((f64, f64), f64)> {
+    let n = poly.len();
+    let mut area = 0.0;
+    for i in 0..n {
+        let (a, b) = (poly[i], poly[(i + 1) % n]);
+        area += a.0 * b.1 - b.0 * a.1;
+    }
+    let sign = if area < 0.0 { -1.0 } else { 1.0 };
+    (0..n)
+        .map(|i| {
+            let (a, b) = (poly[i], poly[(i + 1) % n]);
+            let (ex, ey) = (b.0 - a.0, b.1 - a.1);
+            let len = ex.hypot(ey).max(1e-12);
+            let normal = (-ey * sign / len, ex * sign / len);
+            (normal, normal.0 * a.0 + normal.1 * a.1)
+        })
+        .collect()
+}
+
+/// A convex polygon cut by the half-plane `n · p ≥ k` (Sutherland–Hodgman's
+/// one side). Empty when nothing of it is on that side.
+pub fn clip_half(poly: &[(f64, f64)], n: (f64, f64), k: f64) -> Vec<(f64, f64)> {
+    let side = |p: (f64, f64)| n.0 * p.0 + n.1 * p.1 - k;
+    let mut out = Vec::with_capacity(poly.len() + 1);
+    for (i, &p) in poly.iter().enumerate() {
+        let prev = poly[(i + poly.len() - 1) % poly.len()];
+        let (sp, sq) = (side(p), side(prev));
+        let cross = |a: (f64, f64), b: (f64, f64), sa: f64, sb: f64| {
+            let t = sa / (sa - sb);
+            (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t)
+        };
+        match (sp >= 0.0, sq >= 0.0) {
+            (true, true) => out.push(p),
+            (true, false) => {
+                out.push(cross(prev, p, sq, sp));
+                out.push(p);
+            }
+            (false, true) => out.push(cross(prev, p, sq, sp)),
+            (false, false) => {}
+        }
+    }
+    out
+}
+
+/// The point of the convex polygon `poly` nearest `p`: `p` itself inside it,
+/// otherwise the nearest point of its edges. `None` for an empty polygon. A
+/// polygon worn down to a segment or a point by its clipping is still
+/// answered, by its edges.
+pub fn nearest_in(poly: &[(f64, f64)], p: (f64, f64)) -> Option<(f64, f64)> {
+    let first = *poly.first()?;
+    let n = poly.len();
+    let mut area = 0.0;
+    for i in 0..n {
+        let (a, b) = (poly[i], poly[(i + 1) % n]);
+        area += a.0 * b.1 - b.0 * a.1;
+    }
+    if area.abs() > 1e-9 {
+        let inside = (0..n).all(|i| {
+            let (a, b) = (poly[i], poly[(i + 1) % n]);
+            ((b.0 - a.0) * (p.1 - a.1) - (b.1 - a.1) * (p.0 - a.0)) * area >= 0.0
+        });
+        if inside {
+            return Some(p);
+        }
+    }
+    let mut best = (first, f64::INFINITY);
+    for i in 0..n {
+        let (a, b) = (poly[i], poly[(i + 1) % n]);
+        let (ex, ey) = (b.0 - a.0, b.1 - a.1);
+        let len2 = ex * ex + ey * ey;
+        let t = match len2 > 0.0 {
+            true => (((p.0 - a.0) * ex + (p.1 - a.1) * ey) / len2).clamp(0.0, 1.0),
+            false => 0.0,
+        };
+        let q = (a.0 + ex * t, a.1 + ey * t);
+        let d = (q.0 - p.0).powi(2) + (q.1 - p.1).powi(2);
+        if d < best.1 {
+            best = (q, d);
+        }
+    }
+    Some(best.0)
+}
+
+/// How near the frame, on every side, a crop has to be to still be no crop
+/// — half a pixel, the same reading `crop::apply` in the app gives the
+/// rectangle it was handed.
+pub const FRAME_TOLERANCE: f32 = 0.5;
+
+/// A crop carried from the geometry `from` to `to` on the same grid: one
+/// that was the frame — no crop, drawn or not — stays no crop and follows the
+/// new frame; any other keeps its centre and size where the new outline
+/// allows it ([`Outline::carry`]).
+pub fn carry_crop(r: Rect, from: &Straighten, to: &Straighten) -> Option<Rect> {
+    if r.near(from.frame(), FRAME_TOLERANCE) {
+        return None;
+    }
+    Some(to.outline().carry(r))
 }
 
 /// An angle held to [`STRAIGHTEN_MAX`] either way and to the tenth of a
@@ -361,6 +969,92 @@ pub fn level_correction(dx: f64, dy: f64) -> f64 {
     } else {
         a
     }
+}
+
+/// What two level lines are meant to become, for [`upright`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Upright {
+    /// Both were drawn along things that should stand plumb: the turn and
+    /// the vertical keystone are solved for.
+    Plumb,
+    /// Both along things that should lie level: the turn and the horizontal
+    /// keystone.
+    Level,
+}
+
+/// The guided upright: the geometry that makes two lines — drawn along two
+/// verticals, or two horizontals, of the picture — plumb or level together.
+///
+/// The lines are in the **display grid**, the picture before any of the
+/// geometry (a line drawn on the corrected picture is taken back there
+/// first), so the answer is absolute: it replaces the turn and the one
+/// keystone, and keeps the other keystone `current` has.
+///
+/// Two lines are vertical in the result exactly when their meeting point is
+/// sent to the vertical point at infinity, `H·P ∝ (0, 1, 0)`. With `H = K·R`
+/// that is two conditions with a closed form: the turn puts `P` on the
+/// vertical axis (`(R·P).x = 0`), and the projective row `[b, a, 1]` sends
+/// what is left to infinity (`a·y + w = 0`) — and `b` drops out, which is why
+/// the other keystone can stay as it is. Parallel lines meet at infinity
+/// already, and need no keystone at all. Level is the same with the axes
+/// swapped. `None` when the two lines are one line, or meet at the centre.
+pub fn upright(
+    lines: [((f64, f64), (f64, f64)); 2],
+    w: f64,
+    h: f64,
+    kind: Upright,
+    current: Geometry,
+) -> Option<Geometry> {
+    let (cx, cy) = (w / 2.0, h / 2.0);
+    let d = cx.hypot(cy).max(1e-9);
+    let homog = |(x, y): (f64, f64)| [(x - cx) / d, (y - cy) / d, 1.0];
+    let cross = |a: [f64; 3], b: [f64; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let unit = |v: [f64; 3]| {
+        let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        (n > 1e-12).then(|| v.map(|c| c / n))
+    };
+    let [(a0, a1), (b0, b1)] = lines;
+    let la = unit(cross(homog(a0), homog(a1)))?;
+    let lb = unit(cross(homog(b0), homog(b1)))?;
+    let [px, py, pw] = unit(cross(la, lb))?;
+    let tilt = KEYSTONE_TILT.to_radians();
+    let out = match kind {
+        Upright::Plumb => {
+            if py.abs() < 1e-12 {
+                return None;
+            }
+            let theta = (px / py).atan();
+            let (s, c) = theta.sin_cos();
+            let yr = s * px + c * py;
+            let a = -pw / yr;
+            Geometry {
+                degrees: theta.to_degrees(),
+                vertical: a.atan() / tilt * KEYSTONE_MAX,
+                horizontal: current.horizontal,
+            }
+        }
+        Upright::Level => {
+            if px.abs() < 1e-12 {
+                return None;
+            }
+            let theta = (-py / px).atan();
+            let (s, c) = theta.sin_cos();
+            let xr = c * px - s * py;
+            let b = -pw / xr;
+            Geometry {
+                degrees: theta.to_degrees(),
+                vertical: current.vertical,
+                horizontal: -b.atan() / tilt * KEYSTONE_MAX,
+            }
+        }
+    };
+    out.degrees.is_finite().then(|| out.clamped())
 }
 
 /// Straight (non-premultiplied) RGBA.
@@ -1162,7 +1856,10 @@ pub struct EditDoc {
     /// ever has any; every other kind of file leaves it empty, exactly as it
     /// leaves `trim` and `cuts` empty.
     pub fills: Vec<Fill>,
-    /// In display-oriented source pixels. `None` = the whole picture.
+    /// In display-oriented source pixels — the straightened grid's, once
+    /// there is a straighten or a keystone, where it may overhang the grid
+    /// itself as far as the corrected picture does. `None` = the whole
+    /// picture, or with a straighten its frame.
     pub crop: Option<Rect>,
     /// The rotation and flips **the user asked for** (§6 M15), on top of
     /// whatever the file's own EXIF tag already said.
@@ -1185,12 +1882,19 @@ pub struct EditDoc {
     ///
     /// Like `orient`, it is the coordinate space rather than a layer: the
     /// annots and the crop are in the **straightened** grid ([`Straighten`]),
-    /// the crop sits inside its frame, and no crop at all means the frame.
+    /// the crop sits anywhere inside the corrected picture's outline, and no
+    /// crop at all means the frame.
     /// Unlike `orient` it does not rewrite the marks when it changes — the
     /// grid keeps its size and its centre, so a mark stays where it was on the
     /// screen and turns with the picture under it — but it does carry the
     /// crop along ([`EditDoc::set_straighten`]).
     pub straighten: f64,
+    /// The keystones on top of the straighten, ±[`KEYSTONE_MAX`] each in
+    /// whole steps ([`Geometry`] has their senses). Only a still ever sets
+    /// them. Part of the same coordinate space the straighten is: the crop
+    /// sits in the outline they and it leave ([`EditDoc::set_geometry`]).
+    pub keystone_v: f64,
+    pub keystone_h: f64,
     pub grade: GradeParams,
     /// The vignette and pop — a still's two finishing controls, kept apart
     /// from `grade` because `GradeParams` is delightvideo's and a clip has no
@@ -1219,6 +1923,8 @@ impl EditDoc {
             && self.crop.is_none()
             && self.orient == Orientation::Normal
             && self.straighten == 0.0
+            && self.keystone_v == 0.0
+            && self.keystone_h == 0.0
             && self.grade.is_identity()
             && self.finish.is_identity()
             && self.trim.is_none()
@@ -1292,37 +1998,82 @@ impl EditDoc {
         }
         // The straighten rides through a quarter turn untouched — the turned
         // grid is the old one turned, and turns commute — and a mirror runs
-        // it the other way. The frame's scale is the same either way (it
-        // depends on |angle| and on the grid's aspect only up to a swap), so
-        // the crop the map just carried is still inside the frame.
+        // it the other way. The outline turns with the grid (the keystones
+        // below are carried so the corrected picture is the old one turned),
+        // so the crop the map just carried is still on the picture, and the
+        // frame's scale is the same either way.
         if delta.mirrored() && self.straighten != 0.0 {
             self.straighten = -self.straighten;
+        }
+        // The keystones turn with the grid. In the normalised coordinates the
+        // turn or flip is an orthogonal `T` (a signed permutation), the new
+        // map is `T·K·R·T⁻¹`, and that is again a keystone after a turn: the
+        // projective row `g = (b, a)` becomes `T·g`. `b` runs against the
+        // horizontal keystone and `a` with the vertical one, and the tangent
+        // is odd, so `(−h, v)` goes through `T` as the row does — exactly,
+        // since `T` is all ±1 and 0. `T` is read off the map itself, so it
+        // cannot disagree with what the map does to the crop.
+        if self.keystone_v != 0.0 || self.keystone_h != 0.0 {
+            let (cx, cy) = (w.max(1.0) / 2.0, h.max(1.0) / 2.0);
+            let o = map.point(Point::new(cx, cy));
+            let axis = |p: Point| {
+                let q = map.point(p);
+                ((q.x - o.x).round() as f64, (q.y - o.y).round() as f64)
+            };
+            let (ex, ey) = (axis(Point::new(cx + 1.0, cy)), axis(Point::new(cx, cy + 1.0)));
+            let (gx, gy) = (-self.keystone_h, self.keystone_v);
+            let (tx, ty) = (ex.0 * gx + ey.0 * gy, ex.1 * gx + ey.1 * gy);
+            // `+ 0.0` so a negated zero is a zero.
+            self.keystone_h = -tx + 0.0;
+            self.keystone_v = ty + 0.0;
+        }
+    }
+
+    /// The straighten and the keystones, as one value.
+    pub fn geometry(&self) -> Geometry {
+        Geometry {
+            degrees: self.straighten,
+            vertical: self.keystone_v,
+            horizontal: self.keystone_h,
         }
     }
 
     /// The straightened grid for a display grid of `w × h` — see
     /// [`Straighten`].
     pub fn straightening(&self, w: f32, h: f32) -> Straighten {
-        Straighten::new(self.straighten, w, h)
+        Straighten::of(self.geometry(), w, h)
     }
 
     /// Turn the picture to `degrees` ([`straighten_clamped`]) on a display
-    /// grid of `w × h`, carrying the crop along: it keeps its place and its
-    /// size **within the frame** ([`refit`]), so it grows and shrinks with
-    /// the frame and never points at a corner the turned picture leaves blank.
-    /// The marks keep their coordinates, which is what makes them turn with
-    /// the picture.
+    /// grid of `w × h`, carrying the crop along ([`carry_crop`]): it keeps
+    /// its centre and its size where the turned picture still covers them,
+    /// and shrinks or moves only as far as it has to, so it never points at a
+    /// corner the turned picture leaves blank. No crop stays no crop — the
+    /// frame at the new angle. The marks keep their coordinates, which is
+    /// what makes them turn with the picture.
     pub fn set_straighten(&mut self, degrees: f64, w: f32, h: f32) {
-        let next = straighten_clamped(degrees);
-        if next == self.straighten {
+        let g = Geometry {
+            degrees,
+            ..self.geometry()
+        };
+        self.set_geometry(g, w, h);
+    }
+
+    /// [`EditDoc::set_straighten`] for all three numbers at once: each held
+    /// to its range ([`Geometry::clamped`]), and the crop carried from the
+    /// picture they left to the picture they leave exactly as a change of
+    /// angle alone carries it.
+    pub fn set_geometry(&mut self, g: Geometry, w: f32, h: f32) {
+        let next = g.clamped();
+        if next == self.geometry() {
             return;
         }
-        let from = self.straightening(w, h).frame();
-        let to = Straighten::new(next, w, h).frame();
-        if let Some(crop) = &mut self.crop {
-            *crop = refit(*crop, from, to);
+        if let Some(crop) = self.crop {
+            self.crop = carry_crop(crop, &self.straightening(w, h), &Straighten::of(next, w, h));
         }
-        self.straighten = next;
+        self.straighten = next.degrees;
+        self.keystone_v = next.vertical;
+        self.keystone_h = next.horizontal;
     }
 
     /// The gain as a linear multiplier — what a mixer wants, and what ffmpeg's
@@ -1357,6 +2108,12 @@ impl EditDoc {
         }
         if self.straighten != 0.0 {
             parts.push(format!("{:+.1}° straighten", self.straighten));
+        }
+        if self.keystone_v != 0.0 {
+            parts.push(format!("{:+} vertical keystone", self.keystone_v));
+        }
+        if self.keystone_h != 0.0 {
+            parts.push(format!("{:+} horizontal keystone", self.keystone_h));
         }
         // The vignette and pop are rows of the grade panel, so they are the
         // grade as far as anybody reading the toast is concerned.
@@ -2414,17 +3171,18 @@ mod tests {
         assert_eq!(t.to_straight(Point::new(300.0, 200.0)), Point::new(300.0, 200.0));
     }
 
-    /// A crop keeps its place and size within the frame as the angle changes
-    /// — it scales with the frame — and comes back exactly when the angle
-    /// does. Marks keep their coordinates.
+    /// A crop the turned picture still covers is left exactly where it was,
+    /// at every angle, and is exactly where it was when the angle comes back.
+    /// One it no longer covers shrinks about its own centre at its own aspect
+    /// until it is covered. Marks keep their coordinates.
     #[test]
-    fn a_crop_keeps_its_place_in_the_frame_across_an_angle_change() {
+    fn a_crop_keeps_its_centre_and_size_across_an_angle_change() {
         let (w, h) = (600.0f32, 400.0f32);
         let crop = Rect {
-            x0: 60.0,
-            y0: 40.0,
-            x1: 360.0,
-            y1: 240.0,
+            x0: 200.0,
+            y0: 140.0,
+            x1: 400.0,
+            y1: 260.0,
         };
         let arrow = AnnotOp::Arrow {
             from: Point::new(10.0, 20.0),
@@ -2436,35 +3194,274 @@ mod tests {
             annots: vec![Annot::always(arrow.clone())],
             ..EditDoc::default()
         };
-        let fraction = |doc: &EditDoc| {
-            let f = doc.straightening(w, h).frame();
-            let c = doc.crop.expect("crop");
-            [
-                (c.x0 - f.x0) / f.width(),
-                (c.y0 - f.y0) / f.height(),
-                c.width() / f.width(),
-                c.height() / f.height(),
-            ]
-        };
-        let before = fraction(&doc);
         for deg in [5.0, -12.3, 45.0] {
             doc.set_straighten(deg, w, h);
             assert_eq!(doc.straighten, deg);
-            let after = fraction(&doc);
-            for (a, b) in before.iter().zip(after) {
-                assert!(close(*a, b, 1e-4), "{deg}°: {before:?} vs {after:?}");
-            }
-            let f = doc.straightening(w, h).frame();
-            let c = doc.crop.expect("crop");
-            assert!(c.x0 >= f.x0 && c.y0 >= f.y0 && c.x1 <= f.x1 && c.y1 <= f.y1, "{c:?} {f:?}");
+            assert_eq!(doc.crop, Some(crop), "{deg}°: still on the picture, so untouched");
         }
         assert_eq!(doc.annots[0].op, arrow, "a mark is not moved by an angle");
         doc.set_straighten(0.0, w, h);
-        let back = doc.crop.expect("crop");
-        for (a, b) in [(back.x0, crop.x0), (back.y0, crop.y0), (back.x1, crop.x1), (back.y1, crop.y1)] {
-            assert!(close(a, b, 0.01), "{back:?} vs {crop:?}");
+        assert_eq!(doc.crop, Some(crop));
+
+        // Up in the corner, a turn takes the corner away from under it.
+        let corner = Rect {
+            x0: 60.0,
+            y0: 40.0,
+            x1: 360.0,
+            y1: 240.0,
+        };
+        let mut doc = EditDoc {
+            crop: Some(corner),
+            ..EditDoc::default()
+        };
+        doc.set_straighten(-12.3, w, h);
+        let c = doc.crop.expect("still a crop");
+        assert!(doc.straightening(w, h).outline().holds(c), "{c:?}");
+        assert!(close(c.center().x, corner.center().x, 1e-3) && close(c.center().y, corner.center().y, 1e-3));
+        assert!(close(c.width() / c.height(), 1.5, 1e-3), "its aspect: {c:?}");
+        assert!(c.width() < corner.width());
+        // …and the largest such: a hair bigger is off the picture.
+        let grown = Rect {
+            x0: c.x0 - 0.5,
+            y0: c.y0 - 0.5 / 1.5,
+            x1: c.x1 + 0.5,
+            y1: c.y1 + 0.5 / 1.5,
+        };
+        assert!(!doc.straightening(w, h).outline().holds(grown));
+    }
+
+    /// The outline is the source's own rectangle, warped: a rectangle it
+    /// holds shows picture at every point of its border, one it does not has
+    /// a corner off the source; and the rows it covers say the same thing.
+    #[test]
+    fn the_outline_holds_exactly_the_rectangles_that_show_only_picture() {
+        let (w, h) = (600.0f32, 400.0f32);
+        for degrees in [0.0, 3.0, -12.5, 45.0] {
+            for vertical in [0.0, 60.0, -100.0] {
+                for horizontal in [0.0, -30.0, 100.0] {
+                    let g = Geometry {
+                        degrees,
+                        vertical,
+                        horizontal,
+                    };
+                    let t = Straighten::of(g, w, h);
+                    let o = t.outline();
+                    let on = |x: f32, y: f32, slack: f64| {
+                        let (dx, dy) = t.to_display_f64(x as f64, y as f64);
+                        dx >= -slack && dy >= -slack && dx <= w as f64 + slack && dy <= h as f64 + slack
+                    };
+                    let b = o.bounds();
+                    let (mut held, mut refused) = (0, 0);
+                    for i in 0..9 {
+                        for j in 0..9 {
+                            for (sw, sh) in [(0.15f32, 0.2f32), (0.4, 0.25), (0.6, 0.5)] {
+                                // Off the tenths, so no side lands exactly on
+                                // a corner of the outline, where either answer
+                                // is the right one.
+                                let x0 = b.x0 + b.width() * (i as f32 + 0.37) / 10.0;
+                                let y0 = b.y0 + b.height() * (j as f32 + 0.29) / 10.0;
+                                let r = Rect {
+                                    x0,
+                                    y0,
+                                    x1: x0 + b.width() * sw,
+                                    y1: y0 + b.height() * sh,
+                                };
+                                let corners = [(r.x0, r.y0), (r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1)];
+                                // The rows: the same answer, read as spans.
+                                let spans = o.span_x(r.y0 as f64).zip(o.span_x(r.y1 as f64)).is_some_and(
+                                    |(a, c)| a.0.max(c.0) <= r.x0 as f64 && r.x1 as f64 <= a.1.min(c.1),
+                                );
+                                assert_eq!(o.holds(r), spans, "{g:?} {r:?}");
+                                if o.holds(r) {
+                                    held += 1;
+                                    for k in 0..=32 {
+                                        let f = k as f32 / 32.0;
+                                        for (x, y) in [
+                                            (r.x0 + f * r.width(), r.y0),
+                                            (r.x0 + f * r.width(), r.y1),
+                                            (r.x0, r.y0 + f * r.height()),
+                                            (r.x1, r.y0 + f * r.height()),
+                                        ] {
+                                            assert!(on(x, y, 0.05), "{g:?}: {r:?} shows blank at ({x}, {y})");
+                                        }
+                                    }
+                                } else {
+                                    refused += 1;
+                                    assert!(
+                                        corners.iter().any(|&(x, y)| !on(x, y, 0.0)),
+                                        "{g:?}: {r:?} refused with every corner on the picture"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    assert!(held > 0 && refused > 0, "{g:?}: {held} held, {refused} refused");
+                    // The frame is always held; level, the outline is the grid.
+                    assert!(o.holds(t.frame()), "{g:?}");
+                    if g.is_identity() {
+                        assert_eq!(o.bounds(), Rect::from_size(w, h));
+                    }
+                }
+            }
         }
-        assert!(doc.straighten == 0.0 && doc.crop.is_some());
+    }
+
+    /// Where a rectangle's centre may go is where its four corners are all
+    /// on the picture, and the nearest of those to anywhere is on its edge.
+    #[test]
+    fn the_centres_a_rectangle_can_have_are_where_it_fits() {
+        let (w, h) = (600.0f32, 400.0f32);
+        let t = Straighten::of(
+            Geometry {
+                degrees: 10.0,
+                vertical: 60.0,
+                horizontal: 0.0,
+            },
+            w,
+            h,
+        );
+        let o = t.outline();
+        let (hw, hh) = (90.0f64, 50.0f64);
+        let region = o.centres(hw, hh);
+        assert!(region.len() >= 3);
+        let at = |(x, y): (f64, f64)| Rect {
+            x0: (x - hw) as f32,
+            y0: (y - hh) as f32,
+            x1: (x + hw) as f32,
+            y1: (y + hh) as f32,
+        };
+        for &p in &region {
+            assert!(o.holds(at(p)), "{p:?}");
+        }
+        for far in [(-5000.0, -5000.0), (300.0, -900.0), (2000.0, 200.0), (300.0, 200.0)] {
+            let near = nearest_in(&region, far).expect("a place");
+            assert!(o.holds(at(near)), "{far:?} → {near:?}");
+        }
+        assert!(o.centres(5000.0, 10.0).is_empty(), "no picture is that wide");
+    }
+
+    /// A crop off the new outline altogether — hanging off a keystone that
+    /// was taken away — comes back onto the picture at the edge it was
+    /// nearest, its own size where that fits; a crop that was the frame is no
+    /// crop, before and after.
+    #[test]
+    fn a_crop_off_the_new_picture_moves_onto_it_and_no_crop_stays_no_crop() {
+        let (w, h) = (600.0f32, 400.0f32);
+        let keyed = Geometry {
+            vertical: 60.0,
+            ..Geometry::default()
+        };
+        let t = Straighten::of(keyed, w, h);
+        assert!(t.outline().bounds().y0 < -10.0, "a widened top reaches above the grid");
+        // A strip along the top of the widened picture, above the grid.
+        let top = t.outline().bounds().y0;
+        let strip = Rect {
+            x0: 200.0,
+            y0: top + 4.0,
+            x1: 400.0,
+            y1: top + 34.0,
+        };
+        assert!(t.outline().holds(strip) && strip.y1 < 0.0, "{strip:?}");
+        let mut doc = EditDoc {
+            crop: Some(strip),
+            keystone_v: 60.0,
+            ..EditDoc::default()
+        };
+        doc.set_geometry(Geometry::default(), w, h);
+        let c = doc.crop.expect("still a crop");
+        assert_eq!((c.width(), c.height()), (strip.width(), strip.height()), "its own size fits");
+        assert!(close(c.y0, 0.0, 0.05) && close(c.center().x, 300.0, 0.05), "{c:?}: on the top edge");
+
+        // No crop, and a crop that is the frame, follow the frame.
+        let mut doc = EditDoc::default();
+        doc.set_geometry(keyed, w, h);
+        assert_eq!(doc.crop, None);
+        let mut doc = EditDoc {
+            keystone_v: 60.0,
+            crop: Some(t.frame()),
+            ..EditDoc::default()
+        };
+        doc.set_geometry(Geometry::rotation(4.0), w, h);
+        assert_eq!(doc.crop, None, "the frame was no crop");
+        // A level crop inside the grid is a crop inside any picture that
+        // still covers it, untouched.
+        let inner = Rect {
+            x0: 250.0,
+            y0: 180.0,
+            x1: 350.0,
+            y1: 230.0,
+        };
+        let mut doc = EditDoc {
+            crop: Some(inner),
+            ..EditDoc::default()
+        };
+        doc.set_geometry(keyed, w, h);
+        assert_eq!(doc.crop, Some(inner));
+    }
+
+    /// A turn or a flip carries the crop with the outline: what was on the
+    /// picture is on the turned picture, over the same pixels.
+    #[test]
+    fn a_turn_or_flip_keeps_a_crop_on_the_picture() {
+        let (w, h) = (600.0f32, 400.0f32);
+        let g = Geometry {
+            degrees: 6.0,
+            vertical: 60.0,
+            horizontal: -20.0,
+        };
+        let t = Straighten::of(g, w, h);
+        let o = t.outline();
+        let top = o.bounds().y0;
+        let r = o.carry(Rect {
+            x0: 120.0,
+            y0: top,
+            x1: 420.0,
+            y1: top + 90.0,
+        });
+        assert!(o.holds(r));
+        for delta in Orientation::ALL {
+            let mut doc = EditDoc {
+                crop: Some(r),
+                straighten: g.degrees,
+                keystone_v: g.vertical,
+                keystone_h: g.horizontal,
+                ..EditDoc::default()
+            };
+            doc.reorient(delta, w, h);
+            let (nw, nh) = if delta.swaps_axes() { (h, w) } else { (w, h) };
+            let c = doc.crop.expect("crop");
+            // A hair of float either way: the corners were on the edge.
+            let shrunk = Rect {
+                x0: c.x0 + 0.01,
+                y0: c.y0 + 0.01,
+                x1: c.x1 - 0.01,
+                y1: c.y1 - 0.01,
+            };
+            assert!(doc.straightening(nw, nh).outline().holds(shrunk), "{delta:?}: {c:?}");
+        }
+    }
+
+    /// Inside the grid, the straightened grid's rounding is `to_pixels`'s.
+    #[test]
+    fn grid_pixels_are_the_pixels_inside_the_grid() {
+        let (w, h) = (600u32, 400u32);
+        for (x0, y0, x1, y1) in [
+            (0.0, 0.0, 600.0, 400.0),
+            (10.4, 20.6, 300.5, 399.6),
+            (0.2, 0.0, 1.0, 1.0),
+            (123.456, 7.89, 543.21, 310.0),
+        ] {
+            let r = Rect { x0, y0, x1, y1 };
+            let (x, y, cw, ch) = r.to_grid_pixels();
+            assert_eq!((x as u32, y as u32, cw, ch), r.to_pixels(w, h), "{r:?}");
+        }
+        let over = Rect {
+            x0: -40.4,
+            y0: -12.6,
+            x1: 700.0,
+            y1: 20.0,
+        };
+        assert_eq!(over.to_grid_pixels(), (-40, -13, 740, 33));
     }
 
     /// Held to ±45° and to tenths; a straighten is an edit, named as one, and
@@ -2549,5 +3546,269 @@ mod tests {
         doc.set_straighten(40.0, 600.0, 400.0);
         doc.set_straighten(doc.straighten + level_correction(5.0, 100.0) * 3.0, 600.0, 400.0);
         assert_eq!(doc.straighten, 45.0, "clamped");
+    }
+
+    // ── Keystone ────────────────────────────────────────────────────────────
+
+    fn geometries() -> Vec<Geometry> {
+        let mut out = Vec::new();
+        for degrees in [0.0, 3.0, -12.5, 45.0] {
+            for vertical in [0.0, 40.0, -100.0, 25.0] {
+                for horizontal in [0.0, -30.0, 100.0] {
+                    out.push(Geometry {
+                        degrees,
+                        vertical,
+                        horizontal,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    /// For a turn alone the search lands on the closed form the turn has
+    /// always used — so the two ways of asking agree, and the turn keeps the
+    /// closed form.
+    #[test]
+    fn the_fit_search_is_the_closed_form_for_a_turn() {
+        for (w, h) in [(6000.0f64, 4000.0f64), (4000.0, 6000.0), (500.0, 500.0), (1920.0, 300.0)] {
+            let d = (w / 2.0).hypot(h / 2.0);
+            for deg in [0.0, 0.1, 3.0, -7.5, 20.0, 45.0, -45.0] {
+                let searched = fit_scale(&homography(Geometry::rotation(deg)), w / 2.0 / d, h / 2.0 / d);
+                let closed = Straighten::new(deg, w as f32, h as f32).scale();
+                assert!((searched - closed).abs() < 1e-9, "{w}×{h} at {deg}°: {searched} vs {closed}");
+            }
+        }
+    }
+
+    /// The frame is inside the corrected picture whatever the three numbers
+    /// are: every point round its border, taken back through the inverse
+    /// map, is on the source. And it is the largest such: grown by a hair,
+    /// some point is not.
+    #[test]
+    fn a_keystoned_frame_has_no_blank_corner() {
+        for (w, h) in [(5184.0f32, 3456.0f32), (3456.0, 5184.0), (800.0, 800.0)] {
+            for g in geometries() {
+                let t = Straighten::of(g, w, h);
+                let f = t.frame();
+                assert!(f.width() <= w && f.height() <= h, "{g:?}: never more than the source");
+                assert!(close(f.width() / f.height(), w / h, 1e-3), "{g:?}: the grid's aspect");
+                let outside = |r: Rect, slack: f64| {
+                    let n = 64;
+                    (0..=n).any(|i| {
+                        let k = i as f32 / n as f32;
+                        [
+                            (r.x0 + k * r.width(), r.y0),
+                            (r.x0 + k * r.width(), r.y1),
+                            (r.x0, r.y0 + k * r.height()),
+                            (r.x1, r.y0 + k * r.height()),
+                        ]
+                        .iter()
+                        .any(|&(x, y)| {
+                            let (dx, dy) = t.to_display_f64(x as f64, y as f64);
+                            dx < -slack || dy < -slack || dx > w as f64 + slack || dy > h as f64 + slack
+                        })
+                    })
+                };
+                assert!(!outside(f, 1e-2), "{w}×{h} {g:?}: {f:?}");
+                if !g.is_identity() {
+                    let c = f.center();
+                    let grown = Rect {
+                        x0: c.x - f.width() * 0.505,
+                        y0: c.y - f.height() * 0.505,
+                        x1: c.x + f.width() * 0.505,
+                        y1: c.y + f.height() * 0.505,
+                    };
+                    assert!(outside(grown, 0.0), "{w}×{h} {g:?}: not the largest");
+                }
+            }
+        }
+    }
+
+    /// The forward and the inverse map undo each other, keystone or not; the
+    /// centre stays put; and the senses are showandtour's: a positive
+    /// vertical widens the top, a positive horizontal enlarges the right.
+    #[test]
+    fn the_keystone_maps_both_ways_with_showandtours_senses() {
+        let (w, h) = (600.0f32, 400.0f32);
+        for g in geometries() {
+            let t = Straighten::of(g, w, h);
+            for (x, y) in [(0.0, 0.0), (600.0, 400.0), (123.4, 321.0), (590.0, 7.0)] {
+                let (sx, sy) = t.to_straight_f64(x, y);
+                let (bx, by) = t.to_display_f64(sx, sy);
+                assert!((bx - x).abs() < 1e-6 && (by - y).abs() < 1e-6, "{g:?}: ({x}, {y})");
+            }
+            let c = t.to_straight_f64(300.0, 200.0);
+            assert!((c.0 - 300.0).abs() < 1e-9 && (c.1 - 200.0).abs() < 1e-9, "{g:?}");
+        }
+        let up = Straighten::of(
+            Geometry {
+                vertical: 40.0,
+                ..Geometry::default()
+            },
+            w,
+            h,
+        );
+        let top = up.to_straight_f64(600.0, 0.0).0 - up.to_straight_f64(0.0, 0.0).0;
+        let bottom = up.to_straight_f64(600.0, 400.0).0 - up.to_straight_f64(0.0, 400.0).0;
+        assert!(top > bottom, "a positive vertical widens the top: {top} vs {bottom}");
+        let right = Straighten::of(
+            Geometry {
+                horizontal: 40.0,
+                ..Geometry::default()
+            },
+            w,
+            h,
+        );
+        let r = right.to_straight_f64(600.0, 400.0).1 - right.to_straight_f64(600.0, 0.0).1;
+        let l = right.to_straight_f64(0.0, 400.0).1 - right.to_straight_f64(0.0, 0.0).1;
+        assert!(r > l, "a positive horizontal enlarges the right: {r} vs {l}");
+    }
+
+    /// Through any run of the three numbers a crop stays on the picture —
+    /// kept, shrunk about its centre or moved, never past the outline — and
+    /// keeps its aspect; a keystone is clamped to whole steps, counted and
+    /// named.
+    #[test]
+    fn a_crop_stays_on_the_picture_across_a_keystone() {
+        let (w, h) = (600.0f32, 400.0f32);
+        let crop = Rect {
+            x0: 60.0,
+            y0: 40.0,
+            x1: 360.0,
+            y1: 240.0,
+        };
+        let mut doc = EditDoc {
+            crop: Some(crop),
+            ..EditDoc::default()
+        };
+        for g in geometries() {
+            doc.set_geometry(g, w, h);
+            assert_eq!(doc.geometry(), g);
+            let c = doc.crop.expect("crop");
+            assert!(doc.straightening(w, h).outline().holds(c), "{g:?}: {c:?}");
+            assert!(close(c.width() / c.height(), 1.5, 1e-2), "{g:?}: {c:?}");
+        }
+
+        let mut doc = EditDoc::default();
+        doc.set_geometry(
+            Geometry {
+                vertical: 12.4,
+                horizontal: -250.0,
+                ..Geometry::default()
+            },
+            100.0,
+            100.0,
+        );
+        assert_eq!((doc.keystone_v, doc.keystone_h), (12.0, -100.0));
+        assert!(!doc.is_clean());
+        assert_eq!(doc.summary(), "+12 vertical keystone, -100 horizontal keystone");
+        doc.set_geometry(Geometry::rotation(1.5), 100.0, 100.0);
+        assert_eq!(doc.summary(), "+1.5° straighten");
+        doc.set_straighten(0.0, 100.0, 100.0);
+        assert!(doc.is_clean());
+        assert_eq!(keystone_clamped(f64::NAN), 0.0);
+        assert!(keystone_clamped(-0.3).is_sign_positive(), "no negative zero");
+    }
+
+    /// A turn or a flip carries the keystones into the new grid so the
+    /// corrected picture is the old one turned: the grid point of a display
+    /// point, turned, is the new grid point of the turned display point. Four
+    /// quarter turns, and two flips, are the identity.
+    #[test]
+    fn a_turn_or_flip_carries_the_keystones_with_the_picture() {
+        let (w, h) = (320.0f32, 200.0f32);
+        for o in Orientation::ALL {
+            if o == Orientation::Normal {
+                continue;
+            }
+            let mut doc = EditDoc {
+                straighten: 4.5,
+                keystone_v: 30.0,
+                keystone_h: -18.0,
+                ..EditDoc::default()
+            };
+            let old = doc.straightening(w, h);
+            doc.reorient(o, w, h);
+            let map = Reorient::new(o, w, h);
+            let (nw, nh) = if o.swaps_axes() { (h, w) } else { (w, h) };
+            let new = doc.straightening(nw, nh);
+            for (x, y) in [(10.0, 20.0), (300.0, 190.0), (160.0, 100.0), (250.0, 30.0)] {
+                let q = old.to_straight(Point::new(x, y));
+                let want = map.point(q);
+                let got = new.to_straight(map.point(Point::new(x, y)));
+                assert!(close(got.x, want.x, 1e-2) && close(got.y, want.y, 1e-2), "{o:?}: {got:?} vs {want:?}");
+            }
+            assert!(close(new.scale() as f32, old.scale() as f32, 1e-6), "{o:?}: the frame's scale");
+        }
+
+        let start = EditDoc {
+            straighten: -3.2,
+            keystone_v: 40.0,
+            keystone_h: -30.0,
+            ..EditDoc::default()
+        };
+        let mut doc = start.clone();
+        let (mut w, mut h) = (320.0f32, 200.0f32);
+        for _ in 0..4 {
+            doc.reorient(Orientation::Rotate90, w, h);
+            (w, h) = (h, w);
+        }
+        assert_eq!(doc.geometry(), start.geometry());
+        for flip in [Orientation::FlipH, Orientation::FlipV] {
+            let mut doc = start.clone();
+            doc.reorient(flip, w, h);
+            assert_ne!(doc.geometry(), start.geometry(), "{flip:?} moves it");
+            doc.reorient(flip, w, h);
+            assert_eq!(doc.geometry(), start.geometry(), "{flip:?} twice");
+        }
+    }
+
+    /// The guided upright on lines drawn along two verticals of a picture
+    /// taken with a known tilt and turn: it finds that turn and that
+    /// keystone, and keeps the other keystone. Two horizontals, the same for
+    /// the horizontal keystone. One line twice is no answer.
+    #[test]
+    fn two_lines_solve_the_turn_and_the_keystone() {
+        let (w, h) = (6000.0f32, 4000.0f32);
+        let truth = Geometry {
+            degrees: 2.5,
+            vertical: 22.0,
+            horizontal: -10.0,
+        };
+        let t = Straighten::of(truth, w, h);
+        // Two verticals of the corrected picture, taken back to the photo.
+        let back = |x: f64, y: f64| t.to_display_f64(x, y);
+        let plumb = [
+            (back(1500.0, 900.0), back(1500.0, 3100.0)),
+            (back(4300.0, 700.0), back(4300.0, 3300.0)),
+        ];
+        let current = Geometry {
+            horizontal: -10.0,
+            ..Geometry::default()
+        };
+        let got = upright(plumb, w as f64, h as f64, Upright::Plumb, current).expect("solved");
+        assert_eq!(got, truth);
+        let level = [
+            (back(900.0, 1200.0), back(5100.0, 1200.0)),
+            (back(700.0, 3000.0), back(5300.0, 3000.0)),
+        ];
+        let current = Geometry {
+            vertical: 22.0,
+            ..Geometry::default()
+        };
+        let got = upright(level, w as f64, h as f64, Upright::Level, current).expect("solved");
+        assert_eq!(got, truth);
+        // Parallel verticals that lean: the turn alone.
+        let lean = Straighten::new(-4.0, w, h);
+        let back = |x: f64, y: f64| lean.to_display_f64(x, y);
+        let parallel = [
+            (back(1000.0, 500.0), back(1000.0, 3500.0)),
+            (back(5000.0, 500.0), back(5000.0, 3500.0)),
+        ];
+        let got = upright(parallel, w as f64, h as f64, Upright::Plumb, Geometry::default());
+        assert_eq!(got, Some(Geometry::rotation(-4.0)));
+        let one = (back(1000.0, 500.0), back(1000.0, 3500.0));
+        assert_eq!(upright([one, one], w as f64, h as f64, Upright::Plumb, Geometry::default()), None);
     }
 }

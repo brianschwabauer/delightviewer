@@ -210,6 +210,11 @@ pub fn denoise_amount(raw: bool, v: f64) -> f32 {
 /// the source's, kept as the pair because the vignette reads them for every
 /// pixel. An upright frame is `(1, 0)`, and with those the arithmetic is the
 /// unturned arithmetic exactly — `x·1 + y·0` is `x`, bit for bit.
+///
+/// **A keystoned crop is not a box at all** in source pixels but the
+/// quadrilateral a homography makes of one, so it carries that instead
+/// ([`FrameWarp`]); `cos`/`sin` are then `(1, 0)` and unused. Without a
+/// keystone `warp` is `None` and nothing above changes.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Frame {
     pub cx: f32,
@@ -218,6 +223,20 @@ pub struct Frame {
     pub hh: f32,
     pub cos: f32,
     pub sin: f32,
+    pub warp: Option<FrameWarp>,
+}
+
+/// The perspective a keystoned frame carries: with `o` a source pixel less
+/// the crop centre's source pixel `(cx, cy)`, the point's place in the crop
+/// is `L·o / (1 + g·o)` grid pixels from the crop's centre — the homography
+/// from source pixels to the straightened grid, rewritten about that centre
+/// so it is two numbers short of a matrix. A turn alone is `L` the turn and
+/// `g = 0`, which is what the shader is given for one.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrameWarp {
+    /// Row-major 2×2.
+    pub l: [f32; 4],
+    pub g: [f32; 2],
 }
 
 impl Frame {
@@ -230,22 +249,133 @@ impl Frame {
             hh: h.max(1) as f32 / 2.0,
             cos: 1.0,
             sin: 0.0,
+            warp: None,
         }
     }
 
-    /// Is the frame turned against the source's grid?
+    /// Is the frame turned (or keystoned) against the source's grid?
     pub fn is_turned(&self) -> bool {
-        self.sin != 0.0
+        self.sin != 0.0 || self.warp.is_some()
     }
 
     /// Where the source pixel centre `(x, y)` sits in the frame: −1…1 across
     /// each half extent, along the frame's own axes.
     pub fn local(&self, x: f32, y: f32) -> (f32, f32) {
         let (dx, dy) = (x - self.cx, y - self.cy);
+        if let Some(w) = &self.warp {
+            let den = 1.0 + w.g[0] * dx + w.g[1] * dy;
+            return (
+                (w.l[0] * dx + w.l[1] * dy) / den / self.hw,
+                (w.l[2] * dx + w.l[3] * dy) / den / self.hh,
+            );
+        }
         (
             (dx * self.cos + dy * self.sin) / self.hw,
             (dy * self.cos - dx * self.sin) / self.hh,
         )
+    }
+
+    /// The other way: the source point at `(nx, ny)` of the frame (−1…1 on
+    /// each axis) — what the histogram walks a turned or keystoned frame by.
+    pub fn to_source(&self, nx: f32, ny: f32) -> (f32, f32) {
+        let (mx, my) = ((nx * self.hw) as f64, (ny * self.hh) as f64);
+        if let Some(w) = &self.warp {
+            // `m·(1 + g·o) = L·o` is linear in `o`: `(L − m·gᵀ)·o = m`.
+            let l = w.l.map(|v| v as f64);
+            let g = w.g.map(|v| v as f64);
+            let (a, b) = (l[0] - mx * g[0], l[1] - mx * g[1]);
+            let (c, d) = (l[2] - my * g[0], l[3] - my * g[1]);
+            let det = a * d - b * c;
+            let ox = (d * mx - b * my) / det;
+            let oy = (a * my - c * mx) / det;
+            return (self.cx + ox as f32, self.cy + oy as f32);
+        }
+        let (c, s) = (self.cos as f64, self.sin as f64);
+        (
+            self.cx + (c * mx - s * my) as f32,
+            self.cy + (s * mx + c * my) as f32,
+        )
+    }
+
+    /// The two vec4 lanes the shader reads the frame's map from: `L`, then
+    /// `g` and two lanes of padding. A frame without a keystone is its turn,
+    /// `L = [c, s; −s, c]` and `g = 0`.
+    pub fn map_lanes(&self) -> ([f32; 4], [f32; 4]) {
+        match &self.warp {
+            Some(w) => (w.l, [w.g[0], w.g[1], 0.0, 0.0]),
+            None => ([self.cos, self.sin, -self.sin, self.cos], [0.0; 4]),
+        }
+    }
+
+    /// [`Frame::straightened`] for the whole geometry — the turn and the
+    /// keystones. Without a keystone it *is* `straightened`, to the bit.
+    ///
+    /// With one, the crop (rounded as the save rounds it) is taken back
+    /// through the straightened grid's homography and the orientation into
+    /// source pixels, where the map is one 3×3 `M` from source pixels to grid
+    /// pixels; [`FrameWarp`] is `M` rewritten about the crop's centre.
+    pub fn corrected(
+        w: u32,
+        h: u32,
+        orientation: Orientation,
+        crop: Option<Rect>,
+        geometry: crate::edit::Geometry,
+    ) -> Frame {
+        if !geometry.is_keystoned() {
+            return Frame::straightened(w, h, orientation, crop, geometry.degrees);
+        }
+        use crate::edit::{mat3_inverse, mat3_mul, mat3_point};
+        let (sw, sh) = (w.max(1), h.max(1));
+        let (dw, dh) = orientation.apply_to_size(sw, sh);
+        let turn = crate::edit::Straighten::of(geometry, dw as f32, dh as f32);
+        let window = crop.unwrap_or_else(|| turn.frame());
+        // Rounded in the straightened grid and not held to it, as the bake
+        // rounds it: a crop of a keystoned picture can overhang the grid.
+        let (x, y, cw, ch) = window.to_grid_pixels();
+        // Display pixels → source pixels: the orientation, which is affine,
+        // read off three points.
+        let at = |dx: f64, dy: f64| {
+            let (u, v) = orientation.source_uv((dx / dw as f64) as f32, (dy / dh as f64) as f32);
+            (u as f64 * sw as f64, v as f64 * sh as f64)
+        };
+        let o = at(0.0, 0.0);
+        let ex = at(dw as f64, 0.0);
+        let ey = at(0.0, dh as f64);
+        let (kx, ky) = (1.0 / dw as f64, 1.0 / dh as f64);
+        let to_source = [
+            (ex.0 - o.0) * kx,
+            (ey.0 - o.0) * ky,
+            o.0,
+            (ex.1 - o.1) * kx,
+            (ey.1 - o.1) * ky,
+            o.1,
+            0.0,
+            0.0,
+            1.0,
+        ];
+        let grid_to_source = mat3_mul(&to_source, &turn.to_display_matrix());
+        let m = mat3_inverse(&grid_to_source);
+        let (gx, gy) = (x as f64 + cw as f64 / 2.0, y as f64 + ch as f64 / 2.0);
+        let (cx, cy) = mat3_point(&grid_to_source, gx, gy);
+        let wc = m[6] * cx + m[7] * cy + m[8];
+        let l = [
+            (m[0] - gx * m[6]) / wc,
+            (m[1] - gx * m[7]) / wc,
+            (m[3] - gy * m[6]) / wc,
+            (m[4] - gy * m[7]) / wc,
+        ];
+        Frame {
+            cx: cx as f32,
+            cy: cy as f32,
+            hw: (cw.max(1) as f32) / 2.0,
+            hh: (ch.max(1) as f32) / 2.0,
+            cos: 1.0,
+            sin: 0.0,
+            warp: Some(FrameWarp {
+                l: l.map(|v| v as f32),
+                g: [(m[6] / wc) as f32, (m[7] / wc) as f32],
+            }),
+        }
     }
 
     /// [`Frame::new`] for a picture also straightened by `degrees` (positive
@@ -253,10 +383,10 @@ impl Frame {
     /// straightened grid, and `None` is the straightened frame rather than
     /// the whole picture. At zero this *is* [`Frame::new`].
     ///
-    /// The crop is rounded the way the save rounds it, against the display
-    /// grid's size — the straightened grid is that size — and its corners are
-    /// carried back through the turn and then the orientation into source
-    /// pixels, where they are a turned box.
+    /// The crop is rounded the way the save rounds it, in the straightened
+    /// grid (`Rect::to_grid_pixels`) — which a turned picture's crop may
+    /// overhang — and its corners are carried back through the turn and then
+    /// the orientation into source pixels, where they are a turned box.
     pub fn straightened(
         w: u32,
         h: u32,
@@ -271,8 +401,9 @@ impl Frame {
         let (dw, dh) = orientation.apply_to_size(sw, sh);
         let turn = crate::edit::Straighten::new(degrees, dw as f32, dh as f32);
         let window = crop.unwrap_or_else(|| turn.frame());
-        let (x, y, cw, ch) = window.to_pixels(dw, dh);
-        let to_source = |px: u32, py: u32| {
+        let (x, y, cw, ch) = window.to_grid_pixels();
+        let (cw, ch) = (cw as i64, ch as i64);
+        let to_source = |px: i64, py: i64| {
             let (dx, dy) = turn.to_display_f64(px as f64, py as f64);
             let (u, v) = orientation.source_uv((dx / dw as f64) as f32, (dy / dh as f64) as f32);
             (u as f64 * sw as f64, v as f64 * sh as f64)
@@ -291,6 +422,7 @@ impl Frame {
             hh: (height.max(1.0) / 2.0) as f32,
             cos: (ex / width.max(1e-9)) as f32,
             sin: (ey / width.max(1e-9)) as f32,
+            warp: None,
         }
     }
 
@@ -329,6 +461,7 @@ impl Frame {
             hh: ((y1 - y0).max(1.0) / 2.0) as f32,
             cos: 1.0,
             sin: 0.0,
+            warp: None,
         }
     }
 }
@@ -549,8 +682,8 @@ pub fn develop_still(
         let dn = Denoise::raw(raw, g.denoise);
         finish_walk(&mut out, w, h, &g, &frame, map.as_ref(), |y0, _, lin| {
             dn.rows(w, h, y0, lin, |i| front.cam(i));
-            for c in lin.iter_mut() {
-                *c = front.develop(*c);
+            for (k, c) in lin.iter_mut().enumerate() {
+                *c = front.develop(*c, y0 * w + k);
             }
         });
     } else {
@@ -750,10 +883,13 @@ impl<'a> RawFront<'a> {
         [s[0] as f32 * k, s[1] as f32 * k, s[2] as f32 * k]
     }
 
-    /// Camera RGB through [`rawdev::develop_front`].
+    /// Camera RGB (pixel `i`'s, or the denoise's answer for it) through
+    /// [`rawdev::develop_front`], with how much of pixel `i`'s colour the
+    /// reconstruction invented — its alpha sample, which the denoise leaves
+    /// alone.
     #[inline(always)]
-    fn develop(&self, cam: [f32; 3]) -> [f32; 3] {
-        rawdev::develop_front(cam, &self.dev)
+    fn develop(&self, cam: [f32; 3], i: usize) -> [f32; 3] {
+        rawdev::develop_front(cam, rawdev::invented(self.cam[i * 4 + 3]), &self.dev)
     }
 
     /// Pixel `i` through the front end: display-referred linear light,
@@ -761,7 +897,7 @@ impl<'a> RawFront<'a> {
     /// the sRGB front end's gains to do.
     #[inline(always)]
     fn at(&self, i: usize) -> [f32; 3] {
-        self.develop(self.cam(i))
+        self.develop(self.cam(i), i)
     }
 }
 
@@ -1990,7 +2126,8 @@ pub fn histogram(
 }
 
 /// [`histogram`]'s count over a **turned** frame — a straightened crop, which
-/// in source pixels is a box at an angle. The grid is laid out along the
+/// in source pixels is a box at an angle, or a keystoned one, which is a
+/// quadrilateral. The grid is laid out along the
 /// frame's own axes, `step` source pixels apart as the upright grid is, and
 /// each sample is the source pixel under that point; so the count is of what
 /// the bake keeps, and of nothing outside it.
@@ -2022,8 +2159,12 @@ fn turned_histogram(
             let ly = ((start + r) as f32 + 0.5) * ky;
             for i in 0..gw {
                 let lx = (i as f32 + 0.5) * kx;
-                let px = ox + ux * lx + vx * ly;
-                let py = oy + uy * lx + vy * ly;
+                let (px, py) = match frame.warp {
+                    // A keystoned frame's grid is even in the straightened
+                    // grid, which is where the bake's pixels are even.
+                    Some(_) => frame.to_source(lx / frame.hw - 1.0, ly / frame.hh - 1.0),
+                    None => (ox + ux * lx + vx * ly, oy + uy * lx + vy * ly),
+                };
                 let sx = (px.floor().max(0.0) as usize).min(w as usize - 1);
                 let sy = (py.floor().max(0.0) as usize).min(h as usize - 1);
                 let mut lin = g.grade_body(front(sy * w as usize + sx));
@@ -2460,6 +2601,7 @@ mod tests {
                 hh: 10.0,
                 cos: 1.0,
                 sin: 0.0,
+                warp: None,
             }
         );
         let mut out = src.clone();
@@ -2497,6 +2639,7 @@ mod tests {
                 hh: 0.5,
                 cos: 1.0,
                 sin: 0.0,
+                warp: None,
             }
         );
         for o in Orientation::ALL {
@@ -2585,6 +2728,92 @@ mod tests {
         assert_eq!(a.luma[0], 0, "a black sample from outside the crop");
         assert_eq!(a.luma[255], a.samples);
         assert!((a.samples as i64 - b.samples as i64).abs() <= 2 * 64, "{} vs {}", a.samples, b.samples);
+    }
+
+    /// A keystoned crop is a quadrilateral in source pixels. Its centre is
+    /// the frame's centre, every corner of it is a corner of the frame (±1),
+    /// a point anywhere in it comes back through `to_source`, and without a
+    /// keystone `corrected` is `straightened` exactly.
+    #[test]
+    fn a_keystoned_frame_is_the_crop_carried_back_into_the_source() {
+        use crate::edit::{Geometry, Point, Straighten};
+        let (w, h) = (300u32, 200u32);
+        assert_eq!(
+            Frame::corrected(w, h, Orientation::Rotate90, None, Geometry::rotation(7.0)),
+            Frame::straightened(w, h, Orientation::Rotate90, None, 7.0)
+        );
+        let g = Geometry {
+            degrees: -4.0,
+            vertical: 35.0,
+            horizontal: -25.0,
+        };
+        for o in [Orientation::Normal, Orientation::Rotate90, Orientation::FlipH, Orientation::Transverse] {
+            let (dw, dh) = o.apply_to_size(w, h);
+            let turn = Straighten::of(g, dw as f32, dh as f32);
+            let f0 = turn.frame();
+            let crop = Rect {
+                x0: f0.x0.ceil() + 4.0,
+                y0: f0.y0.ceil() + 6.0,
+                x1: f0.x0.ceil() + 84.0,
+                y1: f0.y0.ceil() + 56.0,
+            };
+            let f = Frame::corrected(w, h, o, Some(crop), g);
+            assert!(f.is_turned() && f.warp.is_some());
+            assert_eq!((f.hw, f.hh), (40.0, 25.0), "{o:?}");
+            let source = |p: Point| {
+                let d = turn.to_display(p);
+                let (u, v) = o.source_uv(d.x / dw as f32, d.y / dh as f32);
+                (u * w as f32, v * h as f32)
+            };
+            let c = source(crop.center());
+            assert!((f.cx - c.0).abs() < 0.01 && (f.cy - c.1).abs() < 0.01, "{o:?}: {f:?} vs {c:?}");
+            for (p, want) in [
+                (Point::new(crop.x0, crop.y0), (-1.0, -1.0)),
+                (Point::new(crop.x1, crop.y0), (1.0, -1.0)),
+                (Point::new(crop.x1, crop.y1), (1.0, 1.0)),
+                (Point::new(crop.x0, crop.y1), (-1.0, 1.0)),
+                (Point::new(crop.x0 + 20.0, crop.y0 + 25.0), (-0.5, 0.0)),
+            ] {
+                let s = source(p);
+                let (nx, ny) = f.local(s.0, s.1);
+                assert!((nx - want.0).abs() < 1e-3 && (ny - want.1).abs() < 1e-3, "{o:?} {p:?}: {nx} {ny}");
+                let back = f.to_source(want.0, want.1);
+                assert!((back.0 - s.0).abs() < 0.01 && (back.1 - s.1).abs() < 0.01, "{o:?} {p:?}");
+            }
+        }
+    }
+
+    /// The histogram of a keystoned crop counts what the crop keeps, as the
+    /// turned one does.
+    #[test]
+    fn a_keystoned_histogram_counts_only_the_crop() {
+        let (w, h) = (400u32, 300u32);
+        let mut src = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                let v = if x >= w / 2 { 255 } else { 0 };
+                src[i..i + 4].copy_from_slice(&[v, v, v, 255]);
+            }
+        }
+        let crop = Rect {
+            x0: 250.0,
+            y0: 100.0,
+            x1: 330.0,
+            y1: 180.0,
+        };
+        let g = crate::edit::Geometry {
+            vertical: 40.0,
+            horizontal: 20.0,
+            ..Default::default()
+        };
+        let look = (&GradeParams::default(), &Finish::default());
+        let keyed = Frame::corrected(w, h, Orientation::Normal, Some(crop), g);
+        let a = histogram(Source::Srgb(&src), w, h, look, &keyed, 64);
+        assert_eq!(a.luma[0], 0, "a black sample from outside the crop");
+        assert_eq!(a.luma[255], a.samples);
+        // 80 grid pixels across at a 64 proxy: every other pixel, 40 × 40.
+        assert_eq!(a.samples, 40 * 40);
     }
 
     #[test]
@@ -2716,9 +2945,9 @@ mod tests {
         );
         // Exposure on a RAW goes in before the tone curve, and the blown band
         // is held above the reference white rather than at it: at the as-shot
-        // balance one stop down still leaves it white (it is 2.1× the
-        // reference), two bring it off display white — and it stays neutral,
-        // at any temperature.
+        // balance one stop down (it is 2.1× the reference) brings it just off
+        // display white, onto the tone curve's flat top, and two well under
+        // it — and it stays neutral, at any temperature.
         for t in [0.0, 1.5, -1.5] {
             let at = |exposure: f64| {
                 let out = develop_still(
@@ -2734,7 +2963,8 @@ mod tests {
                 px(&out, w, 30, 1)
             };
             if t == 0.0 {
-                assert_eq!(at(-1.0), blown);
+                let d = at(-1.0);
+                assert!((240..255).contains(&d[0]) && d[0] == d[1] && d[1] == d[2], "{d:?}");
             }
             let d = at(-2.0);
             assert!(d[0] < 250 && d[0] == d[1] && d[1] == d[2], "{t}: {d:?}");
@@ -2761,7 +2991,7 @@ mod tests {
                 } else {
                     front.cam(y * w + x)
                 };
-                let mut lin = g.grade_body(front.develop(cam));
+                let mut lin = g.grade_body(front.develop(cam, y * w + x));
                 if g.mix_on {
                     lin = mixer(lin, &g.mix);
                 }

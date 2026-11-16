@@ -22,7 +22,7 @@
 //! **What.** Only the parts of an edit that are settings rather than marks:
 //! the grade ([`GradeParams`], every field), the finish ([`Finish`], the
 //! mixer included), the crop, the user's own orientation and the straighten
-//! on top of it. Annotations are not kept — they are drawn *on* a picture for
+//! and keystones on top of it. Annotations are not kept — they are drawn *on* a picture for
 //! a reason that rarely outlives the sitting — and neither is the undo
 //! history.
 //!
@@ -208,6 +208,10 @@ pub struct StoredEdit {
     /// `EditDoc::straighten` is. An entry written before there was one says
     /// nothing about it, and nothing is zero.
     pub straighten: f64,
+    /// The keystones on top of the straighten, as `EditDoc::keystone_v` and
+    /// `keystone_h` are; absent from an older entry, and then zero.
+    pub keystone_v: f64,
+    pub keystone_h: f64,
     /// The front end the grade and the finish were made through. `None` in
     /// an entry written before it was recorded, which is taken to be made on
     /// whatever it is opened on.
@@ -246,6 +250,8 @@ impl StoredEdit {
             crop: doc.crop,
             orient: doc.orient,
             straighten: doc.straighten,
+            keystone_v: doc.keystone_v,
+            keystone_h: doc.keystone_h,
             source: None,
             size: None,
         }
@@ -279,6 +285,8 @@ impl StoredEdit {
         doc.crop = self.crop;
         doc.orient = self.orient;
         doc.straighten = self.straighten;
+        doc.keystone_v = self.keystone_v;
+        doc.keystone_h = self.keystone_h;
     }
 
     /// Put into `doc` what still means the same thing on a picture seen
@@ -297,10 +305,16 @@ impl StoredEdit {
         if frame_fits {
             doc.crop = self.crop;
             doc.straighten = self.straighten;
+            doc.keystone_v = self.keystone_v;
+            doc.keystone_h = self.keystone_h;
         }
         Withheld {
             look: !look_fits && !(self.grade.is_identity() && self.finish.is_identity()),
-            frame: !frame_fits && (self.crop.is_some() || self.straighten != 0.0),
+            frame: !frame_fits
+                && (self.crop.is_some()
+                    || self.straighten != 0.0
+                    || self.keystone_v != 0.0
+                    || self.keystone_h != 0.0),
         }
     }
 
@@ -311,6 +325,8 @@ impl StoredEdit {
             && self.crop.is_none()
             && self.orient == Orientation::Normal
             && self.straighten == 0.0
+            && self.keystone_v == 0.0
+            && self.keystone_h == 0.0
     }
 }
 
@@ -382,6 +398,12 @@ struct EditJson {
     crop: Option<RectJson>,
     orientation: Option<u16>,
     straighten: f64,
+    /// Written only when off zero, so an entry without a keystone is the
+    /// entry it was before there were any.
+    #[serde(skip_serializing_if = "is_zero")]
+    keystone_v: f64,
+    #[serde(skip_serializing_if = "is_zero")]
+    keystone_h: f64,
     /// `"raw"` or `"srgb"`. Absent, or anything else, is not known.
     #[serde(skip_serializing_if = "Option::is_none")]
     source: Option<String>,
@@ -405,6 +427,10 @@ struct LookJson {
     version: u32,
     grade: GradeParams,
     finish: FinishJson,
+}
+
+fn is_zero(v: &f64) -> bool {
+    *v == 0.0
 }
 
 /// A number from a file, or the neutral value when it is not a real one —
@@ -483,6 +509,8 @@ fn edit_to_json(e: &StoredEdit) -> EditJson {
         }),
         orientation: Some(e.orient.to_exif()),
         straighten: e.straighten,
+        keystone_v: e.keystone_v,
+        keystone_h: e.keystone_h,
         source: e.source.map(|k| k.name().to_string()),
         size: e.size.map(|(w, h)| [w, h]),
     }
@@ -506,6 +534,8 @@ fn edit_from_json(j: &EditJson) -> StoredEdit {
         // Held to the range and the tenths the controls work in, so a hand
         // edit cannot turn a picture past what the frame arithmetic is for.
         straighten: crate::edit::straighten_clamped(real(j.straighten, 0.0)),
+        keystone_v: crate::edit::keystone_clamped(real(j.keystone_v, 0.0)),
+        keystone_h: crate::edit::keystone_clamped(real(j.keystone_h, 0.0)),
         source: j.source.as_deref().and_then(SourceKind::from_name),
         size: j
             .size
@@ -741,6 +771,8 @@ mod tests {
             }),
             orient: Orientation::Rotate90,
             straighten: -2.9,
+            keystone_v: 18.0,
+            keystone_h: -7.0,
             source: None,
             size: None,
         }
@@ -801,6 +833,7 @@ mod tests {
         assert_eq!(other.crop, doc.crop);
         assert_eq!(other.orient, doc.orient);
         assert_eq!(other.straighten, -2.9);
+        assert_eq!((other.keystone_v, other.keystone_h), (18.0, -7.0));
         assert_eq!(other.gain_db, -2.0, "not an entry's to change");
         assert!(StoredEdit::from_doc(&EditDoc::default()).is_neutral());
         assert!(!edited().is_neutral());
@@ -834,6 +867,15 @@ mod tests {
         let tilted = Entry::from_json(r#"{"edit":{"straighten":91.27}}"#).expect("entry");
         assert_eq!(tilted.edit.straighten, 45.0, "held to the range the frame is for");
         assert!(!tilted.edit.is_neutral());
+        assert_eq!(
+            (e.edit.keystone_v, e.edit.keystone_h),
+            (0.0, 0.0),
+            "an entry from before the keystone has none"
+        );
+        let keyed = Entry::from_json(r#"{"edit":{"keystone_v":250.4,"keystone_h":-12.6}}"#)
+            .expect("entry");
+        assert_eq!((keyed.edit.keystone_v, keyed.edit.keystone_h), (100.0, -13.0));
+        assert!(!keyed.edit.is_neutral());
 
         let empty = Entry::from_json("{}").expect("an empty object is an empty entry");
         assert!(empty.edit.is_neutral());
@@ -986,6 +1028,7 @@ mod tests {
         assert!(left.any());
         assert!(doc.grade.is_identity() && doc.finish.is_identity());
         assert_eq!((doc.crop, doc.straighten), (None, 0.0));
+        assert_eq!((doc.keystone_v, doc.keystone_h), (0.0, 0.0), "dropped with the crop");
         assert_eq!(doc.orient, Orientation::Rotate90);
 
         // The same front end at another size: the look, not the frame.
