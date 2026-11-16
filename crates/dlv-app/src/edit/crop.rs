@@ -5,10 +5,18 @@
 //! [`EditDoc`], and applying it only changes what the mapping calls "the
 //! content" (`edit/mod.rs`). That is why zoom and pan keep working while
 //! cropping, and why undo of a crop is one snapshot like everything else.
+//!
+//! The **straighten** lives here too (`straighten.rs` draws and drives it):
+//! the angle in hand is part of the live crop, like the rectangle, and the
+//! two are applied together — leaving the tool lands both as one undo step,
+//! `Esc` drops both. The rectangle's bounds are the straightened frame at
+//! that angle, so a crop can never be dragged onto a blank corner.
 
-use dlv_doc::edit::{Point, Rect};
+use dlv_doc::edit::{refit, straighten_clamped, Point, Rect, Straighten};
 
+use super::straighten::{Level, RulerDrag};
 use super::{EditState, Mapping, Pointer};
+use crate::ui::slider::Spring;
 
 /// Which part of the rectangle a drag has hold of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,6 +137,14 @@ pub struct CropState {
     /// it should apply is what was there before the sweep started rather than
     /// the two-pixel rectangle currently under the pointer.
     pub before: Rect,
+    /// The straighten in hand, in degrees — `EditDoc::straighten` until it is
+    /// applied. `rect` and `before` are in the frame at this angle.
+    pub angle: f64,
+    /// The level tool, when it is armed: one line, then it puts itself down.
+    pub level: Option<Level>,
+    /// A drag along the angle ruler, and the rubber band it let go of.
+    pub ruler: Option<RulerDrag>,
+    pub spring: Option<Spring>,
 }
 
 /// How close, in screen points, the pointer has to be to a handle. Kept a
@@ -142,14 +158,53 @@ impl CropState {
     /// Start cropping. An existing crop is picked back up; otherwise the whole
     /// picture is the starting rectangle, which is what makes the first drag
     /// on a corner feel like cropping rather than like drawing.
-    pub fn start(existing: Option<Rect>, bounds: Rect) -> CropState {
+    ///
+    /// `bounds` is the frame at `angle`, the straighten the document has.
+    pub fn start(existing: Option<Rect>, bounds: Rect, angle: f64) -> CropState {
         let rect = existing.unwrap_or(bounds);
         CropState {
             rect,
             drag: None,
             sweeping: false,
             before: rect,
+            angle,
+            level: None,
+            ruler: None,
+            spring: None,
         }
+    }
+
+    /// Turn to `degrees` ([`straighten_clamped`]) on a picture whose whole
+    /// grid is `full`, carrying the rectangle along: it keeps its place and
+    /// its size within the frame, which grows or shrinks under it
+    /// ([`refit`]). False when the angle did not move.
+    pub fn set_angle(&mut self, degrees: f64, full: Rect) -> bool {
+        let next = straighten_clamped(degrees);
+        if next == self.angle {
+            return false;
+        }
+        let from = frame_in(full, self.angle);
+        let to = frame_in(full, next);
+        self.rect = refit(self.rect, from, to);
+        self.before = refit(self.before, from, to);
+        self.angle = next;
+        true
+    }
+}
+
+/// The straightened frame at `degrees` of a picture whose grid is `full` —
+/// `full` itself when level, exactly, so every unstraightened crop compares
+/// as it always did.
+pub fn frame_in(full: Rect, degrees: f64) -> Rect {
+    if degrees == 0.0 {
+        return full;
+    }
+    let f = Straighten::new(degrees, full.width(), full.height()).frame();
+    Rect {
+        x0: full.x0 + f.x0,
+        y0: full.y0 + f.y0,
+        x1: full.x0 + f.x1,
+        y1: full.y0 + f.y1,
     }
 }
 
@@ -281,11 +336,12 @@ pub fn apply(state: &mut EditState, bounds: Rect) -> bool {
         && (rect.x1 - bounds.x1).abs() < 0.5
         && (rect.y1 - bounds.y1).abs() < 0.5;
     let next = if whole { None } else { Some(rect) };
-    if next == state.doc.crop {
+    if next == state.doc.crop && crop.angle == state.doc.straighten {
         return false;
     }
     state.checkpoint();
     state.doc.crop = next;
+    state.doc.straighten = crop.angle;
     true
 }
 
@@ -486,7 +542,7 @@ mod tests {
     fn state() -> EditState {
         let mut s = EditState::new(Path::new("/tmp/x.png"), crate::edit::Media::Still);
         s.tool = super::super::Tool::Crop;
-        s.crop = Some(CropState::start(None, bounds()));
+        s.crop = Some(CropState::start(None, bounds(), 0.0));
         s
     }
 

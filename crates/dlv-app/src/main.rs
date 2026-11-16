@@ -16,6 +16,7 @@ mod fileops;
 mod gesture;
 mod graphics;
 mod keymap;
+mod layout;
 mod mesh;
 mod mpris;
 mod playback;
@@ -69,6 +70,29 @@ usage:
   delightviewer            open with nothing in it — press o for a file
   delightviewer --help | --version
 
+batch (no window; the mode is the first argument; folders are not walked):
+  delightviewer --export [--out <dir>] [--quality <1-100>] <file>...
+                bake each still's stored edit into a JPEG (quality 90 unless
+                told), EXIF carried, under the name s would use — <name>-vN.jpg
+                beside the source, or in <dir> (made if missing) against the
+                names already there. A RAW is developed with its edit or
+                without one; any other still with no edit is skipped. Nothing
+                is ever written over. A few files at a time.
+  delightviewer --paste-look <file>...
+                the copied look (Ctrl+Shift+c) into each still's stored edit,
+                over its grade and finish; its crop and turn stay
+  delightviewer --clear-edits <file>...
+                forget each file's stored edit
+  delightviewer --has-edits <file>...
+                print the path of each file that has a stored edit
+
+  The first three print one line per file as it finishes, tab-separated:
+    ok    <file>  <file written, or empty>
+    skip  <file>  <reason>
+    fail  <file>  <reason>
+  and a summary on stderr. Exit status: 0 nothing failed, 1 something
+  failed (or no look was copied), 2 a usage error. -- ends the options.
+
 options:
   --edit        open in edit mode, ready to annotate
   --info        open with the info bar showing
@@ -106,15 +130,16 @@ keys:
 
 fn main() {
     let _ = START.set(Instant::now());
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
     // Argv by hand (§4.1): a clap parse is measurable next to a 250 ms budget,
     // and there is at most one argument plus a few boolean flags.
-    let (source, launch) = match parse_args() {
+    let (source, launch) = match parse_args(std::env::args_os().skip(1)) {
         Ok(Args::Run(source, launch)) => (source, launch),
+        Ok(Args::Batch(request)) => std::process::exit(batch(&request)),
         Ok(Args::Done) => return,
         Err(code) => std::process::exit(code),
     };
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let (path, screenshot, temp_dir) = match source {
         Source::Open(p) => (Some(p), None, None),
         // A bare `delightviewer` opens a window with nothing in it rather than
@@ -186,16 +211,43 @@ enum Source {
 #[derive(Debug, PartialEq, Eq)]
 enum Args {
     Run(Source, Launch),
+    /// `--export`, `--paste-look`, `--clear-edits` or `--has-edits`: many
+    /// files, no window (`dlv_doc::batch`).
+    Batch(dlv_doc::batch::Request),
     /// Already printed something and there is nothing left to do.
     Done,
 }
 
 /// `Err(exit_code)` on a usage error; everything else is an [`Args`].
-fn parse_args() -> Result<Args, i32> {
+/// `args` is the command line without the program's name.
+fn parse_args<I>(args: I) -> Result<Args, i32>
+where
+    I: IntoIterator<Item = std::ffi::OsString>,
+{
+    let mut args = args.into_iter().peekable();
+    // A batch mode is the first argument or not one at all, and is told
+    // apart before anything the window needs is looked at.
+    if args
+        .peek()
+        .and_then(|a| a.to_str())
+        .is_some_and(dlv_doc::batch::is_mode)
+    {
+        return match dlv_doc::batch::parse(args) {
+            Ok(dlv_doc::batch::Parsed::Run(request)) => Ok(Args::Batch(request)),
+            Ok(dlv_doc::batch::Parsed::Help) => {
+                print!("{HELP}");
+                Ok(Args::Done)
+            }
+            Err(e) => {
+                eprintln!("error: {e}\n\n{HELP}");
+                Err(2)
+            }
+        };
+    }
     let mut file: Option<PathBuf> = None;
     let mut stdin = false;
     let mut launch = Launch::default();
-    for arg in std::env::args_os().skip(1) {
+    for arg in args {
         match arg.to_str() {
             Some("-h") | Some("--help") => {
                 print!("{HELP}");
@@ -209,6 +261,10 @@ fn parse_args() -> Result<Args, i32> {
             Some("--info") => launch.info = true,
             Some("--autoplay") => launch.autoplay = true,
             Some("-") if file.is_none() && !stdin => stdin = true,
+            Some(s) if dlv_doc::batch::is_mode(s) => {
+                eprintln!("error: {s} must be the first argument\n\n{HELP}");
+                return Err(2);
+            }
             Some(s) if s.starts_with('-') && s.len() > 1 => {
                 eprintln!("error: unknown option {s}\n\n{HELP}");
                 return Err(2);
@@ -242,6 +298,47 @@ fn parse_args() -> Result<Args, i32> {
             Err(1)
         }
         None => Ok(Args::Run(Source::Blank, launch)),
+    }
+}
+
+/// A batch run, start to finish: the exit status it ends with.
+///
+/// Nothing graphical is touched — no event loop, no adapter, no window — and
+/// the log stays at warnings, because stderr is where the summary goes and a
+/// caller reading it should find the summary there.
+fn batch(request: &dlv_doc::batch::Request) -> i32 {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    let Some(store) = dlv_doc::store::Store::user() else {
+        eprintln!("error: no data directory (neither XDG_DATA_HOME nor HOME is set)");
+        return 1;
+    };
+    let mode = &request.mode;
+    let out = std::sync::Mutex::new(std::io::stdout());
+    let emit = |line: &dlv_doc::batch::Line| {
+        if let Some(text) = line.render(mode) {
+            use std::io::Write;
+            // One lock per line, and a flush with it: a caller reads these as
+            // they come to drive a progress bar, and a pipe would otherwise
+            // hold them until the end.
+            let mut out = out.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = writeln!(out, "{text}");
+            let _ = out.flush();
+        }
+    };
+    match dlv_doc::batch::run(request, &store, &emit) {
+        Ok(summary) => {
+            // `--has-edits` is a question: a file it cannot read has no
+            // edit as far as the answer goes, and the answer is the output.
+            if *mode == dlv_doc::batch::Mode::HasEdits {
+                return 0;
+            }
+            eprintln!("{}", summary.sentence(mode));
+            summary.exit_code()
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            1
+        }
     }
 }
 
@@ -336,5 +433,113 @@ fn sniff_ext(bytes: &[u8]) -> &'static str {
         b if b.len() >= 12 && &b[0..4] == b"RIFF" && &b[8..12] == b"WEBP" => "webp",
         b if b.len() >= 12 && &b[4..8] == b"ftyp" => "avif",
         _ => "png",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use dlv_doc::batch::{Mode, Request};
+
+    fn parse(args: &[&str]) -> Result<Args, i32> {
+        parse_args(args.iter().map(std::ffi::OsString::from))
+    }
+
+    /// The window's own command lines read exactly as they did before the
+    /// batch modes: one file or none, `-`, a stream, the three flags, and
+    /// the same exit codes for the same mistakes.
+    #[test]
+    fn the_single_file_forms_parse_as_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.png");
+        std::fs::write(&file, b"x").unwrap();
+        let canonical = file.canonicalize().unwrap();
+        let name = file.to_str().unwrap();
+
+        assert_eq!(parse(&[]), Ok(Args::Run(Source::Blank, Launch::default())));
+        assert_eq!(
+            parse(&["-"]),
+            Ok(Args::Run(Source::Stdin, Launch::default()))
+        );
+        assert_eq!(
+            parse(&[name]),
+            Ok(Args::Run(
+                Source::Open(canonical.clone()),
+                Launch::default()
+            ))
+        );
+        let all = Launch {
+            edit: true,
+            info: true,
+            autoplay: true,
+        };
+        assert_eq!(
+            parse(&["--edit", name, "--info", "--autoplay"]),
+            Ok(Args::Run(Source::Open(canonical.clone()), all))
+        );
+        assert_eq!(
+            parse(&["--info", "-"]),
+            Ok(Args::Run(
+                Source::Stdin,
+                Launch {
+                    info: true,
+                    ..Launch::default()
+                }
+            ))
+        );
+        assert_eq!(
+            parse(&["rtsp://camera.local/stream"]),
+            Ok(Args::Run(
+                Source::Open(PathBuf::from("rtsp://camera.local/stream")),
+                Launch::default()
+            ))
+        );
+        assert_eq!(parse(&["--help"]), Ok(Args::Done));
+        assert_eq!(parse(&["-V"]), Ok(Args::Done));
+
+        let missing = dir.path().join("gone.png");
+        assert_eq!(parse(&[missing.to_str().unwrap()]), Err(1));
+        assert_eq!(parse(&[name, name]), Err(2), "one file at a time");
+        assert_eq!(parse(&["-", name]), Err(2));
+        assert_eq!(parse(&["--frobnicate", name]), Err(2));
+        // A batch mode anywhere but first is a mistake, not a file.
+        assert_eq!(parse(&[name, "--export"]), Err(2));
+        assert_eq!(parse(&["--edit", "--has-edits", name]), Err(2));
+    }
+
+    #[test]
+    fn a_batch_mode_first_is_a_batch() {
+        assert_eq!(
+            parse(&[
+                "--export",
+                "--out",
+                "x",
+                "a.jpg",
+                "--quality",
+                "80",
+                "b.CR2"
+            ]),
+            Ok(Args::Batch(Request {
+                mode: Mode::Export {
+                    out: Some(PathBuf::from("x")),
+                    quality: 80,
+                },
+                files: vec![PathBuf::from("a.jpg"), PathBuf::from("b.CR2")],
+            }))
+        );
+        // Files a batch names need not exist yet to parse: each one that does
+        // not is that file's failure, not the command line's.
+        assert_eq!(
+            parse(&["--clear-edits", "nowhere.jpg"]),
+            Ok(Args::Batch(Request {
+                mode: Mode::ClearEdits,
+                files: vec![PathBuf::from("nowhere.jpg")],
+            }))
+        );
+        assert_eq!(parse(&["--paste-look", "--help"]), Ok(Args::Done));
+        assert_eq!(parse(&["--export"]), Err(2));
+        assert_eq!(parse(&["--has-edits", "a", "--edit"]), Err(2));
+        assert_eq!(parse(&["--export", "a", "--quality", "0"]), Err(2));
     }
 }

@@ -22,7 +22,7 @@ use winit::window::{Window, WindowId};
 
 use crate::command::Command;
 use crate::edit::grade::GradePreview;
-use crate::edit::{annotate, crop, trim, EditState, Mapping, Tool};
+use crate::edit::{annotate, crop, straighten, trim, EditState, Mapping, Tool};
 use crate::export::Saver;
 use crate::fileops;
 use crate::gesture::{self, GestureEvent, Gestures, Vec2, View, WheelUnit};
@@ -123,6 +123,145 @@ const MENU_HOLD: Duration = Duration::from_millis(320);
 /// A press on the annotation-duration number, from the moment it went down.
 /// The same press means two things — a scrub or a click that opens the field —
 /// and `moved` is which one it has turned out to be.
+/// See `App::after_develop`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum AfterDevelop {
+    Grade,
+    Tool(Tool),
+    /// `Ctrl`+`Shift`+`v` from view mode: the copied look, onto the session
+    /// the develop opens.
+    PasteLook,
+}
+
+/// The edit session's entry in the edit store (`dlv_doc::store`): which
+/// picture it is, by content, and what the store holds for it now.
+///
+/// Only a still's session has one, and only one opened for edit mode — a
+/// session opened for a save in preview mode shows the file and restores
+/// nothing, so it has nothing to write back either.
+struct StoreLink {
+    path: PathBuf,
+    fingerprint: dlv_doc::store::Fingerprint,
+    /// What the entry held when the session opened.
+    base: Option<dlv_doc::store::StoredEdit>,
+    /// What the entry holds now. `None` is no entry.
+    on_disk: Option<dlv_doc::store::StoredEdit>,
+    /// When it was last written, for the once-a-second limit.
+    written_at: Option<Instant>,
+    /// The front end the session's grade goes through: the developed RAW,
+    /// or the picture's own pixels — the preview, for a RAW that could not
+    /// be developed. Written into the entry with the edit.
+    source: dlv_doc::store::SourceKind,
+    /// The display-oriented size of the picture the session crops, written
+    /// into the entry with the edit. `None` while it is not known — after an
+    /// overwrite, until the new file has been decoded.
+    size: Option<(u32, u32)>,
+    /// The session's settings as a restore that could not put all of the
+    /// entry back left them (`StoredEdit::apply_for`). Until the session
+    /// moves away from them the entry is not written — what was left out of
+    /// the session is still the entry's, for the picture it was made on.
+    held: Option<dlv_doc::store::StoredEdit>,
+}
+
+impl StoreLink {
+    /// What the entry should hold for a session whose settings are
+    /// `settings`, when that is not what it holds now — `Some(None)` being no
+    /// entry at all. `None` when the entry is already right, or is `held`: a
+    /// restore put only part of it back and the session has changed nothing
+    /// since, so what was left out is still the entry's. The first change
+    /// lets go of it, and from then on the session is the entry.
+    fn behind(
+        &mut self,
+        settings: dlv_doc::store::StoredEdit,
+    ) -> Option<Option<dlv_doc::store::StoredEdit>> {
+        if self.held == Some(settings) {
+            return None;
+        }
+        self.held = None;
+        let want = (!settings.is_neutral()).then(|| settings.on(self.source, self.size));
+        // What the entry was made on is written with every change, and is no
+        // change on its own: an entry from before it was recorded is not
+        // rewritten just for being opened.
+        let bare = |e: Option<dlv_doc::store::StoredEdit>| e.map(dlv_doc::store::StoredEdit::settings);
+        (bare(want) != bare(self.on_disk)).then_some(want)
+    }
+}
+
+/// An overwrite on its way to disk: which save it is (`Saver::submit`'s
+/// number), the file it replaces, and what of the session it was made from
+/// — the document as it stood when the save was asked for, and the store
+/// entry the file's old bytes had. `finish_save` compares the session on
+/// screen against the document when the save lands, so that only the
+/// session the file now holds is reset, and only if nothing has been done to
+/// it since.
+struct PendingOverwrite {
+    seq: u64,
+    dest: PathBuf,
+    /// `None` when there was no session on `dest` to save.
+    doc: Option<dlv_doc::edit::EditDoc>,
+    fingerprint: Option<dlv_doc::store::Fingerprint>,
+}
+
+/// What an overwrite that has landed means for the session on screen
+/// (`overwrite_landed`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Landed {
+    /// The session is the one the file was written from, untouched since:
+    /// its edits are in the file now, and it starts again from nothing.
+    Reset,
+    /// The session is on the file, but has moved since the save was asked
+    /// for. What it holds now goes on top of the file as written — the part
+    /// that was baked cannot be taken back out of an edit in general — and it
+    /// is unsaved again.
+    Kept,
+    /// The session is some other file's, or there is none: it is not this
+    /// save's business.
+    Elsewhere,
+}
+
+/// [`Landed`] for a session (`path`, `doc`) when an overwrite of `dest`
+/// lands that was made from `submitted`.
+fn overwrite_landed(
+    session: Option<(&Path, &dlv_doc::edit::EditDoc)>,
+    dest: &Path,
+    submitted: Option<&dlv_doc::edit::EditDoc>,
+) -> Landed {
+    match session {
+        Some((path, doc)) if path == dest => {
+            if submitted == Some(doc) {
+                Landed::Reset
+            } else {
+                Landed::Kept
+            }
+        }
+        _ => Landed::Elsewhere,
+    }
+}
+
+/// How often a session's entry is rewritten while it is being edited, at
+/// most. Leaving the session, the file or the app writes it at once.
+const STORE_EVERY: Duration = Duration::from_millis(1000);
+
+/// The source pixel a point on the picture lands on: `p` in the display grid
+/// (the file's tag and the edit's own turn composed, `orientation`) of a
+/// `w × h` source, taken back through the turn. `None` off the picture.
+fn display_to_source(
+    p: dlv_doc::edit::Point,
+    w: u32,
+    h: u32,
+    orientation: Orientation,
+) -> Option<(u32, u32)> {
+    let (dw, dh) = orientation.apply_to_size(w.max(1), h.max(1));
+    let (dw, dh) = (dw as f32, dh as f32);
+    if !(p.x >= 0.0 && p.y >= 0.0 && p.x < dw && p.y < dh) {
+        return None;
+    }
+    let (u, v) = orientation.source_uv(p.x / dw, p.y / dh);
+    let x = ((u * w as f32).floor().max(0.0) as u32).min(w.max(1) - 1);
+    let y = ((v * h as f32).floor().max(0.0) as u32).min(h.max(1) - 1);
+    Some((x, y))
+}
+
 struct DurationScrub {
     from_x: f32,
     from_us: i64,
@@ -1550,6 +1689,19 @@ fn resolve(
         }
         (_, dest) => dest,
     };
+    // **A camera RAW is never written over, and nothing is ever written
+    // under a RAW's name.** Nothing here can write one, so an "overwrite" of
+    // it would put a JPEG's bytes under the `.CR2` name and the sensor data
+    // would be gone — and a typed `IMG_2.CR2` from a JPEG would do the same
+    // to the RAW beside it, or leave a JPEG every RAW reader chokes on.
+    // `Ctrl`+`s` on one is therefore `s`: the new versioned file beside it.
+    // Save-as refuses any RAW name before it gets here
+    // (`App::save_as_targets_raw`); this is the backstop.
+    let dest = match dest {
+        Dest::Overwrite if dlv_doc::raw::is_raw_extension(source) => Dest::Versioned,
+        Dest::Exact(path) if dlv_doc::raw::is_raw_extension(&path) => Dest::Versioned,
+        dest => dest,
+    };
     match dest {
         Dest::Versioned => (saver.reserve_ext(source, ext), false),
         Dest::Overwrite => (source.to_path_buf(), true),
@@ -1710,6 +1862,21 @@ pub struct App {
     /// `rerender::PageCache` owns a page's.
     graded: Option<Texture>,
     grade_preview: Option<GradePreview>,
+    /// The RAW being developed for edit mode, from `Tab` until its answer
+    /// lands (`Library::develop`). One at a time, and only ever the file on
+    /// screen: an answer for anything else is dropped where it arrives.
+    developing: Option<PathBuf>,
+    /// A develop that has landed for the file on screen, waiting for the
+    /// frame that can upload it — every upload in this app is inside one.
+    pending_develop: Option<(PathBuf, crate::state::Developed)>,
+    /// What the key that started the develop asked for beyond edit mode
+    /// itself — the grade panel for `g`, a tool for `c` — honoured when the
+    /// develop lands (`edit_on_develop`). A plain `Tab` asks for nothing more.
+    after_develop: Option<AfterDevelop>,
+    /// RAWs that `dlv_doc::rawdev` has already said no to this session. Edit
+    /// mode opens on their camera preview without asking again, so the
+    /// toast giving the reason is said once per file and not on every `Tab`.
+    undevelopable: std::collections::HashSet<PathBuf>,
     /// The save worker, built on the first save (§6 M4's job pattern).
     saver: Option<Saver>,
     /// The preview-bake worker, built on the first preview bake of the
@@ -1740,6 +1907,9 @@ pub struct App {
     /// a question nobody can see must not still be rebinding keys. Expiring
     /// unanswered is the Esc answer: stay, keep the edits.
     nav_confirm: Option<(i32, Instant)>,
+    /// The overwrites submitted and not yet answered, oldest first
+    /// (`App::note_overwrite`).
+    overwrites: Vec<PendingOverwrite>,
     /// `D` asked once and is waiting for the second `D` (or the toast's
     /// button) that makes the delete real. Same clock, same rule: the toast
     /// and the armed state expire together, and expiry means "no".
@@ -1896,6 +2066,8 @@ pub struct App {
     hovers: ui::hover::Hovers,
     /// What the pointer is over on the toolbar this frame.
     bar_hot: Option<ui::editbar::Hit>,
+    /// What it is over on the crop tool's angle ruler (`edit::straighten`).
+    ruler_hot: Option<straighten::RulerHit>,
     /// A press being held on the toolbar: what it landed on, when it started,
     /// and whether holding it has already opened that control's dropdown.
     bar_press: Option<(ui::editbar::Hit, Instant, bool)>,
@@ -1975,6 +2147,25 @@ pub struct App {
     blank_hits: Option<ui::blank::Hits>,
     blank_hovers: ui::hover::Hovers<ui::blank::BlankHit>,
     blank_press: Option<ui::blank::BlankHit>,
+
+    /// The grade panel's own pointer, scroll, typing and place (`g`). It
+    /// lives outside the edit session because where the panel sits is the
+    /// user's, not the file's.
+    grade_panel: ui::gradepanel::Panel,
+    /// The panel's histogram, counted on a thread of its own.
+    histogram: ui::histogram::Worker,
+    /// **Clipping warnings** (`C`, or a click on the histogram): a way of
+    /// looking, not an edit — it is on the app, not the document, nothing
+    /// undoes it, and it carries on to the next picture.
+    clipping: bool,
+    /// The white-balance pipette is armed (`w`, or the colour section's
+    /// button): the next click on the picture reads a neutral there.
+    picking_white: bool,
+    /// The edit session's entry in the edit store, when it has one.
+    stored: Option<StoreLink>,
+    /// The whole window this frame. `area`, which everything else is laid
+    /// out in, is what the docked grade panel leaves of it.
+    window: egui::Rect,
 }
 
 impl App {
@@ -2024,6 +2215,10 @@ impl App {
             screenshot: launch.screenshot,
             graded: None,
             grade_preview: None,
+            developing: None,
+            pending_develop: None,
+            after_develop: None,
+            undevelopable: std::collections::HashSet::new(),
             saver: None,
             baker: None,
             pending_bake: None,
@@ -2032,6 +2227,7 @@ impl App {
             sigpad: None,
             signatures: None,
             nav_confirm: None,
+            overwrites: Vec::new(),
             delete_confirm: None,
             preview_bake: None,
             press_started: None,
@@ -2067,6 +2263,7 @@ impl App {
             rename: None,
             hovers: ui::hover::Hovers::new(),
             bar_hot: None,
+            ruler_hot: None,
             bar_press: None,
             duration_scrub: None,
             page_scrub: None,
@@ -2106,6 +2303,12 @@ impl App {
             blank_hits: None,
             blank_hovers: ui::hover::Hovers::new(),
             blank_press: None,
+            grade_panel: ui::gradepanel::Panel::default(),
+            histogram: ui::histogram::Worker::default(),
+            clipping: false,
+            picking_white: false,
+            stored: None,
+            window: egui::Rect::NOTHING,
         }
     }
 
@@ -2216,14 +2419,14 @@ impl App {
         let current = self.path();
         // Finished saves first: a toast about a file that landed should not
         // wait for the next decode.
-        let saves: Vec<crate::export::Done> = self
+        let saves: Vec<(u64, crate::export::Done)> = self
             .saver
             .as_mut()
             .map(crate::export::Saver::poll)
             .unwrap_or_default();
         let mut got = !saves.is_empty();
-        for done in saves {
-            self.finish_save(done);
+        for (seq, done) in saves {
+            self.finish_save(seq, done);
         }
         // The preview bake, if one landed. Uploaded by the redraw this wakeup
         // is about to ask for — there is no `egui::Context` here.
@@ -2245,6 +2448,8 @@ impl App {
             }
         }
         got |= self.poll_picker();
+        // The grade panel's histogram.
+        got |= self.histogram.poll();
         // The Print card's printers and their options, asked on a thread of
         // its own and rung in on the same doorbell.
         if let Some(d) = &mut self.print_dialog {
@@ -2355,6 +2560,26 @@ impl App {
                         log::debug!("warmed, not decoded: {kind:?} {}", path.display());
                     }
                 }
+                // A develop is wanted only by the file it was asked for, and
+                // only while it is still on screen: one that lands after an
+                // arrow key is a third of a second of work for a picture
+                // nobody is looking at, and it goes. `after_file_change`
+                // has already let go of `developing` by then.
+                Msg::Developed(path, result) => {
+                    if self.developing.as_ref() != Some(&path) || path != current {
+                        log::debug!("develop for {} dropped", path.display());
+                        continue;
+                    }
+                    self.developing = None;
+                    match result {
+                        Ok(developed) => self.pending_develop = Some((path, developed)),
+                        Err(e) => {
+                            self.undevelopable.insert(path.clone());
+                            self.toasts.notify(undevelopable_reason(&path, &e), false);
+                            self.edit_on_develop();
+                        }
+                    }
+                }
                 Msg::Failed(path, e) => {
                     log::warn!("{}: {e}", path.display());
                     // A page render that failed is a render the view is still
@@ -2391,6 +2616,7 @@ impl App {
         }
         self.upload_pending_pages();
         self.upload_pending_cover(ctx);
+        self.upload_pending_develop(ctx);
         let Some((path, doc)) = self.pending_doc.take() else {
             return;
         };
@@ -2558,6 +2784,39 @@ impl App {
         self.swapped_at = Some(Instant::now());
         log::info!("t+{:>6.1}ms  real-frame-swapped", crate::since_start_ms());
         self.apply_launch(temporal);
+    }
+
+    /// A developed RAW, into the place of the camera's preview: the library's
+    /// still, and the texture drawn from it, and then the edit mode `Tab`
+    /// asked for.
+    ///
+    /// The texture is replaced in the same breath as the still, so view mode
+    /// shows what edit mode will grade — the neutral develop — rather than a
+    /// camera picture that no longer stands for the pixels behind it. The view
+    /// transform is left alone: it is the same picture at the same size.
+    fn upload_pending_develop(&mut self, ctx: &egui::Context) {
+        let Some((path, developed)) = self.pending_develop.take() else {
+            return;
+        };
+        if path != self.path() {
+            self.after_develop = None;
+            return;
+        }
+        self.toasts.clear_sticky_if(DEVELOPING);
+        let crate::state::Developed { frame, ready } = developed;
+        if !self.library.adopt_developed(&path, frame.clone()) {
+            // The cache let go of the file between the answer and this frame,
+            // so there is nothing to put it in place of — and nothing for
+            // what the key asked for to open on.
+            self.after_develop = None;
+            return;
+        }
+        self.image = Some(upload(ctx, "image", &frame, ready));
+        // The graded texture and the preview bake were made from the camera's
+        // preview, if there were any; neither is this picture.
+        self.close_grade();
+        self.preview_bake = None;
+        self.edit_on_develop();
     }
 
     /// Keep [`App::cover`] pointing at the sleeve of whatever is on screen.
@@ -2806,6 +3065,16 @@ impl App {
         }
         self.anim = None;
         self.pending_doc = None;
+        // A develop is for the file it was asked about: it stops where it
+        // is (the worker asks between stages), anything it still answers is
+        // dropped when it lands, and its notice goes now. The next file's
+        // develop, if it needs one, replaces it in the worker's one slot.
+        self.pending_develop = None;
+        self.after_develop = None;
+        if self.developing.take().is_some() {
+            self.library.cancel_develop();
+            self.toasts.clear_sticky_if(DEVELOPING);
+        }
         // Edits belong to a file, not to the viewer: moving on drops the
         // session (the confirm in `guard_navigation` is what makes sure that
         // is not a surprise), and the graded texture with it.
@@ -2814,6 +3083,9 @@ impl App {
         // be swiped through with the toolbar up, marking up the two frames
         // that need it without pressing Tab twice per file.
         // `ensure_edit_session` opens the next file's session when it lands.
+        // Its kept edits are written first, whatever the throttle says.
+        self.store_close();
+        self.picking_white = false;
         self.edit = None;
         self.preview_bake = None;
         self.saveas = None;
@@ -3090,6 +3362,8 @@ impl App {
                         | Command::ToolPixelate
                         | Command::ToolCrop
                         | Command::GradePanel
+                        | Command::CopyLook
+                        | Command::PasteLook
                         // Space on a blank window: there is nothing to play
                         // and nothing to show differently.
                         | Command::CycleDisplay
@@ -3180,8 +3454,11 @@ impl App {
                     },
                     mods,
                 ) {
-                } else if let Some(state) = self.edit.as_mut().filter(|s| s.grade_open) {
-                    crate::edit::grade::focus(state, delta);
+                } else if self.grade_shown() {
+                    // The rows the panel shows, in its order, folds skipped.
+                    if let Some(state) = &mut self.edit {
+                        self.grade_panel.focus(state, delta);
+                    }
                 } else if self.vector.is_some() {
                     self.page_step(delta, input, false);
                 } else {
@@ -3192,6 +3469,7 @@ impl App {
             }
             Command::GradeLess | Command::GradeMore => {
                 let steps = if cmd == Command::GradeLess { -1.0 } else { 1.0 };
+                let detail = self.detail_range();
                 if self.nudge_crop(
                     if steps < 0.0 {
                         crop::Edge::Left
@@ -3200,8 +3478,10 @@ impl App {
                     },
                     mods,
                 ) {
-                } else if let Some(state) = self.edit.as_mut().filter(|s| s.grade_open) {
-                    crate::edit::grade::nudge(state, steps);
+                } else if self.grade_shown() {
+                    if let Some(state) = &mut self.edit {
+                        crate::edit::grade::nudge(state, steps, detail);
+                    }
                 } else {
                     self.navigate(if steps < 0.0 { -1 } else { 1 }, input.now, false);
                 }
@@ -3215,8 +3495,23 @@ impl App {
                     Command::CropLeft => crop::Edge::Left,
                     _ => crop::Edge::Right,
                 };
+                let grading = self.grade_shown();
+                let detail = self.detail_range();
                 if !self.nudge_crop(edge, mods) {
                     match (edge, mods.shift, mods.alt, mods.ctrl) {
+                        // With the grade panel up, the modified side arrows
+                        // step the focused slider finer (`Shift`, a fifth of
+                        // a step) or coarser (`Ctrl`, five) — delightvideo's
+                        // panel keys.
+                        (crop::Edge::Left | crop::Edge::Right, shift, false, ctrl)
+                            if grading && shift != ctrl =>
+                        {
+                            let size = if shift { 0.2 } else { 5.0 };
+                            let sign = if edge == crop::Edge::Left { -1.0 } else { 1.0 };
+                            if let Some(state) = &mut self.edit {
+                                crate::edit::grade::nudge(state, sign * size, detail);
+                            }
+                        }
                         (crop::Edge::Top, true, false, false) => {
                             self.transport(Command::VolumeUp, input.now, held)
                         }
@@ -3230,6 +3525,23 @@ impl App {
             // Rotate and flip (§6 M15). Each press composes onto whatever the
             // document already carries, which is what makes `r r` a half turn
             // without this knowing how far round it already is.
+            // The straighten's keys: the angle in hand while the crop tool
+            // is out on a still, and otherwise the frame steps (and, shifted,
+            // the skips) they shadow — so a clip in edit mode still steps.
+            Command::StraightenLess | Command::StraightenMore => {
+                let sign = if cmd == Command::StraightenLess { -1.0 } else { 1.0 };
+                let step = if mods.shift { 1.0 } else { 0.1 };
+                if !self.nudge_straighten(sign * step) {
+                    let fallback = match (cmd, mods.shift) {
+                        (Command::StraightenLess, false) => Command::StepBack,
+                        (Command::StraightenLess, true) => Command::SkipBack,
+                        (_, false) => Command::StepForward,
+                        (_, true) => Command::SkipForward,
+                    };
+                    self.transport(fallback, input.now, held);
+                }
+            }
+            Command::Level => self.arm_level(),
             Command::RotateCw => self.reorient(Orientation::Rotate90),
             Command::RotateCcw => self.reorient(Orientation::Rotate270),
             Command::FlipHorizontal => self.reorient(Orientation::FlipH),
@@ -3245,8 +3557,17 @@ impl App {
             // With Save-as up, `0` resets the *settings* rather than the
             // edits — the same key meaning the same thing one level in.
             Command::ResetEdits if self.saveas.is_some() => self.save_as_reset(),
+            // …and with the grade panel up, the focused *slider*: the panel
+            // is the level the keys are at, and a `0` that wiped the crop and
+            // the annotations from inside it would be a reset of the wrong
+            // size.
+            Command::ResetEdits if self.grade_shown() => {
+                if let Some(state) = &mut self.edit {
+                    self.grade_panel.reset_focused(state);
+                }
+            }
             Command::ResetEdits => {
-                if self.edit.as_ref().is_some_and(EditState::is_dirty) {
+                if self.has_resettable_edits() {
                     self.reset_edits();
                 } else {
                     self.gestures.command(Command::ZoomFit, input);
@@ -3365,34 +3686,13 @@ impl App {
             Command::ToggleInfo => self.info_open = !self.info_open,
             Command::ToggleDetails => self.details_open = !self.details_open,
             Command::CycleDisplay => self.cycle_display(input, held),
-            // §6 M14's section plane. A model only — on anything else the key
-            // says why, the same courtesy `b` pays an opaque picture.
             Command::SectionPlane | Command::FlipSection => {
-                let Some(gfx) = &self.gfx else { return };
-                let device = gfx.device.clone();
-                let flip = cmd == Command::FlipSection;
-                let Some(view) = &mut self.model else {
-                    self.toasts
-                        .notify("Only a 3D model can be cut open".to_string(), false);
-                    return;
-                };
-                let said = if flip {
-                    view.flip_section(&device)
-                } else {
-                    view.cycle_section(&device)
-                };
-                let hint = view.has_section();
-                self.toasts.notify(
-                    match hint {
-                        // The plane is under the hand the moment it exists, and
-                        // a control nobody is told about is a control nobody
-                        // uses: the toast is where that sentence goes.
-                        true => format!("{said} · Ctrl-drag to move it"),
-                        false => said,
-                    },
-                    false,
-                );
+                self.section_plane(cmd == Command::FlipSection)
             }
+            Command::PickWhite => self.pick_white_key(),
+            Command::ToggleClipping => self.toggle_clipping(),
+            Command::CopyLook => self.copy_look(),
+            Command::PasteLook => self.paste_look(),
             Command::Fullscreen => self.toggle_fullscreen(),
 
             Command::CopyImage => self.copy_image(),
@@ -3500,6 +3800,442 @@ impl App {
                 self.page_step(to, input, false);
             }
         }
+    }
+
+    /// §6 M14's section plane. A model only — on anything else the key says
+    /// why, the same courtesy `b` pays an opaque picture.
+    fn section_plane(&mut self, flip: bool) {
+        let Some(gfx) = &self.gfx else { return };
+        let device = gfx.device.clone();
+        let Some(view) = &mut self.model else {
+            self.toasts
+                .notify("Only a 3D model can be cut open".to_string(), false);
+            return;
+        };
+        let said = if flip {
+            view.flip_section(&device)
+        } else {
+            view.cycle_section(&device)
+        };
+        let hint = view.has_section();
+        self.toasts.notify(
+            match hint {
+                // The plane is under the hand the moment it exists, and a
+                // control nobody is told about is a control nobody uses: the
+                // toast is where that sentence goes.
+                true => format!("{said} · Ctrl-drag to move it"),
+                false => said,
+            },
+            false,
+        );
+    }
+
+    // ── The grade panel's switches ─────────────────────────────────────────
+
+    /// The detail pair's range on the still on screen
+    /// (`dlv_doc::grade::detail_range`): below 0 on a developed RAW, from 0 on
+    /// everything else.
+    fn detail_range(&self) -> (f64, f64) {
+        self.edit
+            .as_ref()
+            .and_then(|s| self.library.still(&s.path))
+            .map_or(dlv_doc::grade::SRGB_DETAIL_RANGE, |f| {
+                dlv_doc::grade::detail_range(f.source())
+            })
+    }
+
+    /// What the panel is told about the picture this frame.
+    fn grade_source(&self) -> ui::gradepanel::Source {
+        let frame = self.edit.as_ref().and_then(|s| self.library.still(&s.path));
+        ui::gradepanel::Source {
+            raw: frame.and_then(|f| f.raw.clone()),
+            detail: self.detail_range(),
+            histogram: self.histogram.histogram(),
+            clipping: self.clipping,
+            picking: self.picking_white,
+        }
+    }
+
+    /// Is the session on screen a still's? The histogram, the pipette and the
+    /// edit store are a still's alone.
+    fn editing_still(&self) -> bool {
+        self.edit
+            .as_ref()
+            .is_some_and(|s| s.media == crate::edit::Media::Still && s.path == self.path())
+    }
+
+    /// `C`, or a click on the histogram: the clipping warnings on or off.
+    fn toggle_clipping(&mut self) {
+        if !self.editing_still() {
+            self.toasts
+                .notify("Clipping warnings are a still's".to_string(), false);
+            return;
+        }
+        self.clipping = !self.clipping;
+    }
+
+    /// `w` in edit mode: the pipette on a still, and on a model the section
+    /// plane the key means in view mode — a model has no white balance, and
+    /// its plane is the one thing edit mode must not take off that key.
+    fn pick_white_key(&mut self) {
+        if self.model.is_some() {
+            self.section_plane(false);
+            return;
+        }
+        self.arm_white_pick(!self.picking_white);
+    }
+
+    /// Arm or disarm the pipette. Arming it opens the panel, so the two
+    /// sliders it is about to move are on screen when they move.
+    fn arm_white_pick(&mut self, on: bool) {
+        if !on {
+            self.picking_white = false;
+            return;
+        }
+        if !self.editing_still() {
+            self.toasts
+                .notify("White balance is read from a still".to_string(), false);
+            return;
+        }
+        if !self.grade_shown() {
+            self.open_grade();
+        }
+        self.picking_white = true;
+        self.toasts
+            .notify("Click something that should be white or grey".to_string(), false);
+    }
+
+    /// The pipette's click, at `p` in the picture's display grid: the patch
+    /// round the source pixel under it made neutral, as one undo step. A
+    /// patch with nothing neutral to read leaves the pipette armed, so the
+    /// next click can try somewhere else.
+    fn pick_white_at(&mut self, p: dlv_doc::edit::Point) {
+        let Some(state) = &self.edit else { return };
+        let Some(frame) = self.library.still(&state.path).cloned() else {
+            return;
+        };
+        let orientation = frame.orientation.then(state.doc.orient);
+        // The click is on the picture as it is shown — straightened — so it
+        // goes back through the turn before it goes back through the
+        // orientation.
+        let (dw, dh) = orientation.apply_to_size(frame.width, frame.height);
+        let p = dlv_doc::edit::Straighten::new(self.preview_angle(), dw as f32, dh as f32).to_display(p);
+        let picked = display_to_source(p, frame.width, frame.height, orientation).and_then(
+            |(x, y)| {
+                dlv_doc::grade::pick_white_balance(
+                    frame.source(),
+                    frame.width,
+                    frame.height,
+                    x,
+                    y,
+                    4,
+                )
+            },
+        );
+        let Some((temperature, tint)) = picked else {
+            self.toasts
+                .notify("Nothing neutral to read there".to_string(), false);
+            return;
+        };
+        self.picking_white = false;
+        let Some(state) = &mut self.edit else { return };
+        let before = crate::edit::grade::Look::of(&state.doc);
+        let mut next = before;
+        next.grade.temperature = temperature as f64;
+        next.grade.tint = tint as f64;
+        if next != before {
+            state.checkpoint();
+            next.store(&mut state.doc);
+        }
+    }
+
+    /// `Ctrl`+`Shift`+`c`: the look of the picture on screen — its grade and
+    /// its finish, never its crop, its turn or its marks — into `look.json`,
+    /// where every window and the next launch can paste it from. With no
+    /// session, the look is the one the store keeps for this picture, or the
+    /// neutral one: copying an untouched picture's look is how a look is
+    /// taken off.
+    fn copy_look(&mut self) {
+        let path = self.path();
+        let kind = self.edit_kind().or_else(|| self.view_kind());
+        if !kind.is_some_and(|k| crate::edit::Media::from_kind(k).has_grade()) {
+            self.toasts.notify("There is no look to copy here".to_string(), false);
+            return;
+        }
+        let look = match self.edit.as_ref().filter(|s| s.path == path) {
+            Some(state) => dlv_doc::store::StoredLook {
+                grade: state.doc.grade,
+                finish: state.doc.finish,
+            },
+            None => {
+                let kept = (kind == Some(DocKind::Still))
+                    .then(|| dlv_doc::store::load(&path))
+                    .flatten()
+                    .unwrap_or_default();
+                dlv_doc::store::StoredLook {
+                    grade: kept.grade,
+                    finish: kept.finish,
+                }
+            }
+        };
+        match dlv_doc::store::save_look(&look) {
+            Ok(()) => self.toasts.notify("Look copied".to_string(), false),
+            Err(e) => self
+                .toasts
+                .notify(format!("Could not copy the look: {e}"), true),
+        }
+    }
+
+    /// `Ctrl`+`Shift`+`v`: the copied look onto the picture on screen, as one
+    /// undo step — the grade on anything that has one, and the finish only
+    /// on a still, which is the only thing that has a finish. From view mode
+    /// it opens edit mode first, through a RAW's develop when there is one.
+    fn paste_look(&mut self) {
+        let Some(look) = dlv_doc::store::load_look() else {
+            self.toasts.notify("No look copied yet".to_string(), false);
+            return;
+        };
+        let kind = self.edit_kind().or_else(|| self.view_kind());
+        if let Some(kind) = kind {
+            if !crate::edit::Media::from_kind(kind).has_grade() {
+                self.toasts
+                    .notify("There is no grade here to paste a look onto".to_string(), false);
+                return;
+            }
+        }
+        if !self.edit_mode {
+            self.toggle_edit();
+            if !self.edit_mode {
+                if self.developing.is_some() {
+                    self.after_develop = Some(AfterDevelop::PasteLook);
+                }
+                return;
+            }
+        }
+        if self.edit.is_none() && self.developing.is_some() {
+            self.after_develop = Some(AfterDevelop::PasteLook);
+            return;
+        }
+        let path = self.path();
+        let Some(state) = self.edit.as_mut().filter(|s| s.path == path) else {
+            return;
+        };
+        let before = crate::edit::grade::Look::of(&state.doc);
+        let mut next = before;
+        next.grade = look.grade;
+        if state.media == crate::edit::Media::Still {
+            next.finish = look.finish;
+        }
+        if next != before {
+            state.checkpoint();
+            next.store(&mut state.doc);
+        }
+        self.toasts.notify("Look pasted".to_string(), false);
+    }
+
+    // ── The edit store ─────────────────────────────────────────────────────
+
+    /// Tie the session on screen to its entry in the edit store, and restore
+    /// the entry into it: as the document the session starts from, not as a
+    /// step that can be undone. A still's edit-mode session only, once; a
+    /// session that already holds edits keeps them and writes them back.
+    ///
+    /// The entry goes back only as far as it still means the same thing on
+    /// the picture in hand (`StoredEdit::apply_for`): a grade made on the
+    /// developed RAW is not put on its camera preview (or the other way
+    /// round), nor a crop on a picture of another size. An entry put back in
+    /// part is not written over until the session itself changes something
+    /// (`StoreLink::held`).
+    ///
+    /// The fingerprint reads up to 160 KiB of the file, which is why it is
+    /// taken here, once, as the session opens, and not on every write.
+    fn link_store(&mut self) {
+        let Some(state) = &self.edit else { return };
+        if state.media != crate::edit::Media::Still {
+            return;
+        }
+        if self.stored.as_ref().is_some_and(|l| l.path == state.path) {
+            return;
+        }
+        // A link left from another file has already been written out where
+        // that file was left; it goes now.
+        self.stored = None;
+        let path = state.path.clone();
+        let Some((source, size)) = self.store_source(&path) else {
+            return;
+        };
+        let Ok(fingerprint) = dlv_doc::store::Fingerprint::of(&path) else {
+            return;
+        };
+        let Some(store) = dlv_doc::store::Store::user() else {
+            return;
+        };
+        let entry = store.load_fp(fingerprint);
+        let mut restored = false;
+        let mut withheld = dlv_doc::store::Withheld::default();
+        let mut held = None;
+        if let (Some(entry), Some(state)) = (&entry, &mut self.edit) {
+            let fresh = !state.history.can_undo() && !state.history.can_redo();
+            if fresh && state.doc == dlv_doc::edit::EditDoc::default() {
+                withheld = entry.apply_for(&mut state.doc, source, size);
+                restored = state.doc != dlv_doc::edit::EditDoc::default();
+                if withheld.any() {
+                    held = Some(dlv_doc::store::StoredEdit::from_doc(&state.doc));
+                }
+            }
+        }
+        self.stored = Some(StoreLink {
+            path,
+            fingerprint,
+            base: entry,
+            on_disk: entry,
+            written_at: None,
+            source,
+            size: Some(size),
+            held,
+        });
+        if restored {
+            // The preview bake and the graded texture were of the file.
+            self.preview_bake = None;
+        }
+        match entry.and_then(|e| e.source).filter(|_| withheld.look) {
+            Some(made_on) => self.toasts.notify(made_on.withheld_note().to_string(), false),
+            None if restored => self.toasts.notify("Edits restored".to_string(), false),
+            None => {}
+        }
+    }
+
+    /// The front end the still at `path` is graded through and its
+    /// display-oriented size, as the library holds it now: what an entry is
+    /// checked against and written with.
+    fn store_source(&self, path: &Path) -> Option<(dlv_doc::store::SourceKind, (u32, u32))> {
+        let frame = self.library.still(path)?;
+        let source = match frame.raw {
+            Some(_) => dlv_doc::store::SourceKind::Raw,
+            None => dlv_doc::store::SourceKind::Srgb,
+        };
+        Some((source, frame.orientation.apply_to_size(frame.width, frame.height)))
+    }
+
+    /// The settings the session's entry would hold now, when it has one.
+    fn store_settings(&self) -> Option<dlv_doc::store::StoredEdit> {
+        let link = self.stored.as_ref()?;
+        let state = self.edit.as_ref().filter(|s| s.path == link.path)?;
+        Some(dlv_doc::store::StoredEdit::from_doc(&state.doc))
+    }
+
+    /// Write the entry if it is behind the document. `now` is `None` for the
+    /// writes that cannot wait (leaving the session, the file, the app);
+    /// otherwise a write waits for the pointer to come up and for a second
+    /// since the last one, and asks for the frame that will make it.
+    fn store_write(&mut self, now: Option<(Instant, bool, &egui::Context)>) {
+        let Some(settings) = self.store_settings() else { return };
+        // A file just written over is decoded again before its size is
+        // known; until then only a write that cannot wait goes ahead.
+        if self.stored.as_ref().is_some_and(|l| l.size.is_none()) {
+            let size = self
+                .stored
+                .as_ref()
+                .and_then(|l| self.store_source(&l.path))
+                .map(|(_, size)| size);
+            if let Some(link) = &mut self.stored {
+                link.size = size;
+            }
+        }
+        let Some(link) = &mut self.stored else { return };
+        if link.size.is_none() && now.is_some() {
+            return;
+        }
+        let Some(want) = link.behind(settings) else {
+            return;
+        };
+        if let Some((now, pointer_down, ctx)) = now {
+            if pointer_down {
+                return;
+            }
+            if let Some(at) = link.written_at {
+                let since = now.saturating_duration_since(at);
+                if since < STORE_EVERY {
+                    ctx.request_repaint_after(STORE_EVERY - since);
+                    return;
+                }
+            }
+        }
+        let Some(store) = dlv_doc::store::Store::user() else {
+            return;
+        };
+        let written = match &want {
+            Some(edit) => store.save_fp(link.fingerprint, &link.path, edit),
+            None => store.remove_fp(link.fingerprint),
+        };
+        match written {
+            Ok(()) => link.on_disk = want,
+            Err(e) => log::warn!("edit store: {e}"),
+        }
+        // A failed write is not retried every frame either.
+        link.written_at = Some(Instant::now());
+    }
+
+    /// Write the entry out now and let the session's link go.
+    fn store_close(&mut self) {
+        self.store_write(None);
+        self.stored = None;
+    }
+
+    /// A save wrote over the picture itself: its edits are in its pixels now,
+    /// and an entry that put them on again would be the grade twice. The
+    /// entry its old bytes had goes — `was`, taken when the save was asked
+    /// for, which is still known when the session has since moved on to
+    /// another file — and a session still on it is tied to the new file's
+    /// content. A link to any other file is not touched.
+    fn store_overwritten(&mut self, dest: &Path, was: Option<dlv_doc::store::Fingerprint>) {
+        let linked = self.stored.as_ref().filter(|l| l.path == dest);
+        let old: Vec<dlv_doc::store::Fingerprint> = linked
+            .map(|l| l.fingerprint)
+            .into_iter()
+            .chain(was)
+            .collect();
+        if let Some(store) = dlv_doc::store::Store::user() {
+            for (i, fp) in old.iter().enumerate() {
+                if old[..i].contains(fp) {
+                    continue;
+                }
+                if let Err(e) = store.remove_fp(*fp) {
+                    log::warn!("edit store: {e}");
+                }
+            }
+        }
+        let Some(link) = self.stored.as_mut().filter(|l| l.path == dest) else {
+            return;
+        };
+        match dlv_doc::store::Fingerprint::of(dest) {
+            Ok(fingerprint) => {
+                link.fingerprint = fingerprint;
+                link.base = None;
+                link.on_disk = None;
+                link.held = None;
+                // The new file is the size the save made it, which is known
+                // once it has been decoded again (`store_write`).
+                link.size = None;
+                link.written_at = None;
+            }
+            Err(_) => self.stored = None,
+        }
+    }
+
+    /// Does `0` have edits to put back? Edits not yet on disk, or edits the
+    /// store restored — which are not in the file either, though the session
+    /// has not changed them.
+    fn has_resettable_edits(&self) -> bool {
+        let Some(state) = &self.edit else {
+            return false;
+        };
+        state.is_dirty()
+            || (!state.doc.is_clean()
+                && self
+                    .stored
+                    .as_ref()
+                    .is_some_and(|l| l.path == state.path && l.base.is_some()))
     }
 
     // ── Vector documents (§4.4) ────────────────────────────────────────────
@@ -3922,6 +4658,21 @@ impl App {
             self.toasts.notify(reason.to_string(), false);
             return;
         }
+        // A RAW is shown by the camera's own preview, and graded from its
+        // sensor data: the develop happens here, off the event loop, and edit
+        // mode opens when it lands (`upload_pending_develop`). A second `Tab`
+        // while it runs is the same request, not a new one.
+        if self.needs_develop(&path) {
+            self.start_develop(&path);
+            return;
+        }
+        self.enter_edit();
+    }
+
+    /// Edit mode on the file on screen, whose document has already been found
+    /// editable — the second half of `Tab`.
+    fn enter_edit(&mut self) {
+        let path = self.path();
         // The session survives a trip out to view mode and back — §6 M4's
         // "keep the edits in memory for the session".
         let media = crate::edit::Media::from_kind(match self.library.get(&path) {
@@ -3934,6 +4685,9 @@ impl App {
         if !matches!(&self.edit, Some(state) if state.path == path) {
             self.edit = Some(EditState::new(&path, media));
         }
+        // A still's kept edits come back with the mode (`link_store`) — and
+        // only with the mode: view mode shows the file.
+        self.link_store();
         // The adopted signatures follow the session in, and are refreshed when
         // the list has grown — a session opened by a *save* (`ensure_save_
         // session`) never asked for them, and one adopted in another window is
@@ -3954,11 +4708,61 @@ impl App {
         self.help.close();
     }
 
+    /// Is `path` a RAW whose still is still the camera's preview, and one the
+    /// develop has not already turned down? Edit mode never grades a RAW's
+    /// preview while its sensor data could be had: the sliders mean something
+    /// different on the two, and a session must pair with the picture its
+    /// edits will be baked from.
+    fn needs_develop(&self, path: &Path) -> bool {
+        dlv_doc::raw::is_raw_extension(path)
+            && !self.undevelopable.contains(path)
+            && self.library.still(path).is_some_and(|f| f.raw.is_none())
+    }
+
+    /// Ask for `path` to be developed, unless it already is being.
+    fn start_develop(&mut self, path: &Path) {
+        if self.developing.as_deref() == Some(path) {
+            return;
+        }
+        self.developing = Some(path.to_path_buf());
+        self.library.develop(path);
+        // A state, not an event: it is true until the answer lands, which
+        // takes it down.
+        self.toasts.notify_sticky(DEVELOPING, false);
+    }
+
+    /// A develop's answer has landed for the file on screen — the RAW in its
+    /// place, or a refusal that leaves the preview — and edit mode can open.
+    /// When the mode was already on (a swipe onto a RAW with the toolbar up),
+    /// `ensure_edit_session` opens the session on the next frame by itself.
+    ///
+    /// Then whatever the key that asked for the develop wanted beyond the
+    /// mode (`after_develop`): `g` was a request for the grade panel and `c`
+    /// for the crop, and the develop is only the wait in between. Without
+    /// this the first `g` on a RAW opened edit mode and nothing else, and it
+    /// took a second `g` to get what the first one asked for. That needs a
+    /// session to act on, so with the mode already on it is opened now
+    /// rather than next frame.
+    fn edit_on_develop(&mut self) {
+        let after = self.after_develop.take();
+        if !self.edit_mode {
+            self.enter_edit();
+        } else if after.is_some() {
+            self.ensure_edit_session();
+        }
+        match after {
+            Some(AfterDevelop::Grade) => self.open_grade(),
+            Some(AfterDevelop::Tool(tool)) => self.set_tool(tool),
+            Some(AfterDevelop::PasteLook) => self.paste_look(),
+            None => {}
+        }
+    }
+
     /// Back to view mode. The document stays; the *live* things — a half-drawn
     /// annotation, a crop rectangle nobody applied, the graded texture — do
     /// not, because view mode shows the file, not a preview of an edit.
     fn leave_edit(&mut self) {
-        let bounds = self.edit_bounds().unwrap_or_default();
+        let bounds = self.crop_bounds().unwrap_or_default();
         if let Some(state) = &mut self.edit {
             annotate::commit_text(state);
             state.drag = None;
@@ -3973,6 +4777,19 @@ impl App {
         }
         self.saveas = None;
         self.edit_mode = false;
+        self.picking_white = false;
+        // The session survives the trip out; its kept edits are written now
+        // rather than when the throttle next allows.
+        self.store_write(None);
+        // A develop that has not landed is a wait for edit mode, and leaving
+        // the mode ends the wait: the develop stops, anything it still
+        // answers is dropped where it arrives, and whatever the key wanted
+        // opened with it goes too.
+        self.after_develop = None;
+        if self.developing.take().is_some() {
+            self.library.cancel_develop();
+            self.toasts.clear_sticky_if(DEVELOPING);
+        }
         // A freeze is an aid for lining an annotation up, not a property of
         // the picture: view mode always loops (§1).
         if let Some(anim) = &mut self.anim {
@@ -3997,6 +4814,13 @@ impl App {
         }
         let path = self.path();
         if self.edit.as_ref().is_some_and(|s| s.path == path) {
+            return;
+        }
+        // A RAW swiped onto with the mode on is developed first, as `Tab`
+        // would have developed it, and its session waits for the picture it
+        // will be baked from — the same wait as a file still decoding.
+        if self.needs_develop(&path) {
+            self.start_develop(&path);
             return;
         }
         let kind = match self.library.get(&path) {
@@ -4034,6 +4858,7 @@ impl App {
             }
         };
         self.edit = Some(EditState::new(&path, crate::edit::Media::from_kind(kind)));
+        self.link_store();
     }
 
     /// Open a session on the current file purely so that a save has something
@@ -4072,11 +4897,24 @@ impl App {
         // `a` does anything is a step that never carries information. If the
         // document cannot be edited at all, `toggle_edit` says so and this
         // stops here.
+        // Reaching for a tool puts the pipette down.
+        self.picking_white = false;
         if !self.edit_mode {
             self.toggle_edit();
             if !self.edit_mode {
+                // A RAW develops first, and the tool is picked up when it
+                // lands (`edit_on_develop`).
+                if self.developing.is_some() {
+                    self.after_develop = Some(AfterDevelop::Tool(tool));
+                }
                 return;
             }
+        }
+        // Edit mode is on but its session is waiting for a develop (a swipe
+        // onto a RAW with the toolbar up): the same wait, the same promise.
+        if self.edit.is_none() && self.developing.is_some() {
+            self.after_develop = Some(AfterDevelop::Tool(tool));
+            return;
         }
         // A tool this document does not have is not a mis-press to complain
         // about, it is a key that means nothing here — the toolbar already
@@ -4106,7 +4944,12 @@ impl App {
             }
             return;
         }
-        let bounds = self.edit_bounds().unwrap_or_default();
+        // The rectangle in hand lives in the frame at the angle in hand; a
+        // fresh one starts in the frame at the document's.
+        let bounds = self.crop_bounds().unwrap_or_default();
+        let start = self
+            .frame_at(self.edit.as_ref().map_or(0.0, |s| s.doc.straighten))
+            .unwrap_or_default();
         let Some(state) = &mut self.edit else { return };
         // Switching tools commits whatever was being typed, rather than
         // silently dropping it.
@@ -4138,7 +4981,8 @@ impl App {
         // two things claiming the arrow keys and no way to tell which had them.
         state.grade_open = false;
         if tool == Tool::Crop {
-            state.crop = Some(crop::CropState::start(state.doc.crop, bounds));
+            let angle = state.doc.straighten;
+            state.crop = Some(crop::CropState::start(state.doc.crop, start, angle));
             state.tool = Tool::Crop;
             return;
         }
@@ -4186,6 +5030,11 @@ impl App {
         if !self.edit_mode {
             self.toggle_edit();
             if !self.edit_mode {
+                // A RAW develops first, and the panel opens when it lands
+                // (`edit_on_develop`).
+                if self.developing.is_some() {
+                    self.after_develop = Some(AfterDevelop::Grade);
+                }
                 return;
             }
             // Arriving here from view mode, the panel is what was asked for —
@@ -4203,9 +5052,79 @@ impl App {
         self.open_grade();
     }
 
+    /// Is the grade panel on screen? Open, and with room for it in the
+    /// window: a window too small for the panel shows none, and then no key
+    /// may drive a slider nobody can see (`layout::Layout::shown`).
+    fn grade_shown(&self) -> bool {
+        self.edit_mode
+            && self.edit.as_ref().is_some_and(|s| s.grade_open)
+            && self.grade_panel.shown(self.window)
+    }
+
+    /// The grade panel's share of the pointer (`gradepanel::Panel::pointer`).
+    /// True when it took it, and then nothing under it may see it.
+    fn grade_panel_pointer(
+        &mut self,
+        ctx: &egui::Context,
+        input: &gesture::Input,
+        area: egui::Rect,
+    ) -> bool {
+        if !self.grade_shown() {
+            return false;
+        }
+        let source = self.grade_source();
+        self.grade_panel.set_source(source);
+        // Alt is not in the gesture input — nothing under the panel reads
+        // it — and the wheel is egui's smoothed delta, which a touchpad's
+        // scroll comes through as it is.
+        let (alt, scroll, time) =
+            ctx.input(|i| (i.modifiers.alt, i.smooth_scroll_delta.y, i.time));
+        let pointer = ui::gradepanel::Pointer {
+            pos: input.pointer.map(|p| area.center() + egui::vec2(p.x, p.y)),
+            down: input.pointer_down,
+            pressed: input.pointer_pressed,
+            double: input.pointer_double,
+            shift: input.shift,
+            alt,
+            scroll,
+            time,
+        };
+        let window = self.window;
+        let Some(state) = &mut self.edit else {
+            return false;
+        };
+        let cursor = self.grade_panel.pointer(window, state, &pointer);
+        // A move or a resize writes the layout once, when it is let go.
+        if !input.pointer_down {
+            self.grade_panel.save_if_dirty();
+        }
+        // What a click on the panel asked of the app.
+        let asked = self.grade_panel.take_requests();
+        if asked.clipping {
+            self.toggle_clipping();
+        }
+        if asked.pick {
+            self.arm_white_pick(!self.picking_white);
+        }
+        match cursor {
+            Some(c) => {
+                self.cursor = Some(c);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Open the grade panel and disarm every other mode.
     fn open_grade(&mut self) {
-        let bounds = self.edit_bounds().unwrap_or_default();
+        // In edit mode with the session still waiting on a develop, the
+        // panel opens when the develop lands.
+        if self.edit.is_none() && self.developing.is_some() {
+            self.after_develop = Some(AfterDevelop::Grade);
+            return;
+        }
+        self.grade_panel.load();
+        let bounds = self.crop_bounds().unwrap_or_default();
         let Some(state) = &mut self.edit else { return };
         annotate::commit_text(state);
         state.drag = None;
@@ -4224,7 +5143,7 @@ impl App {
         if !self.edit_mode {
             return false;
         }
-        let bounds = self.edit_bounds().unwrap_or_default();
+        let bounds = self.crop_bounds().unwrap_or_default();
         let Some(state) = self.edit.as_mut().filter(|s| s.crop.is_some()) else {
             return false;
         };
@@ -4235,6 +5154,52 @@ impl App {
             c.rect = crop::nudge(c.rect, edge, delta, bounds);
         }
         true
+    }
+
+    /// `,` / `.`: turn the angle in hand by `delta` degrees. False when the
+    /// crop tool is not in hand on a still, so the keys can step frames.
+    fn nudge_straighten(&mut self, delta: f64) -> bool {
+        if !self.edit_mode {
+            return false;
+        }
+        let full = self.edit_bounds().unwrap_or_default();
+        let Some(state) = &mut self.edit else {
+            return false;
+        };
+        straighten::nudge(state, delta, full)
+    }
+
+    /// `\`, and the level button: arm the level — picking the crop tool up
+    /// first, since the level is one of its controls — or put it down again.
+    fn arm_level(&mut self) {
+        let media = self.edit.as_ref().map(|s| s.media).or_else(|| {
+            (!self.edit_mode)
+                .then(|| self.view_kind())
+                .flatten()
+                .map(crate::edit::Media::from_kind)
+        });
+        if media.is_some_and(|m| !m.has_straighten()) {
+            // A key that silently does nothing reads as broken.
+            self.toasts
+                .notify("Only a still straightens".to_string(), false);
+            return;
+        }
+        let holding = self.edit_mode
+            && self
+                .edit
+                .as_ref()
+                .is_some_and(|s| s.tool == Tool::Crop && s.crop.is_some());
+        if !holding {
+            self.set_tool(Tool::Crop);
+        }
+        let Some(crop) = self.edit.as_mut().and_then(|s| s.crop.as_mut()) else {
+            return;
+        };
+        crop.ruler = None;
+        crop.level = match (holding, crop.level) {
+            (true, Some(_)) => None,
+            _ => Some(straighten::Level::default()),
+        };
     }
 
     /// `0` in edit mode — throw every edit away, in one undoable step.
@@ -4256,9 +5221,10 @@ impl App {
         state.clear_selection();
         state.pending_cut = None;
         if cropping {
-            state.crop = Some(crop::CropState::start(None, bounds.unwrap_or_default()));
+            // The reset document is level, so the frame is the whole grid.
+            state.crop = Some(crop::CropState::start(None, bounds.unwrap_or_default(), 0.0));
         }
-        self.close_grade();
+        self.rest_grade();
         self.toasts.notify("Edits reset", false);
     }
 
@@ -4309,10 +5275,11 @@ impl App {
         state.clear_selection();
         let cropping = state.crop.is_some();
         let applied = state.doc.crop;
+        let angle = state.doc.straighten;
         if cropping {
-            let bounds = self.edit_bounds().unwrap_or_default();
+            let bounds = self.frame_at(angle).unwrap_or_default();
             if let Some(state) = &mut self.edit {
-                state.crop = Some(crop::CropState::start(applied, bounds));
+                state.crop = Some(crop::CropState::start(applied, bounds, angle));
             }
         }
         // Nothing to say to the gesture layer: its scale is a multiple of the
@@ -4366,7 +5333,7 @@ impl App {
             self.page_jump = self.close_page_field(true);
             return;
         }
-        let Some(bounds) = self.edit_bounds() else {
+        let Some(bounds) = self.crop_bounds() else {
             return;
         };
         let Some(state) = &mut self.edit else { return };
@@ -4500,6 +5467,46 @@ impl App {
             }
             _ => None,
         }
+    }
+
+    /// The straightened frame of the picture at `degrees` — the part of the
+    /// grid the turned picture covers everywhere — or the whole grid when
+    /// level. See `dlv_doc::edit::Straighten`.
+    fn frame_at(&self, degrees: f64) -> Option<dlv_doc::edit::Rect> {
+        Some(straighten::frame(self.edit_bounds()?, degrees))
+    }
+
+    /// What the crop rectangle lives inside: the frame at the angle in hand —
+    /// the crop tool's live one while it is out, the document's otherwise.
+    fn crop_bounds(&self) -> Option<dlv_doc::edit::Rect> {
+        let state = self.edit.as_ref()?;
+        let angle = state.crop.as_ref().map_or(state.doc.straighten, |c| c.angle);
+        self.frame_at(angle)
+    }
+
+    /// The straighten the picture on screen is turned by: the crop tool's live
+    /// angle while it is out, the document's otherwise, and none when the
+    /// edits are not being shown or are already baked into the pixels — the
+    /// same answers `preview_crop` gives, for the same reasons.
+    fn preview_angle(&self) -> f64 {
+        let Some(state) = &self.edit else { return 0.0 };
+        if !self.showing_edits() || self.edits_are_baked() || !state.media.has_straighten() {
+            return 0.0;
+        }
+        match (&state.crop, self.edit_mode) {
+            (Some(c), true) => c.angle,
+            _ => state.doc.straighten,
+        }
+    }
+
+    /// Is the crop tool's angle ruler up? Only in edit mode, with the crop
+    /// tool in hand, on something that straightens.
+    fn ruler_shown(&self) -> bool {
+        self.edit_mode
+            && self
+                .edit
+                .as_ref()
+                .is_some_and(|s| s.crop.is_some() && s.media.has_straighten())
     }
 
     /// What kind of document is on screen, whether or not edit mode is open —
@@ -4749,10 +5756,15 @@ impl App {
         if self.edits_are_baked() {
             return None;
         }
+        // A straightened picture is shown through its frame: the turn leaves
+        // blank corners outside it, and nothing outside it is in the file.
+        // Level, the frame is the whole picture and this is `None` as ever.
+        let angle = self.preview_angle();
+        let frame = (angle != 0.0).then(|| self.frame_at(angle)).flatten();
         if self.edit_mode && state.crop.is_some() {
-            return None;
+            return frame;
         }
-        state.doc.crop
+        state.doc.crop.or(frame)
     }
 
     /// The same crop, in the units the *texture* is measured in.
@@ -5217,8 +6229,15 @@ impl App {
             return self.print_dialog_pointer(area, &pointer);
         }
 
+        // A drag along the angle ruler is the ruler's wherever the hand
+        // wanders, over the toolbar included, until it is let go.
+        if self.ruler_dragging() {
+            return self.ruler_pointer(area, &pointer);
+        }
+
         // The chrome first: a click on the toolbar is not a click on the
-        // picture, and neither is a drag on a grade slider.
+        // picture. (The grade panel is chrome too, and has already had its
+        // turn — `grade_panel_pointer`, before every layer.)
         let bar = {
             let painter = self
                 .gfx
@@ -5389,55 +6408,10 @@ impl App {
                 }
             }
         }
-        if self.edit.as_ref().is_some_and(|s| s.grade_open) && ui::gradepanel::covers(area, pos) {
-            // A slider says it can be dragged before it is, and says it harder
-            // while it is being — the grab/grabbing pair every draggable wears.
-            if ui::gradepanel::hit(area, pos).is_some() {
-                self.cursor = Some(if pointer.down {
-                    egui::CursorIcon::Grabbing
-                } else {
-                    egui::CursorIcon::Grab
-                });
-            } else {
-                self.cursor = Some(egui::CursorIcon::Default);
-            }
-            // A double-click puts one slider back — anywhere on its row, name
-            // and number included (`gradepanel::row_at`). Checked before the
-            // drag below, because the second click of a double is also a press
-            // and would otherwise set the value to wherever the pointer landed
-            // a frame before putting it back.
-            if pointer.double {
-                if let Some(row) = ui::gradepanel::row_at(area, pos) {
-                    if let Some(state) = &mut self.edit {
-                        state.grade_row = row;
-                        // Tried on a copy first: a double-click on a slider
-                        // that is already neutral is a miss, and a miss must
-                        // not cost an undo step that puts nothing back.
-                        let mut next = state.doc.grade;
-                        if crate::edit::grade::SLIDERS[row].reset(&mut next) {
-                            state.checkpoint();
-                            state.doc.grade = next;
-                            state.saved = false;
-                        }
-                    }
-                    return true;
-                }
-            }
-            if pointer.down || pointer.pressed {
-                if let Some((row, f)) = ui::gradepanel::hit(area, pos) {
-                    if let Some(state) = &mut self.edit {
-                        if pointer.pressed {
-                            state.checkpoint();
-                        }
-                        state.grade_row = row;
-                        crate::edit::grade::SLIDERS[row].set_fraction(&mut state.doc.grade, f);
-                        state.saved = false;
-                    }
-                }
-                return true;
-            }
+        // The crop tool's angle ruler is chrome too, under the frame.
+        if self.ruler_shown() && self.ruler_pointer(area, &pointer) {
+            return true;
         }
-
         // May a drag on empty picture sweep out a selection? Not while the
         // picture is zoomed in: there a drag is a pan, and the pan is the only
         // way to reach the part of the picture that is off screen. At fit
@@ -5447,9 +6421,31 @@ impl App {
         let Some(mapping) = self.mapping(area, input.now) else {
             return false;
         };
-        let Some(bounds) = self.edit_bounds() else {
+        let Some(full) = self.edit_bounds() else {
             return false;
         };
+        // The marks are held to the picture that is there: the straightened
+        // frame, which is the whole grid unless the picture is turned. The
+        // crop is held to the frame at the angle in hand.
+        let bounds = self.frame_at(self.edit.as_ref().map_or(0.0, |s| s.doc.straighten)).unwrap_or(full);
+        let crop_bounds = self.crop_bounds().unwrap_or(full);
+        // **The pipette** has the picture to itself while it is armed: a
+        // crosshair over it, and a click on it is the reading — a click off
+        // it puts the pipette down. Nothing is drawn and nothing is panned.
+        if self.picking_white {
+            let over = mapping.screen.contains(pos);
+            if over {
+                self.cursor = Some(egui::CursorIcon::Crosshair);
+            }
+            if pointer.pressed {
+                if over {
+                    self.pick_white_at(mapping.to_image(pos));
+                } else {
+                    self.picking_white = false;
+                }
+            }
+            return over || pointer.down;
+        }
         // Only for measuring text (`annotate::text_extent`) — cloned rather
         // than borrowed because the edit session is about to be borrowed
         // mutably out of the same `self`.
@@ -5470,12 +6466,21 @@ impl App {
             (tool, _) => tool.cursor(),
         };
         if state.tool == Tool::Crop {
+            // The armed level has the picture to itself, as the pipette does:
+            // a drag on it is a line to level by, not a crop.
+            if state.crop.as_ref().is_some_and(|c| c.level.is_some()) {
+                let claimed = straighten::level_pointer(state, &mapping, &pointer, full);
+                if over_picture || pointer.down {
+                    self.cursor = Some(egui::CursorIcon::Crosshair);
+                }
+                return claimed;
+            }
             let cursor = state
                 .crop
                 .as_ref()
                 .and_then(|c| crop::hit(c.rect, &mapping, pos))
                 .map(crop::Handle::cursor);
-            let claimed = crop::update(state, &mapping, &pointer, bounds);
+            let claimed = crop::update(state, &mapping, &pointer, crop_bounds);
             // A handle that says what it does before it is grabbed is the
             // difference between a crop tool and a rectangle. Off the handles,
             // the crosshair says a fresh rectangle is what a drag would make.
@@ -5513,6 +6518,35 @@ impl App {
             ctx.as_ref(),
             marquee_allowed,
         )
+    }
+
+    /// Is a drag along the angle ruler in progress?
+    fn ruler_dragging(&self) -> bool {
+        self.edit
+            .as_ref()
+            .and_then(|s| s.crop.as_ref())
+            .is_some_and(|c| c.ruler.is_some())
+    }
+
+    /// The angle ruler's share of the pointer (`edit::straighten`). True when
+    /// it took it.
+    fn ruler_pointer(&mut self, area: egui::Rect, pointer: &crate::edit::Pointer) -> bool {
+        let full = self.edit_bounds().unwrap_or_default();
+        let time = self
+            .gfx
+            .as_ref()
+            .map(|g| g.egui_ctx.input(|i| i.time))
+            .unwrap_or_default();
+        let layout = straighten::layout(area);
+        let Some(state) = &mut self.edit else {
+            return false;
+        };
+        let answer = straighten::ruler_pointer(state, &layout, pointer, full, time);
+        self.ruler_hot = answer.hot;
+        if answer.cursor.is_some() {
+            self.cursor = answer.cursor;
+        }
+        answer.claimed
     }
 
     /// One toolbar control, activated. Every arm goes through the same method
@@ -5682,9 +6716,7 @@ impl App {
         // bake took. `draw_content` still prefers the bake whenever it is
         // ready, so this is a stand-in and never a second answer.
         if !self.showing_edits() {
-            if self.graded.is_some() {
-                self.close_grade();
-            }
+            self.rest_grade();
             return;
         }
         // A clip grades through `FRAME_WGSL` in `video.rs`, per decoded frame
@@ -5697,20 +6729,45 @@ impl App {
             return;
         }
         let Some(state) = &self.edit else { return };
-        if state.doc.grade.is_identity() {
+        let look = crate::edit::grade::Look {
+            clipping: self.clipping,
+            ..crate::edit::grade::Look::of(&state.doc)
+        };
+        // The clipping marks are drawn by the pass, so with them on even an
+        // untouched picture goes through it (`GradePreview::update`).
+        if look.is_identity() && !look.clipping {
             // Free it *once* on the way back to neutral, not on every frame
             // that happens to be neutral — §4.5's fast path is supposed to
-            // cost nothing at all.
-            if self.graded.is_some() {
-                self.close_grade();
-            }
+            // cost nothing at all. With the panel open it is only not drawn:
+            // a slider dragged through zero is on its way somewhere else.
+            self.rest_grade();
             return;
         }
         let path = state.path.clone();
-        let grade = state.doc.grade;
+        // The vignette frames the crop, and while the crop tool is in hand
+        // that is the rectangle being dragged, so the falloff follows it as it
+        // moves. A fresh sweep is not a crop until it is let go of — the same
+        // reading `crop::apply` gives it — so until then it is the rectangle
+        // that was there before.
+        let crop = match &state.crop {
+            Some(c) if c.sweeping => Some(c.before),
+            Some(c) => Some(c.rect),
+            None => state.doc.crop,
+        };
+        // …and the angle in hand with it, which turns that rectangle in the
+        // source the grade walks.
+        let angle = state.crop.as_ref().map_or(state.doc.straighten, |c| c.angle);
+        let orient = state.doc.orient;
         let Some(frame) = self.library.still(&path).cloned() else {
             return;
         };
+        let vignette_frame = dlv_doc::grade::Frame::straightened(
+            frame.width,
+            frame.height,
+            frame.orientation.then(orient),
+            crop,
+            angle,
+        );
         // **A picture the device cannot hold.** `GradePreview` uploads the
         // source at full resolution, and wgpu answers a texture past
         // `max_texture_dimension_2d` with a *panic*, not a `None` — a 9000 px
@@ -5741,8 +6798,9 @@ impl App {
             &path,
             frame.width,
             frame.height,
-            &frame.rgba,
-            &grade,
+            frame.source(),
+            &look,
+            vignette_frame,
         ) {
             self.graded = Some(Texture {
                 _handle: None,
@@ -5751,6 +6809,65 @@ impl App {
                 orientation: frame.orientation,
                 user: Orientation::Normal,
             });
+        }
+    }
+
+    /// Ask for the panel's histogram of the look on screen, when the panel is
+    /// up on a still and the look, the crop or the file has moved since the
+    /// last one was asked for. The count runs on its own thread
+    /// (`ui::histogram`); the last answer stays up until the next lands.
+    fn tick_histogram(&mut self) {
+        if !self.grade_shown() || !self.editing_still() {
+            return;
+        }
+        let Some(state) = &self.edit else { return };
+        let Some(frame) = self.library.still(&state.path) else {
+            return;
+        };
+        // The crop as the vignette reads it (`tick_grade`): the rectangle in
+        // hand while the crop tool is out, the last one let go of while a
+        // fresh one is being swept.
+        let crop = match &state.crop {
+            Some(c) if c.sweeping => Some(c.before),
+            Some(c) => Some(c.rect),
+            None => state.doc.crop,
+        };
+        let key = ui::histogram::Key {
+            path: state.path.clone(),
+            frame: Arc::as_ptr(frame) as usize,
+            grade: state.doc.grade,
+            finish: state.doc.finish,
+            crop,
+            orient: state.doc.orient,
+            straighten: state.crop.as_ref().map_or(state.doc.straighten, |c| c.angle),
+        };
+        let frame = frame.clone();
+        let waker = self.library.waker_handle();
+        self.histogram.request(key, &frame, move || {
+            Arc::new(move || {
+                if let Some(w) = waker.get() {
+                    w();
+                }
+            })
+        });
+    }
+
+    /// The picture is to be shown ungraded for now: the graded texture is
+    /// not drawn, and whether the grade preview keeps what it built is
+    /// [`grade_rest`]'s answer — kept while the panel is open on this file,
+    /// freed otherwise.
+    fn rest_grade(&mut self) {
+        let path = self.path();
+        let panel_here = self.edit_mode
+            && self
+                .edit
+                .as_ref()
+                .is_some_and(|s| s.grade_open && s.path == path);
+        let holding = self.grade_preview.as_ref().is_some_and(GradePreview::is_holding);
+        match grade_rest(panel_here, self.graded.is_some(), holding) {
+            GradeRest::Hide => self.graded = None,
+            GradeRest::Free => self.close_grade(),
+            GradeRest::Nothing => {}
         }
     }
 
@@ -6282,6 +7399,7 @@ impl App {
                         rgba: frame.rgba.clone(),
                         orientation: Orientation::Normal,
                         kind: DocKind::Still,
+                        raw: None,
                     }),
                     edit,
                 })
@@ -6893,6 +8011,24 @@ impl App {
             (Some(dir), Ok(name)) => dir.join(name).exists(),
             _ => false,
         };
+        // …and whether it is named as a camera RAW, which is not a file this
+        // can write at all: said while the name is typed, not after Enter,
+        // and with the button saying Save rather than Overwrite.
+        let name = d.checked_name().ok().map(str::to_string);
+        let targets_raw = name.is_some_and(|n| self.save_as_targets_raw(&n));
+        let Some(d) = &mut self.saveas else { return };
+        if targets_raw {
+            d.exists = false;
+            d.error = Some(RAW_OVERWRITE_REFUSAL.to_string());
+        }
+    }
+
+    /// Is the Save-as name `name` a camera RAW's — the RAW on screen, the
+    /// one beside the JPEG on screen, or a new name with a RAW's extension?
+    /// Nothing this writes is a RAW, so none of them is a name it may take
+    /// (`resolve`), whatever the file on screen is.
+    fn save_as_targets_raw(&self, name: &str) -> bool {
+        dlv_doc::raw::is_raw_extension(Path::new(name))
     }
 
     /// Enter, in the Save-as dialog: run the save it describes.
@@ -6907,6 +8043,12 @@ impl App {
                 return;
             }
         };
+        if self.save_as_targets_raw(&name) {
+            if let Some(d) = &mut self.saveas {
+                d.error = Some(RAW_OVERWRITE_REFUSAL.to_string());
+            }
+            return;
+        }
         let what = d.what();
         // A stdin screenshot's Save-as writes where its defaults write — the
         // screenshots folder — not beside a temp file deleted on quit.
@@ -7051,10 +8193,10 @@ impl App {
             self.library.sender(),
             self.library.waker_handle(),
             move || {
-                dlv_doc::save::bake(
+                dlv_doc::save::bake_source(
                     frame.width,
                     frame.height,
-                    &frame.rgba,
+                    frame.source(),
                     frame.orientation,
                     &edit,
                 )
@@ -7146,13 +8288,18 @@ impl App {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        saver.submit(crate::export::Job::Still(crate::export::StillJob {
+        let overwritten = overwrite.then(|| dest.clone());
+        let seq = saver.submit(crate::export::Job::Still(crate::export::StillJob {
             dest,
             format,
             frame,
             edit,
             overwrite,
+            // A file save: a JPEG keeps the camera, the exposure, the time
+            // and the place the source had.
+            exif_from: Some(path),
         }));
+        self.note_overwrite(seq, overwritten);
         // avif is seconds, not milliseconds — say something immediately, and
         // replace it when the file lands.
         self.saving_toast(format!("Saving {name}…"));
@@ -7185,13 +8332,15 @@ impl App {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        saver.submit(crate::export::Job::Pdf(crate::export::PdfJob {
+        let overwritten = overwrite.then(|| dest.clone());
+        let seq = saver.submit(crate::export::Job::Pdf(crate::export::PdfJob {
             dest,
             src: path,
             edit,
             overwrite,
             options: dlv_doc::pdfsave::Options { flatten },
         }));
+        self.note_overwrite(seq, overwritten);
         self.saving_toast(format!("Saving {name}…"));
         if let Some(state) = &mut self.edit {
             state.saved = true;
@@ -7216,12 +8365,14 @@ impl App {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        saver.submit(crate::export::Job::Svg(crate::export::SvgJob {
+        let overwritten = overwrite.then(|| dest.clone());
+        let seq = saver.submit(crate::export::Job::Svg(crate::export::SvgJob {
             dest,
             src: path,
             edit,
             overwrite,
         }));
+        self.note_overwrite(seq, overwritten);
         self.saving_toast(format!("Saving {name}…"));
         if let Some(state) = &mut self.edit {
             state.saved = true;
@@ -7342,7 +8493,8 @@ impl App {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        saver.submit(crate::export::Job::Animated(Box::new(
+        let overwritten = overwrite.then(|| dest.clone());
+        let seq = saver.submit(crate::export::Job::Animated(Box::new(
             crate::export::AnimJob {
                 dest,
                 format,
@@ -7355,6 +8507,7 @@ impl App {
                 overwrite,
             },
         )));
+        self.note_overwrite(seq, overwritten);
         self.saving_toast(format!("Saving {name}…"));
         if let Some(state) = &mut self.edit {
             state.saved = true;
@@ -7388,6 +8541,7 @@ impl App {
             rgba: frame.rgba.clone(),
             orientation: dlv_doc::Orientation::Normal,
             kind: DocKind::Still,
+            raw: None,
         });
         self.ensure_saver();
         let Some(saver) = &mut self.saver else { return };
@@ -7396,13 +8550,16 @@ impl App {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        saver.submit(crate::export::Job::Still(crate::export::StillJob {
+        let overwritten = overwrite.then(|| dest.clone());
+        let seq = saver.submit(crate::export::Job::Still(crate::export::StillJob {
             dest,
             format,
             frame: still,
             edit,
             overwrite,
+            exif_from: Some(path),
         }));
+        self.note_overwrite(seq, overwritten);
         self.saving_toast(format!("Saving frame {} as {name}…", index + 1));
     }
 
@@ -7481,7 +8638,8 @@ impl App {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        saver.submit(crate::export::Job::Still(crate::export::StillJob {
+        let overwritten = overwrite.then(|| dest.clone());
+        let seq = saver.submit(crate::export::Job::Still(crate::export::StillJob {
             dest,
             format,
             frame: Arc::new(Frame {
@@ -7492,10 +8650,14 @@ impl App {
                 // round; there is no EXIF in a mesh.
                 orientation: Orientation::Normal,
                 kind: DocKind::Still,
+                raw: None,
             }),
             edit,
             overwrite,
+            // A render has no camera behind it, and the mesh no EXIF.
+            exif_from: None,
         }));
+        self.note_overwrite(seq, overwritten);
         self.saving_toast(format!("Saving {name}…"));
         if let Some(state) = &mut self.edit {
             state.saved = true;
@@ -7700,6 +8862,7 @@ impl App {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
+        let overwritten = overwrite.then(|| dest.clone());
         let plan = Plan {
             src: path.clone(),
             dest,
@@ -7738,7 +8901,7 @@ impl App {
             (true, Some(gfx)) => (Some(gfx.device.clone()), Some(gfx.queue.clone())),
             _ => (None, None),
         };
-        saver.submit(crate::export::Job::Video(Box::new(
+        let seq = saver.submit(crate::export::Job::Video(Box::new(
             crate::export::VideoJob {
                 plan,
                 overwrite,
@@ -7746,10 +8909,34 @@ impl App {
                 queue,
             },
         )));
+        self.note_overwrite(seq, overwritten);
         self.saving_toast(format!("Saving {name}…"));
         if let Some(state) = &mut self.edit {
             state.saved = true;
         }
+    }
+
+    /// A save `seq` that replaces `dest` (`None`: one that replaces nothing)
+    /// has been submitted: remember what it was made from, for
+    /// `finish_save`.
+    fn note_overwrite(&mut self, seq: u64, dest: Option<PathBuf>) {
+        let Some(dest) = dest else { return };
+        let doc = self
+            .edit
+            .as_ref()
+            .filter(|s| s.path == dest)
+            .map(|s| s.doc.clone());
+        let fingerprint = self
+            .stored
+            .as_ref()
+            .filter(|l| l.path == dest)
+            .map(|l| l.fingerprint);
+        self.overwrites.push(PendingOverwrite {
+            seq,
+            dest,
+            doc,
+            fingerprint,
+        });
     }
 
     /// The save worker, built on the first save of the session.
@@ -7803,8 +8990,11 @@ impl App {
 
     /// A finished save: the toast, and — for an overwrite — throwing away both
     /// the decoded pixels and the edits, because the file on disk now *is* the
-    /// edit and applying it twice would double it.
-    fn finish_save(&mut self, done: crate::export::Done) {
+    /// edit and applying it twice would double it. Only the edits of the
+    /// session that was saved, though, and only as they were saved: a session
+    /// on another file, or one that has moved on since, is left alone
+    /// ([`overwrite_landed`]).
+    fn finish_save(&mut self, seq: u64, done: crate::export::Done) {
         if matches!(done, crate::export::Done::Progress { .. }) {
             // A running encode is a state: it is still running, and it will go
             // on running. The percentage used to expire two seconds after the
@@ -7824,6 +9014,12 @@ impl App {
             return;
         }
         self.toasts.notify(done.message(), done.is_error());
+        // However it ended, the job is over, and so is its record.
+        let pending = self
+            .overwrites
+            .iter()
+            .position(|o| o.seq == seq)
+            .map(|i| self.overwrites.remove(i));
         // A print wrote nothing the app has to know about: no file to index,
         // no edits it has made permanent, no session it has cleaned. The toast
         // is the whole of it — and the same goes for one that failed or was
@@ -7879,12 +9075,36 @@ impl App {
             let dest = dest.clone();
             self.library.forget(&dest);
             self.forget_meta(&dest);
-            self.close_grade();
-            if let Some(state) = &mut self.edit {
-                state.doc = Default::default();
-                state.history.clear();
-                state.saved = true;
+            // The graded texture was made from the old pixels — when they are
+            // the ones on screen.
+            if dest == self.path() {
+                self.close_grade();
             }
+            let submitted = pending
+                .as_ref()
+                .filter(|o| o.dest == dest)
+                .and_then(|o| o.doc.as_ref());
+            let session = self.edit.as_ref().map(|s| (s.path.as_path(), &s.doc));
+            match overwrite_landed(session, &dest, submitted) {
+                Landed::Reset => {
+                    if let Some(state) = &mut self.edit {
+                        state.doc = Default::default();
+                        state.history.clear();
+                        state.saved = true;
+                    }
+                }
+                Landed::Kept => {
+                    if let Some(state) = &mut self.edit {
+                        state.saved = false;
+                        if !state.doc.is_clean() {
+                            self.toasts
+                                .notify("Saved; later edits are still unsaved".to_string(), false);
+                        }
+                    }
+                }
+                Landed::Elsewhere => {}
+            }
+            self.store_overwritten(&dest, pending.and_then(|o| o.fingerprint));
             if dest == self.path() {
                 // A document's pages are **textures**, and the reload is about
                 // to build a second set of them: the old ones go now, through
@@ -7977,10 +9197,19 @@ impl App {
     /// question expired under its own toast, the *same* key as the trash. The
     /// second press does not have to repeat the first exactly: whatever
     /// navigation it is, that is where the discard goes.
+    ///
+    /// **What is asked about is what would be lost.** A still's session is
+    /// kept by the edit store — its grade, finish, crop, turn and straighten
+    /// are written to its entry on the way out and come back with it — so a
+    /// navigation away from one costs nothing and asks nothing, and only its
+    /// annotations, which the store does not hold, are worth the question.
+    /// Answering it throws those away and still keeps the rest
+    /// (`discard_edits`). Everything the store does not keep — a clip, a
+    /// page, a drawing, a model — is asked about whole, as it always was.
     fn guard_navigation(&mut self, offset: i32) -> bool {
-        if !self.edit.as_ref().is_some_and(EditState::is_dirty) {
+        let Some(lost) = self.edits_lost_by_leaving() else {
             return false;
-        }
+        };
         if let Some((_, asked_at)) = self.nav_confirm.take() {
             if asked_at.elapsed() <= ui::toast::CONFIRM_LIFETIME {
                 // The second press: throw the edits away and let the caller
@@ -7990,11 +9219,7 @@ impl App {
             }
             // A stale question is no question — fall through and ask afresh.
         }
-        let summary = self
-            .edit
-            .as_ref()
-            .map(|s| s.doc.summary())
-            .unwrap_or_default();
+        let summary = lost.summary();
         self.nav_confirm = Some((offset, Instant::now()));
         // The question and its toast expire together (`route` drops
         // `nav_confirm` at the same CONFIRM_LIFETIME the toast fades at), and
@@ -8010,8 +9235,22 @@ impl App {
         true
     }
 
-    /// Throw the edit session away, and the chrome that hangs off it.
+    /// What leaving the file now would throw away, when anything: the
+    /// session's unsaved edits, less what the store keeps of a still's.
+    fn edits_lost_by_leaving(&self) -> Option<dlv_doc::edit::EditDoc> {
+        let state = self.edit.as_ref().filter(|s| s.is_dirty())?;
+        let kept = self.stored.as_ref().is_some_and(|l| l.path == state.path);
+        let lost = lost_on_leaving(&state.doc, kept);
+        (!lost.is_clean()).then_some(lost)
+    }
+
+    /// Throw the edit session away, and the chrome that hangs off it. What
+    /// the store keeps of a still's session is not thrown away with it: the
+    /// entry is written as the session leaves, as on any navigation, and
+    /// what goes is what the store does not hold — the annotations
+    /// (`guard_navigation`).
     fn discard_edits(&mut self) {
+        self.store_close();
         self.edit = None;
         self.preview_bake = None;
         self.close_grade();
@@ -8714,6 +9953,11 @@ impl App {
         // Innermost edit thing first (a text field, a live drag, the crop
         // rectangle, the grade panel), then edit mode itself (§5's layering).
         if self.edit_mode {
+            // The armed pipette is the innermost thing of all: one click
+            // from moving two sliders.
+            if std::mem::take(&mut self.picking_white) {
+                return;
+            }
             if self.edit.as_mut().is_some_and(EditState::cancel) {
                 // Whatever was cancelled may have been the thing a sticky
                 // toast was describing (the half-typed cut is the one that
@@ -8818,10 +10062,10 @@ impl App {
             self.library.sender(),
             self.library.waker_handle(),
             move || {
-                dlv_doc::save::bake(
+                dlv_doc::save::bake_source(
                     frame.width,
                     frame.height,
-                    &frame.rgba,
+                    frame.source(),
                     frame.orientation,
                     &edit,
                 )
@@ -9141,6 +10385,35 @@ impl App {
 
     /// Turn key presses into commands through the keymap (§5). Returns the
     /// commands to run, in order.
+    /// The grade panel's number field: what can be part of a number types,
+    /// `Backspace` takes one back, `Enter` lands it and `Esc` leaves the
+    /// slider as it was.
+    fn route_grade_typing(&mut self, ctx: &egui::Context) {
+        let events = ctx.input(|i| i.events.clone());
+        for event in events {
+            match event {
+                egui::Event::Text(text) => self.grade_panel.type_text(&text),
+                egui::Event::Key {
+                    key, pressed: true, ..
+                } => match key {
+                    egui::Key::Backspace => self.grade_panel.backspace(),
+                    egui::Key::Enter => {
+                        if let Some(state) = &mut self.edit {
+                            self.grade_panel.commit_typing(state);
+                        }
+                        return;
+                    }
+                    egui::Key::Escape => {
+                        self.grade_panel.cancel_typing();
+                        return;
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+    }
+
     /// The help sheet's own keyboard: type to filter, arrows and the wheel to
     /// scroll, Esc to leave. `?` still closes it while nothing has been typed,
     /// because that is the key that opened it and the hand is still on it.
@@ -9278,6 +10551,20 @@ impl App {
 
     fn route_keys(&mut self, ctx: &egui::Context) -> Vec<(Command, bool, Mods)> {
         let mut out = Vec::new();
+        // `Esc` while the grade panel is being moved puts it back, and is
+        // spent there: the keymap's `Esc` (leave the tool, leave the mode)
+        // would be a second thing the one key did.
+        if self.grade_panel.dragging()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.grade_panel.cancel_drag();
+        }
+        // A number being typed into a grade slider takes the keyboard whole,
+        // as every field here does: `1` types a 1 rather than picking red.
+        if self.grade_panel.is_typing() {
+            self.route_grade_typing(ctx);
+            return out;
+        }
         // While the rename field is up the keymap is bypassed entirely, so
         // typing a file name cannot trash the file it names.
         if self.rename.is_some() {
@@ -9650,9 +10937,28 @@ impl App {
     /// asserts against it (M0 progress log).
     fn frame(&mut self, ui: &mut egui::Ui) {
         self.upload_pending(ui.ctx());
-        let area = ui.max_rect();
+        let window = ui.max_rect();
         let painter = ui.painter().clone();
-        painter.rect_filled(area, 0, BG);
+        painter.rect_filled(window, 0, BG);
+        self.window = window;
+        // **The stage.** A docked grade panel takes its width from the side
+        // of the window, and the picture, the gestures, the edit toolbar,
+        // the toasts and every other overlay are laid out in what is left —
+        // beside the panel, never under it. Everything below is handed this
+        // `area`, so it is the one place that has to know.
+        let area = if self.grade_shown() {
+            self.grade_panel.stage(window)
+        } else {
+            self.grade_panel.rest();
+            window
+        };
+        // The crop tool's angle ruler takes a band off the bottom of the stage
+        // the same way, so the frame being straightened is fitted above it
+        // rather than under it — and the toasts land above it with the rest.
+        let area = match self.ruler_shown() {
+            true => straighten::stage(area),
+            false => area,
+        };
 
         let mut input = self.gather_input(ui.ctx(), area);
         self.apply_hand_drag(&mut input, area);
@@ -9668,6 +10974,7 @@ impl App {
         // are still holding from last frame is stale.
         self.cursor = None;
         self.bar_hot = None;
+        self.ruler_hot = None;
 
         // Gestures first: a drag that lands this frame should be reflected in
         // what this frame draws, not in the next one.
@@ -9792,6 +11099,21 @@ impl App {
         );
         let modal = owner.blocks_all();
         let to_view = owner.reaches_view();
+        // **The grade panel takes the pointer before anything else can
+        // read it**: a drag on a slider is not a swipe, a pan, a page turn
+        // or an annotation, the wheel over the panel scrolls the panel and
+        // zooms nothing, and a press that began on it stays its own until
+        // the button is up (`gradepanel::Panel::pointer`). Every layer below
+        // is gated on `to_view`, so this is where it stops them.
+        let paneled = if to_view {
+            self.grade_panel_pointer(ui.ctx(), &input, area)
+        } else {
+            // Not the panel's this frame: a drag it held ends here unapplied,
+            // and a button still down is not its press when it comes back.
+            self.grade_panel.yield_pointer(input.pointer_down);
+            false
+        };
+        let to_view = to_view && !paneled;
 
         // One step of a scripted drag (§8), taken once and shared by the two
         // view-mode layers below — see `scripted_pointer` for why it is stepped
@@ -9837,7 +11159,8 @@ impl App {
         // The edit layer gets first refusal on the pointer: a drag with a tool
         // in hand is an annotation, not a pan (`edit/mod.rs`). The `Pan` tool
         // is what hands it back.
-        let claimed = paging || filling || linking || (!modal && self.edit_pointer(area, &input));
+        let claimed =
+            paneled || paging || filling || linking || (!modal && self.edit_pointer(area, &input));
         // The toolbar press is over once the button is up — including the case
         // where the click that ended it also left edit mode, and `edit_pointer`
         // will not run again to notice.
@@ -10203,8 +11526,10 @@ impl App {
         self.tick_vector(&input);
         self.tick_model(&input);
         self.tick_grade();
+        self.tick_histogram();
         self.tick_meta();
         self.tick_preview_bake(ui.ctx());
+        self.store_write(Some((input.now, input.pointer_down, ui.ctx())));
         // **After every tick that makes a texture, and before anything draws
         // one** (§6 M15): a video frame and an animation frame are rebuilt in
         // `tick_media` several times a second, so a rotation stated any earlier
@@ -11442,6 +12767,7 @@ impl App {
         // one is applied. Both are `None` at the identity, and then this is
         // M1's draw exactly (§4.5's "free when untouched").
         let crop = self.preview_crop_px();
+        let turn = self.preview_angle();
         let main = match self.baked_still() {
             // Preview mode's exact answer, when it is ready. Everything else
             // falls back to the live preview, which is also what edit mode
@@ -11463,10 +12789,10 @@ impl App {
         match (self.placeholder.as_ref(), main) {
             (Some(p), Some(i)) => {
                 draw_item(painter, area, p, view, x, dismiss, 1.0, None);
-                draw_item(painter, area, i, view, x, dismiss, fade, crop);
+                draw_item_turned(painter, area, i, view, x, dismiss, fade, crop, turn);
             }
             (Some(p), None) => draw_item(painter, area, p, view, x, dismiss, 1.0, None),
-            (None, Some(i)) => draw_item(painter, area, i, view, x, dismiss, 1.0, crop),
+            (None, Some(i)) => draw_item_turned(painter, area, i, view, x, dismiss, 1.0, crop, turn),
             // An audio file's picture is its waveform (§4.6) — unless the file
             // brought a picture of its own, in which case the sleeve takes the
             // top of the rect and the waveform takes a band under it.
@@ -11539,9 +12865,11 @@ impl App {
             if let (Some(mapping), Some(state)) = (self.mapping(area, now), &self.edit) {
                 annotate::draw(painter, state, &mapping);
                 // The crop rectangle and its scrim are editor furniture, not
-                // part of the picture: only edit mode draws them.
+                // part of the picture: only edit mode draws them — and the
+                // straighten's grid and level line with them.
                 if self.edit_mode {
                     crop::draw(painter, state, &mapping);
+                    straighten::draw_overlay(painter, state, &mapping);
                 }
             }
         }
@@ -12261,12 +13589,27 @@ impl App {
         // Edit-mode chrome, over the picture and its annotations but under the
         // toast — which is where the answer to "did it save?" belongs.
         if self.edit_mode {
+            let ruler = self.ruler_shown();
+            let level_key = self.keymap.binding_label(Command::Level).unwrap_or_default();
             if let Some(state) = &self.edit {
                 ui::editbar::draw_border(&painter, area);
                 let bar = ui::editbar::layout(area, state, &painter);
                 ui::editbar::draw(&painter, &bar, state, &self.hovers);
+                // The crop tool's angle ruler, in the band the stage left for
+                // it under the frame.
+                if ruler {
+                    let layout = straighten::layout(area);
+                    straighten::draw_ruler(&painter, &layout, state, self.ruler_hot, &level_key);
+                }
                 if state.grade_open {
-                    ui::gradepanel::draw(&painter, area, state);
+                    // Restated: a histogram may have landed since the pointer
+                    // was answered.
+                    let source = self.grade_source();
+                    self.grade_panel.set_source(source);
+                    // Laid out in the whole window, not `area`: docked, the
+                    // panel is the part of the window the stage is not.
+                    self.grade_panel
+                        .draw(ui.ctx(), &painter, self.window, state);
                 }
             }
             self.draw_text_field(ui, area, now);
@@ -12393,6 +13736,8 @@ impl ApplicationHandler<crate::Wake> for App {
     /// is still alive — egui-winit's clipboard worker must be joined here, not
     /// when `run_app` drops us (the same SIGSEGV-at-quit delightvideo hit).
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        // The session's kept edits, written whatever the throttle says.
+        self.store_close();
         // The controller thread and the cpal stream must go before the device
         // they were built from.
         if let Some(mut player) = self.player.take() {
@@ -12454,6 +13799,68 @@ fn upload(ctx: &egui::Context, name: &str, f: &Frame, ready: Option<egui::ColorI
         orientation: f.orientation,
         user: Orientation::Normal,
     }
+}
+
+/// The notice up while a RAW is developed for edit mode.
+const DEVELOPING: &str = "Developing…";
+
+/// What of `doc` is lost when its session is left: all of it, or — when the
+/// edit store keeps the session (`kept`) — only what an entry does not hold.
+fn lost_on_leaving(doc: &dlv_doc::edit::EditDoc, kept: bool) -> dlv_doc::edit::EditDoc {
+    let mut lost = doc.clone();
+    if kept {
+        dlv_doc::store::StoredEdit::default().apply_to(&mut lost);
+    }
+    lost
+}
+
+/// What the grade preview does when the picture is to be shown ungraded
+/// (`App::rest_grade`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GradeRest {
+    /// Stop drawing the graded texture, and keep the source upload, the
+    /// target and the maps for the next look.
+    Hide,
+    /// Free all of it.
+    Free,
+    /// There is nothing to stop or free.
+    Nothing,
+}
+
+/// [`GradeRest`] for a picture going ungraded. While the panel is open on the
+/// file (`panel_here`), a neutral look is a slider passing through zero or a
+/// reset on the way to the next try, and freeing the preview would mean
+/// uploading a full-size source again on the next frame that moves: so it is
+/// only hidden. The resources go when the panel closes, the file changes or
+/// edit mode is left — each of which gets here, or to `close_grade`, with the
+/// panel no longer open on it.
+fn grade_rest(panel_here: bool, drawn: bool, holding: bool) -> GradeRest {
+    match (panel_here, drawn, holding) {
+        (true, true, _) => GradeRest::Hide,
+        (true, false, _) => GradeRest::Nothing,
+        (false, true, _) | (false, false, true) => GradeRest::Free,
+        (false, false, false) => GradeRest::Nothing,
+    }
+}
+
+/// Save-as's answer to a name with a RAW's extension.
+const RAW_OVERWRITE_REFUSAL: &str = "a camera RAW cannot be written — pick another name";
+
+/// The toast for a RAW the develop turned down, from its error. A refusal is
+/// already a sentence about the file (`dlv_doc::cr2`), prefixed with the path,
+/// which the toast — as wide as its message — has no room for; anything else
+/// is a failure, and says that the preview is what edit mode is on instead.
+fn undevelopable_reason(path: &Path, error: &str) -> String {
+    let prefix = format!("{}: ", path.display());
+    let why = error.strip_prefix(&prefix).unwrap_or(error);
+    let mut out: String = match why.chars().next() {
+        Some(first) => first.to_uppercase().chain(why.chars().skip(1)).collect(),
+        None => "This RAW could not be developed".to_string(),
+    };
+    if !out.contains("preview") {
+        out.push_str(" — editing the camera's preview");
+    }
+    out
 }
 
 /// The pre-decode frame: themed background plus the file name, so the window
@@ -12562,6 +13969,27 @@ fn draw_item(
     alpha: f32,
     crop: Option<dlv_doc::edit::Rect>,
 ) {
+    draw_item_turned(painter, rect, tex, view, x_offset, y_offset, alpha, crop, 0.0);
+}
+
+/// [`draw_item`] with the picture straightened by `degrees` (clockwise
+/// positive, `EditDoc::straighten`) inside the window `crop`, which is then
+/// in the straightened grid. The quad stays the window's rectangle on screen;
+/// what turns is where its four corners sample — a turn is affine, and an
+/// affine map survives the two triangles of a quad exactly, so this needs no
+/// shader of its own.
+#[allow(clippy::too_many_arguments)]
+fn draw_item_turned(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    tex: &Texture,
+    view: View,
+    x_offset: f32,
+    y_offset: f32,
+    alpha: f32,
+    crop: Option<dlv_doc::edit::Rect>,
+    degrees: f64,
+) {
     let display = tex.display_size();
     if display.x <= 0.0 || rect.width() <= 0.0 || rect.height() <= 0.0 {
         return;
@@ -12581,11 +14009,26 @@ fn draw_item(
     let full = tex.display_size();
     let window = crop
         .filter(|c| c.width() >= 1.0 && c.height() >= 1.0)
-        .map(|c| [c.x0 / full.x, c.y0 / full.y, c.x1 / full.x, c.y1 / full.y])
-        .unwrap_or([0.0, 0.0, 1.0, 1.0]);
+        .unwrap_or(dlv_doc::edit::Rect::from_size(full.x, full.y));
+    // The window's corners in display order (LT, RT, RB, LB), taken back
+    // through the straighten into the display grid and so into display UV.
+    let turn = dlv_doc::edit::Straighten::new(degrees, full.x, full.y);
+    let corners = [
+        (window.x0, window.y0),
+        (window.x1, window.y0),
+        (window.x1, window.y1),
+        (window.x0, window.y1),
+    ]
+    .map(|(x, y)| {
+        let p = match turn.is_identity() {
+            true => dlv_doc::edit::Point::new(x, y),
+            false => turn.to_display(dlv_doc::edit::Point::new(x, y)),
+        };
+        (p.x / full.x, p.y / full.y)
+    });
     // The file's tag and the edit's rotation, as one transform — the same
     // composition `save::bake` makes on the way to a file (§6 M15).
-    push_oriented_quad(&mut mesh, placed, tex.effective(), tint, window);
+    push_oriented_quad(&mut mesh, placed, tex.effective(), tint, corners);
     // Clip to the window so a zoomed or sliding image cannot paint over the
     // overlays' margins.
     painter.with_clip_rect(rect).add(egui::Shape::mesh(mesh));
@@ -12737,8 +14180,10 @@ fn placed_rect(
 /// A textured quad whose UVs carry the EXIF transform. Rotating the *sampling*
 /// rather than the pixels is why `dlv-doc` never touches the buffer (§4.2).
 ///
-/// `window` is the part of the picture to show, in **display** UV
-/// `[u0, v0, u1, v1]` — `[0, 0, 1, 1]` for everything, a crop otherwise (§4.5).
+/// `corners` are the part of the picture to show, in **display** UV and in
+/// display order (LT, RT, RB, LB): the whole picture's corners for
+/// everything, a crop's otherwise (§4.5), and a turned window's for a
+/// straightened one — any parallelogram, since every map involved is affine.
 /// M0's version was this with the window fixed at the whole picture, as a
 /// table of four corners; the general case has to map an arbitrary corner, so
 /// the table became `edit::display_uv_to_source` — which a unit test pins back
@@ -12748,19 +14193,12 @@ fn push_oriented_quad(
     rect: egui::Rect,
     orientation: Orientation,
     color: egui::Color32,
-    window: [f32; 4],
+    corners: [(f32, f32); 4],
 ) {
     use egui::pos2;
 
-    // The window's corners in display UV, in display order (LT, RT, RB, LB),
-    // each mapped to the source UV it samples.
-    let uv = [
-        (window[0], window[1]),
-        (window[2], window[1]),
-        (window[2], window[3]),
-        (window[0], window[3]),
-    ]
-    .map(|(u, v)| {
+    // Each corner mapped to the source UV it samples.
+    let uv = corners.map(|(u, v)| {
         let (su, sv) = crate::edit::display_uv_to_source(u, v, orientation);
         pos2(su, sv)
     });
@@ -12804,6 +14242,108 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
     use dlv_doc::AnimFrame;
+
+    /// The pipette's click goes through the same mapping an annotation does:
+    /// from the screen, through the crop window, back through the turn to the
+    /// source pixel under it — and off the picture it reads nothing.
+    #[test]
+    fn a_pipette_click_lands_on_the_source_pixel_under_it() {
+        use dlv_doc::edit::Point;
+        // Upright: the display grid is the source grid.
+        assert_eq!(
+            display_to_source(Point::new(3.5, 1.5), 4, 2, Orientation::Normal),
+            Some((3, 1))
+        );
+        // A quarter turn: a 4 × 2 source shows as 2 × 4, and the display's
+        // top-left is the source's bottom-left, its top-right the source's
+        // top-left.
+        assert_eq!(
+            display_to_source(Point::new(0.5, 0.5), 4, 2, Orientation::Rotate90),
+            Some((0, 1))
+        );
+        assert_eq!(
+            display_to_source(Point::new(1.5, 0.5), 4, 2, Orientation::Rotate90),
+            Some((0, 0))
+        );
+        assert_eq!(
+            display_to_source(Point::new(1.5, 3.5), 4, 2, Orientation::Rotate90),
+            Some((3, 0))
+        );
+        // Off the display grid: nothing.
+        for p in [Point::new(-0.1, 1.0), Point::new(2.0, 1.0), Point::new(1.0, 4.0)] {
+            assert_eq!(display_to_source(p, 4, 2, Orientation::Rotate90), None, "{p:?}");
+        }
+        // A user's half turn on top of the file's own quarter turn: the
+        // composition the drawn quad uses.
+        let both = Orientation::Rotate90.then(Orientation::Rotate180);
+        assert_eq!(display_to_source(Point::new(0.5, 0.5), 4, 2, both), Some((3, 0)));
+
+        // Through a crop: a 400 × 200 source turned a quarter is 200 × 400,
+        // cropped to (50, 100)–(150, 300) and drawn at 1 pt a pixel.
+        let mapping = crate::edit::Mapping {
+            screen: egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(100.0, 200.0)),
+            content: dlv_doc::edit::Rect {
+                x0: 50.0,
+                y0: 100.0,
+                x1: 150.0,
+                y1: 300.0,
+            },
+        };
+        let at = mapping.to_image(egui::pos2(10.5, 20.5));
+        assert_eq!((at.x, at.y), (60.5, 120.5));
+        // Display (60.5, 120.5) under a quarter turn is source (120.5,
+        // 200 − 60.5).
+        assert_eq!(
+            display_to_source(at, 400, 200, Orientation::Rotate90),
+            Some((120, 139))
+        );
+    }
+
+    /// On a straightened picture a click goes from the screen into the
+    /// straightened grid (the mapping), back through the turn into the display
+    /// grid, and back through the orientation to the source pixel — and a
+    /// source pixel sent the other way lands where it was clicked. At every
+    /// angle, through a turn and a mirror.
+    #[test]
+    fn a_point_round_trips_between_the_screen_and_the_source_through_a_straighten() {
+        use dlv_doc::edit::{Point, Straighten};
+        let (w, h) = (400u32, 300u32);
+        let area = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(875.0, 600.0));
+        for o in [
+            Orientation::Normal,
+            Orientation::Rotate90,
+            Orientation::FlipH,
+            Orientation::Transverse,
+        ] {
+            let (dw, dh) = o.apply_to_size(w, h);
+            for deg in [0.0, 3.0, -7.5, 45.0] {
+                let turn = Straighten::new(deg, dw as f32, dh as f32);
+                let frame = turn.frame();
+                let mapping = Mapping::new(area, frame, View::FIT, egui::Vec2::ZERO);
+                let mut checked = 0;
+                for (sx, sy) in [(200u32, 150u32), (120, 90), (290, 200), (260, 70), (150, 230)] {
+                    // Source pixel centre → display grid, by the orientation's
+                    // own forward map (its inverse's `source_uv`).
+                    let (u, v) = o
+                        .inverse()
+                        .source_uv((sx as f32 + 0.5) / w as f32, (sy as f32 + 0.5) / h as f32);
+                    let shown = turn.to_straight(Point::new(u * dw as f32, v * dh as f32));
+                    if !frame.contains(shown) {
+                        continue;
+                    }
+                    checked += 1;
+                    let screen = mapping.to_screen(shown);
+                    let back = turn.to_display(mapping.to_image(screen));
+                    assert_eq!(
+                        display_to_source(back, w, h, o),
+                        Some((sx, sy)),
+                        "{o:?} at {deg}°: ({sx}, {sy}) came back elsewhere"
+                    );
+                }
+                assert!(checked >= 3, "{o:?} at {deg}°: only {checked} points in the frame");
+            }
+        }
+    }
 
     /// A drawing prints at paper resolution, not at Save-as's screen one —
     /// and a big one is never scaled past what the rasterizer will make.
@@ -13098,6 +14638,180 @@ mod tests {
             ),
             (source, true)
         );
+    }
+
+    /// **A RAW is never written over.** `Ctrl`+`s` on one writes what `s`
+    /// would — the versioned JPEG beside it — whether or not it was developed
+    /// (the session's still does not enter into it), in any case of
+    /// extension, and with the camera's own JPEG of the same name beside it
+    /// untouched. A Save-as name that *is* the RAW goes the same way.
+    #[test]
+    fn an_overwrite_of_a_raw_is_a_new_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for name in ["IMG_1.CR2", "IMG_1.JPG", "IMG_1.jpg", "IMG_2.nef"] {
+            std::fs::write(dir.path().join(name), b"").expect("touch");
+        }
+        let mut saver = Saver::new(std::sync::Arc::new(|| {}));
+        let raw = dir.path().join("IMG_1.CR2");
+        let ext = dlv_doc::save::Format::same_as(&raw).ext();
+        assert_eq!(ext, "jpg");
+
+        let (dest, overwrite) = resolve(&mut saver, &raw, Dest::Overwrite, ext, None);
+        assert_eq!(dest, dir.path().join("IMG_1-v1.jpg"));
+        assert!(!overwrite, "the toast must not say Overwrote");
+        // The next one steps on, exactly as `s` would.
+        let (again, _) = resolve(&mut saver, &raw, Dest::Overwrite, ext, None);
+        assert_eq!(again, dir.path().join("IMG_1-v2.jpg"));
+
+        let (typed, overwrite) = resolve(&mut saver, &raw, Dest::Exact(raw.clone()), ext, None);
+        assert_ne!(typed, raw);
+        assert!(!overwrite);
+
+        let nef = dir.path().join("IMG_2.nef");
+        let (dest, overwrite) = resolve(&mut saver, &nef, Dest::Overwrite, "jpg", None);
+        assert_eq!((dest, overwrite), (dir.path().join("IMG_2-v1.jpg"), false));
+
+        // From a JPEG, a typed RAW name — the RAW beside it, or a new one —
+        // is never written either: whatever the source, it is the versioned
+        // file of the save's own format.
+        let jpg = dir.path().join("IMG_1.JPG");
+        for typed in ["IMG_1.CR2", "IMG_2.nef", "new.dng", "x.Cr3"] {
+            let (dest, overwrite) =
+                resolve(&mut saver, &jpg, Dest::Exact(dir.path().join(typed)), "jpg", None);
+            assert!(!dlv_doc::raw::is_raw_extension(&dest), "{typed}: {}", dest.display());
+            assert_eq!(dest.extension().and_then(|e| e.to_str()), Some("jpg"));
+            assert!(!overwrite, "{typed}");
+        }
+        assert_eq!(std::fs::read(&raw).expect("read"), b"", "the RAW is untouched");
+    }
+
+    /// An overwrite that lands resets only the session it was written from,
+    /// and only as it was written: a session on another file — the one the
+    /// viewer moved on to while the save ran — is not touched, and one that
+    /// has been edited since keeps those edits.
+    #[test]
+    fn a_landed_overwrite_resets_only_the_session_it_saved() {
+        let a = Path::new("/pics/a.jpg");
+        let b = Path::new("/pics/b.jpg");
+        let mut saved = dlv_doc::edit::EditDoc::default();
+        saved.grade.exposure = 1.0;
+        // The session that was saved, untouched since: its edits are in the
+        // file now.
+        assert_eq!(overwrite_landed(Some((a, &saved)), a, Some(&saved)), Landed::Reset);
+        // The viewer moved on to b: b's session is not a's save's business,
+        // whatever it holds.
+        assert_eq!(overwrite_landed(Some((b, &saved)), a, Some(&saved)), Landed::Elsewhere);
+        let other = dlv_doc::edit::EditDoc::default();
+        assert_eq!(overwrite_landed(Some((b, &other)), a, Some(&saved)), Landed::Elsewhere);
+        assert_eq!(overwrite_landed(None, a, Some(&saved)), Landed::Elsewhere);
+        // Edited after the save was asked for: kept.
+        let mut later = saved.clone();
+        later.grade.contrast = 1.3;
+        assert_eq!(overwrite_landed(Some((a, &later)), a, Some(&saved)), Landed::Kept);
+        // Back on a after the save, in a session that only looks the same
+        // because nothing was restored into it: still a's, and not what was
+        // saved, so not wiped either.
+        assert_eq!(overwrite_landed(Some((a, &other)), a, Some(&saved)), Landed::Kept);
+        // A save made with no session on the file proves nothing about one.
+        assert_eq!(overwrite_landed(Some((a, &saved)), a, None), Landed::Kept);
+    }
+
+    /// Leaving a still the store keeps loses nothing but its annotations:
+    /// its grade, finish, crop, turn and straighten go to the entry. Leaving
+    /// anything the store does not keep loses everything unsaved.
+    #[test]
+    fn leaving_a_kept_still_loses_only_its_annotations() {
+        use dlv_doc::edit::{AnnotOp, EditDoc, Point};
+        let mut graded = EditDoc::default();
+        graded.grade.exposure = 0.8;
+        graded.finish.vignette = -0.3;
+        graded.crop = Some(dlv_doc::edit::Rect::from_size(10.0, 10.0));
+        graded.orient = Orientation::Rotate90;
+        graded.straighten = 1.5;
+        assert!(lost_on_leaving(&graded, true).is_clean(), "the store keeps all of that");
+        assert_eq!(lost_on_leaving(&graded, false), graded, "nothing keeps it");
+
+        let mut marked = graded.clone();
+        let mut state = EditState::new(Path::new("/pics/a.jpg"), crate::edit::Media::Still);
+        state.push(AnnotOp::Arrow {
+            from: Point::new(1.0, 1.0),
+            to: Point::new(50.0, 40.0),
+            style: dlv_doc::edit::Style::default(),
+        });
+        marked.annots = state.doc.annots.clone();
+        let lost = lost_on_leaving(&marked, true);
+        assert_eq!(lost.annots, marked.annots, "the annotations are lost");
+        assert!(lost.grade.is_identity() && lost.crop.is_none(), "and nothing else");
+        assert_eq!(lost.summary(), "1 annotation", "which is what the question names");
+    }
+
+    /// An entry put back only in part is not written over until the session
+    /// changes something — and then the session is the entry, made on what
+    /// the session is made on. An entry from before the source and the size
+    /// were recorded is not rewritten for being opened, and settings back at
+    /// neutral are no entry.
+    #[test]
+    fn a_partly_restored_entry_is_kept_until_the_session_changes_it() {
+        use dlv_doc::store::{SourceKind, StoredEdit};
+        let mut on_raw = StoredEdit::default();
+        on_raw.grade.exposure = 1.2;
+        on_raw.orient = Orientation::Rotate90;
+        let on_raw = on_raw.on(SourceKind::Raw, Some((5202, 3465)));
+        // Opened on the preview: only the turn went back.
+        let mut doc = dlv_doc::edit::EditDoc::default();
+        let withheld = on_raw.apply_for(&mut doc, SourceKind::Srgb, (5184, 3456));
+        assert!(withheld.look);
+        let restored = StoredEdit::from_doc(&doc);
+        let mut link = StoreLink {
+            path: PathBuf::from("/pics/IMG_1.CR2"),
+            fingerprint: dlv_doc::store::Fingerprint(7),
+            base: Some(on_raw),
+            on_disk: Some(on_raw),
+            written_at: None,
+            source: SourceKind::Srgb,
+            size: Some((5184, 3456)),
+            held: Some(restored),
+        };
+        assert_eq!(link.behind(restored), None, "left alone, frame after frame");
+        assert_eq!(link.behind(restored), None);
+        // A change: the session's settings, made on the preview.
+        let mut changed = restored;
+        changed.grade.contrast = 1.2;
+        let want = link.behind(changed).expect("written");
+        assert_eq!(
+            want,
+            Some(changed.on(SourceKind::Srgb, Some((5184, 3456))))
+        );
+        assert_eq!(link.held, None, "let go of");
+        link.on_disk = want;
+        // Changed back, it is written back: the hold does not return.
+        assert!(link.behind(restored).is_some());
+
+        // An entry with no source or size, put back whole: no write.
+        let mut old = StoredEdit::default();
+        old.grade.exposure = 0.5;
+        let mut link = StoreLink {
+            on_disk: Some(old),
+            base: Some(old),
+            held: None,
+            ..link
+        };
+        assert_eq!(link.behind(old), None);
+        // Back to neutral: no entry.
+        assert_eq!(link.behind(StoredEdit::default()), Some(None));
+    }
+
+    /// Through a neutral look with the panel open the grade preview is only
+    /// not drawn — a slider passing zero keeps its upload — and it is freed
+    /// once the panel is not open on the file; with nothing held, nothing
+    /// happens at all.
+    #[test]
+    fn a_neutral_look_with_the_panel_open_keeps_the_preview() {
+        assert_eq!(grade_rest(true, true, true), GradeRest::Hide);
+        assert_eq!(grade_rest(true, false, true), GradeRest::Nothing, "hidden already, and kept");
+        assert_eq!(grade_rest(false, false, true), GradeRest::Free, "the panel closed on it");
+        assert_eq!(grade_rest(false, true, true), GradeRest::Free);
+        assert_eq!(grade_rest(false, false, false), GradeRest::Nothing, "the fast path is free");
     }
 
     /// A stdin screenshot's default saves are redirected to the screenshots

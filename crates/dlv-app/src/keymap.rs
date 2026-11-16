@@ -675,6 +675,35 @@ impl Keymap {
             }],
             Command::Redo,
         );
+        // The look — the grade and the finish, never the crop or the marks —
+        // copied off one picture and pasted onto another: `Ctrl`+`c`/`v` with
+        // Shift, because the plain pair is the picture's and the clipboard's.
+        // Global, so a paste from view mode opens edit mode onto the picture
+        // it lands on.
+        reg(
+            Global,
+            vec![Chord {
+                mods: Mods {
+                    ctrl: true,
+                    shift: true,
+                    alt: false,
+                },
+                key: Key::C,
+            }],
+            Command::CopyLook,
+        );
+        reg(
+            Global,
+            vec![Chord {
+                mods: Mods {
+                    ctrl: true,
+                    shift: true,
+                    alt: false,
+                },
+                key: Key::V,
+            }],
+            Command::PasteLook,
+        );
         reg(
             Global,
             vec![Chord {
@@ -840,6 +869,15 @@ impl Keymap {
         reg(Edit, vec![Chord::shift(Key::R)], Command::RotateCcw);
         reg(Edit, vec![Chord::shift(Key::H)], Command::FlipHorizontal);
         reg(Edit, vec![Chord::shift(Key::V)], Command::FlipVertical);
+        // **`w` is the white balance** while edit mode is on: the pipette, as
+        // the colour section's button arms it. View mode's `w` is the section
+        // plane, which is a model's alone, so on a model the router hands the
+        // key straight back to it (`App::pick_white_key`) and nothing is lost.
+        reg(Edit, vec![Chord::plain(Key::W)], Command::PickWhite);
+        // **The clipping warnings are `C`**, for clipping. `j` is what other
+        // editors use, and it is the shuttle here, reserved in every context;
+        // every plain letter in edit mode is spoken for, and `C` was free.
+        reg(Edit, vec![Chord::shift(Key::C)], Command::ToggleClipping);
         // The arrows drive the grade panel while it is open and fall through
         // to their View meanings when it is not (the router decides).
         reg(Edit, vec![Chord::plain(Key::ArrowUp)], Command::GradePrev);
@@ -893,6 +931,22 @@ impl Keymap {
                 reg(Edit, vec![Chord { mods, key }], cmd);
             }
         }
+        // The straighten (the crop tool's ruler). `[`/`]` would be the
+        // natural pair and are transport's in every context (§5), so the
+        // angle moves on `,`/`.` — the frame steps, which a still has no
+        // frames for — a tenth of a degree, and `<`/`>` a whole one, the way
+        // the skip is the step's shift. They fall back to the frame steps
+        // whenever the crop tool is not in hand on a still
+        // (`router::execute`). The level is `\`: the slanted stroke it is
+        // there to set straight, and a key nothing else wants.
+        for (key, cmd) in [
+            (Key::Comma, Command::StraightenLess),
+            (Key::Period, Command::StraightenMore),
+        ] {
+            reg(Edit, vec![Chord::plain(key)], cmd);
+            reg(Edit, vec![Chord::shift(key)], cmd);
+        }
+        reg(Edit, vec![Chord::plain(Key::Backslash)], Command::Level);
         // Video trim (§5, §6 M5). `i` shadows the info panel — it only exists
         // while edit mode is on, which is exactly what §5's "shadows info
         // panel — context wins" note means. `o` is safe to be the out point
@@ -1671,6 +1725,41 @@ mod tests {
         );
     }
 
+    /// The straighten's keys (the crop tool's ruler): `\` arms the level,
+    /// `,`/`.` turn a tenth of a degree and `<`/`>` a whole one — in edit
+    /// mode only, where the router hands them back to the frame steps they
+    /// shadow whenever the crop tool is not in hand. `[`/`]` stay transport's.
+    #[test]
+    fn the_straighten_keys_shadow_the_frame_steps_in_edit_mode_only() {
+        let km = Keymap::default_bindings();
+        let edit = [Context::Edit, Context::View, Context::Global];
+        let view = [Context::View, Context::Global];
+        assert_eq!(
+            km.lookup(&edit, &[], Chord::plain(Key::Backslash)),
+            Lookup::Match(Command::Level)
+        );
+        for (chord, cmd) in [
+            (Chord::plain(Key::Comma), Command::StraightenLess),
+            (Chord::shift(Key::Comma), Command::StraightenLess),
+            (Chord::plain(Key::Period), Command::StraightenMore),
+            (Chord::shift(Key::Period), Command::StraightenMore),
+        ] {
+            assert_eq!(km.lookup(&edit, &[], chord), Lookup::Match(cmd));
+        }
+        assert_eq!(
+            km.lookup(&view, &[], Chord::plain(Key::Comma)),
+            Lookup::Match(Command::StepBack)
+        );
+        assert_eq!(
+            km.lookup(&view, &[], Chord::shift(Key::Period)),
+            Lookup::Match(Command::SkipForward)
+        );
+        assert_eq!(
+            km.lookup(&edit, &[], Chord::plain(Key::OpenBracket)),
+            Lookup::Match(Command::PrevEdge)
+        );
+    }
+
     /// `Space` is the one key with two readings and `k` is the one with none:
     /// the router decides what Space means from what is on screen, which is
     /// only safe because the play key that is *only* the play key still exists.
@@ -1968,4 +2057,54 @@ mod tests {
         assert_eq!(km.lookup(&edit, &[], Chord::shift(Key::X)), Lookup::None);
     }
 
+    /// The grade panel's keys: `w` is the pipette in edit mode and still the
+    /// section plane in view mode, `C` the clipping warnings, and the look is
+    /// copied and pasted with `Ctrl`+`Shift`+`c`/`v` from either mode.
+    #[test]
+    fn the_grade_panels_keys() {
+        let mut km = Keymap::default_bindings();
+        let view = [Context::View, Context::Global];
+        let edit = [Context::Edit, Context::View, Context::Global];
+        assert_eq!(
+            km.lookup(&edit, &[], Chord::plain(Key::W)),
+            Lookup::Match(Command::PickWhite)
+        );
+        assert_eq!(
+            km.lookup(&view, &[], Chord::plain(Key::W)),
+            Lookup::Match(Command::SectionPlane)
+        );
+        assert_eq!(
+            km.lookup(&edit, &[], Chord::shift(Key::C)),
+            Lookup::Match(Command::ToggleClipping)
+        );
+        assert!(
+            km.register(Context::Edit, vec![Chord::plain(Key::J)], Command::ToggleClipping)
+                .is_err(),
+            "`j` is the shuttle's, in every context"
+        );
+        let chord = |key| Chord {
+            mods: Mods {
+                ctrl: true,
+                shift: true,
+                alt: false,
+            },
+            key,
+        };
+        for contexts in [&view[..], &edit[..]] {
+            assert_eq!(
+                km.lookup(contexts, &[], chord(Key::C)),
+                Lookup::Match(Command::CopyLook)
+            );
+            assert_eq!(
+                km.lookup(contexts, &[], chord(Key::V)),
+                Lookup::Match(Command::PasteLook)
+            );
+        }
+        // The plain pair keeps its meanings.
+        assert_eq!(
+            km.lookup(&edit, &[], Chord::plain(Key::C)),
+            Lookup::Match(Command::ToolCrop)
+        );
+        assert_eq!(km.binding_label(Command::CopyLook).as_deref(), Some("Ctrl+C"));
+    }
 }

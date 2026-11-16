@@ -176,6 +176,22 @@ impl Toasts {
         false
     }
 
+    /// Take down a sticky toast only if it is still the one saying
+    /// `message` — the end of a state whose notice may since have been
+    /// replaced by something with its own reason to stay up, like a running
+    /// save's.
+    pub fn clear_sticky_if(&mut self, message: &str) -> bool {
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|t| t.sticky && t.message == message)
+        {
+            self.current = None;
+            return true;
+        }
+        false
+    }
+
     /// A toast that offers to put something back.
     pub fn notify_undoable(&mut self, message: impl Into<String>, undo: Undoable) {
         self.current = Some(Toast {

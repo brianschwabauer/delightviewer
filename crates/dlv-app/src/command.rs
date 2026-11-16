@@ -151,6 +151,13 @@ commands! {
     GradeNext,        "grade-next",       "Next grade slider, or page",     Edit;
     GradeLess,        "grade-less",       "Decrease grade slider",     Edit;
     GradeMore,        "grade-more",       "Increase grade slider",     Edit;
+    // The grade panel's three switches with keys. The clipping warnings and
+    // the pipette are ways of looking and of reaching, not edits; the look is
+    // a grade and a finish lifted off one picture and put on the next.
+    ToggleClipping,   "toggle-clipping",  "Clipping warnings",         Edit;
+    PickWhite,        "pick-white",       "White balance from a point", Edit;
+    CopyLook,         "copy-look",        "Copy the look",             Edit;
+    PasteLook,        "paste-look",       "Paste the look",            Edit;
     // §6 M15. Non-destructive, like everything else here: the edit carries an
     // orientation and the pixels are never turned until a save turns them.
     // Repeated presses accumulate, because the group they compose in says they
@@ -159,6 +166,12 @@ commands! {
     RotateCcw,        "rotate-ccw",       "Rotate 90° anticlockwise",  Edit;
     FlipHorizontal,   "flip-horizontal",  "Flip left to right",        Edit;
     FlipVertical,     "flip-vertical",    "Flip top to bottom",        Edit;
+    // The straighten, in the crop tool: a level drawn along something that
+    // should be level, and the angle a tenth of a degree at a time (a whole
+    // one with Shift).
+    Level,            "level",            "Straighten: level along a line", Edit;
+    StraightenLess,   "straighten-less",  "Straighten anticlockwise (Shift 1°)", Edit;
+    StraightenMore,   "straighten-more",  "Straighten clockwise (Shift 1°)",     Edit;
     CropTop,          "crop-top",         "Crop: top edge (Alt grows)",    Edit;
     CropBottom,       "crop-bottom",      "Crop: bottom edge (Alt grows)", Edit;
     CropLeft,         "crop-left",        "Crop: left edge (Alt grows)",   Edit;

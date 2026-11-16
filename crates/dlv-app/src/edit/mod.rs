@@ -31,6 +31,7 @@
 pub mod annotate;
 pub mod crop;
 pub mod grade;
+pub mod straighten;
 pub mod trim;
 
 use std::path::{Path, PathBuf};
@@ -296,6 +297,20 @@ impl Media {
     /// - A **sound file** has no rectangle.
     pub fn has_orient(self) -> bool {
         matches!(self, Media::Still | Media::Animated | Media::Video)
+    }
+
+    /// Is there a **free-angle straighten** to offer — the ruler and the level
+    /// under the crop frame?
+    ///
+    /// **A still, and only a still.** The turn is a resample: every pixel of
+    /// the output is read back through it from the ones around it, which a
+    /// still does once on its way to a file. An animation would do it for
+    /// every frame of every loop and a clip for every frame of the walk, and
+    /// neither path has the resampler — so neither is offered one, rather
+    /// than offered one that the preview shows and the save does not keep. A
+    /// page, a drawing and a model have [`Media::has_orient`]'s reasons.
+    pub fn has_straighten(self) -> bool {
+        matches!(self, Media::Still)
     }
 
     /// The toolbar's slots, in order, with the shape slot standing in for
@@ -941,6 +956,13 @@ impl EditState {
         // have made, so it goes first.
         if self.marquee.take().is_some() {
             return true;
+        }
+        // The armed level is inside the crop it would turn: Esc puts it down
+        // — a line half drawn with it — and leaves the crop in hand.
+        if let Some(crop) = &mut self.crop {
+            if crop.level.take().is_some() {
+                return true;
+            }
         }
         // A selection is a visible state, so Esc has to be able to put it down
         // before it starts closing the mode around it.

@@ -517,6 +517,56 @@ pub fn draw(painter: &Painter, area: Rect, keymap: &Keymap, help: &mut Help) -> 
 mod tests {
     use super::*;
 
+    /// The grade panel's keys are on the sheet, under the keys that reach
+    /// them.
+    #[test]
+    fn the_grade_panels_keys_are_listed() {
+        let km = Keymap::default_bindings();
+        let rows: Vec<Row> = sections(&km, "")
+            .into_iter()
+            .flat_map(|(_, rows)| rows)
+            .collect();
+        for cmd in [
+            Command::ToggleClipping,
+            Command::PickWhite,
+            Command::CopyLook,
+            Command::PasteLook,
+        ] {
+            let key = km.binding_label(cmd).expect("bound");
+            assert!(
+                rows.iter().any(|(k, t, _)| *k == key && *t == cmd.title()),
+                "{} ({key}) is not on the sheet",
+                cmd.title()
+            );
+        }
+    }
+
+    /// The straighten's keys are on the sheet, under the keys that reach
+    /// them — the level, and the angle a tenth (or with Shift a whole) degree
+    /// at a time — and the frame steps they shadow in the crop tool are still
+    /// there under their own.
+    #[test]
+    fn the_straighten_keys_are_listed() {
+        let km = Keymap::default_bindings();
+        let rows: Vec<Row> = sections(&km, "")
+            .into_iter()
+            .flat_map(|(_, rows)| rows)
+            .collect();
+        for (cmd, key) in [
+            (Command::Level, "\\"),
+            (Command::StraightenLess, ","),
+            (Command::StraightenMore, "."),
+            (Command::StepBack, ","),
+            (Command::StepForward, "."),
+        ] {
+            assert!(
+                rows.iter().any(|(k, t, _)| k == key && *t == cmd.title()),
+                "{} ({key}) is not on the sheet",
+                cmd.title()
+            );
+        }
+    }
+
     #[test]
     fn an_empty_query_matches_everything_and_a_missing_letter_matches_nothing() {
         assert_eq!(fuzzy("", "anything"), Some(0));

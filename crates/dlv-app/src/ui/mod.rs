@@ -6,6 +6,13 @@
 //! smaller the moment `i` is pressed, which is the opposite of what the key is
 //! for. They paint into the same `Ui` the image is drawn in, after it.
 //!
+//! The one exception is the grade panel (`gradepanel`), and only while it is
+//! docked: it is a sidebar in delightvideo's style, a tool you sit in front of
+//! rather than a glance at a fact, and a grade has to be judged against the
+//! whole picture — so docked, it takes its column and the picture refits
+//! beside it rather than going on under it. Floating, it is an overlay like
+//! the rest.
+//!
 //! Two of them go further and give up their plate as well: the transport strip
 //! along the bottom and the info bar along the top are scrims — a gradient off
 //! the window edge under white type — so they read as chrome the picture is
@@ -19,6 +26,7 @@ pub mod editbar;
 pub mod formfill;
 pub mod gradepanel;
 pub mod help;
+pub mod histogram;
 pub mod hover;
 pub mod info;
 pub mod links;
@@ -28,6 +36,7 @@ pub mod printdialog;
 pub mod rename;
 pub mod saveas;
 pub mod signature;
+pub mod slider;
 pub mod toast;
 pub mod transport;
 pub mod waveform;

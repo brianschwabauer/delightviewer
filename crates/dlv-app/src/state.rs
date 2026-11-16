@@ -41,11 +41,12 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
+use dlv_doc::rawdev::RawImage;
 use dlv_doc::vector::{self, VectorInfo};
 use dlv_doc::{Animation, DocKind, Orientation, Still};
 use dv_media::Waveform;
@@ -57,6 +58,13 @@ pub struct Frame {
     pub rgba: Vec<u8>,
     pub orientation: Orientation,
     pub kind: DocKind,
+    /// The camera data behind a **developed** RAW, which edit mode grades
+    /// from (`dlv_doc::rawdev`). `rgba` is then that data's neutral develop —
+    /// the same size, the same orientation — so everything that only wants
+    /// pixels (the texture, the clipboard, a thumbnail) reads it unchanged,
+    /// and only the grade and the bake look here. `None` for every other
+    /// still, a RAW shown by its camera preview included.
+    pub raw: Option<Arc<RawImage>>,
 }
 
 impl Frame {
@@ -64,6 +72,17 @@ impl Frame {
     /// never to the pixels).
     pub fn display_size(&self) -> (u32, u32) {
         self.orientation.apply_to_size(self.width, self.height)
+    }
+
+    /// What a grade or a bake of this still starts from: the camera data when
+    /// there is some, else the pixels. A graded RAW baked from its neutral
+    /// develop through the sRGB front end would be a different picture from
+    /// the one on screen, so nothing that grades reads `rgba` directly.
+    pub fn source(&self) -> dlv_doc::grade::Source<'_> {
+        match &self.raw {
+            Some(raw) => dlv_doc::grade::Source::Raw(raw),
+            None => dlv_doc::grade::Source::Srgb(&self.rgba),
+        }
     }
 }
 
@@ -217,6 +236,18 @@ pub enum Msg {
     Deferred(PathBuf, DocKind),
     /// Terminal for this file: nothing more will arrive.
     Failed(PathBuf, String),
+    /// A RAW developed for edit mode ([`Library::develop`]): the still that
+    /// replaces its camera preview, with its upload-ready pixels, or the
+    /// sentence saying why it stays the preview.
+    Developed(PathBuf, Result<Developed, String>),
+}
+
+/// A RAW's sensor data, developed: the still that replaces the camera's
+/// preview in the library, and its texture's pixels, made on the same thread
+/// for [`Msg::Ready`]'s reason.
+pub struct Developed {
+    pub frame: Arc<Frame>,
+    pub ready: Option<egui::ColorImage>,
 }
 
 /// How many decoded neighbours to hold on to. Three is the current file plus
@@ -469,6 +500,9 @@ pub struct Library {
     /// what makes it worth warming again once it is left behind.
     deferred: HashMap<PathBuf, DocKind>,
     failed: HashMap<PathBuf, String>,
+    /// The develop worker ([`Library::develop`]), started by the first
+    /// develop.
+    develops: OnceLock<Develops>,
 }
 
 impl Library {
@@ -517,6 +551,7 @@ impl Library {
             in_flight: HashSet::new(),
             deferred: HashMap::new(),
             failed: HashMap::new(),
+            develops: OnceLock::new(),
         };
         if let Some(first) = first {
             lib.request(first);
@@ -630,6 +665,51 @@ impl Library {
             width,
             height,
         });
+    }
+
+    /// Develop the RAW at `path` for edit mode. The answer is
+    /// [`Msg::Developed`].
+    ///
+    /// Not one of the decode workers: those are what keep a keystroke from
+    /// waiting behind a preload, and a third of a second of demosaic in one of
+    /// them is exactly the wait they exist to prevent. It has a worker of its
+    /// own instead, **one**, behind a one-place mailbox ([`Develops`]): a
+    /// develop asked for while another is waiting replaces it, the one that
+    /// is running stops at its next stage once it has been superseded, and so
+    /// a swipe across ten RAWs in edit mode is at most one develop running
+    /// and one waiting — about 220 MB each — rather than ten at once. Nor
+    /// does the answer go into the cache by itself — the app decides whether
+    /// it still wants it ([`Library::adopt_developed`]), because by the time
+    /// it lands the viewer may be on another file.
+    pub fn develop(&self, path: &Path) {
+        self.develops
+            .get_or_init(|| {
+                spawn_developer(self.decode.clone(), self.msgs.clone(), self.waker.clone())
+            })
+            .request(path);
+    }
+
+    /// The develop asked for last is not wanted any more: it stops at its
+    /// next stage, or never starts, and answers nothing.
+    pub fn cancel_develop(&self) {
+        if let Some(develops) = self.develops.get() {
+            develops.cancel();
+        }
+    }
+
+    /// Put a developed RAW in the place of the still decoded for `path`, for
+    /// as long as the cache keeps the entry. Only over a still: a path the
+    /// cache has since let go of, or that is now something else, is left as
+    /// it is.
+    pub fn adopt_developed(&mut self, path: &Path, frame: Arc<Frame>) -> bool {
+        match self.cache.get_mut(path) {
+            Some(Doc::Still(f)) => {
+                *f = frame;
+                self.ready.remove(path);
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Forget everything known about `path` — after a rename or an edit, the
@@ -763,6 +843,139 @@ impl Drop for Library {
     }
 }
 
+// ── The develop worker ─────────────────────────────────────────────────────
+
+/// The develop worker's inbox: the one develop waiting to start, and the
+/// number of the newest one asked for.
+struct DevelopInbox {
+    waiting: Mutex<crate::ui::histogram::Latest<(u64, PathBuf)>>,
+    ready: Condvar,
+    /// Every request, and every cancel, takes the next number. A develop
+    /// whose number is no longer this one has been superseded.
+    newest: AtomicU64,
+}
+
+/// One long-lived develop worker and the latest-wins mailbox in front of it
+/// — the histogram's pattern (`ui::histogram`), plus a cancel: the develop
+/// that is running asks between its stages whether it is still the newest,
+/// and stops when it is not. At most one develop ever runs.
+pub struct Develops {
+    inbox: Arc<DevelopInbox>,
+}
+
+impl Develops {
+    /// Start the worker. `run` develops one file, asking the function it is
+    /// handed between stages whether it has been superseded, and gives
+    /// `None` when it stopped because it had; `send` takes an answer to
+    /// whoever asked. A develop superseded by the time it finishes sends
+    /// nothing either: nobody is waiting for it.
+    pub fn spawn<T: Send + 'static>(
+        run: impl Fn(&Path, &dyn Fn() -> bool) -> Option<T> + Send + 'static,
+        send: impl Fn(PathBuf, T) + Send + 'static,
+    ) -> Develops {
+        let inbox = Arc::new(DevelopInbox {
+            waiting: Mutex::new(crate::ui::histogram::Latest::default()),
+            ready: Condvar::new(),
+            newest: AtomicU64::new(0),
+        });
+        let worker = inbox.clone();
+        std::thread::spawn(move || loop {
+            let (seq, path) = {
+                let mut slot = worker.waiting.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if let Some(job) = slot.take() {
+                        break job;
+                    }
+                    slot = worker.ready.wait(slot).unwrap_or_else(|e| e.into_inner());
+                }
+            };
+            let superseded = || worker.newest.load(Ordering::Acquire) != seq;
+            if superseded() {
+                continue;
+            }
+            if let Some(answer) = run(&path, &superseded) {
+                if !superseded() {
+                    send(path, answer);
+                }
+            }
+        });
+        Develops { inbox }
+    }
+
+    /// Develop `path`, in place of whatever was waiting and ahead of
+    /// whatever is running, which stops.
+    pub fn request(&self, path: &Path) {
+        let mut slot = self.inbox.waiting.lock().unwrap_or_else(|e| e.into_inner());
+        let seq = self.inbox.newest.fetch_add(1, Ordering::AcqRel) + 1;
+        slot.put((seq, path.to_path_buf()));
+        drop(slot);
+        self.inbox.ready.notify_one();
+    }
+
+    /// Nothing is wanted: the waiting develop goes, the running one stops.
+    pub fn cancel(&self) {
+        let mut slot = self.inbox.waiting.lock().unwrap_or_else(|e| e.into_inner());
+        self.inbox.newest.fetch_add(1, Ordering::AcqRel);
+        slot.take();
+    }
+}
+
+/// The app's develop worker: a CR2 decoded and demosaiced
+/// (`rawdev::decode_cancellable`, which asks after the read, the lossless
+/// decode and the demosaic), its neutral develop, asked again after that,
+/// and the texture's pixels.
+fn spawn_developer(decode: Arc<Decode>, tx: Sender<Msg>, waker: Arc<OnceLock<Waker>>) -> Develops {
+    Develops::spawn(
+        move |path: &Path, superseded: &dyn Fn() -> bool| {
+            let t = Instant::now();
+            // A panic in here would leave the app waiting on an answer that
+            // never comes, so it is caught and reported as a failure like any
+            // other: the camera's preview stays, and edit mode still opens.
+            let developed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let raw = match dlv_doc::rawdev::decode_cancellable(path, superseded) {
+                    Ok(raw) => raw,
+                    Err(dlv_doc::DocError::Cancelled) => return None,
+                    Err(e) => return Some(Err(e.to_string())),
+                };
+                let rgba = dlv_doc::rawdev::develop_neutral(&raw);
+                if superseded() {
+                    return None;
+                }
+                let frame = Frame {
+                    width: raw.width,
+                    height: raw.height,
+                    rgba,
+                    orientation: raw.orientation,
+                    kind: DocKind::Still,
+                    raw: Some(Arc::new(raw)),
+                };
+                let ready = prepare_texture(&frame, decode.max_side());
+                Some(Ok(Developed {
+                    frame: Arc::new(frame),
+                    ready,
+                }))
+            }))
+            .unwrap_or_else(|_| Some(Err("the RAW could not be developed".to_string())));
+            match &developed {
+                Some(Ok(d)) => log::info!(
+                    "developed {}x{} in {:.0}ms  {}",
+                    d.frame.width,
+                    d.frame.height,
+                    t.elapsed().as_secs_f32() * 1e3,
+                    path.display()
+                ),
+                Some(Err(e)) => log::info!("not developed: {e}"),
+                None => log::debug!("develop of {} superseded", path.display()),
+            }
+            developed
+        },
+        move |path, result| {
+            let _ = tx.send(Msg::Developed(path, result));
+            wake(&waker);
+        },
+    )
+}
+
 /// Ring the event loop's doorbell, if it has been hung yet.
 pub(crate) fn wake(waker: &Arc<OnceLock<Waker>>) {
     if let Some(w) = waker.get() {
@@ -814,6 +1027,7 @@ fn yazi_thumb(path: &Path) -> Option<Frame> {
         rgba: rgba.into_raw(),
         orientation: Orientation::Normal,
         kind: DocKind::Still,
+        raw: None,
     })
 }
 
@@ -905,6 +1119,7 @@ fn warm_first_page(path: &Path, kind: DocKind) -> Option<Frame> {
         rgba: page.rgba,
         orientation: Orientation::Normal,
         kind,
+        raw: None,
     })
 }
 
@@ -1512,12 +1727,80 @@ fn from_still(s: Still, kind: DocKind) -> Frame {
         rgba: s.rgba,
         orientation: s.orientation,
         kind,
+        raw: None,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One develop at a time, and the newest wins: one asked for while
+    /// another runs waits in the single slot, a second replaces it there
+    /// before it ever starts, and the one running stops at its next stage
+    /// and answers nothing. A cancel does the same with nothing to follow.
+    #[test]
+    fn develops_run_one_at_a_time_and_the_newest_wins() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        const WAIT: Duration = Duration::from_secs(10);
+        const QUIET: Duration = Duration::from_millis(200);
+        let running = Arc::new(AtomicUsize::new(0));
+        let most = Arc::new(AtomicUsize::new(0));
+        let (started_tx, started) = mpsc::channel::<PathBuf>();
+        let (go, stage) = mpsc::channel::<()>();
+        let stage = Mutex::new(stage);
+        let (answer_tx, answers) = mpsc::channel::<(PathBuf, String)>();
+        let (now, peak) = (running.clone(), most.clone());
+        let develops = Develops::spawn(
+            move |path: &Path, superseded: &dyn Fn() -> bool| {
+                let n = now.fetch_add(1, SeqCst) + 1;
+                peak.fetch_max(n, SeqCst);
+                started_tx.send(path.to_path_buf()).expect("send");
+                // One stage, as long as the test says it is.
+                let _ = stage.lock().expect("stage").recv();
+                let out = (!superseded()).then(|| format!("developed {}", path.display()));
+                now.fetch_sub(1, SeqCst);
+                out
+            },
+            move |path, answer| answer_tx.send((path, answer)).expect("send"),
+        );
+        let p = |name: &str| PathBuf::from(format!("/raws/{name}.CR2"));
+
+        develops.request(&p("a"));
+        assert_eq!(started.recv_timeout(WAIT).expect("a"), p("a"));
+        develops.request(&p("b"));
+        develops.request(&p("c"));
+        go.send(()).expect("go");
+        assert_eq!(started.recv_timeout(WAIT).expect("c"), p("c"), "b never started");
+        go.send(()).expect("go");
+        assert_eq!(
+            answers.recv_timeout(WAIT).expect("an answer"),
+            (p("c"), "developed /raws/c.CR2".to_string())
+        );
+        assert!(answers.recv_timeout(QUIET).is_err(), "a was superseded and said nothing");
+
+        // A cancel stops the one running, and nothing answers.
+        develops.request(&p("d"));
+        assert_eq!(started.recv_timeout(WAIT).expect("d"), p("d"));
+        develops.cancel();
+        go.send(()).expect("go");
+        assert!(answers.recv_timeout(QUIET).is_err());
+        // …and drops the one waiting, which never starts.
+        develops.request(&p("e"));
+        assert_eq!(started.recv_timeout(WAIT).expect("e"), p("e"));
+        develops.request(&p("f"));
+        develops.cancel();
+        go.send(()).expect("go");
+        assert!(started.recv_timeout(QUIET).is_err(), "f never started");
+        assert!(answers.recv_timeout(QUIET).is_err());
+
+        // A request after all that is answered as ever.
+        develops.request(&p("g"));
+        assert_eq!(started.recv_timeout(WAIT).expect("g"), p("g"));
+        go.send(()).expect("go");
+        assert_eq!(answers.recv_timeout(WAIT).expect("g's answer").0, p("g"));
+        assert_eq!(most.load(SeqCst), 1, "never two at once");
+    }
 
     fn p(name: &str) -> PathBuf {
         PathBuf::from(name)
@@ -1605,6 +1888,7 @@ mod tests {
             rgba: vec![200u8; width as usize * height as usize * 4],
             orientation: Orientation::Normal,
             kind: DocKind::Still,
+            raw: None,
         }
     }
 

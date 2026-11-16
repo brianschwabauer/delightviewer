@@ -288,6 +288,10 @@ pub struct StillJob {
     pub edit: EditDoc,
     /// True for `S` — the toast says "overwrote", not "saved as".
     pub overwrite: bool,
+    /// The file the picture came from, whose EXIF a JPEG takes with it
+    /// (`save::save_cancellable_with_exif`). `None` for a picture that was
+    /// never a file with EXIF of its own — a model's render.
+    pub exif_from: Option<PathBuf>,
 }
 
 /// "Stop what you are doing", shared with the worker thread.
@@ -517,9 +521,14 @@ impl Saver {
                 // by a print, and what tells its `Ok` apart from a save's.
                 let mut printed: Option<(String, Option<String>)> = None;
                 let result: Result<Option<i64>, String> = match job {
-                    Job::Still(j) => write_still(&j.dest, j.format, &j.frame, &j.edit, &|| {
-                        stop.is_cancelled(seq)
-                    })
+                    Job::Still(j) => write_still(
+                        &j.dest,
+                        j.format,
+                        &j.frame,
+                        &j.edit,
+                        j.exif_from.as_deref(),
+                        &|| stop.is_cancelled(seq),
+                    )
                     .map(|()| None),
                     Job::Animated(j) => {
                         // Every frame is a full bake and an encode, so this is
@@ -807,7 +816,10 @@ impl Saver {
         dlv_doc::naming::next_versioned_for(source, ext, &self.claimed())
     }
 
-    pub fn submit(&mut self, job: Job) {
+    /// Queue `job`. The number returned is the one its result comes back
+    /// with from [`Saver::poll`], which is how the app tells which of its
+    /// saves a result is the end of.
+    pub fn submit(&mut self, job: Job) -> u64 {
         self.submitted += 1;
         self.running += 1;
         // The job's names are given the sequence number that will come back
@@ -837,6 +849,7 @@ impl Saver {
             self.pending.retain(|r| r.seq != Some(seq));
             log::warn!("the save worker is gone");
         }
+        seq
     }
 
     /// Is there a save in flight to offer a Cancel for?
@@ -855,12 +868,12 @@ impl Saver {
         self.cancel.cancel_through(self.submitted);
     }
 
-    /// Drain finished jobs.
-    pub fn poll(&mut self) -> Vec<Done> {
+    /// Drain finished jobs, each with the number [`Saver::submit`] gave it.
+    pub fn poll(&mut self) -> Vec<(u64, Done)> {
         let mut out = Vec::new();
         while let Ok((seq, done)) = self.rx.try_recv() {
             if let Done::Progress { .. } = &done {
-                out.push(done);
+                out.push((seq, done));
                 continue;
             }
             self.running = self.running.saturating_sub(1);
@@ -870,31 +883,46 @@ impl Saver {
             // one wrote nothing, so its names are free again. Either way it is
             // *this* job's set that goes, and no other job's.
             self.pending.retain(|r| r.seq != Some(seq));
-            out.push(done);
+            out.push((seq, done));
         }
         out
     }
 }
 
 /// The still bake and encode, into `dest` — the whole of a [`StillJob`], and
-/// the first half of a print of a picture.
+/// the first half of a print of a picture. `exif_from` is a file save's
+/// source, whose EXIF a JPEG carries; a print's temp file carries none.
 fn write_still(
     dest: &Path,
     format: Format,
     frame: &Frame,
     edit: &EditDoc,
+    exif_from: Option<&Path>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<(), String> {
-    save::save_cancellable(
-        dest,
-        format,
-        frame.width,
-        frame.height,
-        &frame.rgba,
-        frame.orientation,
-        edit,
-        cancelled,
-    )
+    match exif_from {
+        Some(from) => save::save_cancellable_with_exif(
+            dest,
+            format,
+            frame.width,
+            frame.height,
+            frame.source(),
+            frame.orientation,
+            edit,
+            from,
+            cancelled,
+        ),
+        None => save::save_cancellable(
+            dest,
+            format,
+            frame.width,
+            frame.height,
+            frame.source(),
+            frame.orientation,
+            edit,
+            cancelled,
+        ),
+    }
     .map(|_| ())
     .map_err(|e| e.to_string())
 }
@@ -918,7 +946,7 @@ fn write_video_frame(
         format,
         w,
         h,
-        &rgba,
+        save::Source::Srgb(&rgba),
         // A decoded video frame is upright: rotation metadata in a container
         // is M5's problem, and the preview does not apply one either.
         dlv_doc::Orientation::Normal,
@@ -972,7 +1000,7 @@ fn print(job: PrintJob, cancelled: &dyn Fn() -> bool) -> Result<Option<String>, 
     let mut edited: Option<PathBuf> = None;
     let written = match &source {
         PrintSource::Still { frame, edit } => {
-            write_still(&temp, Format::Png, frame, edit, cancelled)
+            write_still(&temp, Format::Png, frame, edit, None, cancelled)
         }
         PrintSource::Pdf { src, edit } => {
             let from = match edit.is_clean() {
@@ -1122,10 +1150,12 @@ impl PreviewBaker {
                     slot = ready.wait(slot).unwrap_or_else(|e| e.into_inner());
                 }
             };
-            let baked = match save::bake(
+            // From the camera data when the still is a developed RAW: the
+            // neutral develop beside it is for drawing, not for grading.
+            let baked = match save::bake_source(
                 job.frame.width,
                 job.frame.height,
-                &job.frame.rgba,
+                job.frame.source(),
                 job.frame.orientation,
                 &job.doc,
             ) {
@@ -1290,9 +1320,11 @@ mod tests {
                 rgba: [90u8, 90, 90, 255].repeat(640 * 480),
                 orientation: dlv_doc::Orientation::Normal,
                 kind: dlv_doc::DocKind::Still,
+                raw: None,
             }),
             edit: EditDoc::default(),
             overwrite: false,
+            exif_from: None,
         }));
         assert!(saver.is_busy());
         saver.cancel_all();
@@ -1303,6 +1335,7 @@ mod tests {
             results = saver
                 .poll()
                 .into_iter()
+                .map(|(_, d)| d)
                 .filter(|d| !matches!(d, Done::Progress { .. }))
                 .collect();
             std::thread::sleep(std::time::Duration::from_millis(5));
@@ -1365,9 +1398,11 @@ mod tests {
                     .collect(),
                 orientation: dlv_doc::Orientation::Normal,
                 kind: dlv_doc::DocKind::Still,
+                raw: None,
             }),
             edit: EditDoc::default(),
             overwrite: false,
+            exif_from: None,
         }));
 
         let deadline = Instant::now() + std::time::Duration::from_secs(20);
@@ -1376,6 +1411,7 @@ mod tests {
             results = saver
                 .poll()
                 .into_iter()
+                .map(|(_, d)| d)
                 .filter(|d| !matches!(d, Done::Progress { .. }))
                 .collect();
             std::thread::sleep(std::time::Duration::from_millis(5));
@@ -1418,24 +1454,29 @@ mod tests {
                 rgba: [90u8, 90, 90, 255].repeat(8 * 8),
                 orientation: dlv_doc::Orientation::Normal,
                 kind: dlv_doc::DocKind::Still,
+                raw: None,
             })
         };
         saver.cancel_all(); // nothing in flight: a no-op, and it must stay one
         let dest = saver.reserve_ext(&source, "png");
-        saver.submit(Job::Still(StillJob {
+        let seq = saver.submit(Job::Still(StillJob {
             dest: dest.clone(),
             format: Format::Png,
             frame: frame(),
             edit: EditDoc::default(),
             overwrite: false,
+            exif_from: None,
         }));
 
         let deadline = Instant::now() + std::time::Duration::from_secs(10);
-        let mut results = Vec::new();
-        while results.is_empty() && Instant::now() < deadline {
-            results = saver.poll();
+        let mut tagged = Vec::new();
+        while tagged.is_empty() && Instant::now() < deadline {
+            tagged = saver.poll();
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+        // The result comes back under the number its submit gave it.
+        assert!(tagged.iter().all(|(n, _)| *n == seq), "tagged with its own job");
+        let results: Vec<Done> = tagged.into_iter().map(|(_, d)| d).collect();
         assert!(
             matches!(results.first(), Some(Done::Ok { .. })),
             "{}",
@@ -1541,6 +1582,7 @@ mod tests {
                 let results: Vec<Done> = saver
                     .poll()
                     .into_iter()
+                    .map(|(_, d)| d)
                     .filter(|d| !matches!(d, Done::Progress { .. }))
                     .collect();
                 if !results.is_empty() || Instant::now() > deadline {
@@ -1559,6 +1601,7 @@ mod tests {
                     rgba: [90u8, 90, 90, 255].repeat(8 * 8),
                     orientation: dlv_doc::Orientation::Normal,
                     kind: dlv_doc::DocKind::Still,
+                    raw: None,
                 }),
                 edit: EditDoc::default(),
             },
@@ -1710,9 +1753,11 @@ mod tests {
                 rgba: [90u8, 90, 90, 255].repeat(32 * 24),
                 orientation: dlv_doc::Orientation::Normal,
                 kind: dlv_doc::DocKind::Still,
+                raw: None,
             }),
             edit,
             overwrite: false,
+            exif_from: None,
         }));
 
         // The worker is a thread; wait for it the way the event loop does not
@@ -1720,7 +1765,7 @@ mod tests {
         let deadline = Instant::now() + std::time::Duration::from_secs(10);
         let mut results = Vec::new();
         while results.is_empty() && Instant::now() < deadline {
-            results = saver.poll();
+            results = saver.poll().into_iter().map(|(_, d)| d).collect();
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert_eq!(results.len(), 1);
