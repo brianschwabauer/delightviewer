@@ -9,13 +9,30 @@
 //! — §2.4 — so this costs no new dependency).
 //!
 //! **The order is the whole specification:**
-//! 1. **Grade**, per pixel, in source order (`grade.rs` — the CPU port of the
-//!    frame shader's WGSL, pinned to it by a tolerance test).
+//! 1. **Grade**, in source order (`grade.rs` — the CPU port of the frame
+//!    shader's WGSL, pinned to it by a tolerance test), and with it a still's
+//!    **finish**: pop, then the vignette. The vignette is measured against the
+//!    crop, mapped back into source pixels, so it frames what step 4 keeps —
+//!    and it comes before the annotations so they are never darkened by it.
+//!    A developed RAW is graded from its camera data ([`Source::Raw`]), never
+//!    from the neutral develop beside it: the RAW front end is a different
+//!    computation from the sRGB one, and it is the one on screen.
 //! 2. **Orientation**, baked into the pixels: the file's own EXIF tag with the
 //!    edit's rotation and flips composed onto it (§6 M15). This is the one
 //!    place the viewer rotates a buffer (§4.2 reports orientation everywhere
 //!    else) — the saved file must look like what was on screen, and the tag is
-//!    not carried over, so the pixels have to carry it instead.
+//!    not carried over, so the pixels have to carry it instead. A JPEG saved
+//!    with its source's EXIF ([`save_cancellable_with_exif`]) says
+//!    Orientation 1, for the same reason.
+//!    A **straighten** (`EditDoc::straighten`) comes right after it: the
+//!    picture turned about its centre and resampled — Catmull-Rom, straight
+//!    alpha weighted — directly into the rectangle step 4 keeps, the crop or
+//!    the straightened frame, in one pass. Steps 3 and 4 then happen as one:
+//!    the annotations are drawn into that rectangle with its origin taken
+//!    off, which is the same picture as drawing and then cropping. Level,
+//!    the step is skipped outright and the bake is byte for byte what it was
+//!    before the straighten existed. Its vignette is measured against the
+//!    turned crop (`grade::Frame::straightened`).
 //! 3. **Annotations**, in display-oriented source pixels (`edit.rs`), in the
 //!    order they were drawn.
 //! 4. **Crop**, last, so annotations can be trimmed by it exactly as the
@@ -29,6 +46,7 @@ use std::path::{Path, PathBuf};
 use resvg::tiny_skia;
 
 use crate::edit::{AnnotOp, EditDoc, Point, Rect};
+pub use crate::grade::Source;
 use crate::still::Orientation;
 use crate::{DocError, Result};
 
@@ -74,7 +92,15 @@ impl Format {
     /// The format that keeps `source`'s own file type — what `s` and `S` use
     /// (§4.5: "same format as source"). Anything the viewer cannot *write*
     /// (webp, gif, tiff…) saves as PNG, which is the lossless answer.
+    ///
+    /// A camera RAW is the exception: nothing can write one, and what is
+    /// saved from it is a photograph, eighteen megapixels or more of it,
+    /// which as a PNG is fifty megabytes nobody asked for. It saves as the
+    /// JPEG the camera would have written beside it.
     pub fn same_as(source: &Path) -> Format {
+        if crate::raw::is_raw_extension(source) {
+            return Format::Jpeg(JPEG_DEFAULT_QUALITY);
+        }
         match source
             .extension()
             .and_then(|e| e.to_str())
@@ -109,20 +135,75 @@ pub fn bake(
     orientation: Orientation,
     edit: &EditDoc,
 ) -> Result<Baked> {
-    if rgba.len() < width as usize * height as usize * 4 {
-        return Err(DocError::Decode("bake: short pixel buffer".into()));
-    }
-    // 1. Grade, in source order — it is per-pixel, so the order is free.
-    let mut pixels = rgba.to_vec();
-    crate::grade::apply(&mut pixels, &edit.grade);
+    bake_source(width, height, Source::Srgb(rgba), orientation, edit)
+}
 
-    // 2. Orientation into the pixels — the file's own tag with the **user's**
-    // rotation and flips on top of it (§6 M15). One transform, composed here
-    // and nowhere else, so a rotate cannot cost a second pass over a
-    // 60-megapixel buffer and cannot disagree with the drawn quad, which
-    // composes the same two the same way.
+/// [`bake`] from either kind of source. A [`Source::Raw`] must be the size
+/// it is said to be: it is the same picture as the still beside it, and a
+/// crop or an annotation placed on the one lands on the other.
+pub fn bake_source(
+    width: u32,
+    height: u32,
+    source: Source<'_>,
+    orientation: Orientation,
+    edit: &EditDoc,
+) -> Result<Baked> {
+    let pixels = width as usize * height as usize;
+    match source {
+        Source::Srgb(rgba) if rgba.len() < pixels * 4 => {
+            return Err(DocError::Decode("bake: short pixel buffer".into()));
+        }
+        Source::Raw(raw)
+            if (raw.width, raw.height) != (width, height) || raw.cam.len() < pixels * 4 =>
+        {
+            return Err(DocError::Decode(
+                "bake: the RAW is not the size of the picture".into(),
+            ));
+        }
+        _ => {}
+    }
+    // The file's own tag with the **user's** rotation and flips on top of it
+    // (§6 M15). One transform, composed here and nowhere else, so a rotate
+    // cannot cost a second pass over a 60-megapixel buffer and cannot
+    // disagree with the drawn quad, which composes the same two the same way.
     let orientation = orientation.then(edit.orient);
+
+    // 1. Grade and finish, in source order. The grade is per-pixel, so the
+    // order is free for it; the vignette is positional, and it is measured
+    // against the crop carried back into source pixels so that it falls off
+    // toward the corners of the frame being saved. It belongs here rather
+    // than after step 4 because the annotations go on top of it: a vignette
+    // is a property of the photograph, not of the arrow drawn on it.
+    let frame = crate::grade::Frame::straightened(
+        width,
+        height,
+        orientation,
+        edit.crop,
+        edit.straighten,
+    );
+    let pixels = crate::grade::grade_still(source, width, height, &edit.grade, &edit.finish, frame);
+
+    // 2. Orientation into the pixels.
     let (w, h, pixels) = orient(width, height, &pixels, orientation);
+
+    // 2½. The straighten, resampled straight into the rectangle being kept —
+    // the crop, or the frame — so the turn and the crop are one pass and the
+    // full turned grid is never made. Annotations go on after it, moved by
+    // the rectangle's origin, which is step 3 and step 4 together: the same
+    // thing `annotate_region` already is for the video walk. Level, the step
+    // does not exist, and everything below is the bake it always was.
+    let turn = edit.straightening(w as f32, h as f32);
+    if !turn.is_identity() {
+        let (x, y, cw, ch) = edit.crop_or_full(w, h).to_pixels(w, h);
+        let out = straighten_into(w, h, &pixels, &turn, (x, y, cw, ch));
+        drop(pixels);
+        let out = annotate_region(cw, ch, out, x, y, &edit.ops_at(None))?;
+        return Ok(Baked {
+            width: cw,
+            height: ch,
+            rgba: out,
+        });
+    }
 
     // 3. Annotations, at source resolution. Every one in the list, whatever
     // window it carries: a still has no clock to compare one against, and a
@@ -175,7 +256,7 @@ pub fn save(
         format,
         width,
         height,
-        rgba,
+        Source::Srgb(rgba),
         orientation,
         edit,
         &|| false,
@@ -197,7 +278,7 @@ pub fn save_cancellable(
     format: Format,
     width: u32,
     height: u32,
-    rgba: &[u8],
+    source: Source<'_>,
     orientation: Orientation,
     edit: &EditDoc,
     cancelled: &dyn Fn() -> bool,
@@ -205,8 +286,37 @@ pub fn save_cancellable(
     if cancelled() {
         return Err(DocError::Cancelled);
     }
-    let baked = bake(width, height, rgba, orientation, edit)?;
+    let baked = bake_source(width, height, source, orientation, edit)?;
     write_cancellable(dest, &baked, format, cancelled)
+}
+
+/// [`save_cancellable`] for a file the user saves from a file: a JPEG takes
+/// `exif_from`'s EXIF with it — the camera, the exposure, the time and the
+/// place, rebuilt for the new file by `exifcarry` (Orientation 1, the saved
+/// size, sRGB, no maker note and no thumbnail). PNG and avif are written
+/// exactly as [`save_cancellable`] writes them, and so is a JPEG whose source
+/// has no EXIF worth carrying or none that can be read.
+///
+/// A separate entry point rather than a flag on the others, because the
+/// pixels arrive without the path they came from: whoever has the path — a
+/// save from the library, not a clipboard copy or a print — is who asks.
+#[allow(clippy::too_many_arguments)]
+pub fn save_cancellable_with_exif(
+    dest: &Path,
+    format: Format,
+    width: u32,
+    height: u32,
+    source: Source<'_>,
+    orientation: Orientation,
+    edit: &EditDoc,
+    exif_from: &Path,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<u64> {
+    if cancelled() {
+        return Err(DocError::Cancelled);
+    }
+    let baked = bake_source(width, height, source, orientation, edit)?;
+    write_cancellable_with_exif(dest, &baked, format, exif_from, cancelled)
 }
 
 /// Encode `baked` and put it at `dest`. Returns the file size in bytes.
@@ -222,10 +332,41 @@ pub fn write_cancellable(
     format: Format,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<u64> {
+    write_inner(dest, baked, format, None, cancelled)
+}
+
+/// [`write_cancellable`], carrying `exif_from`'s EXIF into a JPEG — see
+/// [`save_cancellable_with_exif`].
+pub fn write_cancellable_with_exif(
+    dest: &Path,
+    baked: &Baked,
+    format: Format,
+    exif_from: &Path,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<u64> {
+    write_inner(dest, baked, format, Some(exif_from), cancelled)
+}
+
+fn write_inner(
+    dest: &Path,
+    baked: &Baked,
+    format: Format,
+    exif_from: Option<&Path>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<u64> {
     let temp = temp_sibling(dest);
     let result = match format {
-        Format::Png | Format::Jpeg(_) => {
+        Format::Png => {
             let bytes = encode(baked, format)?;
+            std::fs::write(&temp, &bytes).map_err(DocError::Io)
+        }
+        Format::Jpeg(quality) => {
+            // Read before the encode, not after: the size it records is the
+            // baked one, and a source that cannot be read costs nothing but
+            // the tags.
+            let exif =
+                exif_from.and_then(|from| crate::exifcarry::carry(from, baked.width, baked.height));
+            let bytes = encode_jpeg(baked, quality, exif)?;
             std::fs::write(&temp, &bytes).map_err(DocError::Io)
         }
         Format::Avif { crf, speed } => encode_avif(baked, &temp, crf, speed),
@@ -255,22 +396,34 @@ pub fn encode(baked: &Baked, format: Format) -> Result<Vec<u8>> {
                 .ok_or_else(|| DocError::Decode("png: buffer size mismatch".into()))?;
             img.write_to(&mut out, image::ImageFormat::Png)?;
         }
-        Format::Jpeg(quality) => {
-            // JPEG has no alpha; a transparent PNG composited onto white is
-            // what every other tool does and what people expect to see.
-            let rgb = flatten_on_white(baked);
-            let img = image::RgbImage::from_raw(baked.width, baked.height, rgb)
-                .ok_or_else(|| DocError::Decode("jpeg: buffer size mismatch".into()))?;
-            let mut encoder =
-                image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality.clamp(1, 100));
-            encoder.encode_image(&img)?;
-        }
+        Format::Jpeg(quality) => return encode_jpeg(baked, quality, None),
         Format::Avif { .. } => {
             return Err(DocError::Decode(
                 "avif is encoded through the ffmpeg CLI, not in memory".into(),
             ))
         }
     }
+    Ok(out.into_inner())
+}
+
+/// A JPEG, with `exif` (a TIFF block, `exifcarry`'s) as its APP1 when there
+/// is one. The encoder writes it straight after the JFIF APP0, where readers
+/// look for it; without one, not a byte differs from a JPEG with no EXIF.
+fn encode_jpeg(baked: &Baked, quality: u8, exif: Option<Vec<u8>>) -> Result<Vec<u8>> {
+    use image::ImageEncoder;
+    // JPEG has no alpha; a transparent PNG composited onto white is what
+    // every other tool does and what people expect to see.
+    let rgb = flatten_on_white(baked);
+    let img = image::RgbImage::from_raw(baked.width, baked.height, rgb)
+        .ok_or_else(|| DocError::Decode("jpeg: buffer size mismatch".into()))?;
+    let mut out = std::io::Cursor::new(Vec::new());
+    let mut encoder =
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality.clamp(1, 100));
+    if let Some(exif) = exif.filter(|e| !e.is_empty() && e.len() <= crate::exifcarry::MAX_TIFF) {
+        // Infallible for this encoder; a refusal would only mean no tags.
+        let _ = encoder.set_exif_metadata(exif);
+    }
+    encoder.encode_image(&img)?;
     Ok(out.into_inner())
 }
 
@@ -447,6 +600,110 @@ pub fn orient(w: u32, h: u32, rgba: &[u8], orientation: Orientation) -> (u32, u3
         }
     });
     (dw, dh, out)
+}
+
+// ── Straighten ─────────────────────────────────────────────────────────────
+
+/// The `cw × ch` rectangle at `(x, y)` of the straightened grid, resampled
+/// out of the display-oriented `w × h` picture.
+///
+/// Walked from the destination side, like [`orient`]: every output pixel
+/// centre is taken back through the turn to the point of the picture it
+/// shows, and that point is read with a **Catmull-Rom** bicubic — sixteen
+/// taps, edge-clamped, sharper than bilinear without ringing the way a
+/// windowed sinc does on a hard edge. Rows are independent, so the bands are
+/// free.
+///
+/// **Alpha is straight in the buffer and premultiplied in the filter.** A
+/// transparent pixel's colour is whatever the encoder left there, and
+/// averaging it in at full weight bleeds that colour into the edge of every
+/// opaque neighbour; weighted by its own alpha it contributes nothing, which
+/// is what transparent means. The sum is divided back out at the end. On an
+/// opaque picture the alpha is 255 at every tap and the weights sum to one,
+/// so the division takes back exactly what the multiplication put in.
+fn straighten_into(
+    w: u32,
+    h: u32,
+    rgba: &[u8],
+    turn: &crate::edit::Straighten,
+    (x, y, cw, ch): (u32, u32, u32, u32),
+) -> Vec<u8> {
+    let (cwu, chu) = (cw as usize, ch as usize);
+    let mut out = vec![0u8; cwu * chu * 4];
+    if out.is_empty() || w == 0 || h == 0 {
+        return out;
+    }
+    let (wu, hu) = (w as usize, h as usize);
+    let ((ax, ay), _) = turn.steps();
+    crate::par::for_bands(&mut out, cwu * 4, cwu * chu, |start, band| {
+        for (row, line) in band.chunks_mut(cwu * 4).enumerate() {
+            let oy = start + row;
+            // The row's first pixel centre, in the display grid, less the
+            // half pixel that turns a position into a sample coordinate; the
+            // rest of the row is steps along the turned x axis.
+            let (dx, dy) =
+                turn.to_display_f64(x as f64 + 0.5, (y as usize + oy) as f64 + 0.5);
+            let (mut fx, mut fy) = (dx - 0.5, dy - 0.5);
+            for px in line.as_chunks_mut::<4>().0 {
+                *px = catmull_rom(rgba, wu, hu, fx, fy);
+                fx += ax;
+                fy += ay;
+            }
+        }
+    });
+    out
+}
+
+/// The Catmull-Rom weights for the four taps around a sample `t` (0–1) past
+/// the second of them.
+fn catmull_rom_weights(t: f32) -> [f32; 4] {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    [
+        0.5 * (-t3 + 2.0 * t2 - t),
+        0.5 * (3.0 * t3 - 5.0 * t2 + 2.0),
+        0.5 * (-3.0 * t3 + 4.0 * t2 + t),
+        0.5 * (t3 - t2),
+    ]
+}
+
+/// One sample of the straight-alpha `w × h` buffer at `(fx, fy)`, in pixel
+/// coordinates whose integers are pixel centres.
+fn catmull_rom(rgba: &[u8], w: usize, h: usize, fx: f64, fy: f64) -> [u8; 4] {
+    let (ix, iy) = (fx.floor(), fy.floor());
+    let wx = catmull_rom_weights((fx - ix) as f32);
+    let wy = catmull_rom_weights((fy - iy) as f32);
+    let (ix, iy) = (ix as i64, iy as i64);
+    let clamp = |v: i64, n: usize| v.clamp(0, n as i64 - 1) as usize;
+    let cols = [0, 1, 2, 3].map(|i| clamp(ix - 1 + i, w));
+    let mut acc = [0f32; 4];
+    for (j, wyj) in wy.iter().enumerate() {
+        let row = clamp(iy - 1 + j as i64, h) * w;
+        // The row's four taps, alpha-weighted, then the row into the sum.
+        let mut line = [0f32; 4];
+        for (i, wxi) in wx.iter().enumerate() {
+            let p = &rgba[(row + cols[i]) * 4..(row + cols[i]) * 4 + 4];
+            let a = p[3] as f32 * wxi;
+            line[0] += p[0] as f32 * a;
+            line[1] += p[1] as f32 * a;
+            line[2] += p[2] as f32 * a;
+            line[3] += a;
+        }
+        for (s, l) in acc.iter_mut().zip(line) {
+            *s += l * wyj;
+        }
+    }
+    let alpha = acc[3];
+    if alpha <= 0.0 {
+        return [0, 0, 0, 0];
+    }
+    let channel = |v: f32| (v / alpha).round().clamp(0.0, 255.0) as u8;
+    [
+        channel(acc[0]),
+        channel(acc[1]),
+        channel(acc[2]),
+        alpha.round().clamp(0.0, 255.0) as u8,
+    ]
 }
 
 // ── Annotation rasterization ───────────────────────────────────────────────
@@ -875,7 +1132,7 @@ mod tests {
             Format::Png,
             8,
             8,
-            &canvas(8, 8, 90),
+            Source::Srgb(&canvas(8, 8, 90)),
             Orientation::Normal,
             &EditDoc::default(),
             &|| true,
@@ -902,7 +1159,7 @@ mod tests {
             Format::Png,
             8,
             8,
-            &canvas(8, 8, 250),
+            Source::Srgb(&canvas(8, 8, 250)),
             Orientation::Normal,
             &EditDoc::default(),
             &|| true,
@@ -1076,6 +1333,315 @@ mod tests {
         assert_eq!(px(&baked, 32, 32)[0], 40);
         // …as is everything outside both. (Even columns are the dark stripe.)
         assert_eq!(px(&baked, 6, 6)[0], 40);
+    }
+
+    /// The finish is step 1: the vignette frames the **crop** — found back in
+    /// source pixels through the file's tag and the edit's turn — and the
+    /// annotations are drawn over it afterwards, untouched by it.
+    #[test]
+    fn the_vignette_frames_the_crop_and_never_the_annotations() {
+        let (w, h) = (160u32, 100u32);
+        let src = canvas(w, h, 150);
+        // On screen: the tag's quarter turn with a mirror on top — 100 × 160.
+        let crop = Rect {
+            x0: 10.0,
+            y0: 20.0,
+            x1: 70.0,
+            y1: 140.0,
+        };
+        let ink = [0, 0, 255, 255];
+        let mark = AnnotOp::Rect {
+            rect: Rect {
+                x0: 20.0,
+                y0: 30.0,
+                x1: 40.0,
+                y1: 50.0,
+            },
+            style: Style {
+                color: ink,
+                width: 4.0,
+            },
+            angle: 0.0,
+        };
+        let doc = |vignette: f64| EditDoc {
+            annots: vec![mark.clone().into()],
+            crop: Some(crop),
+            orient: Orientation::FlipH,
+            grade: GradeParams {
+                exposure: 0.3,
+                ..GradeParams::default()
+            },
+            finish: crate::grade::Finish { vignette, pop: 0.0, ..Default::default() },
+            ..EditDoc::default()
+        };
+        let plain = bake(w, h, &src, Orientation::Rotate90, &doc(0.0)).unwrap();
+        let dark = bake(w, h, &src, Orientation::Rotate90, &doc(-1.0)).unwrap();
+        assert_eq!((dark.width, dark.height), (60, 120));
+
+        // The crop's centre is the vignette's centre.
+        assert_eq!(px(&dark, 30, 60), px(&plain, 30, 60));
+        // Its four corners are the frame's corners: alike, and darker.
+        let corners = [(0, 0), (59, 0), (0, 119), (59, 119)].map(|(x, y)| px(&dark, x, y));
+        for c in corners {
+            assert_eq!(c, corners[0]);
+        }
+        assert!(corners[0][0] < px(&plain, 0, 0)[0]);
+        // The rectangle's left edge is well into the falloff — two thirds of
+        // the way to the corner — and is still exactly the ink it was drawn in.
+        assert_eq!(px(&dark, 10, 20), ink);
+        assert_eq!(px(&plain, 10, 20), ink);
+        assert!(
+            px(&dark, 6, 20)[0] < px(&plain, 6, 20)[0],
+            "beside it is darker"
+        );
+    }
+
+    // ── Straighten ──────────────────────────────────────────────────────────
+
+    /// A picture with something in every pixel: a gradient both ways, a hard
+    /// edge, and some alpha, so a resample that moved anything would show.
+    fn busy(w: u32, h: u32) -> Vec<u8> {
+        let mut out = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let edge = if x * 3 > w { 200 } else { 30 };
+                out.extend_from_slice(&[
+                    (x * 255 / w.max(1)) as u8,
+                    (y * 255 / h.max(1)) as u8,
+                    edge,
+                    if (x + y) % 7 == 0 { 128 } else { 255 },
+                ]);
+            }
+        }
+        out
+    }
+
+    /// **Level, the bake is what it always was.** The pipeline before the
+    /// straighten existed, spelled out step by step — upright frame, grade,
+    /// orient, annotate, crop — and the bake of a document whose straighten
+    /// is zero agree to the byte, through a crop, a turn, a vignette and a
+    /// mark.
+    #[test]
+    fn a_level_bake_is_byte_identical_to_the_bake_before_the_straighten() {
+        let (w, h) = (90u32, 70u32);
+        let src = busy(w, h);
+        let doc = EditDoc {
+            annots: vec![AnnotOp::Rect {
+                rect: Rect {
+                    x0: 12.0,
+                    y0: 9.0,
+                    x1: 40.0,
+                    y1: 33.0,
+                },
+                style: Style {
+                    color: PALETTE[0].1,
+                    width: 3.0,
+                },
+                angle: 0.3,
+            }
+            .into()],
+            crop: Some(Rect {
+                x0: 5.4,
+                y0: 7.0,
+                x1: 61.0,
+                y1: 80.6,
+            }),
+            orient: Orientation::Rotate90,
+            grade: GradeParams {
+                exposure: 0.4,
+                contrast: 1.2,
+                ..GradeParams::default()
+            },
+            finish: crate::grade::Finish {
+                vignette: -0.6,
+                ..Default::default()
+            },
+            ..EditDoc::default()
+        };
+        let o = Orientation::FlipV.then(doc.orient);
+        let frame = crate::grade::Frame::new(w, h, o, doc.crop);
+        let graded = crate::grade::grade_still(
+            Source::Srgb(&src),
+            w,
+            h,
+            &doc.grade,
+            &doc.finish,
+            frame,
+        );
+        let (dw, dh, turned) = orient(w, h, &graded, o);
+        let drawn = rasterize(dw, dh, turned, &doc.ops_at(None)).unwrap();
+        let (x, y, cw, ch) = doc.crop.unwrap().to_pixels(dw, dh);
+        let mut want = Vec::new();
+        for row in y..y + ch {
+            let start = ((row * dw + x) * 4) as usize;
+            want.extend_from_slice(&drawn[start..start + cw as usize * 4]);
+        }
+        let got = bake(w, h, &src, Orientation::FlipV, &doc).unwrap();
+        assert_eq!((got.width, got.height), (cw, ch));
+        assert!(got.rgba == want, "a level bake moved a byte");
+        // And with no crop, the whole picture, untouched by any resample.
+        let plain = EditDoc::default();
+        assert_eq!(bake(w, h, &src, Orientation::Normal, &plain).unwrap().rgba, src);
+    }
+
+    /// The darkest row of `baked` in each column, to a fraction of a pixel —
+    /// where a dark line crosses that column.
+    fn line_through(baked: &Baked) -> Vec<(f64, f64)> {
+        let (w, h) = (baked.width, baked.height);
+        (w / 8..w - w / 8)
+            .filter_map(|x| {
+                let (mut sum, mut weight) = (0.0f64, 0.0f64);
+                for y in 0..h {
+                    let ink = 255.0 - px(baked, x, y)[0] as f64;
+                    if ink > 40.0 {
+                        sum += y as f64 * ink;
+                        weight += ink;
+                    }
+                }
+                (weight > 0.0).then(|| (x as f64, sum / weight))
+            })
+            .collect()
+    }
+
+    /// The least-squares slope of a set of points, as an angle in degrees.
+    fn slope_degrees(points: &[(f64, f64)]) -> f64 {
+        let n = points.len() as f64;
+        let (mx, my) = points
+            .iter()
+            .fold((0.0, 0.0), |(a, b), (x, y)| (a + x / n, b + y / n));
+        let (num, den) = points.iter().fold((0.0, 0.0), |(a, b), (x, y)| {
+            (a + (x - mx) * (y - my), b + (x - mx) * (x - mx))
+        });
+        (num / den).atan().to_degrees()
+    }
+
+    /// A horizon photographed at a tilt, drawn as an anti-aliased dark line
+    /// on white: measured with the level, straightened by what it measures,
+    /// and baked — it comes out level to a tenth of a degree, through a
+    /// quarter turn of the file's own as well.
+    #[test]
+    fn a_tilted_line_bakes_level() {
+        let (w, h) = (600u32, 400u32);
+        for tilt in [4.0f64, -6.5, 17.2] {
+            for file in [Orientation::Normal, Orientation::Rotate270] {
+                let (dw, dh) = file.apply_to_size(w, h);
+                // The line, on screen: through the centre, falling `tilt`
+                // degrees to the right.
+                let (s, c) = tilt.to_radians().sin_cos();
+                let mut shown = vec![0u8; (dw * dh * 4) as usize];
+                for y in 0..dh {
+                    for x in 0..dw {
+                        let (px_, py_) = (x as f64 + 0.5 - dw as f64 / 2.0, y as f64 + 0.5 - dh as f64 / 2.0);
+                        let d = (py_ * c - px_ * s).abs();
+                        let v = (255.0 * (1.0 - (-(d * d) / 4.0).exp())).round() as u8;
+                        let i = ((y * dw + x) * 4) as usize;
+                        shown[i..i + 4].copy_from_slice(&[v, v, v, 255]);
+                    }
+                }
+                // The file holds it un-turned: the inverse of the tag.
+                let (sw, sh, stored) = orient(dw, dh, &shown, file.inverse());
+                assert_eq!((sw, sh), (w, h));
+                let correction = crate::edit::level_correction(c * 100.0, s * 100.0);
+                assert!((correction + tilt).abs() <= 0.05, "{tilt}: {correction}");
+                let mut doc = EditDoc::default();
+                doc.set_straighten(correction, dw as f32, dh as f32);
+                let baked = bake(w, h, &stored, file, &doc).unwrap();
+                let angle = slope_degrees(&line_through(&baked));
+                // The level reads to a tenth, so the line is level to the
+                // rounding of the tilt to a tenth plus the measurement.
+                assert!(
+                    (angle - (tilt + correction)).abs() < 0.1,
+                    "{tilt}° {file:?}: the line baked at {angle}°"
+                );
+                assert!(angle.abs() < 0.1, "{tilt}° {file:?}: {angle}°");
+            }
+        }
+    }
+
+    /// The output is the frame — the largest rectangle of the picture's own
+    /// aspect inside the turn — and no corner of it is blank; with a crop it
+    /// is the crop, at one source pixel to one output pixel.
+    #[test]
+    fn a_straightened_bake_is_the_frame_or_the_crop_with_no_blank_corners() {
+        let (w, h) = (300u32, 200u32);
+        for deg in [3.0, -7.5, 45.0] {
+            let mut doc = EditDoc::default();
+            doc.set_straighten(deg, w as f32, h as f32);
+            let baked = bake(w, h, &canvas(w, h, 90), Orientation::Normal, &doc).unwrap();
+            let f = doc.straightening(w as f32, h as f32).frame();
+            let (_, _, fw, fh) = f.to_pixels(w, h);
+            assert_eq!((baked.width, baked.height), (fw, fh), "{deg}°");
+            // The aspect survives, to the rounding of a pixel.
+            let aspect = baked.width as f64 / baked.height as f64;
+            assert!((aspect - 1.5).abs() < 1.5 * 2.0 / baked.height as f64, "{deg}°: {aspect}");
+            for (x, y) in [(0, 0), (fw - 1, 0), (0, fh - 1), (fw - 1, fh - 1)] {
+                assert_eq!(px(&baked, x, y), [90, 90, 90, 255], "{deg}°: a blank corner at {x},{y}");
+            }
+            let crop = Rect {
+                x0: f.x0 + 10.0,
+                y0: f.y0 + 5.0,
+                x1: f.x0 + 110.0,
+                y1: f.y0 + 65.0,
+            };
+            doc.crop = Some(crop);
+            let cropped = bake(w, h, &canvas(w, h, 90), Orientation::Normal, &doc).unwrap();
+            assert_eq!((cropped.width, cropped.height), (100, 60), "{deg}°");
+        }
+    }
+
+    /// A transparent pixel's colour is not the picture's: it must not bleed
+    /// into the opaque edge next to it when the two are resampled together.
+    #[test]
+    fn a_straighten_does_not_bleed_the_colour_of_transparent_pixels() {
+        let (w, h) = (120u32, 80u32);
+        let mut src = Vec::new();
+        for _ in 0..h {
+            for x in 0..w {
+                // Left: invisible red. Right: opaque blue.
+                src.extend_from_slice(&if x < w / 2 { [255, 0, 0, 0] } else { [0, 0, 255, 255] });
+            }
+        }
+        let mut doc = EditDoc::default();
+        doc.set_straighten(9.0, w as f32, h as f32);
+        let baked = bake(w, h, &src, Orientation::Normal, &doc).unwrap();
+        let mut edge = 0;
+        for p in baked.rgba.as_chunks::<4>().0 {
+            if p[3] > 0 {
+                assert!(p[0] <= 1, "red bled into {p:?}");
+            }
+            edge += (p[3] > 0 && p[3] < 255) as usize;
+        }
+        assert!(edge > 0, "the edge was resampled");
+    }
+
+    /// A mark is drawn in the straightened grid and lands in the output at
+    /// its place less the frame's origin — upright, over the turned picture.
+    #[test]
+    fn a_mark_on_a_straightened_picture_lands_where_it_was_drawn() {
+        let (w, h) = (300u32, 200u32);
+        let mut doc = EditDoc::default();
+        doc.set_straighten(-5.0, w as f32, h as f32);
+        let f = doc.straightening(w as f32, h as f32).frame();
+        let ink = [0, 0, 255, 255];
+        doc.annots.push(
+            AnnotOp::Highlight {
+                rect: Rect {
+                    x0: 100.0,
+                    y0: 80.0,
+                    x1: 140.0,
+                    y1: 120.0,
+                },
+                color: ink,
+                angle: 0.0,
+            }
+            .into(),
+        );
+        let baked = bake(w, h, &canvas(w, h, 255), Orientation::Normal, &doc).unwrap();
+        let (x0, y0, _, _) = f.to_pixels(w, h);
+        let inside = px(&baked, 120 - x0, 100 - y0);
+        let outside = px(&baked, 90 - x0, 100 - y0);
+        assert!(inside[2] > inside[0], "the mark is not where it was drawn: {inside:?}");
+        assert_eq!(outside, [255, 255, 255, 255]);
     }
 
     /// The video bake's entry point: annotating a *region* of the picture must
@@ -1561,6 +2127,177 @@ mod tests {
         }
     }
 
+    /// The save `s` makes of a camera's file, from either kind of source the
+    /// camera writes: its JPEG (an APP1 to rebuild) and its RAW (an IFD0 that
+    /// points at sensor data). Either way the new JPEG says what took the
+    /// picture and where, says it is upright and the size it is, and has no
+    /// maker note or thumbnail — read back off disk by the decoder's reader.
+    #[test]
+    fn a_jpeg_saved_from_a_camera_file_carries_its_exif() {
+        use crate::exifcarry::tests::{camera_jpeg, camera_tiff};
+        let dir = tempfile::tempdir().unwrap();
+        let edit = EditDoc {
+            crop: Some(Rect {
+                x0: 0.0,
+                y0: 0.0,
+                x1: 20.0,
+                y1: 10.0,
+            }),
+            ..EditDoc::default()
+        };
+        for (name, bytes) in [
+            ("camera.jpg", camera_jpeg(40, 30)),
+            ("camera.nef", camera_tiff()),
+        ] {
+            let source = dir.path().join(name);
+            std::fs::write(&source, &bytes).unwrap();
+            let dest = dir.path().join(format!("{name}-v1.jpg"));
+            save_cancellable_with_exif(
+                &dest,
+                Format::Jpeg(JPEG_DEFAULT_QUALITY),
+                40,
+                30,
+                Source::Srgb(&canvas(40, 30, 90)),
+                Orientation::Rotate90,
+                &edit,
+                &source,
+                &|| false,
+            )
+            .unwrap();
+
+            let out = std::fs::read(&dest).unwrap();
+            // SOI, the encoder's JFIF APP0, then the Exif APP1.
+            assert_eq!(&out[..4], b"\xFF\xD8\xFF\xE0", "{name}");
+            let app1 = 4 + u16::from_be_bytes([out[4], out[5]]) as usize;
+            assert_eq!(&out[app1..app1 + 2], b"\xFF\xE1", "{name}");
+            assert_eq!(&out[app1 + 4..app1 + 10], b"Exif\0\0", "{name}");
+
+            let exif = exif::Reader::new()
+                .read_from_container(&mut std::io::BufReader::new(
+                    std::fs::File::open(&dest).unwrap(),
+                ))
+                .unwrap();
+            let get = |tag| exif.get_field(tag, exif::In::PRIMARY).map(|f| &f.value);
+            let text = |tag| match get(tag) {
+                Some(exif::Value::Ascii(v)) => Some(v[0].clone()),
+                _ => None,
+            };
+            let uint = |tag| get(tag).and_then(|v| v.get_uint(0));
+            assert_eq!(
+                text(exif::Tag::Model).as_deref(),
+                Some(&b"Canon EOS 60D"[..]),
+                "{name}"
+            );
+            assert_eq!(
+                text(exif::Tag::LensModel).as_deref(),
+                Some(&b"EF50mm f/1.8 II"[..])
+            );
+            assert_eq!(
+                text(exif::Tag::Software).as_deref(),
+                Some(&b"delightviewer"[..])
+            );
+            assert_eq!(
+                uint(exif::Tag::PhotographicSensitivity),
+                Some(100),
+                "{name}"
+            );
+            assert!(get(exif::Tag::FNumber).is_some(), "{name}");
+            assert!(get(exif::Tag::GPSLatitude).is_some(), "{name}");
+            assert_eq!(uint(exif::Tag::Orientation), Some(1), "{name}");
+            assert_eq!(uint(exif::Tag::ColorSpace), Some(1), "{name}");
+            // The saved size: the crop of the turned picture.
+            assert_eq!(uint(exif::Tag::PixelXDimension), Some(20), "{name}");
+            assert_eq!(uint(exif::Tag::PixelYDimension), Some(10), "{name}");
+            assert!(get(exif::Tag::MakerNote).is_none(), "{name}");
+            assert!(get(exif::Tag::BodySerialNumber).is_none(), "{name}");
+            assert!(
+                exif.fields().all(|f| f.ifd_num == exif::In::PRIMARY),
+                "{name}: IFD1"
+            );
+            assert_eq!(
+                crate::still::read_orientation(&dest),
+                Some(Orientation::Normal),
+                "{name}"
+            );
+            let img = image::open(&dest).unwrap();
+            assert_eq!((img.width(), img.height()), (20, 10), "{name}");
+        }
+    }
+
+    /// Where there is nothing to carry, nothing changes: a source with no
+    /// EXIF, one that is not there at all, and any PNG save land the very
+    /// bytes the save without a source path writes.
+    #[test]
+    fn a_save_with_nothing_to_carry_is_byte_identical() {
+        use crate::exifcarry::tests::camera_jpeg;
+        let dir = tempfile::tempdir().unwrap();
+        let baked = Baked {
+            width: 12,
+            height: 9,
+            rgba: canvas(12, 9, 140),
+        };
+        let plain_png = dir.path().join("plain.png");
+        std::fs::write(&plain_png, encode(&baked, Format::Png).unwrap()).unwrap();
+        let plain_jpg = dir.path().join("plain.jpg");
+        std::fs::write(&plain_jpg, encode(&baked, Format::Jpeg(80)).unwrap()).unwrap();
+        let camera = dir.path().join("camera.jpg");
+        std::fs::write(&camera, camera_jpeg(12, 9)).unwrap();
+        let missing = dir.path().join("gone.jpg");
+
+        let jpeg = Format::Jpeg(JPEG_DEFAULT_QUALITY);
+        for (source, format) in [
+            (&plain_png, jpeg),
+            (&plain_jpg, jpeg),
+            (&missing, jpeg),
+            (&camera, Format::Png),
+        ] {
+            let without = dir.path().join("without");
+            let with = dir.path().join("with");
+            write(&without, &baked, format).unwrap();
+            write_cancellable_with_exif(&with, &baked, format, source, &|| false).unwrap();
+            assert!(
+                std::fs::read(&without).unwrap() == std::fs::read(&with).unwrap(),
+                "{} as {format:?} changed the file",
+                source.display()
+            );
+        }
+    }
+
+    /// A source whose EXIF is broken — cut off inside its APP1, garbage
+    /// behind a TIFF header, an empty file — saves anyway.
+    #[test]
+    fn a_broken_source_exif_never_blocks_the_save() {
+        use crate::exifcarry::tests::camera_jpeg;
+        let dir = tempfile::tempdir().unwrap();
+        let camera = camera_jpeg(12, 9);
+        let mut garbage = b"II*\0\x08\0\0\0\xFF\xFF".to_vec();
+        garbage.extend([0xEE; 64]);
+        for (name, bytes) in [
+            ("cut.jpg", camera[..200].to_vec()),
+            ("garbage.tif", garbage),
+            ("empty.jpg", Vec::new()),
+        ] {
+            let source = dir.path().join(name);
+            std::fs::write(&source, &bytes).unwrap();
+            let dest = dir.path().join(format!("{name}-v1.jpg"));
+            let baked = Baked {
+                width: 12,
+                height: 9,
+                rgba: canvas(12, 9, 140),
+            };
+            write_cancellable_with_exif(
+                &dest,
+                &baked,
+                Format::Jpeg(JPEG_DEFAULT_QUALITY),
+                &source,
+                &|| false,
+            )
+            .unwrap();
+            let img = image::open(&dest).unwrap();
+            assert_eq!((img.width(), img.height()), (12, 9), "{name}");
+        }
+    }
+
     #[test]
     fn jpeg_encodes_at_its_quality_and_flattens_alpha() {
         let baked = Baked {
@@ -1596,12 +2333,76 @@ mod tests {
         // the lossless answer, and the one every one of these files can be
         // turned into without asking a question. Save-as still offers jpeg and
         // avif, because that is a question somebody asked for.
-        for name in [
-            "a.jxl", "a.exr", "a.hdr", "shot.dng", "shot.CR2", "shot.cr3", "shot.nef", "shot.arw",
-            "shot.raf", "shot.orf", "shot.rw2", "shot.pef", "shot.srw",
-        ] {
+        for name in ["a.jxl", "a.exr", "a.hdr"] {
             assert_eq!(Format::same_as(Path::new(name)), Format::Png, "{name}");
         }
+        // A camera RAW is a photograph, and saves as the JPEG the camera
+        // would have written — in any case of extension.
+        for name in [
+            "shot.dng", "shot.CR2", "shot.cr2", "shot.cr3", "shot.nef", "shot.arw", "shot.raf",
+            "shot.orf", "shot.rw2", "shot.pef", "shot.SRW",
+        ] {
+            assert_eq!(
+                Format::same_as(Path::new(name)),
+                Format::Jpeg(JPEG_DEFAULT_QUALITY),
+                "{name}"
+            );
+        }
+    }
+
+    /// A developed RAW bakes from its camera data. Untouched, that is the
+    /// neutral develop turned upright; graded, it is the RAW pipeline's
+    /// answer, not the sRGB one's over the neutral develop — the two differ,
+    /// and only the first is what the preview shows.
+    #[test]
+    fn a_raw_bakes_from_its_camera_data() {
+        use crate::rawdev::{self, tests::synthetic};
+        let raw = synthetic(40, 30, Orientation::Rotate90);
+        let neutral = rawdev::develop_neutral(&raw);
+        let (w, h) = (raw.width, raw.height);
+
+        let plain = bake_source(
+            w,
+            h,
+            Source::Raw(&raw),
+            raw.orientation,
+            &EditDoc::default(),
+        )
+        .unwrap();
+        let (ow, oh, upright) = orient(w, h, &neutral, raw.orientation);
+        assert_eq!((plain.width, plain.height, &plain.rgba), (ow, oh, &upright));
+
+        let edit = EditDoc {
+            grade: GradeParams {
+                temperature: 1.5,
+                exposure: 0.4,
+                ..GradeParams::default()
+            },
+            ..EditDoc::default()
+        };
+        let developed = bake_source(w, h, Source::Raw(&raw), raw.orientation, &edit).unwrap();
+        let over_neutral = bake(w, h, &neutral, raw.orientation, &edit).unwrap();
+        assert_eq!((developed.width, developed.height), (ow, oh));
+        assert_ne!(developed.rgba, over_neutral.rgba);
+
+        // The RAW is the picture the caller says it is, or nothing is baked.
+        assert!(bake_source(w + 1, h, Source::Raw(&raw), raw.orientation, &edit).is_err());
+    }
+
+    /// What `s` writes from a camera's CR2 when the camera's own JPEG sits
+    /// beside it under the same name, in either case: a versioned name, which
+    /// neither of them can ever be.
+    #[test]
+    fn saving_a_raw_never_lands_on_the_cameras_jpeg() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["IMG_1.CR2", "IMG_1.jpg", "IMG_1.JPG"] {
+            std::fs::write(dir.path().join(name), b"").unwrap();
+        }
+        let source = dir.path().join("IMG_1.CR2");
+        let format = Format::same_as(&source);
+        let dest = crate::naming::next_versioned_for(&source, format.ext(), &[]);
+        assert_eq!(dest, dir.path().join("IMG_1-v1.jpg"));
+        assert!(!dest.exists());
     }
 
     #[test]

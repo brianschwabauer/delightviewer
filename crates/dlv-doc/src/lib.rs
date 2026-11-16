@@ -56,8 +56,11 @@
 
 pub mod animated;
 pub mod animsave;
+pub mod batch;
 pub mod classify;
+pub mod cr2;
 pub mod edit;
+pub mod exifcarry;
 pub mod form;
 pub mod gcode;
 pub mod grade;
@@ -69,10 +72,12 @@ pub(crate) mod par;
 pub mod pdfsave;
 pub mod printpdf;
 pub mod raw;
+pub mod rawdev;
 pub mod save;
 pub mod signature;
 pub mod siblings;
 pub mod still;
+pub mod store;
 pub mod svgsave;
 pub mod trim;
 pub mod vector;

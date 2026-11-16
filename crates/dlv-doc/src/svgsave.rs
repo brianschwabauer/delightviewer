@@ -785,7 +785,7 @@ pub fn export_image(
         format,
         w,
         h,
-        &rgba,
+        crate::save::Source::Srgb(&rgba),
         crate::still::Orientation::Normal,
         &baked,
         cancelled,

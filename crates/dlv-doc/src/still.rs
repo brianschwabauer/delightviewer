@@ -231,7 +231,10 @@ pub fn decode_still(path: &Path) -> Result<Still> {
     // A RAW is the one family whose orientation does not come from the file
     // the viewer was handed: the pixels are the *preview's*, so the tag that
     // governs them is the preview's own (`raw::Preview::orientation`, which is
-    // where the double-apply this could have been is settled).
+    // where the double-apply this could have been is settled). The preview is
+    // what a RAW is *viewed* as; edit mode puts a develop of the sensor data
+    // in its place where `rawdev` can make one, and that happens above this
+    // function, not in it.
     let (width, height, rgba, orientation) = match family {
         Family::Png | Family::Jpeg | Family::Webp | Family::Gif | Family::Bmp | Family::Tiff => {
             with(decode_with_image_crate(path)?, read_orientation(path))

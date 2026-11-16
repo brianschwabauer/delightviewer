@@ -14,7 +14,7 @@
 //! it rasterizes anything (§6 M4: "the saved file should look as displayed") —
 //! it is also the grid of the file that comes out.
 
-use crate::grade::GradeParams;
+use crate::grade::{Finish, GradeParams};
 use crate::still::Orientation;
 
 /// A point in display-oriented source pixels.
@@ -178,6 +178,188 @@ impl Reorient {
             true => turned % full,
             false => turned,
         }
+    }
+}
+
+// ── Straighten ─────────────────────────────────────────────────────────────
+
+/// The furthest a picture is straightened, either way, in degrees. Past it a
+/// line is nearer plumb than level, and turning to it is a quarter turn's job
+/// ([`Orientation`]), not a straighten's.
+pub const STRAIGHTEN_MAX: f64 = 45.0;
+
+/// The straightened picture's grid, as the arithmetic needs it: the display
+/// grid turned by `degrees` about its own centre (positive = clockwise on
+/// screen), and the **frame** — the largest rectangle with the grid's own
+/// aspect, centred, that lies wholly inside the turned picture.
+///
+/// **The straightened grid is the coordinate space.** It is the display grid's
+/// size, its centre is the display grid's centre, and every mark and the crop
+/// are stored in it — axis-aligned, at the source's own pixel scale. The frame
+/// is the part of it the turned picture covers everywhere, so a crop held
+/// inside the frame can never reach a blank corner. At zero the frame is the
+/// whole grid and the map is the identity, which is what keeps every edit made
+/// before this existed exactly what it was.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Straighten {
+    pub degrees: f64,
+    /// The display grid, which is also the straightened grid.
+    pub w: f64,
+    pub h: f64,
+    cos: f64,
+    sin: f64,
+}
+
+impl Straighten {
+    pub fn new(degrees: f64, w: f32, h: f32) -> Straighten {
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        Straighten {
+            degrees,
+            w: w.max(1.0) as f64,
+            h: h.max(1.0) as f64,
+            cos,
+            sin,
+        }
+    }
+
+    pub fn is_identity(&self) -> bool {
+        self.degrees == 0.0
+    }
+
+    /// The frame's size as a fraction of the grid's: `1 / cover_scale` of the
+    /// grid against itself — `min(w / (w·c + h·s), h / (w·s + h·c))`, the scale
+    /// at which the turned picture still covers a frame of its own aspect.
+    pub fn scale(&self) -> f64 {
+        if self.is_identity() {
+            return 1.0;
+        }
+        1.0 / dv_core::framing::cover_scale(self.w, self.h, self.w, self.h, self.degrees)
+    }
+
+    /// The frame, in the straightened grid. Exactly the whole grid at zero —
+    /// not a float that rounds to it — so an unstraightened crop compares
+    /// equal to the bounds it was dragged out of.
+    pub fn frame(&self) -> Rect {
+        if self.is_identity() {
+            return Rect::from_size(self.w as f32, self.h as f32);
+        }
+        let s = self.scale();
+        let (fw, fh) = (self.w * s, self.h * s);
+        let (x0, y0) = ((self.w - fw) / 2.0, (self.h - fh) / 2.0);
+        Rect {
+            x0: x0 as f32,
+            y0: y0 as f32,
+            x1: (x0 + fw) as f32,
+            y1: (y0 + fh) as f32,
+        }
+    }
+
+    /// The display-grid point a straightened-grid point shows — the way a
+    /// sample is fetched, and the way a click is taken back to the picture.
+    pub fn to_display(&self, p: Point) -> Point {
+        let (x, y) = self.to_display_f64(p.x as f64, p.y as f64);
+        Point::new(x as f32, y as f32)
+    }
+
+    /// [`Straighten::to_display`] in `f64`, for the resampler, which walks
+    /// tens of millions of these and must not lose a pixel to `f32` across a
+    /// 5000-pixel grid.
+    pub fn to_display_f64(&self, x: f64, y: f64) -> (f64, f64) {
+        let (cx, cy) = (self.w / 2.0, self.h / 2.0);
+        let (dx, dy) = (x - cx, y - cy);
+        (
+            cx + dx * self.cos + dy * self.sin,
+            cy - dx * self.sin + dy * self.cos,
+        )
+    }
+
+    /// Where a display-grid point lands once the picture is turned: the
+    /// inverse of [`Straighten::to_display`].
+    pub fn to_straight(&self, p: Point) -> Point {
+        let (cx, cy) = (self.w / 2.0, self.h / 2.0);
+        let (dx, dy) = (p.x as f64 - cx, p.y as f64 - cy);
+        Point::new(
+            (cx + dx * self.cos - dy * self.sin) as f32,
+            (cy + dx * self.sin + dy * self.cos) as f32,
+        )
+    }
+
+    /// How far one step along each axis of the straightened grid moves in the
+    /// display grid: `(c, −s)` along x and `(s, c)` along y. The resampler
+    /// walks a row with these rather than mapping every pixel afresh.
+    pub fn steps(&self) -> ((f64, f64), (f64, f64)) {
+        ((self.cos, -self.sin), (self.sin, self.cos))
+    }
+}
+
+/// `r`, which sits somewhere in `from`, moved to the same place in `to`: the
+/// same fraction of the way across and down, the same fraction of the width
+/// and height. What a crop does when the frame it was drawn in grows or
+/// shrinks under a change of angle — it scales with the frame, so it can never
+/// be left pointing at a corner the picture no longer covers.
+pub fn refit(r: Rect, from: Rect, to: Rect) -> Rect {
+    if from == to {
+        return r;
+    }
+    // The whole frame is the whole frame, exactly — not a product that rounds
+    // a hair inside it and reads as a crop.
+    if r == from {
+        return to;
+    }
+    let kx = to.width() / from.width().max(1e-6);
+    let ky = to.height() / from.height().max(1e-6);
+    Rect {
+        x0: to.x0 + (r.x0 - from.x0) * kx,
+        y0: to.y0 + (r.y0 - from.y0) * ky,
+        x1: to.x0 + (r.x1 - from.x0) * kx,
+        y1: to.y0 + (r.y1 - from.y0) * ky,
+    }
+    .clamped_to(to)
+}
+
+/// An angle held to [`STRAIGHTEN_MAX`] either way and to the tenth of a
+/// degree every control here works in — the ruler, the keys and the level all
+/// land on the same grid of values, so two ways of getting to 2.9° compare
+/// equal.
+pub fn straighten_clamped(degrees: f64) -> f64 {
+    if !degrees.is_finite() {
+        return 0.0;
+    }
+    let d = (degrees.clamp(-STRAIGHTEN_MAX, STRAIGHTEN_MAX) * 10.0).round() / 10.0;
+    // Never a negative zero: it compares equal, but it prints as "-0.0".
+    if d == 0.0 {
+        0.0
+    } else {
+        d
+    }
+}
+
+/// The turn that makes a line drawn from `(0, 0)` to `(dx, dy)` level or
+/// plumb, whichever is the smaller turn — showandtour's `straightenAngle`.
+///
+/// The line is measured on screen, y down. A line has no direction, so the
+/// angle is folded into (−90°, 90°]; past 45° either way it was meant to be
+/// vertical, and the correction is taken against the vertical instead. The
+/// result is in this module's convention — positive turns the picture
+/// clockwise — and to the tenth of a degree.
+pub fn level_correction(dx: f64, dy: f64) -> f64 {
+    if dx == 0.0 && dy == 0.0 {
+        return 0.0;
+    }
+    let a = -dy.atan2(dx).to_degrees();
+    let a = ((a + 90.0) % 180.0 + 180.0) % 180.0 - 90.0;
+    let a = if a > 45.0 {
+        a - 90.0
+    } else if a < -45.0 {
+        a + 90.0
+    } else {
+        a
+    };
+    let a = (a * 10.0).round() / 10.0;
+    if a == 0.0 {
+        0.0
+    } else {
+        a
     }
 }
 
@@ -997,7 +1179,24 @@ pub struct EditDoc {
     /// applying a rotation rewrites them ([`EditDoc::reorient`]) rather than
     /// leaving them where they were.
     pub orient: Orientation,
+    /// The free-angle turn on top of `orient`, in degrees, within
+    /// ±[`STRAIGHTEN_MAX`]; positive is clockwise as seen on screen. Only a
+    /// still ever sets it.
+    ///
+    /// Like `orient`, it is the coordinate space rather than a layer: the
+    /// annots and the crop are in the **straightened** grid ([`Straighten`]),
+    /// the crop sits inside its frame, and no crop at all means the frame.
+    /// Unlike `orient` it does not rewrite the marks when it changes — the
+    /// grid keeps its size and its centre, so a mark stays where it was on the
+    /// screen and turns with the picture under it — but it does carry the
+    /// crop along ([`EditDoc::set_straighten`]).
+    pub straighten: f64,
     pub grade: GradeParams,
+    /// The vignette and pop — a still's two finishing controls, kept apart
+    /// from `grade` because `GradeParams` is delightvideo's and a clip has no
+    /// use for either. Only a still ever moves them; everything else leaves
+    /// them at the identity, exactly as a still leaves `trim` empty.
+    pub finish: Finish,
     /// In/out points in source microseconds (§6 M5's `i`/`o`). `None` = the
     /// whole clip. Stored as marked, not normalized: `crate::trim` sorts and
     /// clamps them against the real duration, which the document does not know.
@@ -1019,7 +1218,9 @@ impl EditDoc {
             && self.fills.is_empty()
             && self.crop.is_none()
             && self.orient == Orientation::Normal
+            && self.straighten == 0.0
             && self.grade.is_identity()
+            && self.finish.is_identity()
             && self.trim.is_none()
             && self.cuts.is_empty()
             && self.gain_db == 0.0
@@ -1089,6 +1290,39 @@ impl EditDoc {
         if let Some(crop) = &mut self.crop {
             *crop = map.rect(*crop);
         }
+        // The straighten rides through a quarter turn untouched — the turned
+        // grid is the old one turned, and turns commute — and a mirror runs
+        // it the other way. The frame's scale is the same either way (it
+        // depends on |angle| and on the grid's aspect only up to a swap), so
+        // the crop the map just carried is still inside the frame.
+        if delta.mirrored() && self.straighten != 0.0 {
+            self.straighten = -self.straighten;
+        }
+    }
+
+    /// The straightened grid for a display grid of `w × h` — see
+    /// [`Straighten`].
+    pub fn straightening(&self, w: f32, h: f32) -> Straighten {
+        Straighten::new(self.straighten, w, h)
+    }
+
+    /// Turn the picture to `degrees` ([`straighten_clamped`]) on a display
+    /// grid of `w × h`, carrying the crop along: it keeps its place and its
+    /// size **within the frame** ([`refit`]), so it grows and shrinks with
+    /// the frame and never points at a corner the turned picture leaves blank.
+    /// The marks keep their coordinates, which is what makes them turn with
+    /// the picture.
+    pub fn set_straighten(&mut self, degrees: f64, w: f32, h: f32) {
+        let next = straighten_clamped(degrees);
+        if next == self.straighten {
+            return;
+        }
+        let from = self.straightening(w, h).frame();
+        let to = Straighten::new(next, w, h).frame();
+        if let Some(crop) = &mut self.crop {
+            *crop = refit(*crop, from, to);
+        }
+        self.straighten = next;
     }
 
     /// The gain as a linear multiplier — what a mixer wants, and what ffmpeg's
@@ -1121,7 +1355,12 @@ impl EditDoc {
             (deg, false) => parts.push(format!("{deg}° rotation")),
             (deg, true) => parts.push(format!("{deg}° rotation, flip")),
         }
-        if !self.grade.is_identity() {
+        if self.straighten != 0.0 {
+            parts.push(format!("{:+.1}° straighten", self.straighten));
+        }
+        // The vignette and pop are rows of the grade panel, so they are the
+        // grade as far as anybody reading the toast is concerned.
+        if !self.grade.is_identity() || !self.finish.is_identity() {
             parts.push("grade".to_string());
         }
         if self.trim.is_some() {
@@ -1193,10 +1432,12 @@ impl EditDoc {
         out
     }
 
-    /// The crop, or the whole `w × h` picture when there is none.
+    /// The crop, or — when there is none — the frame of the `w × h` display
+    /// grid, which is the whole picture unless it has been straightened. What
+    /// a save writes, either way.
     pub fn crop_or_full(&self, w: u32, h: u32) -> Rect {
         self.crop
-            .unwrap_or_else(|| Rect::from_size(w as f32, h as f32))
+            .unwrap_or_else(|| self.straightening(w as f32, h as f32).frame())
     }
 }
 
@@ -1812,6 +2053,21 @@ mod tests {
         doc.grade.exposure = 0.5;
         assert!(!doc.is_clean());
         assert_eq!(doc.summary(), "grade");
+        // A vignette alone is an edit too, and the toast calls it the grade it
+        // sits in the panel of.
+        let mut finished = EditDoc::default();
+        finished.finish.vignette = -0.4;
+        assert!(!finished.is_clean());
+        assert_eq!(finished.summary(), "grade");
+        // So is one band of the mixer, or the detail moved off its default.
+        let mut mixed = EditDoc::default();
+        mixed.finish.mixer.bands[3].sat = 0.2;
+        assert!(!mixed.is_clean());
+        assert_eq!(mixed.summary(), "grade");
+        let mut sharper = EditDoc::default();
+        sharper.finish.sharpen = 0.5;
+        assert!(!sharper.is_clean());
+        assert_eq!(sharper.summary(), "grade");
         doc.crop = Some(Rect::from_size(10.0, 10.0));
         doc.annots.push(
             AnnotOp::Rect {
@@ -2097,5 +2353,201 @@ mod tests {
         assert_eq!(doc.summary(), "90° rotation");
         doc.reorient(Orientation::FlipH, 10.0, 10.0);
         assert!(doc.summary().contains("flip"), "{}", doc.summary());
+    }
+
+    // ── Straighten ──────────────────────────────────────────────────────────
+
+    fn close(a: f32, b: f32, tol: f32) -> bool {
+        (a - b).abs() <= tol
+    }
+
+    /// The frame is the closed form — `min(w / (w·c + h·s), h / (w·s + h·c))`
+    /// of the grid, centred — for either aspect and either sign, and exactly
+    /// the whole grid at zero.
+    #[test]
+    fn the_frame_is_the_largest_same_aspect_rectangle_inside_the_turn() {
+        for (w, h) in [(6000.0f32, 4000.0f32), (4000.0, 6000.0), (500.0, 500.0), (1920.0, 300.0)] {
+            assert_eq!(Straighten::new(0.0, w, h).frame(), Rect::from_size(w, h));
+            for deg in [0.1f64, 3.0, -7.5, 20.0, 45.0, -45.0] {
+                let t = Straighten::new(deg, w, h);
+                let (s, c) = deg.abs().to_radians().sin_cos();
+                let (wd, hd) = (w as f64, h as f64);
+                let want = (wd / (wd * c + hd * s)).min(hd / (wd * s + hd * c));
+                assert!((t.scale() - want).abs() < 1e-9, "{w}×{h} at {deg}°");
+                let f = t.frame();
+                assert!(close(f.width(), (wd * want) as f32, 0.01));
+                assert!(close(f.height(), (hd * want) as f32, 0.01));
+                assert!(close(f.center().x, w / 2.0, 0.01) && close(f.center().y, h / 2.0, 0.01));
+                // Inside the turned picture: every corner of the frame, taken
+                // back to the display grid, is on the picture.
+                for p in [
+                    Point::new(f.x0, f.y0),
+                    Point::new(f.x1, f.y0),
+                    Point::new(f.x1, f.y1),
+                    Point::new(f.x0, f.y1),
+                ] {
+                    let d = t.to_display(p);
+                    let slack = 0.01;
+                    assert!(
+                        d.x >= -slack && d.y >= -slack && d.x <= w + slack && d.y <= h + slack,
+                        "{w}×{h} at {deg}°: {p:?} shows {d:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The two maps are each other's inverse, at any angle; and positive is
+    /// clockwise on screen: the top-right of the picture moves down.
+    #[test]
+    fn the_straightened_grid_and_the_display_grid_map_both_ways() {
+        for deg in [0.0, 1.3, -7.5, 45.0, -33.3] {
+            let t = Straighten::new(deg, 600.0, 400.0);
+            for p in [Point::new(0.0, 0.0), Point::new(600.0, 400.0), Point::new(123.4, 321.0)] {
+                let back = t.to_display(t.to_straight(p));
+                assert!(close(back.x, p.x, 1e-3) && close(back.y, p.y, 1e-3), "{deg}: {p:?}");
+            }
+        }
+        let t = Straighten::new(10.0, 600.0, 400.0);
+        let corner = t.to_straight(Point::new(600.0, 0.0));
+        assert!(corner.y > 0.0, "a clockwise turn lifts the top-right corner: {corner:?}");
+        assert_eq!(t.to_straight(Point::new(300.0, 200.0)), Point::new(300.0, 200.0));
+    }
+
+    /// A crop keeps its place and size within the frame as the angle changes
+    /// — it scales with the frame — and comes back exactly when the angle
+    /// does. Marks keep their coordinates.
+    #[test]
+    fn a_crop_keeps_its_place_in_the_frame_across_an_angle_change() {
+        let (w, h) = (600.0f32, 400.0f32);
+        let crop = Rect {
+            x0: 60.0,
+            y0: 40.0,
+            x1: 360.0,
+            y1: 240.0,
+        };
+        let arrow = AnnotOp::Arrow {
+            from: Point::new(10.0, 20.0),
+            to: Point::new(300.0, 200.0),
+            style: Style::default(),
+        };
+        let mut doc = EditDoc {
+            crop: Some(crop),
+            annots: vec![Annot::always(arrow.clone())],
+            ..EditDoc::default()
+        };
+        let fraction = |doc: &EditDoc| {
+            let f = doc.straightening(w, h).frame();
+            let c = doc.crop.expect("crop");
+            [
+                (c.x0 - f.x0) / f.width(),
+                (c.y0 - f.y0) / f.height(),
+                c.width() / f.width(),
+                c.height() / f.height(),
+            ]
+        };
+        let before = fraction(&doc);
+        for deg in [5.0, -12.3, 45.0] {
+            doc.set_straighten(deg, w, h);
+            assert_eq!(doc.straighten, deg);
+            let after = fraction(&doc);
+            for (a, b) in before.iter().zip(after) {
+                assert!(close(*a, b, 1e-4), "{deg}°: {before:?} vs {after:?}");
+            }
+            let f = doc.straightening(w, h).frame();
+            let c = doc.crop.expect("crop");
+            assert!(c.x0 >= f.x0 && c.y0 >= f.y0 && c.x1 <= f.x1 && c.y1 <= f.y1, "{c:?} {f:?}");
+        }
+        assert_eq!(doc.annots[0].op, arrow, "a mark is not moved by an angle");
+        doc.set_straighten(0.0, w, h);
+        let back = doc.crop.expect("crop");
+        for (a, b) in [(back.x0, crop.x0), (back.y0, crop.y0), (back.x1, crop.x1), (back.y1, crop.y1)] {
+            assert!(close(a, b, 0.01), "{back:?} vs {crop:?}");
+        }
+        assert!(doc.straighten == 0.0 && doc.crop.is_some());
+    }
+
+    /// Held to ±45° and to tenths; a straighten is an edit, named as one, and
+    /// a straighten taken back to zero is a clean document again.
+    #[test]
+    fn a_straighten_is_clamped_counted_and_named() {
+        let mut doc = EditDoc::default();
+        doc.set_straighten(60.0, 100.0, 100.0);
+        assert_eq!(doc.straighten, 45.0);
+        doc.set_straighten(-2.94, 100.0, 100.0);
+        assert_eq!(doc.straighten, -2.9);
+        assert!(!doc.is_clean());
+        assert_eq!(doc.summary(), "-2.9° straighten");
+        doc.set_straighten(0.04, 100.0, 100.0);
+        assert!(doc.is_clean());
+        assert_eq!(straighten_clamped(f64::NAN), 0.0);
+        assert!(straighten_clamped(-0.01).is_sign_positive(), "no negative zero");
+        assert_eq!(doc.crop_or_full(100, 50), Rect::from_size(100.0, 50.0));
+        doc.set_straighten(10.0, 100.0, 50.0);
+        assert_eq!(doc.crop_or_full(100, 50), doc.straightening(100.0, 50.0).frame());
+    }
+
+    /// A quarter turn leaves the angle alone and a mirror runs it the other
+    /// way; the crop maps the way it always has and stays inside the frame.
+    #[test]
+    fn a_mirror_negates_the_straighten_and_a_turn_keeps_it() {
+        let (w, h) = (600.0f32, 400.0f32);
+        let mut doc = EditDoc::default();
+        doc.set_straighten(4.5, w, h);
+        doc.crop = Some(doc.straightening(w, h).frame());
+        doc.reorient(Orientation::Rotate90, w, h);
+        assert_eq!(doc.straighten, 4.5);
+        let f = doc.straightening(h, w).frame();
+        let c = doc.crop.expect("crop");
+        for (a, b) in [(c.x0, f.x0), (c.y0, f.y0), (c.x1, f.x1), (c.y1, f.y1)] {
+            assert!(close(a, b, 0.01), "the frame turned into another frame: {c:?} vs {f:?}");
+        }
+        doc.reorient(Orientation::FlipH, h, w);
+        assert_eq!(doc.straighten, -4.5);
+        doc.reorient(Orientation::Transpose, h, w);
+        assert_eq!(doc.straighten, 4.5);
+    }
+
+    /// A display point under a turn and a mirror shows the same picture
+    /// point after the mirror as before it: straightening by `θ` and then
+    /// mirroring is mirroring and then straightening by `−θ`.
+    #[test]
+    fn a_mirrored_straighten_shows_the_same_picture() {
+        let (w, h) = (300.0f32, 200.0f32);
+        let a = Straighten::new(7.0, w, h);
+        let b = Straighten::new(-7.0, w, h);
+        let mirror = |p: Point| Point::new(w - p.x, p.y);
+        let p = Point::new(40.0, 150.0);
+        let before = a.to_display(p);
+        let after = b.to_display(mirror(p));
+        assert!(close(mirror(before).x, after.x, 1e-3) && close(before.y, after.y, 1e-3));
+    }
+
+    /// showandtour's cases: a line that falls 5 in 100 to the right wants a
+    /// turn of 2.9° anticlockwise, and a nearly vertical one leaning the other
+    /// way wants 2.9° clockwise — it was meant to be plumb.
+    #[test]
+    fn a_drawn_line_folds_to_the_smaller_of_level_and_plumb() {
+        assert_eq!(level_correction(100.0, 5.0), -2.9);
+        assert_eq!(level_correction(5.0, 100.0), 2.9);
+        // Direction does not matter: a line is the same line drawn backwards.
+        assert_eq!(level_correction(-100.0, -5.0), -2.9);
+        assert_eq!(level_correction(-5.0, -100.0), 2.9);
+        assert_eq!(level_correction(100.0, 0.0), 0.0);
+        assert_eq!(level_correction(0.0, 100.0), 0.0);
+        assert_eq!(level_correction(0.0, 0.0), 0.0);
+        // 45° is the edge: it is taken as level, and the turn is the most
+        // there is.
+        assert_eq!(level_correction(100.0, -100.0).abs(), 45.0);
+        // The level is drawn on a picture that is already turned, so its
+        // correction is **added** to the angle, not put in its place.
+        let mut doc = EditDoc::default();
+        doc.set_straighten(3.0, 600.0, 400.0);
+        let next = doc.straighten + level_correction(100.0, 5.0);
+        doc.set_straighten(next, 600.0, 400.0);
+        assert_eq!(doc.straighten, 0.1);
+        doc.set_straighten(40.0, 600.0, 400.0);
+        doc.set_straighten(doc.straighten + level_correction(5.0, 100.0) * 3.0, 600.0, 400.0);
+        assert_eq!(doc.straighten, 45.0, "clamped");
     }
 }

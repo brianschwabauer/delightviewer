@@ -55,6 +55,11 @@ resvg = { version = "0.48", default-features = false, features = [
 # already builds this exact version through fontdb, so naming it costs no new
 # compilation, exactly as `png` and `miniz_oxide` above do.
 ttf-parser = "0.25"
+# The edits kept beside the viewer rather than the picture (`store.rs`), as
+# JSON. Already in the build through dv-core, so naming them costs no new
+# compilation.
+serde.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 tempfile = "3"

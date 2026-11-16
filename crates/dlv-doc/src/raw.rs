@@ -7,7 +7,9 @@
 //! platform shows. Demosaicing the sensor data is declined (§6 M10) — it is a
 //! different program, and one that would need a colour pipeline, a white
 //! balance and half a second per file to disagree with the camera about what
-//! the picture looks like.
+//! the picture looks like. (That program now exists for Canon CR2 alone, in
+//! [`crate::cr2`] and [`crate::rawdev`], and edit mode runs it when it is
+//! asked to grade one; viewing a RAW is still this module's quick look.)
 //!
 //! **Hand-rolled, no libraw** (§6 M10), because what is actually needed is a
 //! TIFF directory walk, a box walk and one fixed header — three small parsers
@@ -30,7 +32,9 @@
 //! the bytes at it are checked for a JPEG's `FF D8 FF` before anything is
 //! decoded — a RAW is a container full of offsets, and one that is not a
 //! preview must fail as "no preview here" rather than as a decode error over
-//! whatever it did point at.
+//! whatever it did point at. A JPEG whose frame header is the lossless `SOF3`
+//! is not a preview either: it is the sensor data, which CR2 and DNG store
+//! that way, and it is always the largest JPEG in the file.
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -109,6 +113,12 @@ impl Preview {
 /// [`DocError::Refused`] when the file parses but holds no preview — that is a
 /// fact about the file worth saying in words, not a decode failure.
 pub fn preview(path: &Path) -> Result<Preview> {
+    // Asked before the open, not after: opening a FIFO that nobody is writing
+    // to blocks inside `open` itself, and a `.cr2` that is not a file at all
+    // has no preview to offer.
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(no_preview(path));
+    }
     let mut file = File::open(path)?;
     let len = file.metadata()?.len();
     let head = read_at(&mut file, 0, 128.min(len as usize))?;
@@ -137,8 +147,8 @@ pub fn preview(path: &Path) -> Result<Preview> {
 /// it to show.
 fn no_preview(path: &Path) -> DocError {
     DocError::Refused(format!(
-        "{}: a camera RAW with no embedded preview — delightviewer shows the \
-         camera's own preview and does not develop the sensor data",
+        "{}: a camera RAW with no embedded preview — delightviewer shows a \
+         RAW by the camera's own preview, and this one has none",
         path.display()
     ))
 }
@@ -535,16 +545,79 @@ fn past_end(at: u64, span: u64, end: u64) -> bool {
     at.checked_add(span).is_none_or(|stop| stop > end)
 }
 
-/// Is there a JPEG of `span` bytes at `offset`, inside a file of `len`?
+/// Is there a JPEG *picture* of `span` bytes at `offset`, inside a file of
+/// `len`?
 ///
-/// Both halves matter. The bounds check is what makes every offset in this
-/// module safe to act on; the `FF D8 FF` is what stops a tag that points at
-/// sensor data from being handed to a decoder as if it were a picture.
+/// Three checks, and each one matters. The bounds check is what makes every
+/// offset in this module safe to act on; the `FF D8 FF` is what stops a tag
+/// that points at sensor data from being handed to a decoder as if it were a
+/// picture; and the frame header is what stops the sensor data that *is* a
+/// JPEG. A CR2 (and a DNG) stores its mosaic as a lossless JPEG — ITU T.81
+/// process 14, `SOF3` — in a single strip that starts `FF D8 FF` like any
+/// other and is by far the largest one in the file, so without this the
+/// "largest wins" rule picks the sensor and the preview fails to decode.
 fn is_jpeg_at(file: &mut File, offset: u64, span: u64, len: u64) -> Result<bool> {
     if span < 4 || past_end(offset, span, len) {
         return Ok(false);
     }
-    Ok(read_at(file, offset, 3)? == [0xff, 0xd8, 0xff])
+    if read_at(file, offset, 3)? != [0xff, 0xd8, 0xff] {
+        return Ok(false);
+    }
+    Ok(first_frame_marker(file, offset, span)? != Some(SOF3))
+}
+
+/// The lossless (Huffman) frame header: what a RAW's sensor stream starts
+/// with, and what no preview does.
+const SOF3: u8 = 0xc3;
+
+/// How many marker segments the walk to the frame header reads. A camera's
+/// JPEG has a handful before it — an APP1, the tables — and a stream with more
+/// than this is answered as "no frame header found", which keeps it a
+/// candidate exactly as it was before the walk existed.
+const MAX_SEGMENTS: usize = 64;
+
+/// The marker of the first frame header (`SOF0`…`SOF15`) in the JPEG at
+/// `offset`, by walking its marker segments from the start-of-image.
+///
+/// `None` when the walk cannot say — a scan or an end-of-image before any
+/// frame header, a malformed segment, or too many segments — and the caller
+/// treats that as "not lossless", which is what it assumed before it asked.
+fn first_frame_marker(file: &mut File, offset: u64, span: u64) -> Result<Option<u8>> {
+    let end = offset.saturating_add(span);
+    let mut at = offset.saturating_add(2);
+    for _ in 0..MAX_SEGMENTS {
+        if past_end(at, 4, end) {
+            return Ok(None);
+        }
+        let head = read_at(file, at, 4)?;
+        if head[0] != 0xff {
+            return Ok(None);
+        }
+        match head[1] {
+            // A fill byte before the marker proper.
+            0xff => {
+                at += 1;
+                continue;
+            }
+            // Every SOFn — 0xC4, 0xC8 and 0xCC share the range and are the
+            // Huffman table, a reserved code and the arithmetic table.
+            m @ 0xc0..=0xcf if !matches!(m, 0xc4 | 0xc8 | 0xcc) => return Ok(Some(m)),
+            // The markers that stand alone, with no length after them.
+            0x01 | 0xd0..=0xd8 => {
+                at += 2;
+                continue;
+            }
+            // A scan or the end of the image with no frame header first.
+            0xd9 | 0xda => return Ok(None),
+            _ => {}
+        }
+        let length = u16::from_be_bytes([head[2], head[3]]) as u64;
+        if length < 2 {
+            return Ok(None);
+        }
+        at = at.saturating_add(2 + length);
+    }
+    Ok(None)
 }
 
 fn read_at(file: &mut File, offset: u64, span: usize) -> Result<Vec<u8>> {
@@ -788,6 +861,77 @@ pub(crate) mod tests {
         assert_eq!(found.jpeg, big, "the SubIFD's strip preview is the big one");
         let decoded = image::load_from_memory(&found.jpeg).expect("decode");
         assert_eq!((decoded.width(), decoded.height()), (120, 80));
+    }
+
+    /// A lossless JPEG of `len` bytes, the shape a CR2's sensor strip has: the
+    /// start-of-image, a Huffman table, then an `SOF3` frame header — and
+    /// nothing a decoder could make a picture of.
+    fn lossless(len: usize) -> Vec<u8> {
+        let mut out = vec![0xff, 0xd8];
+        // DHT, a token one: its length, then two bytes of table.
+        out.extend_from_slice(&[0xff, 0xc4, 0x00, 0x04, 0x00, 0x00]);
+        // SOF3: 14 bits, 8 × 4, two components.
+        out.extend_from_slice(&[
+            0xff, 0xc3, 0x00, 0x0e, 0x0e, 0x00, 0x08, 0x00, 0x04, 0x02, 0x01, 0x11, 0x00, 0x02,
+            0x11, 0x00,
+        ]);
+        out.resize(len, 0x5a);
+        out
+    }
+
+    /// **The CR2 shape**: the sensor stream is a JPEG-compressed single strip,
+    /// starts `FF D8 FF`, and is far larger than the camera's picture. It is
+    /// not a preview, and "largest wins" must pass over it to the picture.
+    #[test]
+    fn a_lossless_sensor_strip_is_not_a_preview() {
+        let picture = jpeg(120, 80);
+        let sensor = lossless(picture.len() * 20);
+        assert_eq!(&sensor[..3], &[0xff, 0xd8, 0xff], "it looks like a JPEG");
+        let (_dir, path) = written("shot.cr2", &tiff_raw(1, &sensor, &picture));
+        let found = preview(&path).expect("preview");
+        assert_eq!(found.jpeg, picture, "the picture, not the sensor");
+
+        // A baseline JPEG's frame header is found past its tables and an APP
+        // segment, so a real preview is never mistaken for the sensor.
+        for (name, bytes) in [
+            ("plain.jpg", picture.clone()),
+            ("tagged.jpg", jpeg_with_orientation(40, 30, 6)),
+        ] {
+            let (_dir, path) = written(name, &bytes);
+            let mut f = File::open(&path).expect("open");
+            assert_eq!(
+                first_frame_marker(&mut f, 0, bytes.len() as u64).expect("walk"),
+                Some(0xc0),
+                "{name}"
+            );
+        }
+
+        // With only the sensor in the file, there is no preview at all.
+        let (_dir3, path3) = written("bare.cr2", &tiff_raw(1, &sensor, &[]));
+        assert!(matches!(
+            preview(&path3).expect_err("no preview"),
+            DocError::Refused(_)
+        ));
+    }
+
+    /// Real CR2s (`DLV_RAW_DIR`): the still a RAW decodes to is the camera's
+    /// own full-size picture — the sensor's active area, exactly — and not a
+    /// failure to decode the lossless sensor strip.
+    #[test]
+    #[ignore = "needs DLV_RAW_DIR"]
+    fn a_real_cr2_shows_the_cameras_picture() {
+        for path in crate::cr2::tests::real_files() {
+            let still =
+                crate::decode_still(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            let cr2 = crate::cr2::read(&path).expect("read");
+            assert_eq!(
+                (still.width, still.height),
+                (cr2.active.width, cr2.active.height),
+                "{}",
+                path.display()
+            );
+            assert_eq!(still.orientation, cr2.orientation, "{}", path.display());
+        }
     }
 
     /// The container's orientation is used when the preview has none of its
