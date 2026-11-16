@@ -47,9 +47,11 @@ use egui::{Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Stroke, S
 use dlv_doc::edit::{StrokeSize, PALETTE};
 use dlv_doc::Orientation;
 
+use crate::command::Command;
 use crate::edit::{EditState, Media, Tool};
 
 use super::hover::{pressed_rect, Hovers};
+use super::tooltip::{self, Shortcut};
 use super::{card, key_font, mix, text_width, text_width_in, ACCENT, MARGIN, TEXT, TEXT_DIM};
 
 const HEIGHT: f32 = 42.0;
@@ -171,13 +173,6 @@ const SIG_REMOVE_W: f32 = SIG_REMOVE + ROW_PAD * 2.0;
 /// and on a first run the only row there is.
 pub const ADOPT_ROW: &str = "Adopt a new signature…";
 
-/// The hover tooltip: what the strip stopped printing on every button.
-const TIP_FONT: f32 = 11.0;
-const TIP_KEY_FONT: f32 = 10.0;
-const TIP_PAD: f32 = 7.0;
-const TIP_H: f32 = 22.0;
-/// Between a tooltip's name and the key after it.
-const TIP_GAP: f32 = 8.0;
 
 /// The keys a document has that are not *tools* — they do something once
 /// rather than arming the pointer, except for the grade, which is a mode like
@@ -1140,16 +1135,6 @@ pub fn covers(layout: &Layout, pos: Pos2) -> bool {
         || layout.save_menu_rect.is_some_and(|m| m.contains(pos))
 }
 
-/// The accent inset that says "edit mode" without being read.
-pub fn draw_border(painter: &Painter, area: Rect) {
-    painter.rect_stroke(
-        area.shrink(1.0),
-        CornerRadius::ZERO,
-        Stroke::new(2.0, Color32::from_rgba_unmultiplied(126, 178, 255, 90)),
-        StrokeKind::Inside,
-    );
-}
-
 pub fn draw(painter: &Painter, layout: &Layout, state: &EditState, hovers: &Hovers) {
     card(painter, layout.rect);
 
@@ -1307,23 +1292,22 @@ pub fn draw(painter: &Painter, layout: &Layout, state: &EditState, hovers: &Hove
         caret(painter, face.center(), state.save_menu_open);
     }
 
-    // The tooltip and the caption want the same strip of air under the bar, and
-    // the tooltip is the more specific answer — so it takes it, and the caption
-    // stands down while the pointer is on a button. Not drawn at all while a
-    // dropdown is open: the menu is already spelling out names and keys, in the
-    // same place this would land.
+    // Every button's tip, through the app's one tooltip (`ui::tooltip`), so
+    // a sweep along the strip shows each in turn at once. None while a
+    // dropdown is open: the menu is already spelling out names and keys, in
+    // the same place a tip would land.
     let menu_open = state.stroke_menu_open
         || state.shape_menu_open
         || state.crop_menu_open
         || state.signature_menu_open
         || state.save_menu_open;
-    let tip = match menu_open {
-        true => None,
-        false => hovers.hottest().and_then(|(hit, warmth)| {
-            let (name, key) = tip_for(hit, state)?;
-            Some((anchor_of(layout, hit)?, name, key, warmth))
-        }),
-    };
+    if !menu_open {
+        for hit in tip_targets(layout) {
+            if let (Some((name, key)), Some(rect)) = (tip_for(hit, state), target_of(layout, hit)) {
+                tooltip::target(painter.ctx(), ("editbar", hit), rect, name, key);
+            }
+        }
+    }
 
     // There is no caption under the strip. It named the active tool and its
     // stroke size — both of which are the *lit button* and the *lit dot* two
@@ -1596,12 +1580,6 @@ pub fn draw(painter: &Painter, layout: &Layout, state: &EditState, hovers: &Hove
         }
     }
 
-    // The tooltip last of all, over everything: it is the strip's answer to
-    // "what is this", and an answer another control could cover would be worse
-    // than none.
-    if let Some((anchor, name, key, warmth)) = tip {
-        tooltip(painter, layout.rect, anchor, &name, key, warmth);
-    }
 }
 
 /// What a control's tooltip says: its name, and the key that reaches it.
@@ -1609,12 +1587,14 @@ pub fn draw(painter: &Painter, layout: &Layout, state: &EditState, hovers: &Hove
 /// `None` for the controls that already say it themselves — a menu row is a
 /// name and a key printed in full, and hanging a tooltip off one would be the
 /// app reading its own list back.
-fn tip_for(hit: Hit, state: &EditState) -> Option<(String, &'static str)> {
+fn tip_for(hit: Hit, state: &EditState) -> Option<(String, Shortcut)> {
+    let key = |c: Command| Shortcut::Command(c);
+    let text = |s: &str| Shortcut::Text(s.to_string());
     Some(match hit {
         // The hand is two tools in one — it moves the *picture*, and it picks
         // an annotation back up (`edit::annotate::select`). The tooltip is
         // where anyone finds out the second half exists.
-        Hit::Tool(Tool::Pan) => ("select / pan".to_string(), "v"),
+        Hit::Tool(Tool::Pan) => ("select / pan".to_string(), key(Command::ToolPan)),
         // The signature slot says *which* signature it would place, since the
         // picture on the button is a pen and not the name.
         Hit::Tool(Tool::Signature) => (
@@ -1622,27 +1602,27 @@ fn tip_for(hit: Hit, state: &EditState) -> Option<(String, &'static str)> {
                 Some(sig) => format!("sign · {}", sig.label),
                 None => "adopt a signature".to_string(),
             },
-            "n",
+            key(Command::ToolSignature),
         ),
-        Hit::Tool(tool) => (tool.label().to_string(), tool.key()),
-        Hit::ShapeMenu => ("shapes".to_string(), "hold"),
+        Hit::Tool(tool) => (tool.label().to_string(), key(tool_command(tool))),
+        Hit::ShapeMenu => ("shapes".to_string(), text("hold")),
         // Named for what is *behind* it rather than for the crop in front of
         // it: the button already says crop, and what the caret adds is the
         // turn — which is the half nobody would guess is there.
-        Hit::CropMenu => ("rotate & flip".to_string(), "hold"),
-        Hit::SignatureMenu => ("signatures".to_string(), "hold"),
+        Hit::CropMenu => ("rotate & flip".to_string(), text("hold")),
+        Hit::SignatureMenu => ("signatures".to_string(), text("hold")),
         // The one place these names and keys are written down, now that the
         // buttons no longer wear their letters.
-        Hit::Action(Action::Grade) => ("grade".to_string(), "g"),
-        Hit::Action(Action::SetIn) => ("set in point".to_string(), "i"),
-        Hit::Action(Action::SetOut) => ("set out point".to_string(), "o"),
+        Hit::Action(Action::Grade) => ("grade".to_string(), key(Command::GradePanel)),
+        Hit::Action(Action::SetIn) => ("set in point".to_string(), key(Command::SetIn)),
+        Hit::Action(Action::SetOut) => ("set out point".to_string(), key(Command::SetOut)),
         // One button, both keys: it starts a cut with no mark down and ends
         // it with one, so the tooltip teaches whichever key is next.
         Hit::Action(Action::Cut) => match state.pending_cut {
-            Some(_) => ("end the cut".to_string(), "'"),
-            None => ("start a cut".to_string(), ";"),
+            Some(_) => ("end the cut".to_string(), key(Command::CutEnd)),
+            None => ("start a cut".to_string(), key(Command::CutStart)),
         },
-        Hit::Chip => ("leave edit mode".to_string(), "Tab"),
+        Hit::Chip => ("leave edit mode".to_string(), key(Command::ToggleEdit)),
         // One button, three settings — so the tip is the sentence the button
         // is a picture of, and carries both families of key.
         Hit::Stroke => (
@@ -1655,9 +1635,9 @@ fn tip_for(hit: Hit, state: &EditState) -> Option<(String, &'static str)> {
                     false => String::new(),
                 }
             ),
-            "1-9 +/-",
+            text("1–9 · + −"),
         ),
-        Hit::Size(size) => (format!("{} stroke", size.name()), "+ / −"),
+        Hit::Size(size) => (format!("{} stroke", size.name()), text("+ −")),
         // The one control with no key: it sets a *number*, and the strip has
         // no spare pair of keys that would not shadow the transport. Both of
         // its gestures are in the tip, because neither is discoverable from a
@@ -1667,10 +1647,10 @@ fn tip_for(hit: Hit, state: &EditState) -> Option<(String, &'static str)> {
                 "new annotations last {} · click to type",
                 duration_label(state.annot_duration_us)
             ),
-            "drag",
+            text("drag"),
         ),
-        Hit::Save => ("save a new version".to_string(), "s"),
-        Hit::SaveMenu => ("more actions".to_string(), "hold"),
+        Hit::Save => ("save a new version".to_string(), key(Command::Save)),
+        Hit::SaveMenu => ("more actions".to_string(), text("hold")),
         // The page number carries its own tooltip, above itself, because it
         // is nowhere near this strip (`ui::pagejump::tooltip`).
         Hit::Color(_)
@@ -1721,52 +1701,44 @@ fn anchor_of(layout: &Layout, hit: Hit) -> Option<Rect> {
     }
 }
 
-/// One tooltip, under the strip, fading with the hover that owns it.
-fn tooltip(painter: &Painter, strip: Rect, anchor: Rect, name: &str, key: &str, warmth: f32) {
-    let alpha = warmth.clamp(0.0, 1.0);
-    if alpha <= 0.02 {
-        return;
+/// The rect a control's tip answers over: the control itself — for a split
+/// slot's caret, the caret alone, since its icon half is a control with a tip
+/// of its own.
+fn target_of(layout: &Layout, hit: Hit) -> Option<Rect> {
+    match hit {
+        Hit::ShapeMenu => layout.shape.map(|(_, caret)| caret),
+        Hit::SignatureMenu => layout.signature.map(|(_, caret)| caret),
+        Hit::CropMenu => layout.crop.map(|(_, caret)| caret),
+        _ => anchor_of(layout, hit),
     }
-    let name_w = text_width(painter, name, TIP_FONT);
-    let key_w = if key.is_empty() {
-        0.0
-    } else {
-        text_width_in(painter, key, key_font(TIP_KEY_FONT)) + TIP_GAP
-    };
-    let width = name_w + key_w + TIP_PAD * 2.0;
-    let rect = Rect::from_min_size(
-        egui::pos2(anchor.center().x - width / 2.0, strip.bottom() + 6.0),
-        Vec2::new(width, TIP_H),
-    );
-    let fade = |c: Color32| {
-        Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (c.a() as f32 * alpha) as u8)
-    };
-    painter.rect_filled(
-        rect,
-        CornerRadius::same(5),
-        fade(Color32::from_rgba_unmultiplied(24, 24, 30, 244)),
-    );
-    painter.rect_stroke(
-        rect,
-        CornerRadius::same(5),
-        Stroke::new(1.0, fade(Color32::from_rgba_unmultiplied(58, 58, 70, 255))),
-        StrokeKind::Inside,
-    );
-    painter.text(
-        egui::pos2(rect.left() + TIP_PAD, rect.center().y),
-        Align2::LEFT_CENTER,
-        name,
-        FontId::proportional(TIP_FONT),
-        fade(TEXT),
-    );
-    if !key.is_empty() {
-        painter.text(
-            egui::pos2(rect.right() - TIP_PAD, rect.center().y),
-            Align2::RIGHT_CENTER,
-            key,
-            key_font(TIP_KEY_FONT),
-            fade(Color32::from_rgb(140, 168, 210)),
-        );
+}
+
+/// Every control on the strip that can have a tip.
+fn tip_targets(layout: &Layout) -> Vec<Hit> {
+    let mut out = vec![Hit::Chip, Hit::Save, Hit::SaveMenu];
+    out.extend(layout.tools.iter().map(|(t, _)| Hit::Tool(*t)));
+    out.extend(layout.actions.iter().map(|(a, _)| Hit::Action(*a)));
+    out.extend(layout.stroke.map(|_| Hit::Stroke));
+    out.extend(layout.shape.map(|_| Hit::ShapeMenu));
+    out.extend(layout.signature.map(|_| Hit::SignatureMenu));
+    out.extend(layout.crop.map(|_| Hit::CropMenu));
+    out
+}
+
+/// The command a tool's key runs, for the tip to read its key off the live
+/// keymap.
+fn tool_command(tool: Tool) -> Command {
+    match tool {
+        Tool::Pan => Command::ToolPan,
+        Tool::Arrow => Command::ToolArrow,
+        Tool::Box => Command::ToolBox,
+        Tool::Ellipse => Command::ToolEllipse,
+        Tool::Highlight => Command::ToolHighlight,
+        Tool::Pen => Command::ToolPen,
+        Tool::Text => Command::ToolText,
+        Tool::Signature => Command::ToolSignature,
+        Tool::Pixelate => Command::ToolPixelate,
+        Tool::Crop => Command::ToolCrop,
     }
 }
 
@@ -2728,7 +2700,7 @@ mod tests {
         // says "adopt one" when there is none.
         let (name, key) = tip_for(Hit::Tool(Tool::Signature), &state).expect("a tooltip");
         assert!(name.contains("Brian Schwabauer"), "{name}");
-        assert_eq!(key, "n");
+        assert_eq!(key, Shortcut::Command(Command::ToolSignature));
         let bare = EditState::new(Path::new("/tmp/x.pdf"), Media::Document);
         let (name, _) = tip_for(Hit::Tool(Tool::Signature), &bare).expect("a tooltip");
         assert!(name.contains("adopt"), "{name}");
@@ -2929,36 +2901,10 @@ mod tests {
         });
     }
 
-    /// A shortcut is drawn monospace and must be *measured* monospace, or every
-    /// box sized around one comes out too narrow and the key prints over what is
-    /// to its left — which is exactly what "small stroke" and "+ / −" did.
+    /// The strip draws with a button hovered, and says which of its controls
+    /// have a tip — every one of them, to the shared tooltip.
     #[test]
-    fn a_shortcut_is_measured_in_the_font_it_is_drawn_in() {
-        let ctx = egui::Context::default();
-        let _ = ctx.run_ui(Default::default(), |ui| {
-            let p = ui.painter();
-            for key in ["+ / −", "Ctrl+E", "1 – 9", "Tab"] {
-                let mono = text_width_in(p, key, key_font(TIP_KEY_FONT));
-                let prop = text_width(p, key, TIP_KEY_FONT);
-                assert!(
-                    mono >= prop,
-                    "{key}: monospace {mono} is not the wider measure ({prop})"
-                );
-                // The tooltip's own arithmetic: name, gap, key, padding either
-                // side — and the key has to start clear of the name.
-                let name = "small stroke";
-                let width = text_width(p, name, TIP_FONT) + mono + TIP_GAP + TIP_PAD * 2.0;
-                let name_end = TIP_PAD + text_width(p, name, TIP_FONT);
-                let key_start = width - TIP_PAD - mono;
-                assert!(key_start >= name_end, "{key}: {key_start} < {name_end}");
-            }
-        });
-    }
-
-    /// The tooltip draws, and the caption stands down for it — they want the
-    /// same strip of air under the bar.
-    #[test]
-    fn the_tooltip_takes_the_captions_place() {
+    fn the_strip_registers_its_tips() {
         let ctx = egui::Context::default();
         let _ = ctx.run_ui(Default::default(), |ui| {
             let state = EditState::new(Path::new("/tmp/x.png"), Media::Still);
@@ -2966,7 +2912,6 @@ mod tests {
             let layout = super::layout(area, &state, ui.painter());
             let mut hovers = Hovers::new();
             hovers.tick(Some(Hit::Tool(Tool::Crop)), None, std::time::Instant::now());
-            assert_eq!(hovers.hottest(), Some((Hit::Tool(Tool::Crop), 1.0)));
             draw(ui.painter(), &layout, &state, &hovers);
         });
     }
@@ -3074,7 +3019,7 @@ mod tests {
         // advertises neither.
         let (name, key) = tip_for(Hit::Duration, &state).expect("a tooltip");
         assert!(name.contains("5 s") && name.contains("type"), "{name}");
-        assert_eq!(key, "drag");
+        assert_eq!(key, Shortcut::Text("drag".to_string()));
         assert_eq!(anchor_of(&layout, Hit::Duration), Some(control));
     }
 

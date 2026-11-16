@@ -334,6 +334,14 @@ pub fn draw(
     }
     // Painted, not typed: egui's default font has no ▶ or ❙❙ and draws tofu.
     draw_state_glyph(painter, glyph_centre, state.playing, a(TEXT, 1.0), press);
+    let label = if state.playing { "pause" } else { "play" };
+    crate::ui::tooltip::target(
+        painter.ctx(),
+        "transport-play",
+        glyph_rect,
+        label,
+        crate::command::Command::PlayPause,
+    );
 
     let elapsed = timecode(state.position_us);
     let total = timecode(state.duration_us);
@@ -368,6 +376,13 @@ pub fn draw(
     // later. Same slot, same accent, same rule as the mute beside it.
     if state.looping {
         loop_glyph(painter, badge_box(right, mid), a(ACCENT, 1.0));
+        crate::ui::tooltip::target(
+            painter.ctx(),
+            "transport-loop",
+            badge_box(right, mid),
+            "looping",
+            crate::command::Command::ToggleLoop,
+        );
         right -= BADGE + GAP;
     }
     let boosted = state.volume > 1.001;
@@ -375,6 +390,13 @@ pub fn draw(
         // Muted outranks the level: a level is what you would hear, and while
         // it is muted you would hear none of it.
         mute_glyph(painter, badge_box(right, mid), a(ACCENT, 1.0));
+        crate::ui::tooltip::target(
+            painter.ctx(),
+            "transport-mute",
+            badge_box(right, mid),
+            "muted",
+            crate::command::Command::Mute,
+        );
         right -= BADGE + GAP;
     } else if state.volume < 0.999 || boosted {
         // A *number* is still a number — a percentage has no picture, and the

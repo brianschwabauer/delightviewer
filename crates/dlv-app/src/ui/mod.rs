@@ -30,6 +30,7 @@ pub mod histogram;
 pub mod hover;
 pub mod info;
 pub mod links;
+pub mod loupe;
 pub mod menu;
 pub mod pagejump;
 pub mod printdialog;
@@ -38,6 +39,7 @@ pub mod saveas;
 pub mod signature;
 pub mod slider;
 pub mod toast;
+pub mod tooltip;
 pub mod transport;
 pub mod waveform;
 

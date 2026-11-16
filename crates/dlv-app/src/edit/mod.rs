@@ -935,6 +935,11 @@ impl EditState {
             self.close_menus();
             return true;
         }
+        // The crop band's ratio menu (and its field, should a script reach
+        // here past the field's own keyboard) is a dropdown like those.
+        if self.crop.as_mut().is_some_and(crop::CropState::close_aspect_ui) {
+            return true;
+        }
         // **Text is always committed.** Esc leaves the field, it does not
         // throw away what was typed in it: the keystroke people reach for to
         // *stop typing* must not be the one that loses the sentence. Nothing

@@ -160,7 +160,7 @@ fn sections(keymap: &Keymap, query: &str) -> Vec<(Category, Vec<Row>)> {
                 continue;
             }
             palette_shown = true;
-            ("1 – 9".to_string(), "Colour palette")
+            ("1 – 9".to_string(), "Colour palette, or a crop ratio")
         } else {
             (binding, cmd.title())
         };
@@ -531,6 +531,14 @@ mod tests {
             Command::PickWhite,
             Command::CopyLook,
             Command::PasteLook,
+            Command::GradeCompare,
+            Command::GradeSectionPrev,
+            Command::GradeSectionNext,
+            Command::GradeFirst,
+            Command::GradeLast,
+            Command::GradeType,
+            Command::GradeReset,
+            Command::GradeResetRow,
         ] {
             let key = km.binding_label(cmd).expect("bound");
             assert!(
@@ -541,9 +549,29 @@ mod tests {
         }
     }
 
+    /// The compare is taught on `\`, held or tapped, and Space is on the
+    /// sheet once, as what it is everywhere: play, or how it is shown.
+    #[test]
+    fn the_compare_is_listed_on_backslash_and_space_is_not_a_compare() {
+        let km = Keymap::default_bindings();
+        let rows: Vec<Row> = sections(&km, "")
+            .into_iter()
+            .flat_map(|(_, rows)| rows)
+            .collect();
+        assert!(rows
+            .iter()
+            .any(|(k, t, _)| k == "\\" && *t == Command::GradeCompare.title()));
+        let space: Vec<&str> = rows
+            .iter()
+            .filter(|(k, _, _)| k == "Space")
+            .map(|(_, t, _)| *t)
+            .collect();
+        assert_eq!(space, vec![Command::CycleDisplay.title()]);
+    }
+
     /// The straighten's keys are on the sheet, under the keys that reach
-    /// them — the level, and the angle a tenth (or with Shift a whole) degree
-    /// at a time — and the frame steps they shadow in the crop tool are still
+    /// them — the level, the angle or keystone a step (or with Shift ten) at
+    /// a time, and the selector that picks which — and the frame steps they shadow in the crop tool are still
     /// there under their own.
     #[test]
     fn the_straighten_keys_are_listed() {
@@ -556,8 +584,14 @@ mod tests {
             (Command::Level, "\\"),
             (Command::StraightenLess, ","),
             (Command::StraightenMore, "."),
+            // …and what they move: the turn or a keystone, cycled.
+            (Command::StraightenAxis, "/"),
             (Command::StepBack, ","),
             (Command::StepForward, "."),
+            // …and the crop's aspect lock beside them, and its reset, which
+            // is `0`'s meaning while the tool is in hand.
+            (Command::CropLock, "X"),
+            (Command::ResetEdits, "0"),
         ] {
             assert!(
                 rows.iter().any(|(k, t, _)| k == key && *t == cmd.title()),

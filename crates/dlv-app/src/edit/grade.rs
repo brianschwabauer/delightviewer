@@ -136,9 +136,11 @@ struct Uniforms {
     finish: vec4<f32>,
     // The vignette's frame in source pixels: centre, then half extents.
     frame: vec4<f32>,
-    // Its turn — the cosine and sine of the angle its own x axis makes with
-    // the source's, (1, 0) unless the picture is straightened.
+    // Its map (`grade::FrameWarp`): a 2×2 `L`, row-major — the turn
+    // (c, s, −s, c) unless the picture is keystoned — and the perspective
+    // row `g` in xy, zero unless it is.
     frame_turn: vec4<f32>,
+    frame_warp: vec4<f32>,
     // The pop map: width, height, samples per axis, blur radius.
     map: vec4<u32>,
     weights: array<vec4<f32>, 5>,
@@ -259,46 +261,85 @@ fn expose(decoded: vec3<f32>) -> vec3<f32> {
     return max(lin, vec3<f32>(0.0));
 }
 
-// The RAW tone curve, `W · x^C / (x^C + K^C)`, clamped. Black is answered
-// without the `pow`, which is not defined at zero everywhere.
+// How much of a RAW pixel's colour the reconstruction invented
+// (`rawdev::invented`), from the alpha sample it keeps it in.
+fn invented_at(p: vec2<i32>) -> f32 {
+    let q = clamp(p, vec2<i32>(0), vec2<i32>(source_size()) - vec2<i32>(1));
+    return 1.0 - f32(textureLoad(raw_src, q, 0).a) * (1.0 / 65535.0);
+}
+
+// `rawdev::TONE_KNEE`, `TONE_KNEE_Y`, `TONE_KNEE_D`, `TONE_SHOULDER`: where
+// the tone curve leaves the fitted curve, its value and slope there, and the
+// shoulder's reach.
+const TONE_KNEE = 0.463509;
+const TONE_KNEE_Y = 0.5225216;
+const TONE_KNEE_D = 0.9143972;
+const TONE_SHOULDER = 0.5686437;
+// `rawdev::SCENE_WHITE`, `REVEAL_FULL`, `CLIPPED_FROM`.
+const SCENE_WHITE = 1.8;
+const REVEAL_FULL = 0.5;
+const CLIPPED_FROM = 0.95;
+
+// The RAW tone curve (`rawdev::tone`): the fitted `W · x^C / (x^C + K^C)` up
+// to the knee, the shoulder's hyperbola above it, clamped. Black is
+// answered without the `pow`, which is not defined at zero everywhere.
 fn tone(x: vec3<f32>) -> vec3<f32> {
     let xc = pow(max(x, vec3<f32>(1e-20)), vec3<f32>(u.tone.y));
-    let t = u.tone.w * xc / (xc + vec3<f32>(u.tone.z));
-    return clamp(select(t, vec3<f32>(0.0), x <= vec3<f32>(0.0)), vec3<f32>(0.0), vec3<f32>(1.0));
+    let t = select(u.tone.w * xc / (xc + vec3<f32>(u.tone.z)), vec3<f32>(0.0), x <= vec3<f32>(0.0));
+    let k = x - TONE_KNEE;
+    let s = TONE_KNEE_Y + TONE_KNEE_D * k / (1.0 + TONE_KNEE_D * k / TONE_SHOULDER);
+    return clamp(select(t, s, x > vec3<f32>(TONE_KNEE)), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+// The highlight recovery on exposed light (`rawdev`'s `recovered`).
+fn recovered(e: vec3<f32>) -> vec3<f32> {
+    if (u.raw_develop.y > 0.0) {
+        let k = u.raw_develop.w;
+        let f = k + (e - k) / (1.0 + (e - k) * u.raw_develop.z);
+        return select(e, e + (f - e) * u.raw_develop.y, e > vec3<f32>(k));
+    }
+    return e;
 }
 
 // The RAW front end (`rawdev::develop_front`), statement by statement:
 // white balance with nothing clipped, the matrix, a desaturation toward the
-// ceiling measured in camera space, exposure, the highlight recovery, and
-// the tone curve.
-fn develop_front(cam: vec3<f32>) -> vec3<f32> {
+// ceiling measured in camera space — letting go of what was measured as far
+// as the sliders pull the pixel down — clipped light brought up to white,
+// exposure, the highlight recovery, and the tone curve.
+fn develop_front(cam: vec3<f32>, invented: f32) -> vec3<f32> {
     let x = cam * u.raw_wb.xyz;
     var lin = vec3<f32>(dot(u.raw_m0.xyz, x), dot(u.raw_m1.xyz, x), dot(u.raw_m2.xyz, x));
     let near = cam * u.raw_ceiling.xyz;
     let t = max(near.x, max(near.y, near.z));
     if (t > u.raw_ceiling.w) {
-        let s = smoothstep(u.raw_ceiling.w, 1.0, t);
-        lin = lin + (vec3<f32>(dot(lin, LUMA)) - lin) * s;
+        let y = dot(lin, LUMA);
+        var q = 1.0;
+        if (y > 0.0) {
+            q = recovered(vec3<f32>(max(y * u.raw_develop.x, 0.0))).x / y;
+        }
+        let r = smoothstep(REVEAL_FULL, 1.0, q);
+        let s = smoothstep(u.raw_ceiling.w, 1.0, t) * (r + (1.0 - r) * invented);
+        lin = lin + (vec3<f32>(y) - lin) * s;
+        let f = SCENE_WHITE * smoothstep(CLIPPED_FROM, 1.0, t);
+        if (y > 0.0 && y < f) {
+            lin = lin * (f / y);
+        }
     }
-    var e = max(lin * u.raw_develop.x, vec3<f32>(0.0));
-    if (u.raw_develop.y > 0.0) {
-        let k = u.raw_develop.w;
-        let f = k + (e - k) / (1.0 + (e - k) * u.raw_develop.z);
-        e = select(e, e + (f - e) * u.raw_develop.y, e > vec3<f32>(k));
-    }
+    let e = recovered(max(lin * u.raw_develop.x, vec3<f32>(0.0)));
     return tone(e * u.tone.x);
 }
 
-// Either source's front end, on what `source` (or the denoise) gives.
-fn front_of(c: vec3<f32>) -> vec3<f32> {
+// Either source's front end, on what `source` (or the denoise) gives for
+// the pixel at `p`.
+fn front_of(c: vec3<f32>, p: vec2<i32>) -> vec3<f32> {
     if (is_raw()) {
-        return develop_front(c);
+        return develop_front(c, invented_at(p));
     }
     return expose(c);
 }
 
 fn front(p: vec2<u32>) -> vec3<f32> {
-    return front_of(source(vec2<i32>(p)));
+    return front_of(source(vec2<i32>(p)), vec2<i32>(p));
 }
 
 // Everything after the front end, through the final clamp.
@@ -580,9 +621,9 @@ fn pop(lin: vec3<f32>, pos: vec2<f32>) -> vec3<f32> {
 // stops at the corner, eased in between.
 fn vignette(lin: vec3<f32>, pos: vec2<f32>) -> vec3<f32> {
     let o = pos - u.frame.xy;
-    let c = u.frame_turn.x;
-    let s = u.frame_turn.y;
-    let n = vec2<f32>(o.x * c + o.y * s, o.y * c - o.x * s) / u.frame.zw;
+    let l = u.frame_turn;
+    let den = 1.0 + u.frame_warp.x * o.x + u.frame_warp.y * o.y;
+    let n = vec2<f32>(o.x * l.x + o.y * l.y, o.x * l.z + o.y * l.w) / den / u.frame.zw;
     let d = sqrt((n.x * n.x + n.y * n.y) / 2.0);
     let t = clamp((d - 0.3) / 0.7, 0.0, 1.0);
     let f = t * t * (3.0 - 2.0 * t);
@@ -598,7 +639,7 @@ fn shaded(p: vec2<u32>, pos: vec2<f32>) -> vec3<f32> {
     } else {
         c = source(vec2<i32>(p));
     }
-    var lin = grade_body(front_of(c));
+    var lin = grade_body(front_of(c, vec2<i32>(p)));
     if (mixer_on()) {
         lin = mixer(lin);
     }
@@ -711,8 +752,10 @@ pub struct StillUniforms {
     /// Vignette, pop, and the sharpen and denoise strengths.
     pub finish: [f32; 4],
     pub frame: [f32; 4],
-    /// The frame's turn: `cos`, `sin`, and two lanes of padding.
+    /// The frame's map: `L` row-major, then the perspective row `g` and two
+    /// lanes of padding (`grade::Frame::map_lanes`).
     pub frame_turn: [f32; 4],
+    pub frame_warp: [f32; 4],
     pub map: [u32; 4],
     pub weights: [f32; WEIGHT_SLOTS],
     /// Mixer on, clipping marks on.
@@ -783,6 +826,7 @@ impl StillUniforms {
             ),
         };
         let mix = MixCoeffs::new(&look.finish.mixer);
+        let (frame_turn, frame_warp) = frame.map_lanes();
         StillUniforms {
             grade_a,
             grade_b,
@@ -793,7 +837,8 @@ impl StillUniforms {
                 denoise,
             ],
             frame: [frame.cx, frame.cy, frame.hw, frame.hh],
-            frame_turn: [frame.cos, frame.sin, 0.0, 0.0],
+            frame_turn,
+            frame_warp,
             map: [map.width, map.height, map.taps, taken as u32 - 1],
             weights,
             flags: [
@@ -837,6 +882,7 @@ impl StillUniforms {
             self.finish,
             self.frame,
             self.frame_turn,
+            self.frame_warp,
         ] {
             f32s(&mut out, &lane);
         }
@@ -868,8 +914,8 @@ impl StillUniforms {
     }
 }
 
-/// The size of `GRADE_WGSL`'s `Uniforms`: 29 `vec4`s.
-const UNIFORM_BYTES: usize = 29 * 16;
+/// The size of `GRADE_WGSL`'s `Uniforms`: 30 `vec4`s.
+const UNIFORM_BYTES: usize = 30 * 16;
 
 /// A graded picture ready to draw.
 #[derive(Clone, Copy)]
@@ -1899,23 +1945,6 @@ pub fn nudge(state: &mut EditState, steps: f64, detail: (f64, f64)) -> bool {
     true
 }
 
-/// Move the focus `delta` rows along `order` — the rows the panel shows, in
-/// the order it shows them (`ui::gradepanel::focus_order`), which is not the
-/// order of [`SLIDERS`] and leaves out a folded section. A focus that is not
-/// in `order` starts from its end (going back) or its start (going on).
-pub fn focus(state: &mut EditState, order: &[usize], delta: i32) {
-    let n = order.len() as i32;
-    if n == 0 {
-        return;
-    }
-    let next = match order.iter().position(|r| *r == state.grade_row) {
-        Some(at) => (at as i32 + delta).rem_euclid(n),
-        None if delta < 0 => n - 1,
-        None => 0,
-    };
-    state.grade_row = order[next as usize];
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2068,27 +2097,11 @@ mod tests {
         }
     }
 
+    /// A clip has no finish: a row past its eight grade rows has nothing to
+    /// nudge. (The arrows' walk is the panel's, `ui::gradepanel`.)
     #[test]
-    fn focus_wraps_in_both_directions() {
-        let mut state = EditState::new(Path::new("/tmp/x.png"), crate::edit::Media::Still);
-        let all: Vec<usize> = (0..SLIDERS.len()).collect();
-        focus(&mut state, &all, -1);
-        assert_eq!(state.grade_row, SLIDERS.len() - 1);
-        focus(&mut state, &all, 1);
-        assert_eq!(state.grade_row, 0);
-        // A clip's panel is the eight grade rows, and it wraps at its own end.
+    fn a_clip_has_no_finish_row_to_nudge() {
         let mut clip = EditState::new(Path::new("/tmp/x.mp4"), crate::edit::Media::Video);
-        let grade: Vec<usize> = (0..GRADE_ROWS).collect();
-        focus(&mut clip, &grade, -1);
-        assert_eq!(clip.grade_row, GRADE_ROWS - 1);
-        // The order is the panel's, not the list's: from the last row the
-        // panel shows, the next is its first.
-        let shown = [0, 6, 2];
-        clip.grade_row = 2;
-        focus(&mut clip, &shown, 1);
-        assert_eq!(clip.grade_row, 0);
-        focus(&mut clip, &shown, 1);
-        assert_eq!(clip.grade_row, 6);
         clip.grade_row = GRADE_ROWS + 1;
         assert!(!nudge(&mut clip, 1.0, RAW), "a clip has no pop to nudge");
         assert!(Look::of(&clip.doc).is_identity());
@@ -2166,9 +2179,10 @@ mod tests {
             MapSize::of(1200, 800),
             None,
         );
-        // Six vec4s (the frame's turn the sixth), five for the weights, the
-        // flags, seven for a RAW, four for the denoise and six for the mixer.
-        assert_eq!(u.to_bytes().len(), 464);
+        // Seven vec4s (the frame's map the sixth and seventh), five for the
+        // weights, the flags, seven for a RAW, four for the denoise and six
+        // for the mixer.
+        assert_eq!(u.to_bytes().len(), 480);
         assert_eq!(u.to_bytes().len(), UNIFORM_BYTES);
         assert_eq!(u.map, [512, 341, 3, 16]);
         let (a, b) = GradeParams::default().to_uniforms();
@@ -2447,6 +2461,35 @@ mod tests {
             }
         }
 
+        // **The shoulder and the pull-down**: exposures that walk the
+        // ramp band and the blown band across the tone curve's knee, its
+        // shoulder and past white; the recovery at full with the exposure
+        // pulled, where the desaturation lets measured colour back and the
+        // fill's shows; and the corners of the white balance, where clipped
+        // light is brought up to white.
+        for exposure in [-2.5, -1.75, -0.7, -0.35, 0.5] {
+            for highlights in [0.0, -1.0] {
+                let grade = GradeParams {
+                    highlights,
+                    exposure,
+                    ..GradeParams::default()
+                };
+                run("raw shoulder", raw_src, grade, off, whole);
+            }
+        }
+        for (temperature, tint) in [(-3.0, 3.0), (3.0, -3.0), (-2.5, 3.0)] {
+            for exposure in [0.0, -1.0] {
+                let grade = GradeParams {
+                    temperature,
+                    tint,
+                    exposure,
+                    highlights: -0.5,
+                    ..GradeParams::default()
+                };
+                run("raw shoulder", raw_src, grade, off, whole);
+            }
+        }
+
         // **Denoise** at −1, 0 and +1 — off, the source's default and twice
         // it — on both sources, with sharpening off so it is measured alone.
         for denoise in [-1.0, 0.0, 1.0] {
@@ -2542,6 +2585,31 @@ mod tests {
             for finish in all {
                 run("straightened everything", srgb, busy, finish, frame);
                 run("raw straightened", raw_src, raw_busy, finish, frame);
+            }
+        }
+
+        // **A keystoned crop**, whose frame is a quadrilateral in the source:
+        // a crop through a turn, keystones both ways with a straighten, and
+        // the frames of steep keystones alone and under a quarter turn.
+        let keyed = |degrees: f64, vertical: f64, horizontal: f64| dlv_doc::edit::Geometry {
+            degrees,
+            vertical,
+            horizontal,
+        };
+        let keystoned = [
+            Frame::corrected(w, h, turned, Some(crop), keyed(3.0, 40.0, -30.0)),
+            Frame::corrected(w, h, Orientation::Normal, None, keyed(0.0, -60.0, 0.0)),
+            Frame::corrected(w, h, Orientation::Rotate270, None, keyed(-10.0, 25.0, 70.0)),
+            Frame::corrected(w, h, Orientation::Normal, None, keyed(0.0, 0.0, 100.0)),
+        ];
+        for frame in keystoned {
+            assert!(frame.is_turned() && frame.warp.is_some());
+            for finish in finishes {
+                run("keystoned", srgb, busy, finish, frame);
+            }
+            for finish in all {
+                run("keystoned everything", srgb, busy, finish, frame);
+                run("raw keystoned", raw_src, raw_busy, finish, frame);
             }
         }
 
@@ -2873,8 +2941,9 @@ mod tests {
 
     /// A developed RAW to grade: the 60D's real matrix and a real 60D clip,
     /// as-shot multipliers well away from one, smooth light and colour with
-    /// grain, a blown band rebuilt at the ceiling (above the reference
-    /// white, as `rawdev::reconstruct` leaves one), a band ramping from the
+    /// grain, a blown band as `rawdev::reconstruct` leaves one (the ceiling,
+    /// and an edge's colour filled in and lifted, above the reference white,
+    /// with every degree of invented in its alpha), a band ramping from the
     /// midtones up into it, a band whose red alone clips once
     /// white-balanced, and a dark corner down in the tone curve's toe — the
     /// front end's every branch, and pop's and the vignette's something to
@@ -2901,8 +2970,23 @@ mod tests {
                     0.0
                 };
                 let l = (blob + block + grain).clamp(0.0, 1.0);
+                // The blown band as the reconstruction leaves one: on the
+                // left the ceiling, on the right an edge's colour from a low
+                // sun's to a blue sky's at the level it is wholly clipped
+                // at, lifted further down the band; both marked from wholly
+                // measured to wholly invented across the picture.
+                let mut alpha = u16::MAX;
                 let px = if y < h / 12 {
-                    top
+                    alpha = (u * 65535.0) as u16;
+                    if x < w / 2 {
+                        top
+                    } else {
+                        let k = 2.0 * u - 1.0;
+                        let e = [0.32 - 0.12 * k, 0.49 - 0.05 * k, 0.18 + 0.17 * k];
+                        let lowest = (0..3).map(|c| clip[c] / e[c]).fold(0.0f32, f32::max);
+                        let lift = 1.0 + 0.4 * (y as f32 / (h / 12) as f32);
+                        e.map(|c| c * lowest * lift)
+                    }
                 } else if y < h / 6 {
                     let k = 0.3 + 0.8 * u + grain;
                     [0, 1, 2].map(|c| (top[c] * k).min(top[c]))
@@ -2916,7 +3000,7 @@ mod tests {
                 for c in px {
                     cam.push((c.max(0.0) * rawdev::CAM_ONE + 0.5) as u16);
                 }
-                cam.push(u16::MAX);
+                cam.push(alpha);
             }
         }
         let iso = 6400;
@@ -3032,6 +3116,14 @@ mod tests {
             "k + (e - k) / (1.0 + (e - k) * u.raw_develop.z)",
             "tone(e * u.tone.x)",
             "u.tone.w * xc / (xc + vec3<f32>(u.tone.z))",
+            "TONE_KNEE_Y + TONE_KNEE_D * k / (1.0 + TONE_KNEE_D * k / TONE_SHOULDER)",
+            "select(t, s, x > vec3<f32>(TONE_KNEE))",
+            "q = recovered(vec3<f32>(max(y * u.raw_develop.x, 0.0))).x / y;",
+            "let r = smoothstep(REVEAL_FULL, 1.0, q);",
+            "smoothstep(u.raw_ceiling.w, 1.0, t) * (r + (1.0 - r) * invented)",
+            "let f = SCENE_WHITE * smoothstep(CLIPPED_FROM, 1.0, t);",
+            "lin = lin * (f / y);",
+            "1.0 - f32(textureLoad(raw_src, q, 0).a) * (1.0 / 65535.0)",
             // The denoise, the mixer and the sharpen, by their docs' formulas.
             "sqrt(u.dn_noise.x * max(l0, 0.0) + u.dn_noise.y)",
             "lt[i] * lt[j] * bi(v * v)",
@@ -3058,6 +3150,18 @@ mod tests {
             assert!(GRADE_WGSL.contains(&taps(t)), "{name}: {}", taps(t));
         }
         assert!(GRADE_WGSL.contains(&format!("const CAM_ONE = {:?};", rawdev::CAM_ONE)));
+        for (name, v) in [
+            ("TONE_KNEE", rawdev::TONE_KNEE),
+            ("TONE_KNEE_Y", rawdev::TONE_KNEE_Y),
+            ("TONE_KNEE_D", rawdev::TONE_KNEE_D),
+            ("TONE_SHOULDER", rawdev::TONE_SHOULDER),
+            ("SCENE_WHITE", rawdev::SCENE_WHITE),
+            ("REVEAL_FULL", rawdev::REVEAL_FULL),
+            ("CLIPPED_FROM", rawdev::CLIPPED_FROM),
+        ] {
+            let line = format!("const {name} = {v:?};");
+            assert!(GRADE_WGSL.contains(&line), "{line}");
+        }
         assert!(GRADE_WGSL.contains(&format!("const MIX_CHROMA = {:?};", grade::MIX_CHROMA)));
         assert_eq!(grade::SHARPEN_THRESHOLD, 1.0 / 255.0);
         assert_eq!(grade::SHARPEN_FULL, 4.0 / 255.0);
@@ -3070,7 +3174,7 @@ mod tests {
         let at = |s: &str| GRADE_WGSL.find(s).unwrap_or_else(|| panic!("missing: {s}"));
         let order = [
             "c = denoised(vec2<i32>(p));",
-            "var lin = grade_body(front_of(c));",
+            "var lin = grade_body(front_of(c, vec2<i32>(p)));",
             "lin = mixer(lin);",
             "lin = pop(lin, pos);",
             "lin = vignette(lin, in.pos.xy);",

@@ -1438,6 +1438,40 @@ impl Gestures {
         self.animate(to, ZOOM_DURATION, Easing::OutQuint, input.now);
     }
 
+    /// Ease to `to`, the way a key's zoom eases — for the zooms the app works
+    /// out itself (the loupe's dragged region and double-click,
+    /// `ui::loupe`). `to` is taken as already clamped.
+    pub fn animate_to(&mut self, to: View, now: Instant) {
+        self.spring_at = None;
+        self.animate(to, ZOOM_DURATION, Easing::OutQuint, now);
+    }
+
+    /// Carry a running zoom on in a frame the pointer is not the machine's —
+    /// over the grade panel, say. [`Gestures::update`] samples the animation
+    /// only in the frames it is fed, and a zoom the app started (the loupe's,
+    /// a key's) must not stop where the hand happens to be resting.
+    pub fn tick(&mut self, now: Instant) {
+        if let Some(anim) = self.anim {
+            let (view, done) = anim.sample(now);
+            self.view = view;
+            if done {
+                self.anim = None;
+            }
+        }
+    }
+
+    /// Slide a zoomed view by `delta` screen points, clamped as a drag's pan
+    /// is — the loupe's middle-button pan, where the primary drag is busy
+    /// drawing a region. Nothing at the fit, where there is nothing to pan.
+    pub fn pan_by(&mut self, delta: Vec2, input: &Input) {
+        if !self.is_zoomed() {
+            return;
+        }
+        let fitted = fit_size(input.content, input.viewport);
+        self.anim = None;
+        self.view.pan = clamp_pan(self.view.pan + delta, fitted, input.viewport, self.view.scale);
+    }
+
     /// Is the view zoomed past fit? `Esc`'s layering asks this (§5).
     pub fn is_zoomed(&self) -> bool {
         self.view.scale > 1.0 + FIT_EPSILON

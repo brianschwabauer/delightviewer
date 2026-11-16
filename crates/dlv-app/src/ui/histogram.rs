@@ -91,8 +91,9 @@ pub struct Key {
     pub finish: Finish,
     pub crop: Option<DocRect>,
     pub orient: Orientation,
-    /// The straighten, which turns the crop in the source the count walks.
-    pub straighten: f64,
+    /// The straighten and the keystones, which turn and warp the crop in the
+    /// source the count walks.
+    pub geometry: dlv_doc::edit::Geometry,
 }
 
 pub struct Request {
@@ -196,6 +197,12 @@ impl Worker {
     pub fn histogram(&self) -> Option<Arc<Histogram>> {
         self.latest.as_ref().map(|(_, h)| h.clone())
     }
+
+    /// Is a count asked for and not yet back?
+    #[cfg(test)]
+    pub fn busy(&self) -> bool {
+        self.asked.pending.is_some()
+    }
 }
 
 fn spawn(waker: Waker) -> (Mailbox, Answers) {
@@ -229,12 +236,12 @@ fn spawn(waker: Waker) -> (Mailbox, Answers) {
 /// The count itself: the still pipeline over a proxy of `frame`, as `key`
 /// grades it.
 fn count(key: &Key, frame: &Frame) -> Histogram {
-    let vignette = dlv_doc::grade::Frame::straightened(
+    let vignette = dlv_doc::grade::Frame::corrected(
         frame.width,
         frame.height,
         frame.orientation.then(key.orient),
         key.crop,
-        key.straighten,
+        key.geometry,
     );
     dlv_doc::grade::histogram(
         frame.source(),
@@ -351,6 +358,29 @@ pub fn paint(
     corner(painter, [tr, tr + egui::vec2(0.0, MARK), tr - egui::vec2(MARK, 0.0)], high, HIGH_LIT, clipping);
 }
 
+/// The corner marks' targets in a well at `rect` — shadows', then
+/// highlights' — each a full 36 pt square in its corner, for a tip.
+pub fn corner_targets(rect: Rect) -> [Rect; 2] {
+    let size = egui::vec2(36.0, 36.0).min(rect.size());
+    [
+        Rect::from_min_size(rect.min, size),
+        Rect::from_min_size(Pos2::new(rect.max.x - size.x, rect.min.y), size),
+    ]
+}
+
+/// What a corner's tip says: how much of the picture clips there.
+pub fn corner_label(hist: Option<&Histogram>, high: bool) -> String {
+    let (share, to) = match high {
+        true => (hist.map(|h| h.clipped_high), "white"),
+        false => (hist.map(|h| h.clipped_low), "black"),
+    };
+    match share {
+        Some(s) if s > 0.0 && s < 0.001 => format!("under 0.1% clipped to {to}"),
+        Some(s) => format!("{:.1}% clipped to {to}", s * 100.0),
+        None => format!("clipping to {to}"),
+    }
+}
+
 /// One corner mark: dim when nothing clips there, lit when something does,
 /// and outlined while the picture shows its warnings.
 fn corner(painter: &Painter, pts: [Pos2; 3], on: bool, lit: Color32, clipping: bool) {
@@ -378,7 +408,7 @@ mod tests {
             finish: Finish::default(),
             crop: None,
             orient: Orientation::Normal,
-            straighten: 0.0,
+            geometry: Default::default(),
         }
     }
 
@@ -414,8 +444,11 @@ mod tests {
         moved.crop = Some(DocRect::from_size(10.0, 10.0));
         assert!(a.wants(&moved), "a crop is part of the question");
         let mut turned = key(0.5);
-        turned.straighten = 2.5;
+        turned.geometry.degrees = 2.5;
         assert!(a.wants(&turned), "so is the straighten");
+        let mut keyed = key(0.5);
+        keyed.geometry.vertical = 12.0;
+        assert!(a.wants(&keyed), "and a keystone");
     }
 
     /// A count that panics closes its own question and leaves the thread

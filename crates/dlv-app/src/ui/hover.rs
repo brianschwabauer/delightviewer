@@ -128,19 +128,6 @@ impl<K: Key> Hovers<K> {
             .unwrap_or((0.0, 0.0))
     }
 
-    /// The warmest control and how warm it is — what a tooltip hangs off.
-    ///
-    /// Reading it back out of the fade rather than taking "what is hovered
-    /// *now*" is what makes the tooltip leave the way it arrived: it belongs to
-    /// the button whose hover is still on its way down, and it dims with it.
-    pub fn hottest(&self) -> Option<(K, f32)> {
-        self.items
-            .iter()
-            .filter(|(_, hover, _)| *hover > 0.0)
-            .max_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(hit, hover, _)| (*hit, *hover))
-    }
-
     /// Is anything still *moving*? The app repaints on events, so a fade that
     /// nobody asks to be drawn would freeze halfway.
     ///

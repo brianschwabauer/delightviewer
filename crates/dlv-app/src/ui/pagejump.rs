@@ -219,48 +219,16 @@ pub fn field(ui: &mut egui::Ui, rect: Rect, text: &mut String, fresh: &mut bool)
     Typed::Open
 }
 
-/// The tooltip, above the control, teaching **both** gestures — a number
-/// sitting in the corner of a window advertises neither.
-pub fn tooltip(painter: &Painter, anchor: Rect, count: usize, warmth: f32) {
-    let alpha = warmth.clamp(0.0, 1.0);
-    if alpha <= 0.02 {
-        return;
-    }
-    let name = format!("{count} pages · click to type");
-    let key = "drag";
-    let name_w = text_width(painter, &name, FONT - 0.5);
-    let key_w = text_width(painter, key, FONT - 1.0) + 10.0;
-    let rect = Rect::from_min_size(
-        egui::pos2(anchor.left(), anchor.top() - HEIGHT - 6.0),
-        Vec2::new(name_w + key_w + 16.0, HEIGHT),
-    );
-    let fade = |c: Color32| {
-        Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (c.a() as f32 * alpha) as u8)
-    };
-    painter.rect_filled(
-        rect,
-        CornerRadius::same(5),
-        fade(Color32::from_rgba_unmultiplied(24, 24, 30, 244)),
-    );
-    painter.rect_stroke(
-        rect,
-        CornerRadius::same(5),
-        Stroke::new(1.0, fade(Color32::from_rgb(58, 58, 70))),
-        StrokeKind::Inside,
-    );
-    painter.text(
-        egui::pos2(rect.left() + 8.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        name,
-        FontId::proportional(FONT - 0.5),
-        fade(TEXT),
-    );
-    painter.text(
-        egui::pos2(rect.right() - 8.0, rect.center().y),
-        Align2::RIGHT_CENTER,
-        key,
-        FontId::proportional(FONT - 1.0),
-        fade(Color32::from_rgb(140, 168, 210)),
+/// The control's tip, teaching **both** gestures — a number sitting in the
+/// corner of a window advertises neither. Through the app's one tooltip
+/// (`ui::tooltip`), which puts it above the control at the window's foot.
+pub fn tooltip(ctx: &egui::Context, anchor: Rect, count: usize) {
+    super::tooltip::target(
+        ctx,
+        "page-number",
+        anchor,
+        format!("{count} pages · click to type"),
+        "drag",
     );
 }
 

@@ -2068,6 +2068,12 @@ pub struct App {
     bar_hot: Option<ui::editbar::Hit>,
     /// What it is over on the crop tool's angle ruler (`edit::straighten`).
     ruler_hot: Option<straighten::RulerHit>,
+    /// The crop's aspect lock as the user left it (`layout::CropAspect`),
+    /// read from `layout.json` the first time the crop tool is picked up.
+    crop_aspect: Option<crate::layout::CropAspect>,
+    /// The loupe over the picture while the grade panel is open, and the
+    /// selection a mouse drag there draws (`ui::loupe`).
+    loupe: ui::loupe::Loupe,
     /// A press being held on the toolbar: what it landed on, when it started,
     /// and whether holding it has already opened that control's dropdown.
     bar_press: Option<(ui::editbar::Hit, Instant, bool)>,
@@ -2166,6 +2172,10 @@ pub struct App {
     /// The whole window this frame. `area`, which everything else is laid
     /// out in, is what the docked grade panel leaves of it.
     window: egui::Rect,
+    /// The snapshot driver's device (`app/snapshot.rs`): a GPU with no
+    /// window, so the grade preview runs when nothing is on screen.
+    #[cfg(test)]
+    headless: Option<snapshot::Gpu>,
 }
 
 impl App {
@@ -2264,6 +2274,8 @@ impl App {
             hovers: ui::hover::Hovers::new(),
             bar_hot: None,
             ruler_hot: None,
+            crop_aspect: None,
+            loupe: ui::loupe::Loupe::default(),
             bar_press: None,
             duration_scrub: None,
             page_scrub: None,
@@ -2309,7 +2321,28 @@ impl App {
             picking_white: false,
             stored: None,
             window: egui::Rect::NOTHING,
+            #[cfg(test)]
+            headless: None,
         }
+    }
+
+    /// The device, its queue and egui's renderer: the window's, or with no
+    /// window the snapshot driver's.
+    fn gpu(
+        &mut self,
+    ) -> Option<(
+        &egui_wgpu::wgpu::Device,
+        &egui_wgpu::wgpu::Queue,
+        &mut egui_wgpu::Renderer,
+    )> {
+        #[cfg(test)]
+        if self.gfx.is_none() {
+            if let Some(g) = &mut self.headless {
+                return Some((&g.device, &g.queue, &mut g.renderer));
+            }
+        }
+        let gfx = self.gfx.as_mut()?;
+        Some((&gfx.device, &gfx.queue, &mut gfx.renderer))
     }
 
     fn path(&self) -> PathBuf {
@@ -2352,7 +2385,10 @@ impl App {
     /// this particular PDF happens to have a second page. On a single-page
     /// document they are simply no-ops.
     fn contexts(&self) -> Vec<Context> {
-        let mut out = Vec::with_capacity(4);
+        let mut out = Vec::with_capacity(5);
+        if self.grade_shown() {
+            out.push(Context::Grade);
+        }
         if self.edit_mode {
             out.push(Context::Edit);
         }
@@ -3428,6 +3464,37 @@ impl App {
             // key you can press once you are already there: reaching for the
             // grade *is* the request to edit.
             Command::GradePanel => self.toggle_grade(),
+            // The panel's own keys (`Context::Grade`, so only while it is
+            // open). The compare is the key itself, held or tapped:
+            // `route_keys` pressed it on the panel, and `tick_compare` lets
+            // go when it comes up.
+            Command::GradeCompare => {}
+            Command::GradeSectionPrev
+            | Command::GradeSectionNext
+            | Command::GradeFirst
+            | Command::GradeLast => {
+                if let (true, Some(state)) = (self.grade_shown(), &mut self.edit) {
+                    match cmd {
+                        Command::GradeSectionPrev => self.grade_panel.focus_section(state, -1),
+                        Command::GradeSectionNext => self.grade_panel.focus_section(state, 1),
+                        Command::GradeFirst => self.grade_panel.focus_end(state, false),
+                        _ => self.grade_panel.focus_end(state, true),
+                    }
+                }
+            }
+            Command::GradeType => {
+                if let (true, Some(state)) = (self.grade_shown(), &self.edit) {
+                    self.grade_panel.begin_typing(state);
+                }
+            }
+            Command::GradeReset | Command::GradeResetRow => {
+                if let (true, Some(state)) = (self.grade_shown(), &mut self.edit) {
+                    let twice = cmd == Command::GradeReset;
+                    if self.grade_panel.reset_key(state, twice, input.now) {
+                        self.toasts.notify("Look reset".to_string(), false);
+                    }
+                }
+            }
             // The arrows have four meanings in edit mode, in this order: the
             // crop rectangle, then the grade panel, then **the document's
             // pages**, then — with none of those on screen — the ones they
@@ -3479,8 +3546,10 @@ impl App {
                     mods,
                 ) {
                 } else if self.grade_shown() {
+                    // The focused row's value, or on the mixer's chips the
+                    // colour.
                     if let Some(state) = &mut self.edit {
-                        crate::edit::grade::nudge(state, steps, detail);
+                        self.grade_panel.step(state, steps, detail);
                     }
                 } else {
                     self.navigate(if steps < 0.0 { -1 } else { 1 }, input.now, false);
@@ -3509,7 +3578,7 @@ impl App {
                             let size = if shift { 0.2 } else { 5.0 };
                             let sign = if edge == crop::Edge::Left { -1.0 } else { 1.0 };
                             if let Some(state) = &mut self.edit {
-                                crate::edit::grade::nudge(state, sign * size, detail);
+                                self.grade_panel.step(state, sign * size, detail);
                             }
                         }
                         (crop::Edge::Top, true, false, false) => {
@@ -3525,13 +3594,14 @@ impl App {
             // Rotate and flip (§6 M15). Each press composes onto whatever the
             // document already carries, which is what makes `r r` a half turn
             // without this knowing how far round it already is.
-            // The straighten's keys: the angle in hand while the crop tool
-            // is out on a still, and otherwise the frame steps (and, shifted,
-            // the skips) they shadow — so a clip in edit mode still steps.
+            // The straighten's keys: the value in hand — the angle or a
+            // keystone, whichever the ruler's selector says — while the crop
+            // tool is out on a still, and otherwise the frame steps (and,
+            // shifted, the skips) they shadow — so a clip in edit mode still
+            // steps.
             Command::StraightenLess | Command::StraightenMore => {
                 let sign = if cmd == Command::StraightenLess { -1.0 } else { 1.0 };
-                let step = if mods.shift { 1.0 } else { 0.1 };
-                if !self.nudge_straighten(sign * step) {
+                if !self.nudge_straighten(sign, mods.shift) {
                     let fallback = match (cmd, mods.shift) {
                         (Command::StraightenLess, false) => Command::StepBack,
                         (Command::StraightenLess, true) => Command::SkipBack,
@@ -3542,6 +3612,8 @@ impl App {
                 }
             }
             Command::Level => self.arm_level(),
+            Command::StraightenAxis => self.cycle_axis(),
+            Command::CropLock => self.toggle_crop_lock(),
             Command::RotateCw => self.reorient(Orientation::Rotate90),
             Command::RotateCcw => self.reorient(Orientation::Rotate270),
             Command::FlipHorizontal => self.reorient(Orientation::FlipH),
@@ -3557,15 +3629,17 @@ impl App {
             // With Save-as up, `0` resets the *settings* rather than the
             // edits — the same key meaning the same thing one level in.
             Command::ResetEdits if self.saveas.is_some() => self.save_as_reset(),
-            // …and with the grade panel up, the focused *slider*: the panel
-            // is the level the keys are at, and a `0` that wiped the crop and
-            // the annotations from inside it would be a reset of the wrong
-            // size.
-            Command::ResetEdits if self.grade_shown() => {
-                if let Some(state) = &mut self.edit {
-                    self.grade_panel.reset_focused(state);
-                }
-            }
+            // With the grade panel up `0` never gets here: the panel's own
+            // `0` shadows it (`GradeReset`, the focused row, and twice the
+            // look), because a `0` that wiped the crop and the annotations
+            // from inside the panel would be a reset of the wrong size. What
+            // still arrives — the menu's "Reset all edits" — means what it
+            // says.
+            // With the crop tool in hand `0` is the crop tool's: the
+            // rectangle back to the frame, and twice the turn and keystones
+            // too — a reset of the size of the tool in hand, as the grade
+            // panel's is (`reset_crop`).
+            Command::ResetEdits if self.cropping() => self.reset_crop(input.now),
             Command::ResetEdits => {
                 if self.has_resettable_edits() {
                     self.reset_edits();
@@ -3613,7 +3687,14 @@ impl App {
                     .and_then(|n| n.parse::<usize>().ok())
                     .unwrap_or(1)
                     .saturating_sub(1);
-                if let Some(state) = &mut self.edit {
+                // **With the crop tool in hand the number row is a ratio**:
+                // the digit opens the band's field with itself in it, so
+                // `4`, `:`, `5`, Enter is a 4:5 crop. A colour picked mid-crop
+                // would colour nothing — there is no mark to draw while the
+                // crop is out — so nothing is lost by it.
+                if self.cropping() {
+                    self.open_crop_field(&(index + 1).to_string());
+                } else if let Some(state) = &mut self.edit {
                     state.set_color(index);
                     // Reaching a colour by its number is also how you find out
                     // the dropdown was not needed — so it goes away.
@@ -3691,7 +3772,15 @@ impl App {
             }
             Command::PickWhite => self.pick_white_key(),
             Command::ToggleClipping => self.toggle_clipping(),
-            Command::CopyLook => self.copy_look(),
+            Command::CopyLook => {
+                self.copy_look();
+                // The panel's plain `Ctrl`+`c` is the look *and* what the
+                // chord means everywhere else (`CopyQuit`, a screenshot
+                // session's copy-and-go), so it takes nothing away.
+                if mods.ctrl && !mods.shift {
+                    self.copy_quit();
+                }
+            }
             Command::PasteLook => self.paste_look(),
             Command::Fullscreen => self.toggle_fullscreen(),
 
@@ -3919,7 +4008,7 @@ impl App {
         // goes back through the turn before it goes back through the
         // orientation.
         let (dw, dh) = orientation.apply_to_size(frame.width, frame.height);
-        let p = dlv_doc::edit::Straighten::new(self.preview_angle(), dw as f32, dh as f32).to_display(p);
+        let p = dlv_doc::edit::Straighten::of(self.preview_geometry(), dw as f32, dh as f32).to_display(p);
         let picked = display_to_source(p, frame.width, frame.height, orientation).and_then(
             |(x, y)| {
                 dlv_doc::grade::pick_white_balance(
@@ -4892,6 +4981,12 @@ impl App {
     }
 
     fn set_tool(&mut self, tool: Tool) {
+        // `c` with the crop tool already in hand is the way back out, as `g`
+        // is for the grade panel: the crop is applied, like the band's ×.
+        if tool == Tool::Crop && self.edit_mode && self.edit.as_ref().is_some_and(|s| s.crop.is_some()) {
+            self.close_crop();
+            return;
+        }
         // Reaching for a tool is itself a request to edit: `Tab` toggles edit
         // mode, but it is not the only way in, and having to press it before
         // `a` does anything is a step that never carries information. If the
@@ -4948,8 +5043,9 @@ impl App {
         // fresh one starts in the frame at the document's.
         let bounds = self.crop_bounds().unwrap_or_default();
         let start = self
-            .frame_at(self.edit.as_ref().map_or(0.0, |s| s.doc.straighten))
+            .frame_at(self.edit.as_ref().map_or_else(Default::default, |s| s.doc.geometry()))
             .unwrap_or_default();
+        let lock = self.crop_aspect();
         let Some(state) = &mut self.edit else { return };
         // Switching tools commits whatever was being typed, rather than
         // silently dropping it.
@@ -4981,8 +5077,11 @@ impl App {
         // two things claiming the arrow keys and no way to tell which had them.
         state.grade_open = false;
         if tool == Tool::Crop {
-            let angle = state.doc.straighten;
-            state.crop = Some(crop::CropState::start(state.doc.crop, start, angle));
+            let geometry = state.doc.geometry();
+            state.crop = Some(
+                crop::CropState::start(state.doc.crop, start, geometry)
+                    .with_aspect(crop::Aspect::from_pair(lock.ratio), lock.locked),
+            );
             state.tool = Tool::Crop;
             return;
         }
@@ -5061,6 +5160,26 @@ impl App {
             && self.grade_panel.shown(self.window)
     }
 
+    /// Is the edit toolbar up? Not while the grade panel is open or the crop
+    /// tool is in hand: each is a mode with its own controls, and the strip's
+    /// tools are not what the hand is on there. The panel's `×` (or `g`, or
+    /// `Esc`) and the crop's own way out bring it back.
+    fn editbar_shown(&self) -> bool {
+        self.edit_mode
+            && !self.grade_shown()
+            && self.edit.as_ref().is_some_and(|s| s.tool != Tool::Crop)
+    }
+
+    /// The egui context, for measuring text outside a frame's `Ui`: the
+    /// window's, or with no window the snapshot driver's.
+    fn egui_ctx(&self) -> Option<egui::Context> {
+        #[cfg(test)]
+        if self.gfx.is_none() {
+            return self.headless.as_ref().map(|g| g.ctx.clone());
+        }
+        self.gfx.as_ref().map(|g| g.egui_ctx.clone())
+    }
+
     /// The grade panel's share of the pointer (`gradepanel::Panel::pointer`).
     /// True when it took it, and then nothing under it may see it.
     fn grade_panel_pointer(
@@ -5070,6 +5189,13 @@ impl App {
         area: egui::Rect,
     ) -> bool {
         if !self.grade_shown() {
+            return false;
+        }
+        // A region being dragged out on the picture is the loupe's until it
+        // is let go, over a floating panel as much as anywhere: the release
+        // is what zooms (`loupe_pointer`).
+        if self.loupe.select.is_some() {
+            self.grade_panel.yield_pointer(input.pointer_down);
             return false;
         }
         let source = self.grade_source();
@@ -5105,6 +5231,10 @@ impl App {
         }
         if asked.pick {
             self.arm_white_pick(!self.picking_white);
+        }
+        // The header's `×`: what `g` does with the panel open.
+        if asked.close {
+            self.toggle_grade();
         }
         match cursor {
             Some(c) => {
@@ -5151,22 +5281,197 @@ impl App {
         // Alt grows the edge back out — delightvideo's frame-mode rule.
         let delta = if mods.alt { -step } else { step };
         if let Some(c) = &mut state.crop {
-            c.rect = crop::nudge(c.rect, edge, delta, bounds);
+            c.rect = match c.ratio() {
+                Some(ratio) => crop::nudge_locked(c.rect, edge, delta, bounds, ratio),
+                None => crop::nudge(c.rect, edge, delta, bounds),
+            };
         }
         true
     }
 
-    /// `,` / `.`: turn the angle in hand by `delta` degrees. False when the
-    /// crop tool is not in hand on a still, so the keys can step frames.
-    fn nudge_straighten(&mut self, delta: f64) -> bool {
+    /// The crop's aspect lock as the user left it, read the first time it is
+    /// asked for.
+    fn crop_aspect(&mut self) -> crate::layout::CropAspect {
+        *self.crop_aspect.get_or_insert_with(crate::layout::CropAspect::load)
+    }
+
+    /// The lock in hand has changed: remember it, here and in `layout.json`,
+    /// so the next crop — in this window or the next launch — starts with it.
+    fn remember_crop_aspect(&mut self) {
+        let Some(c) = self.edit.as_ref().and_then(|s| s.crop.as_ref()) else {
+            return;
+        };
+        let next = crate::layout::CropAspect {
+            locked: c.locked,
+            ratio: c.aspect.to_pair(),
+        };
+        if self.crop_aspect != Some(next) {
+            self.crop_aspect = Some(next);
+            next.save();
+        }
+    }
+
+    /// Is the crop tool in hand, in edit mode?
+    fn cropping(&self) -> bool {
+        self.edit_mode && self.edit.as_ref().is_some_and(|s| s.crop.is_some())
+    }
+
+    /// `X`, and the lock button: the aspect lock on or off.
+    fn toggle_crop_lock(&mut self) {
+        let Some(c) = self.edit.as_mut().filter(|_| self.edit_mode).and_then(|s| s.crop.as_mut()) else {
+            self.toasts
+                .notify("The aspect lock is the crop tool's — c picks it up".to_string(), false);
+            return;
+        };
+        c.close_aspect_ui();
+        c.toggle_lock();
+        self.remember_crop_aspect();
+    }
+
+    /// A ratio from the menu, or typed: lock to it and refit the crop.
+    fn pick_crop_aspect(&mut self, aspect: crop::Aspect) {
+        let Some(c) = self.edit.as_mut().and_then(|s| s.crop.as_mut()) else {
+            return;
+        };
+        c.set_aspect(aspect);
+        self.remember_crop_aspect();
+    }
+
+    /// The ratio field, open with `text` in it — a digit pressed with the crop
+    /// tool in hand, or the menu's "Custom…" with nothing.
+    fn open_crop_field(&mut self, text: &str) {
+        if let Some(c) = self.edit.as_mut().and_then(|s| s.crop.as_mut()) {
+            c.menu = false;
+            c.field = Some(text.to_string());
+        }
+    }
+
+    /// The ratio field's keyboard, which it takes whole while it is open, as
+    /// every field here does: digits and the separators type, `Backspace`
+    /// takes one back, `Enter` lands it and locks, `Esc` leaves the lock as
+    /// it was. A ratio that does not parse says so and stays open to fix.
+    fn route_crop_field(&mut self, ctx: &egui::Context) {
+        let events = ctx.input(|i| i.events.clone());
+        for event in events {
+            let Some(c) = self.edit.as_mut().and_then(|s| s.crop.as_mut()) else {
+                return;
+            };
+            let Some(field) = c.field.as_mut() else { return };
+            match event {
+                egui::Event::Text(text) => {
+                    for ch in text.chars() {
+                        if (ch.is_ascii_digit() || ":xX/×. ".contains(ch)) && field.chars().count() < 12 {
+                            field.push(ch);
+                        }
+                    }
+                }
+                egui::Event::Key {
+                    key, pressed: true, ..
+                } => match key {
+                    egui::Key::Backspace => {
+                        field.pop();
+                    }
+                    egui::Key::Enter => {
+                        let text = field.clone();
+                        match crop::Aspect::parse(&text) {
+                            Some(aspect) => self.pick_crop_aspect(aspect),
+                            None => self.toasts.notify(
+                                format!("“{}” is not a ratio — try 4:5, 16x9 or 1.25", text.trim()),
+                                false,
+                            ),
+                        }
+                        return;
+                    }
+                    egui::Key::Escape => {
+                        c.field = None;
+                        return;
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+    }
+
+    /// The band's ×: put the crop tool down with the crop applied — what
+    /// `Enter` does, and what picking up any other tool does.
+    fn close_crop(&mut self) {
+        let Some(bounds) = self.crop_bounds() else {
+            return;
+        };
+        let Some(state) = &mut self.edit else { return };
+        if state.crop.is_none() {
+            return;
+        }
+        crop::apply(state, bounds);
+        state.crop = None;
+        // Back to the document's own first tool — a clip has no arrow.
+        state.tool = state
+            .media
+            .toolbar(state.shape)
+            .first()
+            .copied()
+            .unwrap_or(Tool::Pan);
+    }
+
+    /// `,` / `.`: move the value in hand — the angle, or a keystone — a step
+    /// toward `sign`, ten with `coarse`. False when the crop tool is not in
+    /// hand on a still, so the keys can step frames.
+    fn nudge_straighten(&mut self, sign: f64, coarse: bool) -> bool {
         if !self.edit_mode {
             return false;
         }
         let full = self.edit_bounds().unwrap_or_default();
+        let time = self.egui_time();
         let Some(state) = &mut self.edit else {
             return false;
         };
-        straighten::nudge(state, delta, full)
+        straighten::nudge(state, sign, coarse, full, time)
+    }
+
+    /// egui's clock, which the crop band's motion runs on — zero before
+    /// there is a context.
+    fn egui_time(&self) -> f64 {
+        self.egui_ctx().map(|c| c.input(|i| i.time)).unwrap_or_default()
+    }
+
+    /// `/`: on to the next of the turn and the two keystones — picking the
+    /// crop tool up first, as the level's key does, so the first press from
+    /// anywhere lands on the vertical keystone.
+    fn cycle_axis(&mut self) {
+        let media = self.edit.as_ref().map(|s| s.media).or_else(|| {
+            (!self.edit_mode)
+                .then(|| self.view_kind())
+                .flatten()
+                .map(crate::edit::Media::from_kind)
+        });
+        if media.is_some_and(|m| !m.has_straighten()) {
+            self.toasts
+                .notify("Only a still straightens".to_string(), false);
+            return;
+        }
+        let holding = self.edit_mode
+            && self
+                .edit
+                .as_ref()
+                .is_some_and(|s| s.tool == Tool::Crop && s.crop.is_some());
+        if !holding {
+            self.set_tool(Tool::Crop);
+        }
+        if let Some(state) = &mut self.edit {
+            straighten::cycle_axis(state);
+        }
+    }
+
+    /// The guided upright's window closing with no second line: the level
+    /// goes down on its own, on time, whether or not the pointer moves.
+    fn tick_level(&mut self, ctx: &egui::Context) {
+        let time = ctx.input(|i| i.time);
+        let Some(state) = &mut self.edit else { return };
+        straighten::expire_guide(state, time);
+        if let Some(at) = straighten::guide_deadline(state) {
+            ctx.request_repaint_after(Duration::from_secs_f64((at - time).max(0.0) + 0.01));
+        }
     }
 
     /// `\`, and the level button: arm the level — picking the crop tool up
@@ -5202,6 +5507,26 @@ impl App {
         };
     }
 
+    /// `0` with the crop tool in hand (`CropState::reset`): the rectangle
+    /// back to the frame, and a second `0` straight after the turn and both
+    /// keystones back to zero too. In hand like any other change in the
+    /// tool — applied when it is put down, dropped by `Esc` — and nothing
+    /// outside the tool (the look, the orientation, the marks) is touched.
+    fn reset_crop(&mut self, now: Instant) {
+        let Some(full) = self.edit_bounds() else { return };
+        let Some(crop) = self.edit.as_mut().and_then(|s| s.crop.as_mut()) else {
+            return;
+        };
+        let both = crop.reset(full, now);
+        self.toasts.notify(
+            match both {
+                true => "Crop and straighten reset",
+                false => "Crop reset",
+            },
+            false,
+        );
+    }
+
     /// `0` in edit mode — throw every edit away, in one undoable step.
     fn reset_edits(&mut self) {
         let bounds = self.edit_bounds();
@@ -5220,9 +5545,13 @@ impl App {
         state.drag = None;
         state.clear_selection();
         state.pending_cut = None;
-        if cropping {
+        if let Some(old) = state.crop.take() {
             // The reset document is level, so the frame is the whole grid.
-            state.crop = Some(crop::CropState::start(None, bounds.unwrap_or_default(), 0.0));
+            // The lock is the user's and not an edit, so it stays as it was.
+            state.crop = Some(
+                crop::CropState::start(None, bounds.unwrap_or_default(), 0.0)
+                    .with_aspect(old.aspect, old.locked),
+            );
         }
         self.rest_grade();
         self.toasts.notify("Edits reset", false);
@@ -5273,13 +5602,18 @@ impl App {
         state.text = None;
         state.drag = None;
         state.clear_selection();
-        let cropping = state.crop.is_some();
+        let lock = state.crop.as_ref().map(|c| (c.aspect, c.locked, c.axis));
         let applied = state.doc.crop;
-        let angle = state.doc.straighten;
-        if cropping {
-            let bounds = self.frame_at(angle).unwrap_or_default();
+        let geometry = state.doc.geometry();
+        if let Some((aspect, locked, axis)) = lock {
+            let bounds = self.frame_at(geometry).unwrap_or_default();
             if let Some(state) = &mut self.edit {
-                state.crop = Some(crop::CropState::start(applied, bounds, angle));
+                // The lock comes along; `Original` follows the turn by itself,
+                // since it is the frame's aspect and the frame just turned.
+                // So does the ruler's selection.
+                let mut fresh = crop::CropState::start(applied, bounds, geometry).with_aspect(aspect, locked);
+                fresh.axis = axis;
+                state.crop = Some(fresh);
             }
         }
         // Nothing to say to the gesture layer: its scale is a multiple of the
@@ -5469,44 +5803,66 @@ impl App {
         }
     }
 
-    /// The straightened frame of the picture at `degrees` — the part of the
-    /// grid the turned picture covers everywhere — or the whole grid when
-    /// level. See `dlv_doc::edit::Straighten`.
-    fn frame_at(&self, degrees: f64) -> Option<dlv_doc::edit::Rect> {
-        Some(straighten::frame(self.edit_bounds()?, degrees))
+    /// The straightened frame of the picture at `geometry` (an angle alone
+    /// will do) — the part of the grid the corrected picture covers
+    /// everywhere — or the whole grid when level and unkeystoned. See
+    /// `dlv_doc::edit::Straighten`.
+    fn frame_at(&self, geometry: impl Into<dlv_doc::edit::Geometry>) -> Option<dlv_doc::edit::Rect> {
+        Some(straighten::frame(self.edit_bounds()?, geometry))
     }
 
-    /// What the crop rectangle lives inside: the frame at the angle in hand —
-    /// the crop tool's live one while it is out, the document's otherwise.
-    fn crop_bounds(&self) -> Option<dlv_doc::edit::Rect> {
+    /// What the crop rectangle lives inside: the corrected picture's outline
+    /// at the geometry in hand — the crop tool's live one while it is out,
+    /// the document's otherwise — with the frame a crop starts as.
+    fn crop_bounds(&self) -> Option<crop::Bounds> {
         let state = self.edit.as_ref()?;
-        let angle = state.crop.as_ref().map_or(state.doc.straighten, |c| c.angle);
-        self.frame_at(angle)
+        Some(crop::Bounds::of(self.edit_bounds()?, geometry_in_hand(state)))
     }
 
-    /// The straighten the picture on screen is turned by: the crop tool's live
-    /// angle while it is out, the document's otherwise, and none when the
-    /// edits are not being shown or are already baked into the pixels — the
-    /// same answers `preview_crop` gives, for the same reasons.
-    fn preview_angle(&self) -> f64 {
-        let Some(state) = &self.edit else { return 0.0 };
+    /// Is the crop tool showing the whole corrected picture — in hand, on a
+    /// picture that is turned or keystoned? Then the window on screen is the
+    /// outline's box rather than the frame (`preview_crop`), and the picture
+    /// is drawn to its own edge (`draw_item_turned`).
+    fn showing_outline(&self) -> bool {
+        self.edit_mode
+            && self.showing_edits()
+            && !self.edits_are_baked()
+            && self.edit.as_ref().is_some_and(|s| s.crop.is_some())
+            && !self.preview_geometry().is_identity()
+    }
+
+    /// The straighten and keystones the picture on screen is shown through:
+    /// the crop tool's live ones while it is out, the document's otherwise,
+    /// and none when the edits are not being shown or are already baked into
+    /// the pixels — the same answers `preview_crop` gives, for the same
+    /// reasons.
+    fn preview_geometry(&self) -> dlv_doc::edit::Geometry {
+        let Some(state) = &self.edit else {
+            return Default::default();
+        };
         if !self.showing_edits() || self.edits_are_baked() || !state.media.has_straighten() {
-            return 0.0;
+            return Default::default();
         }
         match (&state.crop, self.edit_mode) {
-            (Some(c), true) => c.angle,
-            _ => state.doc.straighten,
+            (Some(c), true) => c.geometry(),
+            _ => state.doc.geometry(),
         }
     }
 
-    /// Is the crop tool's angle ruler up? Only in edit mode, with the crop
-    /// tool in hand, on something that straightens.
+    /// Is the crop tool's band up — the aspect lock and the ×, and the angle
+    /// ruler on something that straightens? Only in edit mode, with the crop
+    /// tool in hand: a clip's crop has the lock too, and needs the way to
+    /// turn it off as much as a still's does.
     fn ruler_shown(&self) -> bool {
-        self.edit_mode
-            && self
-                .edit
-                .as_ref()
-                .is_some_and(|s| s.crop.is_some() && s.media.has_straighten())
+        self.cropping()
+    }
+
+    /// The band's layout in `area` — the stage the band was taken off.
+    fn band_layout(&self, area: egui::Rect) -> straighten::RulerLayout {
+        let state = self.edit.as_ref();
+        let straight = state.is_some_and(|s| s.media.has_straighten());
+        let menu = state.and_then(|s| s.crop.as_ref()).is_some_and(|c| c.menu);
+        straighten::layout(area, straight, menu)
     }
 
     /// What kind of document is on screen, whether or not edit mode is open —
@@ -5746,6 +6102,11 @@ impl App {
     /// come back to it; with any other tool you see the cropped picture, which
     /// is what the file will look like. Nothing about the document changes
     /// between the two — only which rectangle the viewer calls "the content".
+    ///
+    /// A turned or keystoned picture's whole source is its outline, which
+    /// reaches past the grid, so with the crop tool out the content is the
+    /// outline's box: all of the picture a crop can be put on, and the blank
+    /// round it, which the crop overlay puts back to the stage.
     fn preview_crop(&self) -> Option<dlv_doc::edit::Rect> {
         let state = self.edit.as_ref()?;
         if !self.showing_edits() {
@@ -5759,8 +6120,11 @@ impl App {
         // A straightened picture is shown through its frame: the turn leaves
         // blank corners outside it, and nothing outside it is in the file.
         // Level, the frame is the whole picture and this is `None` as ever.
-        let angle = self.preview_angle();
-        let frame = (angle != 0.0).then(|| self.frame_at(angle)).flatten();
+        let geometry = self.preview_geometry();
+        if self.showing_outline() {
+            return self.crop_bounds().map(|b| b.rect);
+        }
+        let frame = (!geometry.is_identity()).then(|| self.frame_at(geometry)).flatten();
         if self.edit_mode && state.crop.is_some() {
             return frame;
         }
@@ -6240,9 +6604,9 @@ impl App {
         // turn — `grade_panel_pointer`, before every layer.)
         let bar = {
             let painter = self
-                .gfx
-                .as_ref()
-                .map(|g| g.egui_ctx.layer_painter(egui::LayerId::background()));
+                .egui_ctx()
+                .filter(|_| self.editbar_shown())
+                .map(|ctx| ctx.layer_painter(egui::LayerId::background()));
             match (&self.edit, painter) {
                 (Some(state), Some(p)) => Some(ui::editbar::layout(area, state, &p)),
                 _ => None,
@@ -6427,8 +6791,17 @@ impl App {
         // The marks are held to the picture that is there: the straightened
         // frame, which is the whole grid unless the picture is turned. The
         // crop is held to the frame at the angle in hand.
-        let bounds = self.frame_at(self.edit.as_ref().map_or(0.0, |s| s.doc.straighten)).unwrap_or(full);
-        let crop_bounds = self.crop_bounds().unwrap_or(full);
+        let bounds = self
+            .frame_at(self.edit.as_ref().map_or_else(Default::default, |s| s.doc.geometry()))
+            .unwrap_or(full);
+        let crop_bounds = self.crop_bounds().unwrap_or_else(|| full.into());
+        // **The loupe**, while the grade panel is open: it follows a mouse
+        // over the picture, and a drag there is a region to zoom to. It runs
+        // before the pipette and stays up for it — a magnifier is the best
+        // help there is in picking one pixel — but the pipette's click wins.
+        if let Some(claimed) = self.loupe_pointer(area, input, &pointer, &mapping) {
+            return claimed;
+        }
         // **The pipette** has the picture to itself while it is armed: a
         // crosshair over it, and a click on it is the reading — a click off
         // it puts the pipette down. Nothing is drawn and nothing is panned.
@@ -6449,7 +6822,7 @@ impl App {
         // Only for measuring text (`annotate::text_extent`) — cloned rather
         // than borrowed because the edit session is about to be borrowed
         // mutably out of the same `self`.
-        let ctx = self.gfx.as_ref().map(|g| g.egui_ctx.clone());
+        let ctx = self.egui_ctx();
         // A press that lands outside the picture is not an annotation.
         if pointer.pressed && !mapping.screen.expand(2.0).contains(pos) {
             pointer.pressed = false;
@@ -6469,7 +6842,8 @@ impl App {
             // The armed level has the picture to itself, as the pipette does:
             // a drag on it is a line to level by, not a crop.
             if state.crop.as_ref().is_some_and(|c| c.level.is_some()) {
-                let claimed = straighten::level_pointer(state, &mapping, &pointer, full);
+                let time = ctx.as_ref().map(|c| c.input(|i| i.time)).unwrap_or_default();
+                let claimed = straighten::level_pointer(state, &mapping, &pointer, full, time);
                 if over_picture || pointer.down {
                     self.cursor = Some(egui::CursorIcon::Crosshair);
                 }
@@ -6537,16 +6911,179 @@ impl App {
             .as_ref()
             .map(|g| g.egui_ctx.input(|i| i.time))
             .unwrap_or_default();
-        let layout = straighten::layout(area);
+        let layout = self.band_layout(area);
         let Some(state) = &mut self.edit else {
             return false;
         };
+        let was = state.crop.as_ref().map(|c| (c.menu, c.field.is_some()));
         let answer = straighten::ruler_pointer(state, &layout, pointer, full, time);
         self.ruler_hot = answer.hot;
         if answer.cursor.is_some() {
             self.cursor = answer.cursor;
         }
-        answer.claimed
+        match answer.clicked {
+            Some(straighten::RulerHit::Lock) => self.toggle_crop_lock(),
+            Some(straighten::RulerHit::Close) => self.close_crop(),
+            Some(straighten::RulerHit::Menu(straighten::MenuItem::Preset(i))) => {
+                if let Some(&aspect) = crop::Aspect::PRESETS.get(i) {
+                    self.pick_crop_aspect(aspect);
+                }
+            }
+            Some(straighten::RulerHit::Menu(straighten::MenuItem::Custom)) => self.open_crop_field(""),
+            _ => {}
+        }
+        // A press that put the menu or the field away was spent doing that,
+        // whatever it landed on — a click off a menu is not also a crop.
+        let now = self.edit.as_ref().and_then(|s| s.crop.as_ref()).map(|c| (c.menu, c.field.is_some()));
+        let dismissed = pointer.pressed
+            && matches!((was, now), (Some((m0, f0)), Some((m1, f1))) if (m0 && !m1 || f0 && !f1) && answer.clicked.is_none());
+        answer.claimed || dismissed
+    }
+
+    /// Is the loupe's state on: the grade panel up over a still, with the
+    /// hand — not a tool, not the crop — in hand?
+    fn loupe_on(&self) -> bool {
+        self.grade_shown()
+            && self.editing_still()
+            && self
+                .edit
+                .as_ref()
+                .is_some_and(|s| s.tool == Tool::Pan && s.crop.is_none())
+    }
+
+    /// The loupe's share of the pointer (`ui::loupe`), while the grade panel
+    /// is open on a still. `None` hands the pointer on as if the loupe were
+    /// not there — to the pipette when it is armed, and to everything as it
+    /// always was for a finger, which pans as it does anywhere else. `Some`
+    /// is the answer `edit_pointer` gives: true when the loupe took it.
+    ///
+    /// For a mouse over the picture: a drag draws a region and letting go
+    /// zooms to it, under [`ui::loupe::CLICK_SLOP`] it is a click, a double-
+    /// click is one to one and back, and — zoomed in, the primary drag being
+    /// spoken for — the middle button pans. Off the picture, and for the
+    /// wheel, nothing is taken: the gesture machine zooms as it always does.
+    fn loupe_pointer(
+        &mut self,
+        area: egui::Rect,
+        input: &gesture::Input,
+        pointer: &crate::edit::Pointer,
+        mapping: &Mapping,
+    ) -> Option<bool> {
+        if !self.loupe_on() {
+            self.loupe.select = None;
+            self.loupe.hide();
+            return None;
+        }
+        let pos = pointer.pos?;
+        let now = self.egui_ctx().map_or(0.0, |c| c.input(|i| i.time));
+        let shown = mapping.screen.intersect(area);
+        let over = shown.contains(pos);
+        if !self.loupe.track(pos, input.touch, now) {
+            self.loupe.select = None;
+            return None;
+        }
+        // The middle button pans a zoomed picture, the loupe out of its way.
+        if input.middle_down && self.gestures.is_zoomed() {
+            self.gestures.pan_by(input.pointer_delta, input);
+            self.loupe.hide();
+            self.cursor = Some(egui::CursorIcon::Grabbing);
+            return Some(true);
+        }
+        if let Some(select) = &mut self.loupe.select {
+            select.to = egui::pos2(
+                pos.x.clamp(shown.min.x, shown.max.x),
+                pos.y.clamp(shown.min.y, shown.max.y),
+            );
+            self.cursor = Some(egui::CursorIcon::Crosshair);
+            if pointer.released || !pointer.down {
+                let select = *select;
+                self.loupe.select = None;
+                let fitted = gesture::fit_size(input.content, input.viewport);
+                let view = self.gestures.view();
+                if select.is_drag() {
+                    let to = ui::loupe::zoom_to_rect(view, select.rect(), area, fitted);
+                    self.gestures.animate_to(to, input.now);
+                } else if self.loupe.click(pos, now) {
+                    let anchor = pos - area.center();
+                    let to = ui::loupe::double_click_view(
+                        view,
+                        mapping.scale(),
+                        Vec2::new(anchor.x, anchor.y),
+                        area,
+                        fitted,
+                    );
+                    self.gestures.animate_to(to, input.now);
+                }
+            }
+            return Some(true);
+        }
+        // A held compare is a glance, and the loupe would be in its way; a
+        // latched one is for looking into the before, loupe and all.
+        if over && self.before() != Some(ui::gradepanel::Before::Held) {
+            self.loupe.hover = Some(pos);
+        } else {
+            self.loupe.hide();
+        }
+        if self.picking_white {
+            return None;
+        }
+        if over {
+            self.cursor = Some(egui::CursorIcon::Crosshair);
+        }
+        if pointer.pressed && over {
+            self.loupe.select = Some(ui::loupe::Select { from: pos, to: pos });
+            return Some(true);
+        }
+        Some(false)
+    }
+
+    /// The loupe and the region being dragged out, over the picture.
+    fn draw_loupe(&self, painter: &egui::Painter, area: egui::Rect, now: Instant) {
+        if !self.loupe_on() {
+            return;
+        }
+        if let Some(select) = &self.loupe.select {
+            ui::loupe::draw_select(painter, area, select);
+            return;
+        }
+        let Some(pos) = self.loupe.hover else { return };
+        let Some(ctx) = self.egui_ctx() else { return };
+        let time = ctx.input(|i| i.time);
+        match self.loupe.next_change(time) {
+            Some(wait) if wait <= 0.0 => ctx.request_repaint(),
+            Some(wait) => ctx.request_repaint_after(Duration::from_secs_f64(wait)),
+            None => {}
+        }
+        let alpha = self.loupe.opacity(time);
+        if alpha <= 0.0 {
+            return;
+        }
+        // What the picture on screen is drawn from (`draw_item_turned`'s
+        // texture, and its display grid), so the loupe is the same picture —
+        // under a latched compare, the before.
+        let graded = self.graded.as_ref().filter(|_| !self.comparing());
+        let Some(tex) = graded.or(self.image.as_ref()) else {
+            return;
+        };
+        let Some(mapping) = self.mapping(area, now) else { return };
+        let full = tex.display_size();
+        let sampler = ui::loupe::Sampler {
+            at: mapping.to_image(pos),
+            zoom: ui::loupe::magnification(mapping.scale()),
+            turn: dlv_doc::edit::Straighten::of(self.preview_geometry(), full.x, full.y),
+            full: (full.x, full.y),
+            orientation: tex.effective(),
+        };
+        let centre = ui::loupe::place(pos, area);
+        ui::loupe::draw(
+            &painter.with_clip_rect(area),
+            centre,
+            alpha,
+            tex.id,
+            &sampler,
+            mapping.content,
+            BG,
+        );
     }
 
     /// One toolbar control, activated. Every arm goes through the same method
@@ -6754,19 +7291,19 @@ impl App {
             Some(c) => Some(c.rect),
             None => state.doc.crop,
         };
-        // …and the angle in hand with it, which turns that rectangle in the
-        // source the grade walks.
-        let angle = state.crop.as_ref().map_or(state.doc.straighten, |c| c.angle);
+        // …and the angle and keystones in hand with it, which turn and warp
+        // that rectangle in the source the grade walks.
+        let geometry = geometry_in_hand(state);
         let orient = state.doc.orient;
         let Some(frame) = self.library.still(&path).cloned() else {
             return;
         };
-        let vignette_frame = dlv_doc::grade::Frame::straightened(
+        let vignette_frame = dlv_doc::grade::Frame::corrected(
             frame.width,
             frame.height,
             frame.orientation.then(orient),
             crop,
-            angle,
+            geometry,
         );
         // **A picture the device cannot hold.** `GradePreview` uploads the
         // source at full resolution, and wgpu answers a texture past
@@ -6774,8 +7311,8 @@ impl App {
         // photograph took the whole app down. Those go ungraded in the live
         // preview; preview mode's bake is on the CPU and still gives the exact
         // answer, which is the picture that matters.
-        let too_big = self.gfx.as_ref().is_some_and(|gfx| {
-            let max = gfx.device.limits().max_texture_dimension_2d;
+        let too_big = self.gpu().is_some_and(|(device, _, _)| {
+            let max = device.limits().max_texture_dimension_2d;
             frame.width > max || frame.height > max
         });
         if too_big {
@@ -6784,24 +7321,28 @@ impl App {
             }
             return;
         }
-        if self.grade_preview.is_none() {
-            let Some(gfx) = &self.gfx else { return };
-            self.grade_preview = Some(GradePreview::new(&gfx.device));
-        }
-        let (Some(preview), Some(gfx)) = (&mut self.grade_preview, &mut self.gfx) else {
-            return;
+        let mut preview = match self.grade_preview.take() {
+            Some(p) => p,
+            None => {
+                let Some((device, _, _)) = self.gpu() else { return };
+                GradePreview::new(device)
+            }
         };
-        if let Some(tex) = preview.update(
-            &gfx.device,
-            &gfx.queue,
-            &mut gfx.renderer,
-            &path,
-            frame.width,
-            frame.height,
-            frame.source(),
-            &look,
-            vignette_frame,
-        ) {
+        let tex = self.gpu().and_then(|(device, queue, renderer)| {
+            preview.update(
+                device,
+                queue,
+                renderer,
+                &path,
+                frame.width,
+                frame.height,
+                frame.source(),
+                &look,
+                vignette_frame,
+            )
+        });
+        self.grade_preview = Some(preview);
+        if let Some(tex) = tex {
             self.graded = Some(Texture {
                 _handle: None,
                 id: tex.id,
@@ -6839,7 +7380,7 @@ impl App {
             finish: state.doc.finish,
             crop,
             orient: state.doc.orient,
-            straighten: state.crop.as_ref().map_or(state.doc.straighten, |c| c.angle),
+            geometry: geometry_in_hand(state),
         };
         let frame = frame.clone();
         let waker = self.library.waker_handle();
@@ -6850,6 +7391,32 @@ impl App {
                 }
             })
         });
+    }
+
+    /// Is the picture being compared — drawn without its look, the grade and
+    /// the finish off, the crop and the turn kept?
+    fn comparing(&self) -> bool {
+        self.before().is_some()
+    }
+
+    /// How it is being compared: held (`\` or the panel's button down), or
+    /// latched on by a tap (`ui::gradepanel::Compare`).
+    fn before(&self) -> Option<ui::gradepanel::Before> {
+        let state = self.edit.as_ref().filter(|_| self.grade_shown())?;
+        self.grade_panel.before(state)
+    }
+
+    /// The compare's key lets go when it comes up, and a latch ends with the
+    /// look it was latched on. A closed panel has already put it all down
+    /// (`Panel::rest`).
+    fn tick_compare(&mut self, ctx: &egui::Context) {
+        if !self.grade_shown() {
+            return;
+        }
+        let Some(state) = &self.edit else { return };
+        let time = ctx.input(|i| i.time);
+        self.grade_panel
+            .tick_compare(state, |key| ctx.input(|i| i.key_down(key)), time);
     }
 
     /// The picture is to be shown ungraded for now: the graded texture is
@@ -6875,9 +7442,13 @@ impl App {
     /// registered id, so whatever was holding it stops in the same breath.
     fn close_grade(&mut self) {
         self.graded = None;
-        if let (Some(preview), Some(gfx)) = (&mut self.grade_preview, &mut self.gfx) {
-            preview.clear(&mut gfx.renderer);
+        let Some(mut preview) = self.grade_preview.take() else {
+            return;
+        };
+        if let Some((_, _, renderer)) = self.gpu() {
+            preview.clear(renderer);
         }
+        self.grade_preview = Some(preview);
     }
 
     // ── Trim and cuts (§6 M5) ──────────────────────────────────────────────
@@ -9769,7 +10340,11 @@ impl App {
                 if state.history.can_redo() {
                     rows.push(Row::Cmd(Command::Redo, "Redo".into()));
                 }
-                if !state.doc.is_clean() {
+                // With the crop tool in hand the command is the tool's reset
+                // (`reset_crop`), and the row says so.
+                if state.crop.is_some() {
+                    rows.push(Row::Cmd(Command::ResetEdits, "Reset the crop".into()));
+                } else if !state.doc.is_clean() {
                     rows.push(Row::Cmd(Command::ResetEdits, "Reset all edits".into()));
                 }
                 rows.push(Row::Separator);
@@ -9956,6 +10531,11 @@ impl App {
             // The armed pipette is the innermost thing of all: one click
             // from moving two sliders.
             if std::mem::take(&mut self.picking_white) {
+                return;
+            }
+            // A latched compare is a way of looking at the panel's work, so
+            // it goes before the panel does.
+            if self.grade_shown() && self.grade_panel.unlatch_compare() {
                 return;
             }
             if self.edit.as_mut().is_some_and(EditState::cancel) {
@@ -10603,6 +11183,18 @@ impl App {
             self.route_signature_pad(ctx);
             return out;
         }
+        // The crop band's ratio field, the same way: `1` types a 1 there
+        // rather than opening the field over again.
+        if self.cropping()
+            && self
+                .edit
+                .as_ref()
+                .and_then(|s| s.crop.as_ref())
+                .is_some_and(|c| c.field.is_some())
+        {
+            self.route_crop_field(ctx);
+            return out;
+        }
         // Same for the strip's own fields — the text annotation, and the
         // duration number once it has been clicked open (`claims_keyboard`):
         // `q` types a q, and `1` types a 1 rather than picking red.
@@ -10646,32 +11238,20 @@ impl App {
         }
         // The repeat flag rides along: it is what paces a *held* `j`/`l` up the
         // shuttle ladder instead of letting key repeat rocket it to 128×.
-        let presses: Vec<(Chord, bool)> = ctx.input(|i| {
-            i.events
-                .iter()
-                .filter_map(|e| match e {
-                    egui::Event::Key {
-                        key,
-                        pressed: true,
-                        repeat,
-                        modifiers,
-                        ..
-                    } => Some((
-                        Chord {
-                            mods: Mods::from_egui(*modifiers),
-                            key: *key,
-                        },
-                        *repeat,
-                    )),
-                    _ => None,
-                })
-                .collect()
-        });
+        let presses: Vec<(Chord, bool)> =
+            ctx.input(|i| i.events.iter().filter_map(pressed_chord).collect());
         let contexts = self.contexts();
         for (chord, held) in presses {
             match self.keymap.lookup(&contexts, &self.pending_chords, chord) {
                 Lookup::Match(cmd) => {
                     self.clear_chords();
+                    // A compare is held by the key that started it, whichever
+                    // key that is bound to, until it comes up (`tick_compare`).
+                    // Key repeat is the same press still going.
+                    if cmd == Command::GradeCompare && !held {
+                        let time = ctx.input(|i| i.time);
+                        self.grade_panel.press_compare(chord.key, time);
+                    }
                     out.push((cmd, held, chord.mods));
                 }
                 Lookup::Prefix => {
@@ -10975,6 +11555,7 @@ impl App {
         self.cursor = None;
         self.bar_hot = None;
         self.ruler_hot = None;
+        self.loupe.hover = None;
 
         // Gestures first: a drag that lands this frame should be reflected in
         // what this frame draws, not in the next one.
@@ -11161,6 +11742,12 @@ impl App {
         // is what hands it back.
         let claimed =
             paneled || paging || filling || linking || (!modal && self.edit_pointer(area, &input));
+        // A frame in which the loupe was not told where the mouse is — the
+        // panel had the pointer, a slider is held, a card is up — is a frame
+        // it is not shown in, and the next showing fades in from nothing.
+        if self.loupe.hover.is_none() {
+            self.loupe.hide();
+        }
         // The toolbar press is over once the button is up — including the case
         // where the click that ended it also left edit mode, and `edit_pointer`
         // will not run again to notice.
@@ -11217,6 +11804,10 @@ impl App {
                     }
                 }
             }
+        } else {
+            // Not the machine's pointer this frame, but a zoom already on
+            // its way still arrives — the loupe's, let go over the panel.
+            self.gestures.tick(input.now);
         }
         // The cursor, decided once. Whatever claimed the pointer has already
         // said what it wants (`self.cursor`); with nothing claiming it, a
@@ -11302,6 +11893,7 @@ impl App {
         );
 
         commands.extend(self.route_keys(ui.ctx()));
+        self.tick_compare(ui.ctx());
         let scripted = self.debug.as_mut().and_then(|d| d.due(input.now));
         match &scripted {
             Some(Step::Cmd(cmd, arg)) => {
@@ -11525,6 +12117,7 @@ impl App {
         self.sync_mpris();
         self.tick_vector(&input);
         self.tick_model(&input);
+        self.tick_level(ui.ctx());
         self.tick_grade();
         self.tick_histogram();
         self.tick_meta();
@@ -11546,6 +12139,12 @@ impl App {
             self.draw_blank(&painter, area, &input, pointer_pos);
         }
         self.draw_overlays(ui, area, input.now);
+        // Every control that has a tip said so while it was drawn; the one
+        // under the pointer gets its card now, over everything. Not through
+        // a modal: what is under its scrim cannot be reached, so it has
+        // nothing to explain.
+        let modal_up = modal_up || self.menu.is_some();
+        ui::tooltip::finish(ui.ctx(), window, &self.keymap, !modal_up);
     }
 
     /// The empty window: the panel, its fades, and its pointer.
@@ -12767,12 +13366,17 @@ impl App {
         // one is applied. Both are `None` at the identity, and then this is
         // M1's draw exactly (§4.5's "free when untouched").
         let crop = self.preview_crop_px();
-        let turn = self.preview_angle();
+        let turn = self.preview_geometry();
+        let whole = self.showing_outline();
         let main = match self.baked_still() {
             // Preview mode's exact answer, when it is ready. Everything else
             // falls back to the live preview, which is also what edit mode
             // uses and what a bypassing hold undoes.
             Some(tex) if !self.edit_mode && !self.bypass => Some(tex),
+            // The compare takes the look off and nothing else: the crop and
+            // the turn below still apply, and a RAW's `image` is its neutral
+            // develop.
+            _ if self.showing_edits() && self.comparing() => self.image.as_ref(),
             _ if self.showing_edits() => self.graded.as_ref().or(self.image.as_ref()),
             _ => self.image.as_ref(),
         };
@@ -12789,10 +13393,10 @@ impl App {
         match (self.placeholder.as_ref(), main) {
             (Some(p), Some(i)) => {
                 draw_item(painter, area, p, view, x, dismiss, 1.0, None);
-                draw_item_turned(painter, area, i, view, x, dismiss, fade, crop, turn);
+                draw_item_turned(painter, area, i, view, x, dismiss, fade, crop, turn, whole);
             }
             (Some(p), None) => draw_item(painter, area, p, view, x, dismiss, 1.0, None),
-            (None, Some(i)) => draw_item_turned(painter, area, i, view, x, dismiss, 1.0, crop, turn),
+            (None, Some(i)) => draw_item_turned(painter, area, i, view, x, dismiss, 1.0, crop, turn, whole),
             // An audio file's picture is its waveform (§4.6) — unless the file
             // brought a picture of its own, in which case the sleeve takes the
             // top of the rect and the waveform takes a band under it.
@@ -12868,11 +13472,15 @@ impl App {
                 // part of the picture: only edit mode draws them — and the
                 // straighten's grid and level line with them.
                 if self.edit_mode {
-                    crop::draw(painter, state, &mapping);
-                    straighten::draw_overlay(painter, state, &mapping);
+                    let bounds = self.crop_bounds().unwrap_or_default();
+                    crop::draw(painter, state, &mapping, &bounds, BG);
+                    let full = self.edit_bounds().unwrap_or_default();
+                    straighten::draw_overlay(painter, state, &mapping, full);
                 }
             }
         }
+        // The loupe, over the picture and its marks and under the chrome.
+        self.draw_loupe(painter, area, now);
 
         // The form's unsaved answers, over the page and under the chrome —
         // §6 M8. The page's own raster already carries every answer that has
@@ -13581,7 +14189,7 @@ impl App {
             let typing = self.page_field.is_some();
             if let Some(rect) = ui::pagejump::draw(&painter, area, page, count, warmth, typing) {
                 if !typing {
-                    ui::pagejump::tooltip(&painter, rect, count, warmth);
+                    ui::pagejump::tooltip(ui.ctx(), rect, count);
                 }
             }
         }
@@ -13590,16 +14198,17 @@ impl App {
         // toast — which is where the answer to "did it save?" belongs.
         if self.edit_mode {
             let ruler = self.ruler_shown();
-            let level_key = self.keymap.binding_label(Command::Level).unwrap_or_default();
+            let bar_shown = self.editbar_shown();
             if let Some(state) = &self.edit {
-                ui::editbar::draw_border(&painter, area);
-                let bar = ui::editbar::layout(area, state, &painter);
-                ui::editbar::draw(&painter, &bar, state, &self.hovers);
-                // The crop tool's angle ruler, in the band the stage left for
-                // it under the frame.
+                if bar_shown {
+                    let bar = ui::editbar::layout(area, state, &painter);
+                    ui::editbar::draw(&painter, &bar, state, &self.hovers);
+                }
+                // The crop tool's band, in the space the stage left for it
+                // under the frame.
                 if ruler {
-                    let layout = straighten::layout(area);
-                    straighten::draw_ruler(&painter, &layout, state, self.ruler_hot, &level_key);
+                    let layout = self.band_layout(area);
+                    straighten::draw_ruler(&painter, &layout, state, self.ruler_hot);
                 }
                 if state.grade_open {
                     // Restated: a histogram may have landed since the pointer
@@ -13611,6 +14220,11 @@ impl App {
                     self.grade_panel
                         .draw(ui.ctx(), &painter, self.window, state);
                 }
+            }
+            if let Some(before) = self.before() {
+                let key = self.keymap.binding_label(Command::GradeCompare);
+                let label = ui::gradepanel::compare_label(before, key.as_deref());
+                ui::gradepanel::draw_compare_pill(&painter, area, label);
             }
             self.draw_text_field(ui, area, now);
             self.draw_duration_field(ui, area);
@@ -13691,6 +14305,17 @@ impl ApplicationHandler<crate::Wake> for App {
         if response.repaint {
             gfx.window.request_redraw();
         }
+        // The three chords egui-winit keeps for itself, handed back as keys
+        // (`clipboard_key`).
+        if let WindowEvent::KeyboardInput { event: key, .. } = &event {
+            if key.state == winit::event::ElementState::Pressed {
+                let modifiers = gfx.egui_state.egui_input().modifiers;
+                if let Some(e) = clipboard_key(&key.logical_key, key.physical_key, modifiers) {
+                    gfx.egui_state.egui_input_mut().events.push(e);
+                    gfx.window.request_redraw();
+                }
+            }
+        }
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => {
@@ -13763,6 +14388,65 @@ impl ApplicationHandler<crate::Wake> for App {
             drop(gfx.window);
         }
     }
+}
+
+/// A key press as the keymap reads it: the chord, and whether it is the
+/// key's own repeat.
+fn pressed_chord(e: &egui::Event) -> Option<(Chord, bool)> {
+    match e {
+        egui::Event::Key {
+            key,
+            pressed: true,
+            repeat,
+            modifiers,
+            ..
+        } => Some((
+            Chord {
+                mods: Mods::from_egui(*modifiers),
+                key: *key,
+            },
+            *repeat,
+        )),
+        _ => None,
+    }
+}
+
+/// **`Ctrl`+`c`, `v` and `x` never reach the keymap as keys.** egui-winit
+/// reads them as the clipboard's own commands: it sends `Event::Copy`,
+/// `Event::Cut` or (when the clipboard holds text) `Event::Paste` *instead of*
+/// the key, whatever else is held — `Shift` included. So every binding on
+/// those three letters with `Ctrl` was dead: the look's `Ctrl`+`Shift`+`c`/`v`
+/// matched in the table and never fired, because no `Key::C` ever arrived to
+/// be looked up. This is the key egui-winit would have sent, for the window
+/// to put back beside the clipboard event: the same logical-then-physical
+/// reading, the same modifiers.
+fn clipboard_key(
+    logical: &winit::keyboard::Key,
+    physical: winit::keyboard::PhysicalKey,
+    modifiers: egui::Modifiers,
+) -> Option<egui::Event> {
+    use winit::keyboard::{KeyCode, PhysicalKey};
+    if !modifiers.command {
+        return None;
+    }
+    let from_physical = match physical {
+        PhysicalKey::Code(KeyCode::KeyC) => Some(egui::Key::C),
+        PhysicalKey::Code(KeyCode::KeyV) => Some(egui::Key::V),
+        PhysicalKey::Code(KeyCode::KeyX) => Some(egui::Key::X),
+        _ => None,
+    };
+    let key = match logical {
+        winit::keyboard::Key::Character(s) => egui::Key::from_name(s.as_str()),
+        _ => None,
+    }
+    .or(from_physical)?;
+    matches!(key, egui::Key::C | egui::Key::V | egui::Key::X).then_some(egui::Event::Key {
+        key,
+        physical_key: from_physical,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    })
 }
 
 /// One still onto the GPU.
@@ -13969,15 +14653,36 @@ fn draw_item(
     alpha: f32,
     crop: Option<dlv_doc::edit::Rect>,
 ) {
-    draw_item_turned(painter, rect, tex, view, x_offset, y_offset, alpha, crop, 0.0);
+    draw_item_turned(painter, rect, tex, view, x_offset, y_offset, alpha, crop, Default::default(), false);
 }
 
-/// [`draw_item`] with the picture straightened by `degrees` (clockwise
-/// positive, `EditDoc::straighten`) inside the window `crop`, which is then
-/// in the straightened grid. The quad stays the window's rectangle on screen;
-/// what turns is where its four corners sample — a turn is affine, and an
-/// affine map survives the two triangles of a quad exactly, so this needs no
-/// shader of its own.
+/// The cells a side of a keystoned picture's mesh is cut into. A homography
+/// does not survive a quad's two triangles, but over a cell this small the
+/// straight-line interpolation between exact corners stays within a fifth of
+/// a source pixel of the true map even at the ruler's very ends (±100 both
+/// ways), so it holds at 1:1 as well as at fit. 4225 vertices, which is
+/// nothing to draw.
+const KEYSTONE_CELLS: usize = 64;
+
+/// The geometry in hand on `state`: the crop tool's live straighten and
+/// keystones while it is out, the document's otherwise.
+fn geometry_in_hand(state: &EditState) -> dlv_doc::edit::Geometry {
+    state.crop.as_ref().map_or_else(|| state.doc.geometry(), |c| c.geometry())
+}
+
+/// [`draw_item`] with the picture straightened by `geometry` (the turn,
+/// clockwise positive, and the keystones — `EditDoc::geometry`) inside the
+/// window `crop`, which is then in the straightened grid. The quad stays the
+/// window's rectangle on screen; what turns is where its four corners sample
+/// — a turn is affine, and an affine map survives the two triangles of a
+/// quad exactly, so this needs no shader of its own. A keystone is not
+/// affine, so a keystoned picture is drawn as a mesh of
+/// [`KEYSTONE_CELLS`]² cells instead, every vertex carrying its own exact UV.
+///
+/// `whole` is the crop tool's view of a corrected picture: `crop` is then the
+/// outline's box, which overhangs the grid, and the picture is drawn to its
+/// own edge inside it rather than sampled across the window
+/// ([`push_outline_mesh`]) — nothing is drawn where there is no picture.
 #[allow(clippy::too_many_arguments)]
 fn draw_item_turned(
     painter: &egui::Painter,
@@ -13988,13 +14693,18 @@ fn draw_item_turned(
     y_offset: f32,
     alpha: f32,
     crop: Option<dlv_doc::edit::Rect>,
-    degrees: f64,
+    geometry: dlv_doc::edit::Geometry,
+    whole: bool,
 ) {
     let display = tex.display_size();
     if display.x <= 0.0 || rect.width() <= 0.0 || rect.height() <= 0.0 {
         return;
     }
-    let crop = crop.map(|c| c.clamped_to(dlv_doc::edit::Rect::from_size(display.x, display.y)));
+    let whole = whole && !geometry.is_identity() && crop.is_some();
+    let crop = match whole {
+        true => crop,
+        false => crop.map(|c| c.clamped_to(dlv_doc::edit::Rect::from_size(display.x, display.y))),
+    };
     let placed = placed_rect(rect, display, view, x_offset, y_offset, crop);
 
     // Nothing outside the window needs tessellating — during a slide, half of
@@ -14010,9 +14720,19 @@ fn draw_item_turned(
     let window = crop
         .filter(|c| c.width() >= 1.0 && c.height() >= 1.0)
         .unwrap_or(dlv_doc::edit::Rect::from_size(full.x, full.y));
+    let turn = dlv_doc::edit::Straighten::of(geometry, full.x, full.y);
+    if whole {
+        push_outline_mesh(&mut mesh, placed, tex.effective(), tint, window, &turn, full);
+        painter.with_clip_rect(rect).add(egui::Shape::mesh(mesh));
+        return;
+    }
+    if turn.is_projective() {
+        push_keystoned_mesh(&mut mesh, placed, tex.effective(), tint, window, &turn, full);
+        painter.with_clip_rect(rect).add(egui::Shape::mesh(mesh));
+        return;
+    }
     // The window's corners in display order (LT, RT, RB, LB), taken back
     // through the straighten into the display grid and so into display UV.
-    let turn = dlv_doc::edit::Straighten::new(degrees, full.x, full.y);
     let corners = [
         (window.x0, window.y0),
         (window.x1, window.y0),
@@ -14217,6 +14937,98 @@ fn push_oriented_quad(
         .extend_from_slice(&[idx, idx + 1, idx + 2, idx, idx + 2, idx + 3]);
 }
 
+/// A keystoned window as a grid of [`KEYSTONE_CELLS`]² cells over `rect`:
+/// each vertex's grid point taken back through the keystone (`turn`) into the
+/// display grid, and through the orientation into source UV — the per-corner
+/// map [`push_oriented_quad`] makes, at every vertex.
+fn push_keystoned_mesh(
+    mesh: &mut egui::Mesh,
+    rect: egui::Rect,
+    orientation: Orientation,
+    color: egui::Color32,
+    window: dlv_doc::edit::Rect,
+    turn: &dlv_doc::edit::Straighten,
+    full: Vec2,
+) {
+    let n = KEYSTONE_CELLS;
+    let base = mesh.vertices.len() as u32;
+    for j in 0..=n {
+        let fy = j as f32 / n as f32;
+        for i in 0..=n {
+            let fx = i as f32 / n as f32;
+            let gx = window.x0 + fx * window.width();
+            let gy = window.y0 + fy * window.height();
+            let (dx, dy) = turn.to_display_f64(gx as f64, gy as f64);
+            let (u, v) = crate::edit::display_uv_to_source(dx as f32 / full.x, dy as f32 / full.y, orientation);
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: egui::pos2(rect.left() + fx * rect.width(), rect.top() + fy * rect.height()),
+                uv: egui::pos2(u, v),
+                color,
+            });
+        }
+    }
+    let row = (n + 1) as u32;
+    for j in 0..n as u32 {
+        for i in 0..n as u32 {
+            let a = base + j * row + i;
+            mesh.indices.extend_from_slice(&[a, a + 1, a + row + 1, a, a + row + 1, a + row]);
+        }
+    }
+}
+
+/// The whole corrected picture over `rect`, the screen rectangle of `window`
+/// — the outline's box in the straightened grid: a mesh cut across the
+/// **display** grid rather than across the window, each vertex's display
+/// point carried forward through `turn` into the grid and so onto the screen,
+/// and sampling exactly its own UV.
+///
+/// Cut this way the mesh is the picture and nothing else: its border
+/// vertices are on the outline's four edges and the lines between them are
+/// those edges, so it stops exactly where the crop overlay's blank begins,
+/// and no texel is ever stretched across the blank past the picture's edge.
+/// A turn is affine and takes one cell; a keystone takes
+/// [`KEYSTONE_CELLS`]² of them, small enough for straight lines between
+/// exact vertices, as [`push_keystoned_mesh`]'s are.
+fn push_outline_mesh(
+    mesh: &mut egui::Mesh,
+    rect: egui::Rect,
+    orientation: Orientation,
+    color: egui::Color32,
+    window: dlv_doc::edit::Rect,
+    turn: &dlv_doc::edit::Straighten,
+    full: Vec2,
+) {
+    let n = if turn.is_projective() { KEYSTONE_CELLS } else { 1 };
+    let base = mesh.vertices.len() as u32;
+    let (kx, ky) = (
+        rect.width() as f64 / window.width().max(1e-6) as f64,
+        rect.height() as f64 / window.height().max(1e-6) as f64,
+    );
+    for j in 0..=n {
+        let v = j as f32 / n as f32;
+        for i in 0..=n {
+            let u = i as f32 / n as f32;
+            let (gx, gy) = turn.to_straight_f64(u as f64 * full.x as f64, v as f64 * full.y as f64);
+            let (su, sv) = crate::edit::display_uv_to_source(u, v, orientation);
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: egui::pos2(
+                    rect.left() + ((gx - window.x0 as f64) * kx) as f32,
+                    rect.top() + ((gy - window.y0 as f64) * ky) as f32,
+                ),
+                uv: egui::pos2(su, sv),
+                color,
+            });
+        }
+    }
+    let row = (n + 1) as u32;
+    for j in 0..n as u32 {
+        for i in 0..n as u32 {
+            let a = base + j * row + i;
+            mesh.indices.extend_from_slice(&[a, a + 1, a + row + 1, a, a + row + 1, a + row]);
+        }
+    }
+}
+
 /// The scale a drawing is rendered at for paper: enough that its long edge
 /// covers the long edge of an A4 sheet at 300 dpi, since it is about to be
 /// fitted to one — and never past what the rasterizer will make
@@ -14236,6 +15048,9 @@ fn print_scale(size: Option<(f32, f32)>) -> u32 {
         .clamp(1.0, 16.0);
     (LONG_EDGE_PX / long).ceil().clamp(1.0, ceiling) as u32
 }
+
+#[cfg(test)]
+mod snapshot;
 
 #[cfg(test)]
 mod tests {
@@ -14303,10 +15118,11 @@ mod tests {
     /// straightened grid (the mapping), back through the turn into the display
     /// grid, and back through the orientation to the source pixel — and a
     /// source pixel sent the other way lands where it was clicked. At every
-    /// angle, through a turn and a mirror.
+    /// angle and through keystones, through a turn and a mirror — the map the
+    /// pipette and the loupe read the picture through.
     #[test]
     fn a_point_round_trips_between_the_screen_and_the_source_through_a_straighten() {
-        use dlv_doc::edit::{Point, Straighten};
+        use dlv_doc::edit::{Geometry, Point, Straighten};
         let (w, h) = (400u32, 300u32);
         let area = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(875.0, 600.0));
         for o in [
@@ -14316,8 +15132,22 @@ mod tests {
             Orientation::Transverse,
         ] {
             let (dw, dh) = o.apply_to_size(w, h);
-            for deg in [0.0, 3.0, -7.5, 45.0] {
-                let turn = Straighten::new(deg, dw as f32, dh as f32);
+            let keyed = |degrees, vertical, horizontal| Geometry {
+                degrees,
+                vertical,
+                horizontal,
+            };
+            for g in [
+                keyed(0.0, 0.0, 0.0),
+                keyed(3.0, 0.0, 0.0),
+                keyed(-7.5, 0.0, 0.0),
+                keyed(45.0, 0.0, 0.0),
+                keyed(0.0, 40.0, 0.0),
+                keyed(3.0, 25.0, -30.0),
+                keyed(-10.0, -60.0, 45.0),
+            ] {
+                let deg = g.degrees;
+                let turn = Straighten::of(g, dw as f32, dh as f32);
                 let frame = turn.frame();
                 let mapping = Mapping::new(area, frame, View::FIT, egui::Vec2::ZERO);
                 let mut checked = 0;
@@ -14337,11 +15167,146 @@ mod tests {
                     assert_eq!(
                         display_to_source(back, w, h, o),
                         Some((sx, sy)),
-                        "{o:?} at {deg}°: ({sx}, {sy}) came back elsewhere"
+                        "{o:?} at {deg}° {g:?}: ({sx}, {sy}) came back elsewhere"
                     );
                 }
-                assert!(checked >= 3, "{o:?} at {deg}°: only {checked} points in the frame");
+                assert!(checked >= 3, "{o:?} at {g:?}: only {checked} points in the frame");
             }
+        }
+    }
+
+    /// A keystoned picture is drawn as a mesh whose every vertex samples
+    /// exactly where the keystone says, and whose cells are small enough
+    /// that the straight line between two vertices stays near the true map:
+    /// within half a source pixel at the ruler's ends, and closer still at an
+    /// everyday keystone.
+    #[test]
+    fn a_keystoned_picture_is_a_mesh_of_exact_vertices() {
+        use dlv_doc::edit::{Geometry, Straighten};
+        let full = Vec2::new(6000.0, 4000.0);
+        for (g, bound) in [
+            (
+                Geometry {
+                    vertical: 100.0,
+                    ..Geometry::default()
+                },
+                0.5,
+            ),
+            (
+                Geometry {
+                    degrees: -20.0,
+                    vertical: -100.0,
+                    horizontal: 100.0,
+                },
+                0.5,
+            ),
+            (
+                Geometry {
+                    degrees: 3.0,
+                    vertical: 30.0,
+                    horizontal: -20.0,
+                },
+                0.15,
+            ),
+        ] {
+            let turn = Straighten::of(g, full.x, full.y);
+            let window = turn.frame();
+            let rect = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(600.0, 400.0));
+            let mut mesh = egui::Mesh::default();
+            push_keystoned_mesh(&mut mesh, rect, Orientation::Normal, egui::Color32::WHITE, window, &turn, full);
+            let n = KEYSTONE_CELLS + 1;
+            assert_eq!(mesh.vertices.len(), n * n);
+            assert_eq!(mesh.indices.len(), KEYSTONE_CELLS * KEYSTONE_CELLS * 6);
+            let first = mesh.vertices[0];
+            let last = mesh.vertices[n * n - 1];
+            assert_eq!((first.pos, last.pos), (rect.left_top(), rect.right_bottom()));
+            let (dx, dy) = turn.to_display_f64(window.x1 as f64, window.y1 as f64);
+            assert!((last.uv.x - dx as f32 / full.x).abs() < 1e-5 && (last.uv.y - dy as f32 / full.y).abs() < 1e-5);
+            // The middle of every cell, interpolated from its corners, against
+            // the true map.
+            let mut worst = 0.0f64;
+            for j in 0..KEYSTONE_CELLS {
+                for i in 0..KEYSTONE_CELLS {
+                    let v = |a: usize, b: usize| mesh.vertices[(j + b) * n + i + a].uv;
+                    let (a, b, c, d) = (v(0, 0), v(1, 0), v(0, 1), v(1, 1));
+                    let mid_uv = ((a.x + b.x + c.x + d.x) / 4.0, (a.y + b.y + c.y + d.y) / 4.0);
+                    let gx = window.x0 + (i as f32 + 0.5) / KEYSTONE_CELLS as f32 * window.width();
+                    let gy = window.y0 + (j as f32 + 0.5) / KEYSTONE_CELLS as f32 * window.height();
+                    let (tx, ty) = turn.to_display_f64(gx as f64, gy as f64);
+                    let ex = (mid_uv.0 as f64 * full.x as f64 - tx).abs();
+                    let ey = (mid_uv.1 as f64 * full.y as f64 - ty).abs();
+                    worst = worst.max(ex.max(ey));
+                }
+            }
+            // In source pixels, so it holds at 1:1 as well as at fit.
+            assert!(worst < bound, "{g:?}: {worst} source px");
+        }
+    }
+
+    /// With the crop tool in hand a corrected picture is drawn whole, in the
+    /// outline's box: the mesh's corners are the outline's, every vertex is
+    /// inside the box and samples its own display point, and a click
+    /// anywhere on the picture goes back to the source pixel under it.
+    #[test]
+    fn the_crop_tool_draws_the_whole_corrected_picture() {
+        use dlv_doc::edit::{Geometry, Point, Straighten};
+        let (w, h) = (400u32, 300u32);
+        let full = Vec2::new(w as f32, h as f32);
+        let area = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(875.0, 600.0));
+        for g in [
+            Geometry::rotation(10.0),
+            Geometry {
+                vertical: 60.0,
+                ..Geometry::default()
+            },
+            Geometry {
+                degrees: -7.0,
+                vertical: 40.0,
+                horizontal: -30.0,
+            },
+        ] {
+            let turn = Straighten::of(g, full.x, full.y);
+            let outline = turn.outline();
+            let window = outline.bounds();
+            let mapping = Mapping::new(area, window, View::FIT, egui::Vec2::ZERO);
+            let placed = placed_rect(area, full, View::FIT, 0.0, 0.0, Some(window));
+            assert!((placed.min - mapping.screen.min).length() < 1e-3 && (placed.max - mapping.screen.max).length() < 1e-3);
+            let mut mesh = egui::Mesh::default();
+            push_outline_mesh(&mut mesh, placed, Orientation::Normal, egui::Color32::WHITE, window, &turn, full);
+            let n = if turn.is_projective() { KEYSTONE_CELLS + 1 } else { 2 };
+            assert_eq!(mesh.vertices.len(), n * n, "{g:?}");
+            for (k, &(x, y)) in [0, n - 1, n * n - 1, n * (n - 1)].iter().zip(outline.corners.iter()) {
+                let want = mapping.to_screen(Point::new(x as f32, y as f32));
+                assert!((mesh.vertices[*k].pos - want).length() < 1e-2, "{g:?}: corner {k}");
+            }
+            for v in &mesh.vertices {
+                assert!(placed.expand(1e-2).contains(v.pos), "{g:?}: {v:?} past the box");
+                assert!((0.0..=1.0).contains(&v.uv.x) && (0.0..=1.0).contains(&v.uv.y));
+            }
+            // Screen → grid → display → source, through the box.
+            let mut checked = 0;
+            for (sx, sy) in [(2u32, 3u32), (200, 150), (390, 10), (15, 290), (300, 240)] {
+                let shown = turn.to_straight(Point::new(sx as f32 + 0.5, sy as f32 + 0.5));
+                let screen = mapping.to_screen(shown);
+                assert!(mapping.screen.expand(1e-2).contains(screen), "{g:?}: ({sx}, {sy}) off the stage");
+                let back = turn.to_display(mapping.to_image(screen));
+                assert_eq!(display_to_source(back, w, h, Orientation::Normal), Some((sx, sy)), "{g:?}");
+                checked += 1;
+            }
+            assert_eq!(checked, 5, "every corner of the source is on screen");
+            // The blank in a corner of the box reads nothing.
+            let corner = [
+                (window.x0 + 1.0, window.y0 + 1.0),
+                (window.x1 - 1.0, window.y0 + 1.0),
+                (window.x1 - 1.0, window.y1 - 1.0),
+                (window.x0 + 1.0, window.y1 - 1.0),
+            ]
+            .into_iter()
+            .find(|&(x, y)| !outline.contains(x as f64, y as f64))
+            .expect("a blank corner");
+            let blank = mapping.to_screen(Point::new(corner.0, corner.1));
+            let off = turn.to_display(mapping.to_image(blank));
+            assert_eq!(display_to_source(off, w, h, Orientation::Normal), None, "{g:?}");
         }
     }
 
@@ -14801,6 +15766,72 @@ mod tests {
         assert_eq!(link.behind(StoredEdit::default()), Some(None));
     }
 
+    /// `Ctrl`+`Shift`+`c` as winit delivers it — the shifted letter, a
+    /// capital, with the C key under it — reaches the keymap as the look's
+    /// copy, through the key the window puts back beside egui-winit's
+    /// `Event::Copy` and the same chord reading `route_keys` does. With the
+    /// panel open the plain pair is the look's too; without it, plain
+    /// `Ctrl`+`c` is what it was.
+    #[test]
+    fn the_look_chords_reach_the_keymap_as_the_window_delivers_them() {
+        use winit::keyboard::{Key, KeyCode, PhysicalKey};
+        let km = Keymap::default_bindings();
+        let ctrl = |shift: bool| egui::Modifiers {
+            ctrl: true,
+            shift,
+            command: true,
+            ..egui::Modifiers::NONE
+        };
+        let chord = |letter: &str, code: KeyCode, shift: bool| {
+            let e = clipboard_key(&Key::Character(letter.into()), PhysicalKey::Code(code), ctrl(shift))
+                .expect("the key handed back");
+            pressed_chord(&e).expect("a press").0
+        };
+        let view = [Context::View, Context::Global];
+        let edit = [Context::Edit, Context::View, Context::Global];
+        let grade = [Context::Grade, Context::Edit, Context::View, Context::Global];
+        for contexts in [&view[..], &edit[..], &grade[..]] {
+            assert_eq!(
+                km.lookup(contexts, &[], chord("C", KeyCode::KeyC, true)),
+                Lookup::Match(Command::CopyLook)
+            );
+            assert_eq!(
+                km.lookup(contexts, &[], chord("V", KeyCode::KeyV, true)),
+                Lookup::Match(Command::PasteLook)
+            );
+        }
+        assert_eq!(
+            km.lookup(&grade, &[], chord("c", KeyCode::KeyC, false)),
+            Lookup::Match(Command::CopyLook)
+        );
+        assert_eq!(
+            km.lookup(&grade, &[], chord("v", KeyCode::KeyV, false)),
+            Lookup::Match(Command::PasteLook)
+        );
+        assert_eq!(
+            km.lookup(&edit, &[], chord("c", KeyCode::KeyC, false)),
+            Lookup::Match(Command::CopyQuit)
+        );
+        // A layout without Latin letters: the physical key is the fallback,
+        // as it is in egui-winit.
+        let e = clipboard_key(
+            &Key::Character("с".into()),
+            PhysicalKey::Code(KeyCode::KeyC),
+            ctrl(true),
+        )
+        .expect("the physical C");
+        assert_eq!(pressed_chord(&e).map(|(c, _)| c.key), Some(egui::Key::C));
+        // Anything else egui-winit already sends as a key, and nothing is
+        // added for it.
+        assert!(clipboard_key(&Key::Character("z".into()), PhysicalKey::Code(KeyCode::KeyZ), ctrl(false)).is_none());
+        assert!(clipboard_key(
+            &Key::Character("c".into()),
+            PhysicalKey::Code(KeyCode::KeyC),
+            egui::Modifiers::NONE
+        )
+        .is_none());
+    }
+
     /// Through a neutral look with the panel open the grade preview is only
     /// not drawn — a slider passing zero keeps its upload — and it is freed
     /// once the panel is not open on the file; with nothing held, nothing
@@ -15132,5 +16163,56 @@ mod tests {
         assert_eq!(baked.size, (2, 2));
         // …and asking for the same thing twice uploads once.
         assert!(state.tick(&ctx, now, &doc, true).is_none());
+    }
+
+    /// `Esc` with the compare latched on puts the look back first, and only
+    /// the next one closes the panel.
+    #[test]
+    fn escape_ends_a_latched_compare_before_it_closes_the_panel() {
+        let launch = LaunchOptions {
+            edit: false,
+            info: false,
+            autoplay: false,
+            screenshot: None,
+        };
+        let mut app = App::new(None, Library::start(None), launch);
+        app.window = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
+        app.edit_mode = true;
+        let mut state = EditState::new(Path::new("/tmp/x.png"), crate::edit::Media::Still);
+        state.grade_open = true;
+        app.edit = Some(state);
+        assert!(app.grade_shown());
+        app.grade_panel.press_compare(egui::Key::Backslash, 0.0);
+        if let Some(state) = &app.edit {
+            app.grade_panel.tick_compare(state, |_| false, 0.1);
+        }
+        assert_eq!(app.before(), Some(ui::gradepanel::Before::Latched));
+        let input = gesture::Input {
+            viewport: Vec2::new(1280.0, 800.0),
+            touch: false,
+            content: Vec2::new(4.0, 2.0),
+            pointer: None,
+            pointer_down: false,
+            pointer_pressed: false,
+            pointer_released: false,
+            pointer_double: false,
+            shift: false,
+            secondary_pressed: false,
+            secondary_down: false,
+            secondary_released: false,
+            middle_down: false,
+            pointer_delta: Vec2::ZERO,
+            velocity: Vec2::ZERO,
+            ctrl: false,
+            wheel: Vec::new(),
+            zoom_delta: 1.0,
+            now: Instant::now(),
+        };
+        app.escape(&input);
+        assert_eq!(app.before(), None, "the compare is off");
+        assert!(app.grade_shown(), "the panel is still up");
+        app.escape(&input);
+        assert!(!app.edit.as_ref().is_some_and(|s| s.grade_open), "now it closes");
+        assert!(app.edit_mode, "and edit mode stays");
     }
 }

@@ -25,6 +25,10 @@ pub enum Context {
     Edit,
     /// M3: stacked on top of View while a PDF is open.
     Pdf,
+    /// Stacked on top of Edit while the grade panel is open: the panel's
+    /// own keys, which shadow the folder's and the toolbar's for exactly as
+    /// long as it is up.
+    Grade,
 }
 
 impl Context {
@@ -34,6 +38,7 @@ impl Context {
             "view" => Context::View,
             "edit" => Context::Edit,
             "pdf" => Context::Pdf,
+            "grade" => Context::Grade,
             _ => return None,
         })
     }
@@ -387,6 +392,9 @@ impl Keymap {
             .min_by_key(|e| {
                 (
                     e.seq.len(),
+                    // A grade-panel key is only a key while the panel is up,
+                    // so the help teaches one that works everywhere first.
+                    e.context == Context::Grade,
                     mods(e),
                     if e.context == Context::Global { 0 } else { 1 },
                 )
@@ -402,7 +410,7 @@ impl Keymap {
             #[allow(clippy::unwrap_used)] // the constructor test verifies this table
             km.register(context, seq, cmd).unwrap();
         };
-        use Context::{Edit, Global, Pdf, View};
+        use Context::{Edit, Global, Grade, Pdf, View};
 
         // ── Global (§5) ─────────────────────────────────────────────────────
         reg(Global, vec![Chord::plain(Key::Q)], Command::Quit);
@@ -947,6 +955,17 @@ impl Keymap {
             reg(Edit, vec![Chord::shift(key)], cmd);
         }
         reg(Edit, vec![Chord::plain(Key::Backslash)], Command::Level);
+        // **`/` picks what `,`/`.` move**: the turn, the vertical keystone or
+        // the horizontal one, round and round. `Tab` is edit mode's own
+        // toggle and `;` the cut's, so neither could be; `/` was free in edit
+        // mode (`?` is `Shift`+`/`, and Global's), and it sits right of `.`,
+        // so the hand that steps the value is already on it.
+        reg(Edit, vec![Chord::plain(Key::Slash)], Command::StraightenAxis);
+        // **The aspect lock is `X`.** Every plain letter in edit mode is
+        // spoken for — `x` itself is the pixelate — and `X` was free: it was
+        // the old cut, retired when the cut became `;`/`'`. It is the crop
+        // tool's alone and says so when the tool is down (`App::execute`).
+        reg(Edit, vec![Chord::shift(Key::X)], Command::CropLock);
         // Video trim (§5, §6 M5). `i` shadows the info panel — it only exists
         // while edit mode is on, which is exactly what §5's "shadows info
         // panel — context wins" note means. `o` is safe to be the out point
@@ -1019,6 +1038,47 @@ impl Keymap {
                     *cmd,
                 );
             }
+        }
+
+        // ── Grade, stacked on Edit ──────────────────────────────────────────
+        // The panel's keys, delightvideo's panel grammar. The arrows are
+        // Edit's (`GradePrev` and the rest), because they mean the crop when
+        // the crop tool is in hand; everything here means the panel and only
+        // the panel. `\` compares, held or tapped: it is Edit's level
+        // everywhere else, and the panel and the crop tool are never up at
+        // once (`App::set_tool`), so here it only shadows the level's way
+        // into the crop tool. Space stays Global's — a remapper that makes
+        // it a layer key never delivers a held one. The page keys walk the
+        // panel's sections rather than the folder.
+        reg(Grade, vec![Chord::plain(Key::Backslash)], Command::GradeCompare);
+        reg(Grade, vec![Chord::plain(Key::PageUp)], Command::GradeSectionPrev);
+        reg(
+            Grade,
+            vec![Chord::plain(Key::PageDown)],
+            Command::GradeSectionNext,
+        );
+        reg(Grade, vec![Chord::plain(Key::Home)], Command::GradeFirst);
+        reg(Grade, vec![Chord::plain(Key::End)], Command::GradeLast);
+        reg(Grade, vec![Chord::plain(Key::Enter)], Command::GradeType);
+        reg(Grade, vec![Chord::plain(Key::Num0)], Command::GradeReset);
+        reg(Grade, vec![Chord::plain(Key::Backspace)], Command::GradeResetRow);
+        reg(Grade, vec![Chord::plain(Key::Delete)], Command::GradeResetRow);
+        // With the panel open the look is the thing in hand, so the plain
+        // clipboard pair carries it too — Ctrl+c still does what it does
+        // everywhere else as well (`App::execute`).
+        for (key, cmd) in [(Key::C, Command::CopyLook), (Key::V, Command::PasteLook)] {
+            reg(
+                Grade,
+                vec![Chord {
+                    mods: Mods {
+                        ctrl: true,
+                        shift: false,
+                        alt: false,
+                    },
+                    key,
+                }],
+                cmd,
+            );
         }
 
         // ── Pdf, stacked on View (§5) ───────────────────────────────────────
@@ -1754,10 +1814,36 @@ mod tests {
             km.lookup(&view, &[], Chord::shift(Key::Period)),
             Lookup::Match(Command::SkipForward)
         );
+        // `/` cycles what they move, and `?` is still the help in edit mode.
+        assert_eq!(
+            km.lookup(&edit, &[], Chord::plain(Key::Slash)),
+            Lookup::Match(Command::StraightenAxis)
+        );
+        assert_eq!(
+            km.lookup(&edit, &[], Chord::shift(Key::Slash)),
+            Lookup::Match(Command::Help)
+        );
         assert_eq!(
             km.lookup(&edit, &[], Chord::plain(Key::OpenBracket)),
             Lookup::Match(Command::PrevEdge)
         );
+    }
+
+    /// With the grade panel up `\` is the compare, not the level, and Space
+    /// is what it is everywhere else: play, or how the picture is shown.
+    #[test]
+    fn the_grade_panel_compares_on_backslash_and_leaves_space_alone() {
+        let km = Keymap::default_bindings();
+        let grade = [Context::Grade, Context::Edit, Context::View, Context::Global];
+        assert_eq!(
+            km.lookup(&grade, &[], Chord::plain(Key::Backslash)),
+            Lookup::Match(Command::GradeCompare)
+        );
+        assert_eq!(
+            km.lookup(&grade, &[], Chord::plain(Key::Space)),
+            Lookup::Match(Command::CycleDisplay)
+        );
+        assert_eq!(km.binding_label(Command::GradeCompare).as_deref(), Some("\\"));
     }
 
     /// `Space` is the one key with two readings and `k` is the one with none:
@@ -2052,9 +2138,13 @@ mod tests {
             Lookup::Match(Command::SetOut)
         );
         // The retired letters: `G` is not a second way to the last file, `X`
-        // is not a cut.
+        // is not a cut — it is the crop's aspect lock now.
         assert_eq!(km.lookup(&view, &[], Chord::shift(Key::G)), Lookup::None);
-        assert_eq!(km.lookup(&edit, &[], Chord::shift(Key::X)), Lookup::None);
+        assert_eq!(
+            km.lookup(&edit, &[], Chord::shift(Key::X)),
+            Lookup::Match(Command::CropLock)
+        );
+        assert_eq!(km.lookup(&view, &[], Chord::shift(Key::X)), Lookup::None);
     }
 
     /// The grade panel's keys: `w` is the pipette in edit mode and still the

@@ -237,6 +237,8 @@ pub struct RowLook<'a> {
     pub value_hover: f32,
     /// What is being typed into the value, when it is.
     pub typing: Option<&'a str>,
+    /// …and whether all of it is selected, so the next key replaces it.
+    pub selected: bool,
 }
 
 pub fn paint(painter: &Painter, g: &RowGeom, look: &RowLook) {
@@ -279,7 +281,7 @@ pub fn paint(painter: &Painter, g: &RowGeom, look: &RowLook) {
     painter.circle_filled(knob + Vec2::new(0.0, p), radius, TEXT);
 
     match look.typing {
-        Some(buffer) => typed_box(painter, g.value, buffer, &look.text),
+        Some(buffer) => typed_box(painter, g.value, buffer, &look.text, look.selected),
         None => {
             let galley =
                 painter.layout_no_wrap(look.text.clone(), FontId::monospace(VALUE_FONT), TEXT);
@@ -309,8 +311,10 @@ pub fn focus_mark(painter: &Painter, r: Rect) {
 
 /// The box a number is typed into. While typing, it is the only thing in
 /// the panel with an outline. Empty, it shows the current value faintly
-/// behind the caret: what is typed replaces it.
-pub fn typed_box(painter: &Painter, rect: Rect, buffer: &str, current: &str) {
+/// behind the caret: what is typed replaces it. `selected`, the whole of
+/// `buffer` sits on the selection's wash with no caret, the way a field
+/// opened on its value looks everywhere else.
+pub fn typed_box(painter: &Painter, rect: Rect, buffer: &str, current: &str, selected: bool) {
     painter.rect_filled(rect, BOX_RADIUS, DEEP);
     painter.rect_stroke(
         rect,
@@ -332,6 +336,12 @@ pub fn typed_box(painter: &Painter, rect: Rect, buffer: &str, current: &str) {
     } else {
         x + galley.size().x + 1.0
     };
+    if selected && !buffer.is_empty() {
+        let wash = Rect::from_min_size(Pos2::new(x, y), galley.size()).expand2(Vec2::new(2.0, 1.0));
+        painter.rect_filled(wash, 2.0, ACCENT.gamma_multiply(0.35));
+        painter.galley(Pos2::new(x, y), galley, ink);
+        return;
+    }
     painter.galley(Pos2::new(x, y), galley, ink);
     painter.line_segment(
         [

@@ -23,10 +23,14 @@
 //! white-balance pipette. What the panel cannot do itself (toggle those two)
 //! it asks for ([`Panel::take_requests`]).
 //!
-//! **Three buttons.** The header's right end puts the grade and the finish
-//! back to neutral in one undo step (the crop and the turn stay); the colour
-//! section's header carries the pipette; a click on the histogram, or on
-//! either of its corner marks, turns the clipping warnings on or off.
+//! **Five buttons.** The header's right end closes the panel (`×`, what `g`
+//! does), beside it puts the grade and the finish back to neutral in one
+//! undo step (the crop and the turn stay), and beside that compares — held,
+//! the picture without the look; clicked, the same until it is clicked again
+//! ([`Compare`]). The colour section's header carries the pipette; a click
+//! on the histogram, or on either of its corner marks, turns the clipping
+//! warnings on or off. Every one of them, the section headers and the
+//! mixer's chips have a tip (`ui::tooltip`).
 //!
 //! **Where it is** is [`crate::layout`]'s: docked on the left or the right,
 //! where it takes its width away from the picture (`App::frame` lays the
@@ -46,12 +50,23 @@
 //! wherever the pointer goes. A drag that began on the picture is the
 //! picture's, even when it crosses the panel.
 //!
-//! Keys (the router's): `↑`/`↓` walk the rows the panel shows, `←`/`→` step
-//! the focused one (`Shift` a fifth of a step, `Ctrl` five), `0` puts it
-//! back. A click on a number types one — on a developed RAW's temperature, a
-//! number from 1000 up is a colour temperature in Kelvin.
+//! Keys (the router's, `Context::Grade`): `↑`/`↓` walk the rows the panel
+//! shows — the mixer's row of chips is one of them — and `PgUp`/`PgDn` its
+//! sections (in the last section `PgDn` is the last row, in the first `PgUp`
+//! the first, and neither wraps), `Home`/`End` its ends, scrolling to keep
+//! the focus in view.
+//! `←`/`→` step the focused row (`Shift` a fifth of a step, `Ctrl` five), or
+//! on the chips pick the colour beside. `0`, `Backspace` or `Delete` put the
+//! focused row back (on the chips, the band), and a second `0` straight after
+//! the first the whole look. `Enter` types a number into the focused row,
+//! as a click on its number does — on a developed RAW's temperature, a
+//! number from 1000 up is a colour temperature in Kelvin. `\` held shows
+//! the picture without the look, and tapped keeps it so (`App::comparing`).
+//! Not Space: a keyboard remapper that makes Space a layer key never sends a
+//! held one, and Space stays what it is everywhere else.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use dlv_doc::grade::{Finish, GradeParams, Histogram};
 use dlv_doc::rawdev::{self, RawImage};
@@ -65,8 +80,11 @@ use crate::edit::grade::{self, sliders, Look, Slider};
 use crate::edit::{EditState, Media};
 use crate::layout::{self, Floating, Layout, Place, Side, Target};
 
+use crate::command::Command;
+
 use super::slider::{self, DragMap, Spring};
-use super::{ACCENT, CARD_EDGE, TEXT, TEXT_DIM};
+use super::tooltip::{self, Shortcut};
+use super::{ACCENT, CARD_BG, CARD_EDGE, TEXT, TEXT_DIM};
 
 /// The panel's header, and the inset between the panel's edge and what
 /// hugs it.
@@ -118,10 +136,17 @@ const HISTOGRAM_BLOCK: f32 = HISTOGRAM_H + 8.0;
 const CHIP_CELL: f32 = 36.0;
 const CHIP_R: f32 = 9.0;
 const CHIPS_PAD: f32 = 4.0;
-/// The header's button and the colour section's pipette: square, a hair
+/// The header's buttons and the colour section's pipette: square, a hair
 /// inside the line they sit on, with corners concentric with its wash.
 const BUTTON: f32 = HEADER - 4.0;
 const BUTTON_RADIUS: f32 = CONTROL_RADIUS - 2.0;
+/// The least target a button answers to, whatever it is drawn at — and so
+/// the pitch of the header's three, whose targets meet without overlapping.
+const BUTTON_HIT: f32 = 36.0;
+/// How soon a second `0` has to follow the first to reset the whole look.
+const RESET_TWICE: Duration = Duration::from_millis(600);
+/// A compare let go of sooner than this (seconds) was a tap, and stays on.
+pub const COMPARE_TAP: f64 = 0.25;
 /// The section whose header carries the pipette.
 const PIPETTE_SECTION: &str = "colour";
 
@@ -217,6 +242,14 @@ struct Show {
     wide: bool,
 }
 
+/// A place the keyboard's focus can be: a slider, or the mixer's row of
+/// chips.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Stop {
+    Row(usize),
+    Chips,
+}
+
 /// One line of the laid-out list.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Item {
@@ -299,25 +332,30 @@ fn fit_height(items: &[Placed]) -> f32 {
     INSET + HEADER + content_height(items) + INSET
 }
 
-/// Every slider this document shows, in the panel's order, folded or not.
-fn full_order(show: &Show) -> Vec<usize> {
-    TOP.iter()
-        .chain(SECTIONS.iter().flat_map(|s| s.blocks.iter()))
-        .filter_map(|b| match block_item(b, show) {
-            Some((Item::Row(r), _)) => Some(r),
-            _ => None,
-        })
+fn stop_of(item: Item) -> Option<Stop> {
+    match item {
+        Item::Row(r) => Some(Stop::Row(r)),
+        Item::Chips => Some(Stop::Chips),
+        _ => None,
+    }
+}
+
+/// Every stop this document shows, in the panel's order, folded or not,
+/// with the section each is in.
+fn full_order(show: &Show) -> Vec<(usize, Stop)> {
+    SECTIONS
+        .iter()
+        .enumerate()
+        .flat_map(|(si, s)| s.blocks.iter().map(move |b| (si, b)))
+        .filter_map(|(si, b)| Some((si, stop_of(block_item(b, show)?.0)?)))
         .collect()
 }
 
-/// The rows the arrow keys walk: the ones on show, in the panel's order.
-fn focus_order(show: &Show, layout: &Layout) -> Vec<usize> {
+/// The stops the arrow keys walk: the ones on show, in the panel's order.
+fn focus_order(show: &Show, layout: &Layout) -> Vec<Stop> {
     items(show, layout)
         .iter()
-        .filter_map(|p| match p.item {
-            Item::Row(r) => Some(r),
-            _ => None,
-        })
+        .filter_map(|p| stop_of(p.item))
         .collect()
 }
 
@@ -406,6 +444,8 @@ pub struct Requests {
     pub clipping: bool,
     /// Arm (or disarm) the white-balance pipette.
     pub pick: bool,
+    /// Close the panel.
+    pub close: bool,
 }
 
 // ── Where it is ────────────────────────────────────────────────────────────
@@ -501,17 +541,133 @@ fn pipette_rect(g: &Geometry, p: &Placed, scroll: f32) -> Rect {
     )
 }
 
-/// The header's reset button, at its right end, two points inside it.
-fn reset_rect(header: Rect) -> Rect {
+/// The header's close button, at its right end, two points inside it.
+fn close_rect(header: Rect) -> Rect {
     Rect::from_min_size(
         Pos2::new(header.max.x - 2.0 - BUTTON, header.min.y + 2.0),
         Vec2::splat(BUTTON),
     )
 }
 
+/// The header's reset button, the close button's target to its left.
+fn reset_rect(header: Rect) -> Rect {
+    close_rect(header).translate(Vec2::new(-BUTTON_HIT, 0.0))
+}
+
+/// The header's compare button, the reset button's target to its left.
+fn compare_rect(header: Rect) -> Rect {
+    reset_rect(header).translate(Vec2::new(-BUTTON_HIT, 0.0))
+}
+
+/// What a button drawn at `r` answers to: at least [`BUTTON_HIT`] square,
+/// centred on it.
+fn button_hit(r: Rect) -> Rect {
+    Rect::from_center_size(r.center(), r.size().max(Vec2::splat(BUTTON_HIT)))
+}
+
 /// Is section `si` the one that carries the pipette, on this document?
 fn has_pipette(si: usize, media: Media) -> bool {
     media == Media::Still && SECTIONS.get(si).is_some_and(|s| s.title == PIPETTE_SECTION)
+}
+
+// ── The compare ────────────────────────────────────────────────────────────
+
+/// What is holding the compare down: a key (`GradeCompare`, whichever key
+/// that is bound to), or the header's button.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Holder {
+    Key(egui::Key),
+    Button,
+}
+
+/// How the picture is being shown without its look.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Before {
+    /// For as long as the key or the button is down.
+    Held,
+    /// Tapped on: until it is asked for again.
+    Latched,
+}
+
+/// **The compare**: the picture without its look, held or latched. A press
+/// shows it at once and a release puts the look back — unless the release
+/// came within [`COMPARE_TAP`] of the press, when it was a tap and the
+/// compare stays on. A latched compare ends on the next press (which does
+/// nothing else, so a tap turns it off and a hold does not flicker it back
+/// on), on `Esc`, when the look changes and when the panel closes. Times are
+/// egui's clock, in seconds.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Compare {
+    held: Option<(Holder, f64)>,
+    /// The look it latched on: any other ends it, and coming back to this one
+    /// (an undo) does not bring it back.
+    latched: Option<Look>,
+}
+
+impl Compare {
+    /// `by` went down.
+    pub fn press(&mut self, by: Holder, time: f64) {
+        if self.latched.take().is_some() {
+            return;
+        }
+        if self.held.is_none() {
+            self.held = Some((by, time));
+        }
+    }
+
+    /// `by` came up, on `look`. A hold the other holder started is not its
+    /// to end.
+    pub fn release(&mut self, by: Holder, time: f64, look: Look) {
+        match self.held {
+            Some((holder, since)) if holder == by => {
+                self.held = None;
+                if time - since < COMPARE_TAP {
+                    self.latched = Some(look);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// `by`'s hold ends without becoming a latch: the pointer let go off the
+    /// button, a number box took the keyboard, a modal took the pointer.
+    pub fn drop_hold(&mut self, by: Holder) {
+        if self.held.is_some_and(|(holder, _)| holder == by) {
+            self.held = None;
+        }
+    }
+
+    /// The key holding it down, if a key is.
+    pub fn held_key(&self) -> Option<egui::Key> {
+        match self.held {
+            Some((Holder::Key(k), _)) => Some(k),
+            _ => None,
+        }
+    }
+
+    /// The look is `look` now: a latch on any other ends.
+    pub fn watch(&mut self, look: Look) {
+        if self.latched.is_some_and(|l| l != look) {
+            self.latched = None;
+        }
+    }
+
+    /// `Esc`: a latched compare off. True when there was one.
+    pub fn unlatch(&mut self) -> bool {
+        self.latched.take().is_some()
+    }
+
+    /// How the picture is being shown, with the look at `look` — a latch on
+    /// another look is already over, whether or not it has been watched.
+    pub fn before(&self, look: &Look) -> Option<Before> {
+        if self.held.is_some() {
+            Some(Before::Held)
+        } else if self.latched.as_ref() == Some(look) {
+            Some(Before::Latched)
+        } else {
+            None
+        }
+    }
 }
 
 // ── The pointer ────────────────────────────────────────────────────────────
@@ -539,8 +695,12 @@ enum Hot {
     Header,
     Grip,
     Edge,
+    /// The header's compare button.
+    Compare,
     /// The header's reset button.
     Reset,
+    /// The header's close button.
+    Close,
     /// The colour section's pipette.
     Pipette,
     /// The histogram, or one of its corner marks.
@@ -592,6 +752,10 @@ enum Capture {
 struct Typing {
     row: usize,
     buffer: String,
+    /// What is in the box is the value it opened on, all of it selected
+    /// (`Enter` opens it so): the first key typed replaces it, and `Enter`
+    /// before any changes nothing.
+    selected: bool,
 }
 
 /// A drop flying into its place.
@@ -630,6 +794,13 @@ pub struct Panel {
     /// panel out — the keys walk the list without a window to measure.
     wide: bool,
     requests: Requests,
+    /// The keyboard's focus is on the mixer's chips rather than on the row
+    /// `EditState::grade_row` names.
+    chips_focused: bool,
+    /// When the last `0` reset a row, for the second that resets the look.
+    reset_at: Option<Instant>,
+    /// The picture without its look, from the key or the header's button.
+    compare: Compare,
 }
 
 impl Panel {
@@ -749,6 +920,38 @@ impl Panel {
         self.spring = None;
         self.settle = None;
         self.drag_pos = None;
+        self.compare = Compare::default();
+    }
+
+    /// The compare's key went down (not a repeat of it).
+    pub fn press_compare(&mut self, key: egui::Key, time: f64) {
+        self.compare.press(Holder::Key(key), time);
+    }
+
+    /// One frame of the compare: the key holding it, up now, lets go (a tap
+    /// stays on); a number box taking the keyboard lets go without staying;
+    /// and a latch ends once the look is no longer the one it latched on.
+    pub fn tick_compare(&mut self, state: &EditState, down: impl Fn(egui::Key) -> bool, time: f64) {
+        let look = Look::of(&state.doc);
+        if let Some(key) = self.compare.held_key() {
+            if self.typing.is_some() {
+                self.compare.drop_hold(Holder::Key(key));
+            } else if !down(key) {
+                self.compare.release(Holder::Key(key), time, look);
+            }
+        }
+        self.compare.watch(look);
+    }
+
+    /// `Esc`, before it closes the panel: a latched compare off. True when
+    /// there was one.
+    pub fn unlatch_compare(&mut self) -> bool {
+        self.compare.unlatch()
+    }
+
+    /// How the picture is being shown without its look, if it is.
+    pub fn before(&self, state: &EditState) -> Option<Before> {
+        self.compare.before(&Look::of(&state.doc))
     }
 
     /// Something else owns the pointer this frame — a modal, a menu, a
@@ -763,6 +966,9 @@ impl Panel {
             let layout = self.layout();
             layout.place = lift.origin;
             layout.float = lift.origin_float;
+        }
+        if self.capture == Some(Capture::Button(Hot::Compare)) {
+            self.compare.drop_hold(Holder::Button);
         }
         self.capture = None;
         self.drag_pos = None;
@@ -853,11 +1059,13 @@ impl Panel {
         let capture = match hot {
             Hot::Track(row) if p.alt => {
                 state.grade_row = row;
+                self.chips_focused = false;
                 reset_row(state, row, false);
                 Capture::Body
             }
             Hot::Track(row) => {
                 state.grade_row = row;
+                self.chips_focused = false;
                 let track = row_geom(&g, &list, self.scroll, row).map_or(g.body, |r| r.track);
                 Capture::Slider {
                     row,
@@ -868,7 +1076,15 @@ impl Panel {
             }
             Hot::Value(row) => Capture::Value(row),
             Hot::Head(si) => Capture::Head(si),
-            Hot::Reset | Hot::Pipette | Hot::Histogram | Hot::Chip(_) => Capture::Button(hot),
+            // The compare is on from the press, not the click: holding it
+            // is the whole of one way of using it.
+            Hot::Compare => {
+                self.compare.press(Holder::Button, p.time);
+                Capture::Button(hot)
+            }
+            Hot::Reset | Hot::Close | Hot::Pipette | Hot::Histogram | Hot::Chip(_) => {
+                Capture::Button(hot)
+            }
             Hot::Header => {
                 let grab = match layout.place {
                     Place::Float(_) => pos - g.rect.min,
@@ -978,12 +1194,14 @@ impl Panel {
                     self.capture = Some(capture);
                 } else if over == Some(Hot::Value(row)) {
                     state.grade_row = row;
+                    self.chips_focused = false;
                     // A click on the box already being typed into keeps
                     // what is in it.
                     if self.typing.as_ref().is_none_or(|t| t.row != row) {
                         self.typing = Some(Typing {
                             row,
                             buffer: String::new(),
+                            selected: false,
                         });
                     }
                 }
@@ -997,6 +1215,18 @@ impl Panel {
                 }
                 CursorIcon::PointingHand
             }
+            // Let go over the button, a click stays on; let go anywhere else,
+            // it was only ever a hold.
+            Capture::Button(Hot::Compare) => {
+                if !up {
+                    self.capture = Some(capture);
+                } else if over == Some(Hot::Compare) {
+                    self.compare.release(Holder::Button, p.time, Look::of(&state.doc));
+                } else {
+                    self.compare.drop_hold(Holder::Button);
+                }
+                CursorIcon::PointingHand
+            }
             Capture::Button(hot) => {
                 if !up {
                     self.capture = Some(capture);
@@ -1005,6 +1235,7 @@ impl Panel {
                         Hot::Reset => {
                             reset_look(state);
                         }
+                        Hot::Close => self.requests.close = true,
                         Hot::Pipette => self.requests.pick = true,
                         Hot::Histogram => self.requests.clipping = true,
                         Hot::Chip(band) => {
@@ -1174,33 +1405,129 @@ impl Panel {
         self.dirty = true;
         let show = self.show(state.media);
         let order = focus_order(&show, &self.layout_ref());
-        if !order.contains(&state.grade_row) {
-            let full = full_order(&show);
-            let at = full.iter().position(|r| *r == state.grade_row).unwrap_or(0);
+        let now = self.stop(state);
+        if !order.contains(&now) {
+            let full: Vec<Stop> = full_order(&show).into_iter().map(|(_, s)| s).collect();
+            let at = full.iter().position(|s| *s == now).unwrap_or(0);
             if let Some(next) = (1..=full.len())
                 .map(|k| full[(at + k) % full.len()])
-                .find(|r| order.contains(r))
+                .find(|s| order.contains(s))
             {
-                state.grade_row = next;
+                self.set_stop(state, next);
             }
         }
     }
 
-    /// `↑`/`↓`: the next row the panel shows, kept in view.
-    pub fn focus(&mut self, state: &mut EditState, delta: i32) {
-        let order = focus_order(&self.show(state.media), &self.layout_ref());
-        grade::focus(state, &order, delta);
-        self.reveal(state.media, state.grade_row);
+    /// Where the keyboard's focus is. The chips only count on a document
+    /// that shows them.
+    fn stop(&self, state: &EditState) -> Stop {
+        if self.chips_focused && state.media == Media::Still {
+            Stop::Chips
+        } else {
+            Stop::Row(state.grade_row)
+        }
     }
 
-    /// Scroll so `row` is in view.
-    fn reveal(&mut self, media: Media, row: usize) {
+    /// Put the focus on `stop`. On the chips the row it leaves stays named,
+    /// so the arrows that step off the chips land on its band's rows.
+    fn set_stop(&mut self, state: &mut EditState, stop: Stop) {
+        match stop {
+            Stop::Chips => self.chips_focused = true,
+            Stop::Row(r) => {
+                self.chips_focused = false;
+                state.grade_row = r;
+            }
+        }
+    }
+
+    /// The order the keys walk, and where the focus is in it — the first stop
+    /// when it is on none of them.
+    fn walk(&self, state: &EditState) -> (Vec<Stop>, usize) {
+        let order = focus_order(&self.show(state.media), &self.layout_ref());
+        let now = self.stop(state);
+        let at = order.iter().position(|s| *s == now).unwrap_or(0);
+        (order, at)
+    }
+
+    /// `↑`/`↓`: the next stop the panel shows, wrapping, kept in view.
+    pub fn focus(&mut self, state: &mut EditState, delta: i32) {
+        let (order, at) = self.walk(state);
+        if order.is_empty() {
+            return;
+        }
+        let n = order.len() as i32;
+        let next = order[(at as i32 + delta).rem_euclid(n) as usize];
+        self.set_stop(state, next);
+        self.reveal(state.media, next);
+    }
+
+    /// `Home`/`End`: the first or the last stop on show.
+    pub fn focus_end(&mut self, state: &mut EditState, last: bool) {
+        let (order, _) = self.walk(state);
+        let next = if last { order.last() } else { order.first() };
+        if let Some(next) = next.copied() {
+            self.set_stop(state, next);
+            self.reveal(state.media, next);
+        }
+    }
+
+    /// `PgUp`/`PgDn`: the first stop of the section before or after the
+    /// focus's, unfolding it if it is folded. From the last section `PgDn`
+    /// is the panel's last stop, and from the first `PgUp` its first — never
+    /// a wrap, which the page keys would make a jump the length of the panel.
+    /// The sections a document does not show are passed over.
+    pub fn focus_section(&mut self, state: &mut EditState, delta: i32) {
+        let show = self.show(state.media);
+        let full = full_order(&show);
+        let mut sections: Vec<usize> = full.iter().map(|(si, _)| *si).collect();
+        sections.dedup();
+        if sections.is_empty() {
+            return;
+        }
+        let now = self.stop(state);
+        let here = full
+            .iter()
+            .find(|(_, s)| *s == now)
+            .and_then(|(si, _)| sections.iter().position(|x| x == si))
+            .unwrap_or(0);
+        let last = sections.len() - 1;
+        let to = (here as i32 + delta).clamp(0, last as i32) as usize;
+        let si = sections[to];
+        let title = SECTIONS[si].title;
+        if self.layout_ref().is_collapsed(title) {
+            self.layout().toggle_collapsed(title);
+            self.dirty = true;
+        }
+        // Already in the last section, the next one down is the end.
+        let mut stops = full.iter().filter(|(s, _)| *s == si).map(|(_, stop)| *stop);
+        let next = if here == last && delta > 0 {
+            stops.next_back()
+        } else {
+            stops.next()
+        };
+        if let Some(next) = next {
+            self.set_stop(state, next);
+            self.reveal(state.media, next);
+        }
+    }
+
+    /// Scroll so `stop` is in view — with its section's header, when it is
+    /// the first thing under one, and with everything above it (the
+    /// histogram) when it is the first stop of all.
+    fn reveal(&mut self, media: Media, stop: Stop) {
         let list = items(&self.show(media), &self.layout_ref());
-        let Some(p) = list.iter().find(|p| p.item == Item::Row(row)) else {
+        let Some(i) = list.iter().position(|p| stop_of(p.item) == Some(stop)) else {
             return;
         };
-        if p.top < self.scroll {
-            self.scroll = (p.top - CONTENT_TOP).max(0.0);
+        let p = list[i];
+        let first = list[..i].iter().all(|q| stop_of(q.item).is_none());
+        let top = match i.checked_sub(1).map(|j| list[j]) {
+            _ if first => 0.0,
+            Some(head) if matches!(head.item, Item::Head(_)) => head.top,
+            _ => p.top,
+        };
+        if top < self.scroll {
+            self.scroll = (top - CONTENT_TOP).max(0.0);
         } else if p.top + p.h > self.scroll + self.view_h {
             self.scroll = p.top + p.h + SECTION_GAP - self.view_h;
         }
@@ -1208,26 +1535,95 @@ impl Panel {
         self.scroll = self.scroll.clamp(0.0, max);
     }
 
-    /// `0`: the focused row back to neutral.
-    pub fn reset_focused(&mut self, state: &mut EditState) {
-        if self.slider(state.media, state.grade_row).is_some() {
-            reset_row(state, state.grade_row, false);
+    /// `←`/`→` (`steps` of them, signed): the focused row's value, or on the
+    /// chips the colour beside — stopping at the ends, never wrapping.
+    pub fn step(&mut self, state: &mut EditState, steps: f64, detail: (f64, f64)) {
+        match self.stop(state) {
+            Stop::Chips => {
+                let band = (self.band as i64 + steps.signum() as i64).clamp(0, 7) as usize;
+                self.select_band(state, band);
+            }
+            Stop::Row(_) => {
+                grade::nudge(state, steps, detail);
+            }
         }
+    }
+
+    /// The focused stop back to neutral, as one undo step: a slider, or on
+    /// the chips the selected band's three.
+    pub fn reset_focused(&mut self, state: &mut EditState) {
+        match self.stop(state) {
+            Stop::Chips => {
+                reset_band(state, self.band);
+            }
+            Stop::Row(row) => {
+                if self.slider(state.media, row).is_some() {
+                    reset_row(state, row, false);
+                }
+            }
+        }
+    }
+
+    /// `0` (`twice`) or `Backspace`: the focused stop back — and a `0` within
+    /// [`RESET_TWICE`] of the one before it, the whole look, as one more
+    /// undo step. True when it was the look.
+    pub fn reset_key(&mut self, state: &mut EditState, twice: bool, now: Instant) -> bool {
+        let again = twice
+            && self
+                .reset_at
+                .is_some_and(|at| now.saturating_duration_since(at) <= RESET_TWICE);
+        if again {
+            self.reset_at = None;
+            reset_look(state);
+            return true;
+        }
+        self.reset_focused(state);
+        self.reset_at = twice.then_some(now);
+        false
     }
 
     pub fn is_typing(&self) -> bool {
         self.typing.is_some()
     }
 
+    /// `Enter` on a row: its number box, opened on the value it has, all of
+    /// it selected — so a number typed replaces it.
+    pub fn begin_typing(&mut self, state: &EditState) {
+        let Stop::Row(row) = self.stop(state) else {
+            return;
+        };
+        let Some(s) = self.slider(state.media, row) else {
+            return;
+        };
+        let text = self.row_text(&s, &Look::of(&state.doc));
+        self.typing = Some(Typing {
+            row,
+            buffer: text,
+            selected: true,
+        });
+        self.reveal(state.media, Stop::Row(row));
+    }
+
     pub fn type_text(&mut self, text: &str) {
         if let Some(t) = &mut self.typing {
-            t.buffer.extend(text.chars().filter(|c| slider::typeable(*c)));
+            let typed: String = text.chars().filter(|c| slider::typeable(*c)).collect();
+            if typed.is_empty() {
+                return;
+            }
+            if std::mem::take(&mut t.selected) {
+                t.buffer.clear();
+            }
+            t.buffer.push_str(&typed);
         }
     }
 
     pub fn backspace(&mut self) {
         if let Some(t) = &mut self.typing {
-            t.buffer.pop();
+            if std::mem::take(&mut t.selected) {
+                t.buffer.clear();
+            } else {
+                t.buffer.pop();
+            }
         }
     }
 
@@ -1240,6 +1636,12 @@ impl Panel {
     /// that reads as a number, changes nothing.
     pub fn commit_typing(&mut self, state: &mut EditState) {
         let Some(t) = self.typing.take() else { return };
+        // Opened by `Enter` and landed untouched: the value it showed, which
+        // is the value it has — read back, a rounded readout (a temperature
+        // to the nearest 50 K) would move it.
+        if t.selected {
+            return;
+        }
         let (Some(v), Some(s)) = (slider::parse_typed(&t.buffer), self.slider(state.media, t.row))
         else {
             return;
@@ -1322,7 +1724,17 @@ impl Panel {
         self.draw_header(ctx, &pp, &g, state, developed, lift.is_some());
         self.draw_body(ctx, &pp, &g, &list, state, time);
 
+        if let Some(edge) = g.edge {
+            tooltip::target(
+                ctx,
+                "grade-edge",
+                edge,
+                "drag to resize · double-click for the default",
+                Shortcut::None,
+            );
+        }
         if let Some(grip) = g.grip {
+            tooltip::target(ctx, "grade-grip", grip, "resize", Shortcut::Text("drag".into()));
             let hot = self.hot == Some(Hot::Grip) || matches!(self.capture, Some(Capture::Grip { .. }));
             let ink = if hot { TEXT_DIM } else { slider::TEXT_FAINT };
             let c = grip.max - Vec2::splat(4.0);
@@ -1408,31 +1820,81 @@ impl Panel {
             FontId::proportional(TITLE_SIZE),
             TEXT,
         );
-        // Reset all: the grade and the finish back to neutral. It stands at
-        // rest, quiet, when there is nothing to put back.
-        let edited = !Look::of(&state.doc).is_identity();
+        // The header is the panel's handle — the buttons on it, registered
+        // after, win where they sit. Moved out of its dock by a narrow
+        // window it is not a handle, and says nothing.
+        if g.grip.is_some() || g.docked.is_some() {
+            tooltip::target(ctx, id, g.header, "drag to move or dock", Shortcut::None);
+        }
+        // The compare, lit while it is latched on. Reset all: the grade and
+        // the finish back to neutral. It stands at rest, quiet, when there is
+        // nothing to put back. Then, at the very end, the way out.
+        let look = Look::of(&state.doc);
+        let edited = !look.is_identity();
+        let latched = self.compare.before(&look) == Some(Before::Latched);
+        let compare = compare_rect(g.header);
         let button = reset_rect(g.header);
-        let bid = id.with("reset");
-        let held = self.capture == Some(Capture::Button(Hot::Reset));
-        let bh = slider::hover_amount(ctx, bid, (self.hot == Some(Hot::Reset) || held) && !moving);
-        let bp = slider::press_amount(ctx, bid, held && !moving);
-        let wash = depressed(button, bp);
-        painter.rect_filled(
-            wash,
-            BUTTON_RADIUS,
-            Color32::TRANSPARENT
-                .lerp_to_gamma(HOVER, bh)
-                .lerp_to_gamma(PRESSED, bp),
-        );
-        let ink = if edited {
-            TEXT_DIM.lerp_to_gamma(TEXT, bh)
-        } else {
-            slider::TEXT_FAINT
-        };
-        reset_glyph(painter, wash.center(), ink);
+        for (hot, rect) in [
+            (Hot::Compare, compare),
+            (Hot::Reset, button),
+            (Hot::Close, close_rect(g.header)),
+        ] {
+            let bid = id.with(match hot {
+                Hot::Compare => "compare",
+                Hot::Reset => "reset",
+                _ => "close",
+            });
+            let held = self.capture == Some(Capture::Button(hot));
+            let bh = slider::hover_amount(ctx, bid, (self.hot == Some(hot) || held) && !moving);
+            let bp = slider::press_amount(ctx, bid, held && !moving);
+            let wash = depressed(rect, bp);
+            let lit = hot == Hot::Compare && latched;
+            let ground = if lit {
+                ACCENT.gamma_multiply(0.18)
+            } else {
+                Color32::TRANSPARENT
+            };
+            painter.rect_filled(
+                wash,
+                BUTTON_RADIUS,
+                ground.lerp_to_gamma(HOVER, bh).lerp_to_gamma(PRESSED, bp),
+            );
+            if hot == Hot::Compare {
+                let ink = if lit {
+                    ACCENT
+                } else {
+                    TEXT_DIM.lerp_to_gamma(TEXT, bh)
+                };
+                compare_glyph(painter, wash.center(), ink);
+                tooltip::target(
+                    ctx,
+                    bid,
+                    button_hit(rect),
+                    "compare with the original",
+                    Command::GradeCompare,
+                );
+            } else if hot == Hot::Reset {
+                let ink = if edited {
+                    TEXT_DIM.lerp_to_gamma(TEXT, bh)
+                } else {
+                    slider::TEXT_FAINT
+                };
+                reset_glyph(painter, wash.center(), ink);
+                tooltip::target(
+                    ctx,
+                    bid,
+                    button_hit(rect),
+                    "reset the look",
+                    Shortcut::Twice(Command::GradeReset),
+                );
+            } else {
+                close_glyph(painter, wash.center(), TEXT_DIM.lerp_to_gamma(TEXT, bh));
+                tooltip::target(ctx, bid, button_hit(rect), "close", Command::GradePanel);
+            }
+        }
         if edited {
             painter.text(
-                Pos2::new(button.min.x - 6.0, cy),
+                Pos2::new(compare.min.x - 6.0, cy),
                 Align2::RIGHT_CENTER,
                 "edited",
                 FontId::proportional(11.0),
@@ -1490,6 +1952,14 @@ impl Panel {
                         easing::cubic_out,
                     );
                     chevron(&clip, Pos2::new(r.max.x - 6.0, cy), folded, ink);
+                    let open = !layout.is_collapsed(section.title);
+                    tooltip::target(
+                        ctx,
+                        ("grade-section", si),
+                        head_rect(g, p, self.scroll).intersect(g.body),
+                        if open { "fold" } else { "unfold" },
+                        Shortcut::None,
+                    );
                     if has_pipette(si, state.media) {
                         self.paint_pipette(ctx, &clip, pipette_rect(g, p, self.scroll));
                     }
@@ -1529,7 +1999,7 @@ impl Panel {
                             stretch,
                             // One mark at a time: while a number is being
                             // typed, the box is the only thing outlined.
-                            focused: state.grade_row == row && self.typing.is_none(),
+                            focused: self.stop(state) == Stop::Row(row) && self.typing.is_none(),
                             hover: slider::hover_amount(
                                 ctx,
                                 id,
@@ -1538,6 +2008,7 @@ impl Panel {
                             press: slider::press_amount(ctx, id, held),
                             value_hover: slider::hover_amount(ctx, id.with("value"), value_hot),
                             typing,
+                            selected: self.typing.as_ref().is_some_and(|t| t.selected),
                         },
                     );
                 }
@@ -1562,14 +2033,23 @@ impl Panel {
                 Id::new("dlv-grade-histogram"),
                 self.hot == Some(Hot::Histogram) || held,
             );
-            super::histogram::paint(
-                painter,
-                rect,
-                CONTROL_RADIUS,
-                self.source.histogram.as_deref(),
-                self.source.clipping,
-                h,
-            );
+            let hist = self.source.histogram.as_deref();
+            super::histogram::paint(painter, rect, CONTROL_RADIUS, hist, self.source.clipping, h);
+            let clip = painter.clip_rect();
+            let label = match self.source.clipping {
+                true => "hide the clipping warnings",
+                false => "show the clipping warnings",
+            };
+            tooltip::target(ctx, "histogram", rect.intersect(clip), label, Command::ToggleClipping);
+            for (high, r) in [false, true].into_iter().zip(super::histogram::corner_targets(rect)) {
+                tooltip::target(
+                    ctx,
+                    ("histogram-corner", high),
+                    r.intersect(clip),
+                    super::histogram::corner_label(hist, high),
+                    Command::ToggleClipping,
+                );
+            }
         }
     }
 
@@ -1577,7 +2057,22 @@ impl Panel {
     /// band that is not at neutral.
     fn paint_chips(&self, ctx: &egui::Context, painter: &Painter, r: Rect, state: &EditState) {
         let bands = state.doc.finish.mixer.bands;
+        // The keyboard's focus on the row of them, marked as a slider's is.
+        if self.stop(state) == Stop::Chips && self.typing.is_none() {
+            slider::focus_mark(painter, r);
+        }
         for (band, cell) in chip_cells(r, self.wide).into_iter().enumerate() {
+            let edited = match bands[band] != dlv_doc::grade::Band::default() {
+                true => " · edited",
+                false => "",
+            };
+            tooltip::target(
+                ctx,
+                ("grade-chip", band),
+                cell.intersect(painter.clip_rect()),
+                format!("{}{edited}", dlv_doc::grade::BAND_NAMES[band]),
+                Shortcut::None,
+            );
             let c = cell.center();
             let id = Id::new(("dlv-grade-chip", band));
             let held = self.capture == Some(Capture::Button(Hot::Chip(band)));
@@ -1623,6 +2118,17 @@ impl Panel {
             TEXT_DIM.lerp_to_gamma(TEXT, h)
         };
         pipette_glyph(painter, wash.center(), ink);
+        let label = match armed {
+            true => "click a neutral in the picture",
+            false => "white balance from a point",
+        };
+        tooltip::target(
+            ctx,
+            id,
+            button_hit(rect).intersect(painter.clip_rect()),
+            label,
+            Command::PickWhite,
+        );
     }
 
     /// A move's frame: the drop places, and the lifted chip of a docked
@@ -1703,6 +2209,31 @@ impl Panel {
     }
 }
 
+/// What the compare's pill says: what is on screen, and latched, the key
+/// that puts the look back (`key`, the keymap's, when it has one).
+pub fn compare_label(before: Before, key: Option<&str>) -> String {
+    match (before, key) {
+        (Before::Latched, Some(key)) => format!("before · {key} to return"),
+        _ => "before".to_string(),
+    }
+}
+
+/// The compare's label while it is on: a small pill, top-centre of the
+/// picture's stage, saying what is on screen ([`compare_label`]).
+pub fn draw_compare_pill(painter: &Painter, stage: Rect, label: String) {
+    const H: f32 = 24.0;
+    const PAD: f32 = 12.0;
+    let galley = painter.layout_no_wrap(label, FontId::proportional(12.0), TEXT);
+    let size = Vec2::new(galley.size().x + 2.0 * PAD, H);
+    let pill = Rect::from_center_size(
+        Pos2::new(stage.center().x, stage.min.y + super::MARGIN + H / 2.0),
+        size,
+    );
+    painter.rect_filled(pill, H / 2.0, CARD_BG);
+    painter.rect_stroke(pill, H / 2.0, Stroke::new(1.0, CARD_EDGE), StrokeKind::Inside);
+    painter.galley(pill.center() - galley.size() / 2.0, galley, TEXT);
+}
+
 fn title(developed: bool) -> &'static str {
     if developed {
         "develop"
@@ -1722,14 +2253,28 @@ fn hit(g: &Geometry, list: &[Placed], show: &Show, scroll: f32, pos: Pos2) -> Op
     if g.grip.is_some_and(|r| r.contains(pos)) {
         return Some(Hot::Grip);
     }
+    // The buttons answer past the line they are drawn on, to a full target.
+    if button_hit(close_rect(g.header)).contains(pos) {
+        return Some(Hot::Close);
+    }
+    if button_hit(reset_rect(g.header)).contains(pos) {
+        return Some(Hot::Reset);
+    }
+    if button_hit(compare_rect(g.header)).contains(pos) {
+        return Some(Hot::Compare);
+    }
     if g.header.contains(pos) {
-        if reset_rect(g.header).contains(pos) {
-            return Some(Hot::Reset);
-        }
         return Some(Hot::Header);
     }
     if !g.body.contains(pos) {
         return Some(Hot::Body);
+    }
+    for p in list {
+        if let Item::Head(si) = p.item {
+            if has_pipette(si, show.media) && button_hit(pipette_rect(g, p, scroll)).contains(pos) {
+                return Some(Hot::Pipette);
+            }
+        }
     }
     // The grab area is taller than the row, so two can overlap: the nearer
     // track wins.
@@ -1749,9 +2294,6 @@ fn hit(g: &Geometry, list: &[Placed], show: &Show, scroll: f32, pos: Pos2) -> Op
                 }
             }
             Item::Head(si) if head_rect(g, p, scroll).contains(pos) => {
-                if has_pipette(si, show.media) && pipette_rect(g, p, scroll).contains(pos) {
-                    return Some(Hot::Pipette);
-                }
                 return Some(Hot::Head(si));
             }
             Item::Custom("histogram") if histogram_rect(g, p, scroll).contains(pos) => {
@@ -1779,9 +2321,13 @@ fn cursor(hot: Hot) -> CursorIcon {
     match hot {
         Hot::Track(_) | Hot::Header => CursorIcon::Grab,
         Hot::Value(_) => CursorIcon::Text,
-        Hot::Head(_) | Hot::Reset | Hot::Pipette | Hot::Histogram | Hot::Chip(_) => {
-            CursorIcon::PointingHand
-        }
+        Hot::Head(_)
+        | Hot::Compare
+        | Hot::Reset
+        | Hot::Close
+        | Hot::Pipette
+        | Hot::Histogram
+        | Hot::Chip(_) => CursorIcon::PointingHand,
         Hot::Grip => CursorIcon::ResizeNwSe,
         Hot::Edge => CursorIcon::ResizeHorizontal,
         Hot::Body => CursorIcon::Default,
@@ -1849,6 +2395,29 @@ fn reset_glyph(painter: &Painter, c: Pos2, ink: Color32) {
     let out = Vec2::new(from.cos(), from.sin());
     painter.line_segment([tip, tip + (back * -1.0 + out) * 2.6], stroke);
     painter.line_segment([tip, tip + (back * -1.0 - out) * 2.6], stroke);
+}
+
+/// The compare's mark: a square split down the middle, the left half
+/// filled — the picture as it was beside the picture as it is.
+fn compare_glyph(painter: &Painter, c: Pos2, ink: Color32) {
+    let r = 5.5;
+    let square = Rect::from_center_size(c, Vec2::splat(2.0 * r));
+    let stroke = Stroke::new(1.5, ink);
+    painter.rect_filled(
+        Rect::from_min_max(square.min, Pos2::new(c.x, square.max.y)),
+        0.0,
+        ink,
+    );
+    painter.rect_stroke(square, 1.5, stroke, StrokeKind::Middle);
+    painter.line_segment([Pos2::new(c.x, square.min.y), Pos2::new(c.x, square.max.y)], stroke);
+}
+
+/// Close's mark: an ×, at the reset mark's size and weight.
+fn close_glyph(painter: &Painter, c: Pos2, ink: Color32) {
+    let r = 4.5;
+    let stroke = Stroke::new(1.5, ink);
+    painter.line_segment([c + Vec2::new(-r, -r), c + Vec2::new(r, r)], stroke);
+    painter.line_segment([c + Vec2::new(-r, r), c + Vec2::new(r, -r)], stroke);
 }
 
 /// The pipette's mark: a dropper held at a slant, bulb up and right.
@@ -2047,6 +2616,17 @@ mod tests {
         SLIDERS.iter().position(|s| s.label == label).expect("a slider")
     }
 
+    /// The sliders the keys walk, the chips left out.
+    fn row_order(show: &Show, layout: &Layout) -> Vec<usize> {
+        focus_order(show, layout)
+            .into_iter()
+            .filter_map(|s| match s {
+                Stop::Row(r) => Some(r),
+                Stop::Chips => None,
+            })
+            .collect()
+    }
+
     fn show(media: Media) -> Show {
         Show {
             media,
@@ -2078,13 +2658,13 @@ mod tests {
             }
         }
         let d = Layout::default();
-        let mut rows = focus_order(&show(Media::Still), &d);
+        let mut rows = row_order(&show(Media::Still), &d);
         assert_eq!(rows.len(), SLIDERS.len() + 3);
         rows.sort_unstable();
         rows.dedup();
         assert_eq!(rows.len(), SLIDERS.len() + 3, "a slider shown twice");
         for media in [Media::Video, Media::Animated] {
-            let rows = focus_order(&show(media), &d);
+            let rows = row_order(&show(media), &d);
             assert_eq!(rows.len(), GRADE_ROWS, "{media:?}");
             assert_eq!(heads(media), ["light", "colour"], "{media:?}");
             let list = items(&show(media), &d);
@@ -2094,7 +2674,7 @@ mod tests {
             );
         }
         // The panel's order, not the list's.
-        let names: Vec<&str> = focus_order(&show(Media::Still), &d)
+        let names: Vec<&str> = row_order(&show(Media::Still), &d)
             .into_iter()
             .map(|r| grade::slider(r).expect("a row").label)
             .collect();
@@ -2137,7 +2717,7 @@ mod tests {
             // Below the fold of a 600 pt window: scrolled to, as the arrows
             // would.
             p.pointer(window(), &mut s, &at(Pos2::ZERO));
-            p.reveal(Media::Still, sharpen);
+            p.reveal(Media::Still, Stop::Row(sharpen));
             let t = track(&p, &s, sharpen).track;
             p.pointer(window(), &mut s, &press(t.left_center()));
             p.pointer(window(), &mut s, &at(t.left_center()));
@@ -2161,7 +2741,7 @@ mod tests {
         let folded = content_height(&list);
         assert!((open - folded - 4.0 * slider::ROW - SECTION_GAP).abs() < 1e-3);
         assert!(list.iter().any(|p| p.item == Item::Head(1)));
-        assert!(!focus_order(&still, &l).contains(&row_of("tint")));
+        assert!(!row_order(&still, &l).contains(&row_of("tint")));
         assert_eq!(focus_order(&still, &l).len(), all - 4);
     }
 
@@ -2186,7 +2766,7 @@ mod tests {
         p.pointer(window(), &mut s, &at(blue));
         assert_eq!(p.band, 5);
         assert_eq!(s.grade_row, grade::mix_row(5, 1), "the focus followed");
-        p.reveal(Media::Still, grade::mix_row(5, 1));
+        p.reveal(Media::Still, Stop::Row(grade::mix_row(5, 1)));
         let (g, list) = laid_out(&p, &s, window());
         let sat = find(&list, Item::Row(grade::mix_row(5, 1)));
         let t = slider::geometry(item_rect(&g, &sat, p.scroll)).track;
@@ -2248,7 +2828,8 @@ mod tests {
             p.take_requests(),
             Requests {
                 clipping: true,
-                pick: false
+                pick: false,
+                close: false,
             }
         );
         assert_eq!(p.take_requests(), Requests::default(), "asked once");
@@ -2632,5 +3213,364 @@ mod tests {
         let steps: Vec<f32> = a.windows(2).map(|w| w[0] - w[1]).collect();
         let steepest = steps.iter().cloned().fold(0.0f32, f32::max);
         assert!(steps[0] < steepest / 2.0 && steps[steps.len() - 1] < steepest / 2.0);
+    }
+
+    /// The chips are a stop of their own, between the colour section's last
+    /// row and the mixer's hue; on them ←/→ pick the colour beside, stopping
+    /// at the ends, and the reset keys put the band back in one step.
+    #[test]
+    fn the_chips_take_the_focus_and_the_side_arrows_pick_a_colour() {
+        let mut p = panel();
+        let mut s = still();
+        s.grade_row = row_of("saturation");
+        p.focus(&mut s, 1);
+        assert_eq!(p.stop(&s), Stop::Chips);
+        p.focus(&mut s, 1);
+        assert_eq!(p.stop(&s), Stop::Row(grade::mix_row(0, 0)), "on to the hue");
+        p.focus(&mut s, -1);
+        assert_eq!(p.stop(&s), Stop::Chips, "and back");
+        p.step(&mut s, -1.0, dlv_doc::grade::SRGB_DETAIL_RANGE);
+        assert_eq!(p.band, 0, "clamped, not wrapped");
+        for _ in 0..10 {
+            p.step(&mut s, 1.0, dlv_doc::grade::SRGB_DETAIL_RANGE);
+        }
+        assert_eq!(p.band, 7, "clamped at the far end too");
+        p.step(&mut s, -5.0, dlv_doc::grade::SRGB_DETAIL_RANGE);
+        assert_eq!(p.band, 6, "a coarse step is still one colour");
+        assert!(Look::of(&s.doc).is_identity(), "no value moved");
+        // Off the chips, the rows are the band the chips picked.
+        p.focus(&mut s, 1);
+        assert_eq!(p.stop(&s), Stop::Row(grade::mix_row(6, 0)));
+        p.step(&mut s, 1.0, dlv_doc::grade::SRGB_DETAIL_RANGE);
+        assert!(s.doc.finish.mixer.bands[6].hue > 0.0);
+        s.doc.finish.mixer.bands[6].sat = 0.5;
+        p.focus(&mut s, -1);
+        assert!(!p.reset_key(&mut s, false, Instant::now()));
+        assert_eq!(s.doc.finish.mixer.bands[6], dlv_doc::grade::Band::default());
+        assert!(s.undo(), "one step");
+        assert_eq!(s.doc.finish.mixer.bands[6].sat, 0.5);
+        // A click on a track takes the focus off the chips.
+        p.scroll = 0.0;
+        let t = track(&p, &s, row_of("exposure")).track;
+        p.pointer(window(), &mut s, &press(t.center()));
+        p.pointer(window(), &mut s, &at(t.center()));
+        assert_eq!(p.stop(&s), Stop::Row(row_of("exposure")));
+        // A clip has no chips, and the walk passes them by.
+        let mut clip = EditState::new(Path::new("/tmp/x.mp4"), Media::Video);
+        p.chips_focused = true;
+        assert_eq!(p.stop(&clip), Stop::Row(clip.grade_row));
+        p.focus(&mut clip, 1);
+        assert!(!focus_order(&show(Media::Video), &Layout::default()).contains(&Stop::Chips));
+    }
+
+    /// `0` resets the focused row; a second `0` straight after it, the whole
+    /// look as one more step; slower, it is the row again. `Backspace` is
+    /// only ever the row.
+    #[test]
+    fn zero_twice_resets_the_look() {
+        let mut p = panel();
+        let mut s = still();
+        s.doc.grade.exposure = 1.0;
+        s.doc.grade.contrast = 1.4;
+        s.doc.finish.sharpen = 0.5;
+        let t0 = Instant::now();
+        assert!(!p.reset_key(&mut s, true, t0));
+        assert_eq!(s.doc.grade.exposure, 0.0, "the focused row");
+        assert_eq!(s.doc.grade.contrast, 1.4);
+        assert!(p.reset_key(&mut s, true, t0 + Duration::from_millis(400)));
+        assert!(Look::of(&s.doc).is_identity(), "the whole look");
+        assert!(s.undo());
+        assert_eq!(s.doc.grade.contrast, 1.4, "one step for the look");
+        assert_eq!(s.doc.finish.sharpen, 0.5);
+        assert!(s.undo());
+        assert_eq!(s.doc.grade.exposure, 1.0, "and one for the row");
+        // Too slow: the row again, and nothing else.
+        assert!(!p.reset_key(&mut s, true, t0 + Duration::from_secs(2)));
+        assert!(!p.reset_key(&mut s, true, t0 + Duration::from_secs(4)));
+        assert_eq!(s.doc.grade.contrast, 1.4);
+        // Backspace twice is the row twice.
+        s.grade_row = row_of("contrast");
+        assert!(!p.reset_key(&mut s, false, t0));
+        assert!(!p.reset_key(&mut s, false, t0 + Duration::from_millis(100)));
+        assert_eq!(s.doc.finish.sharpen, 0.5);
+    }
+
+    /// `PgDn`/`PgUp` land on the first stop of the next or previous section,
+    /// unfolding a folded one; `Home`/`End` on the ends; each keeps the
+    /// focus in view of a short panel.
+    #[test]
+    fn the_page_keys_walk_the_sections() {
+        let mut p = panel();
+        let mut s = still();
+        let short = Rect::from_min_size(Pos2::ZERO, Vec2::new(875.0, 300.0));
+        p.pointer(short, &mut s, &at(Pos2::ZERO));
+        p.layout().toggle_collapsed("colour mixer");
+        p.focus_section(&mut s, 1);
+        assert_eq!(p.stop(&s), Stop::Row(row_of("temperature")));
+        p.focus_section(&mut s, 1);
+        assert_eq!(p.stop(&s), Stop::Chips, "into the mixer");
+        assert!(!p.layout_ref().is_collapsed("colour mixer"), "unfolded");
+        p.focus_section(&mut s, 1);
+        assert_eq!(p.stop(&s), Stop::Row(row_of("sharpen")));
+        p.focus_section(&mut s, 5);
+        assert_eq!(p.stop(&s), Stop::Row(row_of("pop")), "the last section, no further");
+        p.focus_section(&mut s, -1);
+        assert_eq!(p.stop(&s), Stop::Row(row_of("sharpen")));
+        p.focus_end(&mut s, true);
+        assert_eq!(p.stop(&s), Stop::Row(row_of("vignette")));
+        let (g, list) = laid_out(&p, &s, short);
+        let r = item_rect(&g, &find(&list, Item::Row(row_of("vignette"))), p.scroll);
+        assert!(g.body.contains_rect(r), "scrolled into view");
+        p.focus_end(&mut s, false);
+        assert_eq!(p.stop(&s), Stop::Row(row_of("exposure")));
+        assert_eq!(p.scroll, 0.0);
+    }
+
+    /// `Enter` opens the focused row's box on its value, all of it selected:
+    /// the first key replaces it, `Enter` lands it, and an untouched box
+    /// changes nothing — a rounded readout read back would.
+    #[test]
+    fn enter_types_into_the_focused_row() {
+        let mut p = panel();
+        let mut s = still();
+        s.grade_row = row_of("tint");
+        s.doc.grade.tint = 0.123;
+        p.begin_typing(&s);
+        assert!(p.is_typing());
+        assert_eq!(p.typing.as_ref().map(|t| t.buffer.as_str()), Some("+0.12"));
+        p.commit_typing(&mut s);
+        assert_eq!(s.doc.grade.tint, 0.123, "untouched: nothing moved");
+        p.begin_typing(&s);
+        p.type_text("1");
+        p.type_text(".5");
+        assert_eq!(p.typing.as_ref().map(|t| t.buffer.as_str()), Some("1.5"), "replaced");
+        p.commit_typing(&mut s);
+        assert_eq!(s.doc.grade.tint, 1.5);
+        // Backspace on the selection clears it; Esc leaves the value alone.
+        p.begin_typing(&s);
+        p.backspace();
+        assert_eq!(p.typing.as_ref().map(|t| t.buffer.as_str()), Some(""));
+        p.type_text("2");
+        p.cancel_typing();
+        assert_eq!(s.doc.grade.tint, 1.5);
+        assert_eq!(p.stop(&s), Stop::Row(row_of("tint")), "the focus is the row's");
+        // The chips have no number.
+        p.chips_focused = true;
+        p.begin_typing(&s);
+        assert!(!p.is_typing());
+    }
+
+    /// The header's `×` asks the app to close the panel, and both header
+    /// buttons answer a full 36 pt target without overlapping.
+    #[test]
+    fn the_close_button_asks_to_close() {
+        let mut p = panel();
+        let mut s = still();
+        let (g, _) = laid_out(&p, &s, window());
+        let close = close_rect(g.header);
+        let reset = reset_rect(g.header);
+        assert!(button_hit(close).width() >= 36.0 && button_hit(close).height() >= 36.0);
+        assert!(!button_hit(close).intersects(button_hit(reset).shrink(0.01)));
+        assert!(close.min.x > reset.max.x, "close at the far right");
+        // Just under the header, still the button.
+        let edge = Pos2::new(close.center().x, g.header.max.y + 1.0);
+        p.pointer(window(), &mut s, &press(edge));
+        p.pointer(window(), &mut s, &at(edge));
+        assert!(p.take_requests().close);
+    }
+
+    /// `PgDn` anywhere in the last section is the panel's last row and
+    /// `PgUp` anywhere in the first its first row; neither goes further, or
+    /// wraps.
+    #[test]
+    fn the_page_keys_stop_at_the_panels_ends() {
+        let mut p = panel();
+        let mut s = still();
+        s.grade_row = row_of("pop");
+        p.focus_section(&mut s, 1);
+        assert_eq!(p.stop(&s), Stop::Row(row_of("vignette")), "the last row");
+        p.focus_section(&mut s, 1);
+        assert_eq!(p.stop(&s), Stop::Row(row_of("vignette")), "and no further");
+        s.grade_row = row_of("contrast");
+        p.focus_section(&mut s, -1);
+        assert_eq!(p.stop(&s), Stop::Row(row_of("exposure")), "the first row");
+        p.focus_section(&mut s, -1);
+        assert_eq!(p.stop(&s), Stop::Row(row_of("exposure")), "and no further");
+        // Further in from the end, the page keys still walk the sections.
+        s.grade_row = row_of("noise");
+        p.focus_section(&mut s, 1);
+        assert_eq!(p.stop(&s), Stop::Row(row_of("pop")));
+        s.grade_row = row_of("tint");
+        p.focus_section(&mut s, -1);
+        assert_eq!(p.stop(&s), Stop::Row(row_of("exposure")));
+        // A clip's last section is the colour.
+        let mut clip = EditState::new(Path::new("/tmp/x.mp4"), Media::Video);
+        clip.grade_row = row_of("tint");
+        p.focus_section(&mut clip, 1);
+        assert_eq!(p.stop(&clip), Stop::Row(row_of("saturation")));
+    }
+
+    /// Folded sections on the way to an end unfold as the page keys reach
+    /// them, and the end is still the end.
+    #[test]
+    fn the_page_keys_unfold_on_the_way_to_the_ends() {
+        let mut p = panel();
+        let mut s = still();
+        p.layout().toggle_collapsed("effects");
+        p.layout().toggle_collapsed("light");
+        s.grade_row = row_of("sharpen");
+        p.focus_section(&mut s, 1);
+        assert_eq!(p.stop(&s), Stop::Row(row_of("pop")), "into the folded last section");
+        assert!(!p.layout_ref().is_collapsed("effects"), "unfolded");
+        p.focus_section(&mut s, 1);
+        assert_eq!(p.stop(&s), Stop::Row(row_of("vignette")));
+        p.focus_section(&mut s, 1);
+        assert_eq!(p.stop(&s), Stop::Row(row_of("vignette")));
+        s.grade_row = row_of("saturation");
+        p.focus_section(&mut s, -1);
+        assert_eq!(p.stop(&s), Stop::Row(row_of("exposure")), "into the folded first section");
+        assert!(!p.layout_ref().is_collapsed("light"), "unfolded");
+        p.focus_section(&mut s, -1);
+        assert_eq!(p.stop(&s), Stop::Row(row_of("exposure")));
+        // The folded mixer between the colour and the detail is unfolded on
+        // the way past it, one section at a time.
+        p.layout().toggle_collapsed("colour mixer");
+        s.grade_row = row_of("vibrance");
+        p.focus_section(&mut s, 1);
+        assert_eq!(p.stop(&s), Stop::Chips);
+        assert!(!p.layout_ref().is_collapsed("colour mixer"));
+    }
+
+    /// Held, the compare is on for as long as it is held; let go of within
+    /// [`COMPARE_TAP`] it stays on, until the next press — which turns it
+    /// off and starts nothing, however long it is held.
+    #[test]
+    fn a_held_compare_ends_with_the_hold_and_a_tapped_one_stays() {
+        let look = Look::default();
+        let key = Holder::Key(egui::Key::Backslash);
+        let mut c = Compare::default();
+        assert_eq!(c.before(&look), None);
+        c.press(key, 1.0);
+        assert_eq!(c.before(&look), Some(Before::Held));
+        c.release(key, 1.0 + COMPARE_TAP + 0.05, look);
+        assert_eq!(c.before(&look), None, "a hold ends with it");
+
+        c.press(key, 3.0);
+        c.release(key, 3.0 + COMPARE_TAP - 0.05, look);
+        assert_eq!(c.before(&look), Some(Before::Latched), "a tap stays");
+        c.press(key, 5.0);
+        assert_eq!(c.before(&look), None, "the next press ends it");
+        c.release(key, 5.05, look);
+        assert_eq!(c.before(&look), None, "and that press was not a tap");
+        c.press(key, 6.0);
+        c.release(key, 7.0, look);
+        assert_eq!(c.before(&look), None);
+
+        // The button lets go of its own hold, not the key's.
+        c.press(key, 8.0);
+        c.release(Holder::Button, 8.05, look);
+        c.drop_hold(Holder::Button);
+        assert_eq!(c.before(&look), Some(Before::Held));
+        c.drop_hold(key);
+        assert_eq!(c.before(&look), None, "dropped, not latched");
+    }
+
+    /// A latched compare ends when the look changes — a slider, a reset, a
+    /// paste — and an undo back to the look it latched on does not bring it
+    /// back.
+    #[test]
+    fn a_latched_compare_ends_when_the_look_changes() {
+        let mut p = panel();
+        let mut s = still();
+        let key = egui::Key::Backslash;
+        p.press_compare(key, 0.0);
+        p.tick_compare(&s, |_| true, 0.1);
+        assert_eq!(p.before(&s), Some(Before::Held), "still down");
+        p.tick_compare(&s, |_| false, 0.2);
+        assert_eq!(p.before(&s), Some(Before::Latched), "up within the tap");
+        p.tick_compare(&s, |_| false, 2.0);
+        assert_eq!(p.before(&s), Some(Before::Latched), "and it stays");
+        s.checkpoint();
+        s.doc.grade.exposure = 0.5;
+        assert_eq!(p.before(&s), None, "off the moment the look moves");
+        p.tick_compare(&s, |_| false, 2.1);
+        assert!(s.undo());
+        p.tick_compare(&s, |_| false, 2.2);
+        assert_eq!(p.before(&s), None, "an undo does not latch it again");
+
+        // Held past the tap, it ends with the key.
+        p.press_compare(key, 3.0);
+        p.tick_compare(&s, |_| true, 3.5);
+        p.tick_compare(&s, |_| false, 3.6);
+        assert_eq!(p.before(&s), None);
+        // A number box taking the keyboard lets go without latching.
+        p.press_compare(key, 4.0);
+        s.grade_row = row_of("tint");
+        p.begin_typing(&s);
+        p.tick_compare(&s, |_| true, 4.05);
+        p.cancel_typing();
+        p.tick_compare(&s, |_| false, 4.1);
+        assert_eq!(p.before(&s), None);
+        // `Esc` turns a latch off, once; the panel closing turns it all off.
+        p.press_compare(key, 5.0);
+        p.tick_compare(&s, |_| false, 5.1);
+        assert!(p.unlatch_compare());
+        assert!(!p.unlatch_compare());
+        p.press_compare(key, 6.0);
+        p.tick_compare(&s, |_| false, 6.1);
+        p.rest();
+        assert_eq!(p.before(&s), None);
+    }
+
+    /// The header's compare button, left of reset with a full target: held
+    /// it shows the before; clicked it latches, lit, until the next click;
+    /// let go of off the button it was only a hold.
+    #[test]
+    fn the_compare_button_holds_and_latches() {
+        let mut p = panel();
+        let mut s = still();
+        let (g, _) = laid_out(&p, &s, window());
+        let compare = compare_rect(g.header);
+        let reset = reset_rect(g.header);
+        assert!(reset.min.x > compare.max.x, "left of reset");
+        assert!((compare.width() - BUTTON).abs() < 1e-3);
+        assert!(button_hit(compare).width() >= 36.0 && button_hit(compare).height() >= 36.0);
+        assert!(!button_hit(compare).intersects(button_hit(reset).shrink(0.01)));
+        let c = compare.center();
+        let timed = |p: Pointer, time: f64| Pointer { time, ..p };
+
+        p.pointer(window(), &mut s, &timed(press(c), 1.0));
+        assert_eq!(p.before(&s), Some(Before::Held), "on from the press");
+        p.pointer(window(), &mut s, &timed(drag(c), 1.5));
+        assert_eq!(p.before(&s), Some(Before::Held));
+        p.pointer(window(), &mut s, &timed(at(c), 1.6));
+        assert_eq!(p.before(&s), None, "a hold ends with it");
+
+        p.pointer(window(), &mut s, &timed(press(c), 2.0));
+        p.pointer(window(), &mut s, &timed(at(c), 2.1));
+        assert_eq!(p.before(&s), Some(Before::Latched), "a click stays");
+        p.pointer(window(), &mut s, &timed(press(c), 3.0));
+        assert_eq!(p.before(&s), None, "the next click ends it");
+        p.pointer(window(), &mut s, &timed(at(c), 3.1));
+        assert_eq!(p.before(&s), None);
+
+        let off = Pos2::new(window().center().x, window().max.y - 10.0);
+        p.pointer(window(), &mut s, &timed(press(c), 4.0));
+        p.pointer(window(), &mut s, &timed(drag(off), 4.05));
+        p.pointer(window(), &mut s, &timed(at(off), 4.1));
+        assert_eq!(p.before(&s), None, "let go elsewhere, only a hold");
+        // A modal taking the pointer mid-hold lets go of it too.
+        p.pointer(window(), &mut s, &timed(press(c), 5.0));
+        p.yield_pointer(true);
+        assert_eq!(p.before(&s), None);
+    }
+
+    /// The pill says what is on screen, and latched, how to put the look
+    /// back with the key the keymap has.
+    #[test]
+    fn the_compare_pill_names_the_way_back() {
+        assert_eq!(compare_label(Before::Held, Some("\\")), "before");
+        assert_eq!(compare_label(Before::Latched, Some("\\")), "before · \\ to return");
+        assert_eq!(compare_label(Before::Latched, None), "before");
     }
 }

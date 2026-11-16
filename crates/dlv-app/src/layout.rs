@@ -188,19 +188,20 @@ impl Layout {
         layout
     }
 
+    /// The layout alone, as the file would carry it — what the tests read
+    /// back; [`Layout::save`] writes it merged into the file instead.
+    #[cfg(test)]
     pub fn to_json(&self) -> String {
         serde_json::to_string_pretty(self).unwrap_or_default()
     }
 
-    /// Best-effort save.
+    /// Best-effort save. The file is shared with the crop's aspect lock
+    /// ([`CropAspect`]), so what is written is the file as it is with this
+    /// layout's own fields put over it — never a file that has forgotten a
+    /// key some other part of the app keeps there.
     pub fn save(&self) {
-        let Some(path) = path() else { return };
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        if let Err(e) = std::fs::write(&path, self.to_json()) {
-            log::warn!("{}: {e}", path.display());
-        }
+        let own = serde_json::to_value(self).unwrap_or_default();
+        write_merged(own);
     }
 
     /// Every size inside its range and every offset a real, non-negative
@@ -287,6 +288,93 @@ impl Layout {
             Some(Side::Right) => Rect::from_min_max(window.min, Pos2::new(window.max.x - w, window.max.y)),
             None => window,
         }
+    }
+}
+
+/// The crop tool's aspect lock (`edit::crop::Aspect`), as `layout.json`
+/// keeps it under `"crop"`: whether it is on, and the ratio as a width and a
+/// height — none for the picture's own. It is the user's habit, not a fact
+/// about any one picture, which is why it lives here and not in the edit.
+///
+/// On, at the original, when nothing is saved: a crop that keeps the
+/// picture's shape is what a crop that only trims wants, and it is the
+/// default a click on the lock is one step from undoing.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CropAspect {
+    pub locked: bool,
+    pub ratio: Option<[f32; 2]>,
+}
+
+impl Default for CropAspect {
+    fn default() -> CropAspect {
+        CropAspect {
+            locked: true,
+            ratio: None,
+        }
+    }
+}
+
+impl CropAspect {
+    /// The saved lock; the default with no file, or none worth reading.
+    pub fn load() -> CropAspect {
+        path()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .map_or_else(CropAspect::default, |t| CropAspect::from_json(&t))
+    }
+
+    /// The `"crop"` key of a whole `layout.json`, read field by field the
+    /// way [`Layout::from_json`] reads its own: a field this version cannot
+    /// read is that field's default. A ratio that is not two real, positive
+    /// numbers is the original.
+    pub fn from_json(text: &str) -> CropAspect {
+        let d = CropAspect::default();
+        let Ok(serde_json::Value::Object(map)) = serde_json::from_str(text) else {
+            return d;
+        };
+        let Some(serde_json::Value::Object(crop)) = map.get("crop") else {
+            return d;
+        };
+        let locked = crop.get("locked").and_then(serde_json::Value::as_bool).unwrap_or(d.locked);
+        let ratio = crop
+            .get("ratio")
+            .and_then(|v| <[f32; 2]>::deserialize(v).ok())
+            .filter(|[w, h]| w.is_finite() && h.is_finite() && *w > 0.0 && *h > 0.0);
+        CropAspect { locked, ratio }
+    }
+
+    /// Best-effort save, into the same file as the panel's layout and
+    /// leaving everything else in it as it is.
+    pub fn save(&self) {
+        let mut own = serde_json::Map::new();
+        own.insert("crop".to_string(), serde_json::to_value(self).unwrap_or_default());
+        write_merged(serde_json::Value::Object(own));
+    }
+}
+
+/// `own`'s keys put over whatever object `existing` holds — or over nothing,
+/// when it holds none — as the pretty JSON the file is written in.
+fn merged(existing: Option<&str>, own: serde_json::Value) -> String {
+    let mut map = match existing.map(serde_json::from_str::<serde_json::Value>) {
+        Some(Ok(serde_json::Value::Object(map))) => map,
+        _ => serde_json::Map::new(),
+    };
+    if let serde_json::Value::Object(own) = own {
+        for (k, v) in own {
+            map.insert(k, v);
+        }
+    }
+    serde_json::to_string_pretty(&serde_json::Value::Object(map)).unwrap_or_default()
+}
+
+/// Write `own`'s keys into `layout.json`, keeping the rest of it.
+fn write_merged(own: serde_json::Value) {
+    let Some(path) = path() else { return };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let existing = std::fs::read_to_string(&path).ok();
+    if let Err(e) = std::fs::write(&path, merged(existing.as_deref(), own)) {
+        log::warn!("{}: {e}", path.display());
     }
 }
 
@@ -654,6 +742,56 @@ mod tests {
             path_from(os("/etc/xdg"), None),
             Some(PathBuf::from("/etc/xdg/delightviewer/layout.json"))
         );
+    }
+
+    /// The crop's lock rides in the same file under its own key: it goes in
+    /// and comes back out, the panel's layout written after it does not
+    /// forget it, and it written after the layout does not forget the
+    /// layout.
+    #[test]
+    fn the_crop_lock_round_trips_beside_the_layout() {
+        let crop = CropAspect {
+            locked: false,
+            ratio: Some([4.0, 5.0]),
+        };
+        let mut own = serde_json::Map::new();
+        own.insert("crop".to_string(), serde_json::to_value(crop).unwrap_or_default());
+        let layout = Layout {
+            sidebar_width: 400.0,
+            ..Layout::default()
+        };
+        // The lock first, then the layout over it…
+        let text = merged(None, serde_json::Value::Object(own.clone()));
+        assert_eq!(CropAspect::from_json(&text), crop);
+        let text = merged(Some(&text), serde_json::to_value(&layout).unwrap_or_default());
+        assert_eq!(CropAspect::from_json(&text), crop, "the layout's save kept it");
+        assert_eq!(Layout::from_json(&text), layout);
+        // …and the other way about.
+        let text = merged(None, serde_json::to_value(&layout).unwrap_or_default());
+        let text = merged(Some(&text), serde_json::Value::Object(own));
+        assert_eq!(Layout::from_json(&text), layout, "the lock's save kept it");
+        assert_eq!(CropAspect::from_json(&text), crop);
+        // A file that is not an object is started over.
+        let text = merged(Some("[1, 2]"), serde_json::to_value(&layout).unwrap_or_default());
+        assert_eq!(Layout::from_json(&text), layout);
+    }
+
+    /// Nothing in the file can stop the crop tool opening: no key, a broken
+    /// file or a ratio that is not two positive numbers is the default —
+    /// locked, at the original — field by field.
+    #[test]
+    fn a_bad_crop_lock_falls_back_to_locked_at_the_original() {
+        let d = CropAspect::default();
+        assert!(d.locked && d.ratio.is_none());
+        for text in ["", "{ nope", "[]", "{}", r#"{ "crop": 3 }"#] {
+            assert_eq!(CropAspect::from_json(text), d, "{text}");
+        }
+        let c = CropAspect::from_json(r#"{ "crop": { "locked": false, "ratio": [0, 5] } }"#);
+        assert_eq!(c, CropAspect { locked: false, ratio: None });
+        let c = CropAspect::from_json(r#"{ "crop": { "locked": "yes", "ratio": [16, 9] } }"#);
+        assert_eq!(c, CropAspect { locked: true, ratio: Some([16.0, 9.0]) });
+        let c = CropAspect::from_json(r#"{ "crop": { "ratio": [-1, 2, 3] } }"#);
+        assert_eq!(c, d);
     }
 
     #[test]

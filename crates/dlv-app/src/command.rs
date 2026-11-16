@@ -158,6 +158,19 @@ commands! {
     PickWhite,        "pick-white",       "White balance from a point", Edit;
     CopyLook,         "copy-look",        "Copy the look",             Edit;
     PasteLook,        "paste-look",       "Paste the look",            Edit;
+    // The grade panel's own keys, bound in `Context::Grade` and so only
+    // while it is open. Compare is held or tapped: held, the look comes off
+    // for as long as the key is down; tapped, until it is tapped again (or
+    // Esc, or the look changes). `0` twice is the whole look, Backspace only
+    // ever the row.
+    GradeCompare,     "grade-compare",    "Hold, or tap, to see the picture without the look", Edit;
+    GradeSectionPrev, "grade-section-prev", "Previous section of the grade panel", Edit;
+    GradeSectionNext, "grade-section-next", "Next section of the grade panel", Edit;
+    GradeFirst,       "grade-first",      "First row of the grade panel", Edit;
+    GradeLast,        "grade-last",       "Last row of the grade panel", Edit;
+    GradeType,        "grade-type",       "Type a value into the focused row", Edit;
+    GradeReset,       "grade-reset",      "Reset the focused row (twice: the whole look)", Edit;
+    GradeResetRow,    "grade-reset-row",  "Reset the focused row",     Edit;
     // §6 M15. Non-destructive, like everything else here: the edit carries an
     // orientation and the pixels are never turned until a save turns them.
     // Repeated presses accumulate, because the group they compose in says they
@@ -166,18 +179,23 @@ commands! {
     RotateCcw,        "rotate-ccw",       "Rotate 90° anticlockwise",  Edit;
     FlipHorizontal,   "flip-horizontal",  "Flip left to right",        Edit;
     FlipVertical,     "flip-vertical",    "Flip top to bottom",        Edit;
-    // The straighten, in the crop tool: a level drawn along something that
-    // should be level, and the angle a tenth of a degree at a time (a whole
-    // one with Shift).
-    Level,            "level",            "Straighten: level along a line", Edit;
-    StraightenLess,   "straighten-less",  "Straighten anticlockwise (Shift 1°)", Edit;
-    StraightenMore,   "straighten-more",  "Straighten clockwise (Shift 1°)",     Edit;
+    // The straighten and the keystones, in the crop tool: a level drawn
+    // along something that should be level (two for the guided upright), the
+    // selected one of the three a step at a time — a tenth of a degree or
+    // one keystone step, Shift ten of them — and the selector itself.
+    Level,            "level",            "Straighten: level along a line (two: upright)", Edit;
+    StraightenLess,   "straighten-less",  "Straighten or keystone: less (Shift ×10)", Edit;
+    StraightenMore,   "straighten-more",  "Straighten or keystone: more (Shift ×10)", Edit;
+    StraightenAxis,   "straighten-axis",  "Straighten: rotate, vertical or horizontal keystone", Edit;
     CropTop,          "crop-top",         "Crop: top edge (Alt grows)",    Edit;
     CropBottom,       "crop-bottom",      "Crop: bottom edge (Alt grows)", Edit;
     CropLeft,         "crop-left",        "Crop: left edge (Alt grows)",   Edit;
     CropRight,        "crop-right",       "Crop: right edge (Alt grows)",  Edit;
+    // The aspect lock, while the crop tool is in hand. The ratio itself is
+    // the band's menu, or typed: a digit opens the band's field with it.
+    CropLock,         "crop-lock",        "Crop: lock the aspect ratio (1–9 types one)", Edit;
     Redo,             "redo",             "Redo",                      Edit;
-    ResetEdits,       "reset-edits",      "Reset all edits",           Edit;
+    ResetEdits,       "reset-edits",      "Reset all edits (crop tool: the crop; twice, the straighten too)", Edit;
     WidthUp,          "width-up",         "Thicker stroke",            Edit;
     WidthDown,        "width-down",       "Thinner stroke",            Edit;
     Confirm,          "confirm",          "Apply / commit",            Edit;
