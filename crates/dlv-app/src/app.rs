@@ -3210,7 +3210,7 @@ impl App {
 
         if let Some(gfx) = &self.gfx {
             gfx.window.set_title(&self.title());
-            gfx.window.request_redraw();
+            gfx.request_redraw();
         }
     }
 
@@ -11275,8 +11275,19 @@ impl App {
 
     // ── Frame ──────────────────────────────────────────────────────────────
 
-    fn redraw(&mut self, event_loop: &ActiveEventLoop) {
+    /// When the frame asked for runs even if the compositor never calls for
+    /// it (`graphics::HIDDEN_FRAME`).
+    fn overdue_at(&self) -> Option<Instant> {
+        let asked = self.gfx.as_ref()?.redraw_asked()?;
+        Some(asked + crate::graphics::HIDDEN_FRAME)
+    }
+
+    /// Run a frame; draw it when the window is `shown`.
+    fn redraw(&mut self, event_loop: &ActiveEventLoop, shown: bool) {
         self.repaint_at = None;
+        if let Some(gfx) = &self.gfx {
+            gfx.frame_started();
+        }
         // Drain first, so the very first frame already carries whatever the
         // workers finished while wgpu was starting up (§4.1).
         self.poll_workers();
@@ -11331,11 +11342,14 @@ impl App {
         let debug_deadline = self.debug.as_ref().and_then(DebugScript::next_deadline);
         let Some(gfx) = &mut self.gfx else { return };
 
-        if !gfx.present(full_output, shot.as_deref()) {
-            gfx.window.request_redraw();
+        // A hidden window does its work without drawing: nobody sees the
+        // picture, and the compositor may hold on to every frame it has.
+        let drawn = shown || shot.is_some();
+        if !gfx.present(full_output, drawn, shot.as_deref()) {
+            gfx.request_redraw();
             return;
         }
-        if !self.logged_first_frame {
+        if drawn && !self.logged_first_frame {
             self.logged_first_frame = true;
             log::info!(
                 "t+{:>6.1}ms  window-mapped  {}x{} @{}x",
@@ -11352,12 +11366,12 @@ impl App {
         // Repaint policy: egui says when it next needs a frame; anything the
         // app is animating needs the next one immediately.
         if animating {
-            gfx.window.request_redraw();
+            gfx.request_redraw();
         } else {
             let mut next: Option<Instant> = None;
             if let Some(delay) = repaint_delay {
                 if delay.is_zero() {
-                    gfx.window.request_redraw();
+                    gfx.request_redraw();
                     return;
                 }
                 if delay < Duration::from_secs(3600) {
@@ -14302,8 +14316,10 @@ impl ApplicationHandler<crate::Wake> for App {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         let Some(gfx) = &mut self.gfx else { return };
         let response = gfx.egui_state.on_window_event(&gfx.window, &event);
-        if response.repaint {
-            gfx.window.request_redraw();
+        // egui-winit asks for a frame after `RedrawRequested` too: each frame
+        // would ask for the next, and the viewer would never be idle.
+        if response.repaint && event != WindowEvent::RedrawRequested {
+            gfx.request_redraw();
         }
         // The three chords egui-winit keeps for itself, handed back as keys
         // (`clipboard_key`).
@@ -14312,7 +14328,7 @@ impl ApplicationHandler<crate::Wake> for App {
                 let modifiers = gfx.egui_state.egui_input().modifiers;
                 if let Some(e) = clipboard_key(&key.logical_key, key.physical_key, modifiers) {
                     gfx.egui_state.egui_input_mut().events.push(e);
-                    gfx.window.request_redraw();
+                    gfx.request_redraw();
                 }
             }
         }
@@ -14320,9 +14336,9 @@ impl ApplicationHandler<crate::Wake> for App {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => {
                 gfx.resize(size.width, size.height);
-                gfx.window.request_redraw();
+                gfx.request_redraw();
             }
-            WindowEvent::RedrawRequested => self.redraw(event_loop),
+            WindowEvent::RedrawRequested => self.redraw(event_loop, true),
             _ => {}
         }
     }
@@ -14333,7 +14349,7 @@ impl ApplicationHandler<crate::Wake> for App {
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: crate::Wake) {
         if self.poll_workers() {
             if let Some(gfx) = &self.gfx {
-                gfx.window.request_redraw();
+                gfx.request_redraw();
             }
         }
     }
@@ -14341,20 +14357,26 @@ impl ApplicationHandler<crate::Wake> for App {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if self.poll_workers() {
             if let Some(gfx) = &self.gfx {
-                gfx.window.request_redraw();
+                gfx.request_redraw();
             }
         }
-        let now = Instant::now();
-        match self.repaint_at {
-            Some(at) if at <= now => {
-                self.repaint_at = None;
-                if let Some(gfx) = &self.gfx {
-                    gfx.window.request_redraw();
-                }
+        if self.repaint_at.is_some_and(|at| at <= Instant::now()) {
+            self.repaint_at = None;
+            if let Some(gfx) = &self.gfx {
+                gfx.request_redraw();
             }
-            Some(at) => event_loop.set_control_flow(ControlFlow::WaitUntil(at)),
-            None => event_loop.set_control_flow(ControlFlow::Wait),
         }
+        if self.overdue_at().is_some_and(|at| at <= Instant::now()) {
+            self.redraw(event_loop, false);
+        }
+        let wake = [self.repaint_at, self.overdue_at()]
+            .into_iter()
+            .flatten()
+            .min();
+        event_loop.set_control_flow(match wake {
+            Some(at) => ControlFlow::WaitUntil(at),
+            None => ControlFlow::Wait,
+        });
     }
 
     /// winit's last callback, and the only point where the Wayland connection

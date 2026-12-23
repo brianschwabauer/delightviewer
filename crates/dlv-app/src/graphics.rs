@@ -5,8 +5,10 @@
 //! frames can be drawn as wgpu textures under egui from M2 on, and so the
 //! cold-start path (§4.1) can decide exactly what the first frame contains.
 
+use std::cell::Cell;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use egui_wgpu::wgpu;
 use winit::window::Window;
@@ -21,7 +23,13 @@ pub struct Gfx {
     pub renderer: egui_wgpu::Renderer,
     pub egui_ctx: egui::Context,
     pub egui_state: egui_winit::State,
+    /// When the frame still to come was asked for ([`Gfx::request_redraw`]).
+    redraw_asked: Cell<Option<Instant>>,
 }
+
+/// How long a frame may be overdue before it runs without the compositor
+/// (the window is hidden), so how often a hidden window ticks.
+pub const HIDDEN_FRAME: Duration = Duration::from_millis(100);
 
 /// The window background, and the letterbox color behind the image. Near-black
 /// but not black — it reads as "a viewer", not as a hole in the screen.
@@ -91,7 +99,29 @@ impl Gfx {
             renderer,
             egui_ctx,
             egui_state,
+            redraw_asked: Cell::new(None),
         })
+    }
+
+    /// Ask for a frame. It comes when the compositor wants one, which for a
+    /// hidden window is never: `about_to_wait` runs it after
+    /// [`HIDDEN_FRAME`], so a save landing, a media key and the end of a
+    /// track are still answered there.
+    pub fn request_redraw(&self) {
+        if self.redraw_asked.get().is_none() {
+            self.redraw_asked.set(Some(Instant::now()));
+        }
+        self.window.request_redraw();
+    }
+
+    /// When the frame still to come was asked for.
+    pub fn redraw_asked(&self) -> Option<Instant> {
+        self.redraw_asked.get()
+    }
+
+    /// The frame asked for is running.
+    pub fn frame_started(&self) {
+        self.redraw_asked.set(None);
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -103,12 +133,39 @@ impl Gfx {
         self.surface.configure(&self.device, &self.surface_config);
     }
 
-    /// Tessellate and present one egui frame. Returns false when the surface
-    /// was unavailable and the caller should just ask for another redraw.
+    /// Tessellate and present one egui frame — or, for a hidden window
+    /// (`drawn` false), only take in its textures. Returns false when the
+    /// surface was unavailable and the caller should ask for another redraw.
     ///
     /// `capture`, when set, writes the frame to that path as a PNG before it
     /// is presented — the `DLV_DEBUG_SHOT` self-test hook (§8).
-    pub fn present(&mut self, full_output: egui::FullOutput, capture: Option<&Path>) -> bool {
+    pub fn present(
+        &mut self,
+        full_output: egui::FullOutput,
+        drawn: bool,
+        capture: Option<&Path>,
+    ) -> bool {
+        // egui says each texture change once, whether the frame that carried
+        // it is drawn or not.
+        for (id, delta) in &full_output.textures_delta.set {
+            self.renderer
+                .update_texture(&self.device, &self.queue, *id, delta);
+        }
+        let free = full_output.textures_delta.free.clone();
+        let ok = if drawn {
+            self.paint(full_output, capture)
+        } else {
+            // What was uploaded is only let go by a submit.
+            self.queue.submit([]);
+            true
+        };
+        for id in &free {
+            self.renderer.free_texture(id);
+        }
+        ok
+    }
+
+    fn paint(&mut self, full_output: egui::FullOutput, capture: Option<&Path>) -> bool {
         use wgpu::CurrentSurfaceTexture as Cst;
         let frame = match self.surface.get_current_texture() {
             Cst::Success(f) | Cst::Suboptimal(f) => f,
@@ -134,10 +191,6 @@ impl Gfx {
             pixels_per_point,
         };
 
-        for (id, delta) in &full_output.textures_delta.set {
-            self.renderer
-                .update_texture(&self.device, &self.queue, *id, delta);
-        }
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -173,9 +226,6 @@ impl Gfx {
             let mut rpass = rpass.forget_lifetime();
             self.renderer.render(&mut rpass, &primitives, &screen);
         }
-        for id in &full_output.textures_delta.free {
-            self.renderer.free_texture(id);
-        }
         self.queue
             .submit(user_buffers.into_iter().chain([encoder.finish()]));
         if let Some(path) = capture {
@@ -183,6 +233,9 @@ impl Gfx {
                 log::warn!("DLV_DEBUG_SHOT: {e}");
             }
         }
+        // The next frame waits for the compositor to be ready for one, which
+        // is how a hidden window is told apart (`HIDDEN_FRAME`).
+        self.window.pre_present_notify();
         frame.present();
         true
     }
