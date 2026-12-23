@@ -303,6 +303,13 @@ The file is `[context]` tables of `"chord" = "command"`:
 - Anything unparseable — an unknown context, an unknown command, a bad chord —
   is reported as a warning at startup rather than silently dropped.
 
+## delightfile integration
+
+Opened from delightfile, `←`/`→` walk the files as delightfile showed them: its
+sort, filter or search, not the folder by name. It leaves that listing in the
+file `$DELIGHTFILE_ROWS` names, each path ending in a NUL; any program that sets
+the variable gets the same.
+
 ## yazi integration
 
 Opening from yazi is the intended path, and it is also faster: the viewer looks

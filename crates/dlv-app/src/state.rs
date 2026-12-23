@@ -211,10 +211,14 @@ pub enum Msg {
     /// A vector page, rasterized at the size the app asked for (§4.4).
     Page(PathBuf, PageRaster),
     /// The folder this file lives in, listed and sorted off the event loop.
-    /// The `PathBuf` is the file the scan was *asked about*, so the app can
-    /// tell a listing for what is on screen from one for a folder it has since
-    /// left.
-    Siblings(PathBuf, Vec<PathBuf>),
+    /// `path` is the file the scan was *asked about*, so the app can tell a
+    /// listing for what is on screen from one for a folder it has since left.
+    /// `given` is whether the order came with the list.
+    Siblings {
+        path: PathBuf,
+        files: Vec<PathBuf>,
+        given: bool,
+    },
     /// A clipboard copy finished (`fileops::copy_async`). `quit` is the
     /// screenshot session's Enter: copy, then close the window.
     Clipboard {
@@ -464,7 +468,7 @@ fn modified(path: &Path) -> Option<SystemTime> {
 pub struct Library {
     decode: Arc<Decode>,
     /// The directory-scan worker's queue (§item 4).
-    scans: Sender<PathBuf>,
+    scans: Sender<Scan>,
     /// The channel the workers answer on, kept so the transient threads the app
     /// spawns for a trash or a clipboard copy can answer on it too.
     msgs: Sender<Msg>,
@@ -517,7 +521,7 @@ impl Library {
     pub fn start(first: Option<&Path>) -> Library {
         let (msg_tx, rx) = mpsc::channel();
         let (vectors, vec_rx) = mpsc::channel::<VecRequest>();
-        let (scans, scan_rx) = mpsc::channel::<PathBuf>();
+        let (scans, scan_rx) = mpsc::channel::<Scan>();
         let waker: Arc<OnceLock<Waker>> = Arc::new(OnceLock::new());
         let decode = Arc::new(Decode::default());
 
@@ -555,7 +559,8 @@ impl Library {
         };
         if let Some(first) = first {
             lib.request(first);
-            lib.scan(first);
+            let rows = std::env::var_os(dlv_doc::siblings::ROWS_ENV).map(PathBuf::from);
+            let _ = lib.scans.send((first.to_path_buf(), rows));
         }
         lib
     }
@@ -594,7 +599,7 @@ impl Library {
     /// List `path`'s folder on the scan worker. The answer is
     /// [`Msg::Siblings`], tagged with this same path.
     pub fn scan(&self, path: &Path) {
-        let _ = self.scans.send(path.to_path_buf());
+        let _ = self.scans.send((path.to_path_buf(), None));
     }
 
     /// The upload-ready pixels for `path`, if a worker made some. Taken, not
@@ -1334,6 +1339,9 @@ fn spawn_cover(path: PathBuf, tx: Sender<Msg>, waker: Arc<OnceLock<Waker>>) {
     );
 }
 
+/// A file whose folder is to be listed, and the listing it was opened from.
+type Scan = (PathBuf, Option<PathBuf>);
+
 /// **The scan worker** — `read_dir` plus a Unicode-fold sort of every name in
 /// it, which on a 20 000-file folder is tens of milliseconds and used to run in
 /// `App::new`, *before the window existed* (§4.1). The app starts on a one-file
@@ -1342,12 +1350,17 @@ fn spawn_cover(path: PathBuf, tx: Sender<Msg>, waker: Arc<OnceLock<Waker>>) {
 /// One thread served in order, because the answer only ever matters for the
 /// folder currently on screen: a second scan means the first one's answer is
 /// about somewhere the viewer has left, and the app drops it by its tag.
-fn spawn_scan_worker(requests: Receiver<PathBuf>, tx: Sender<Msg>, waker: Arc<OnceLock<Waker>>) {
+///
+/// The file the viewer was started on may come with the listing it was opened
+/// from (`dlv_doc::siblings::given_rows`), which is then the answer.
+fn spawn_scan_worker(requests: Receiver<Scan>, tx: Sender<Msg>, waker: Arc<OnceLock<Waker>>) {
     std::thread::spawn(move || {
-        for path in requests {
+        for (path, rows) in requests {
             let t = Instant::now();
             let dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
-            let files = dlv_doc::siblings::list(&dir);
+            let rows = rows.and_then(|file| dlv_doc::siblings::given_rows(&file, &path));
+            let given = rows.is_some();
+            let files = rows.unwrap_or_else(|| dlv_doc::siblings::list(&dir));
             log::info!(
                 "t+{:>6.1}ms  scanned  {} file(s) in {:.1}ms  {}",
                 crate::since_start_ms(),
@@ -1355,7 +1368,7 @@ fn spawn_scan_worker(requests: Receiver<PathBuf>, tx: Sender<Msg>, waker: Arc<On
                 t.elapsed().as_secs_f32() * 1e3,
                 dir.display()
             );
-            if tx.send(Msg::Siblings(path, files)).is_err() {
+            if tx.send(Msg::Siblings { path, files, given }).is_err() {
                 return;
             }
             wake(&waker);

@@ -8,6 +8,10 @@
 //! case-folded name compare, *not* a natural/numeric one — `img10.png` sorts
 //! before `img9.png` there, and it does here.
 //!
+//! delightfile says what its order *is*: it leaves the listing as it is on
+//! screen — sorted, filtered, searched — in a file named by [`ROWS_ENV`]
+//! ([`given_rows`]), and that list is walked as it stands.
+//!
 //! Membership is decided by extension, which is deliberate: listing a
 //! directory of a few thousand files must not open a few thousand files to
 //! sniff their magic. Magic-sniffing still happens, but only when a file is
@@ -16,6 +20,7 @@
 //! its extension says nothing, because it demonstrably opened.
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 /// Extensions the viewer will attempt to open. Cheap first pass only — the
@@ -115,6 +120,49 @@ fn sort(paths: &mut [PathBuf]) {
     paths.sort_by_cached_key(|p| sort_key(&p.file_name().unwrap_or_default().to_string_lossy()));
 }
 
+/// The environment variable delightfile hands its listing over in: the path of
+/// a file holding every row, each ending in a NUL.
+pub const ROWS_ENV: &str = "DELIGHTFILE_ROWS";
+
+/// The openable files of the listing `path` was opened from, in its order, or
+/// `None` when `file` is not that listing: it cannot be read, or `path` is not
+/// in it. Hidden files stay, since they were on screen.
+pub fn given_rows(file: &Path, path: &Path) -> Option<Vec<PathBuf>> {
+    let bytes = std::fs::read(file).ok()?;
+    // Folders are spelled the way the viewer spells them, each worked out
+    // once, so that a row is the same path a listing would have had.
+    let mut folders: HashMap<PathBuf, PathBuf> = HashMap::new();
+    let mut rows = Vec::new();
+    for row in bytes.split(|b| *b == 0).filter(|row| !row.is_empty()) {
+        let row = Path::new(as_path(row)?);
+        let (folder, name) = (row.parent()?, row.file_name()?);
+        let real = folders.entry(folder.to_path_buf()).or_insert_with(|| {
+            folder
+                .canonicalize()
+                .unwrap_or_else(|_| folder.to_path_buf())
+        });
+        rows.push(real.join(name));
+    }
+    let at = rows.iter().position(|row| row == path).or_else(|| {
+        // The opened row is a link: the viewer was given what it points at.
+        rows.iter()
+            .position(|row| row.canonicalize().is_ok_and(|real| real == path))
+    })?;
+    rows[at] = path.to_path_buf();
+    rows.retain(|row| row == path || is_openable(row));
+    Some(rows)
+}
+
+#[cfg(unix)]
+fn as_path(row: &[u8]) -> Option<&std::ffi::OsStr> {
+    Some(std::os::unix::ffi::OsStrExt::from_bytes(row))
+}
+
+#[cfg(not(unix))]
+fn as_path(row: &[u8]) -> Option<&std::ffi::OsStr> {
+    std::str::from_utf8(row).ok().map(std::ffi::OsStr::new)
+}
+
 /// The opened file plus everything the viewer can move to from it.
 ///
 /// Navigation **wraps** in both directions (progress log 2026-08-05): the
@@ -124,6 +172,9 @@ fn sort(paths: &mut [PathBuf]) {
 pub struct Siblings {
     files: Vec<PathBuf>,
     index: usize,
+    /// The order came with the list ([`given_rows`]) and is nothing this
+    /// module could sort by: what joins it goes beside the current file.
+    given: bool,
 }
 
 impl Siblings {
@@ -147,7 +198,11 @@ impl Siblings {
             sort(&mut files);
         }
         let index = files.iter().position(|p| p == &path).unwrap_or(0);
-        Siblings { files, index }
+        Siblings {
+            files,
+            index,
+            given: false,
+        }
     }
 
     /// No file at all — a bare `delightviewer`, or the folder emptying out
@@ -158,6 +213,7 @@ impl Siblings {
         Siblings {
             files: Vec::new(),
             index: 0,
+            given: false,
         }
     }
 
@@ -169,6 +225,7 @@ impl Siblings {
         Siblings {
             files: vec![path.to_path_buf()],
             index: 0,
+            given: false,
         }
     }
 
@@ -193,6 +250,31 @@ impl Siblings {
         }
         self.index = files.iter().position(|p| p == &current).unwrap_or(0);
         self.files = files;
+    }
+
+    /// [`Self::adopt`] for a list that is already in its order
+    /// ([`given_rows`]), which has the current file in it.
+    pub fn adopt_given(&mut self, files: Vec<PathBuf>) {
+        let current = self.current().map(Path::to_path_buf);
+        let Some(index) = files.iter().position(|p| Some(p) == current.as_ref()) else {
+            return;
+        };
+        self.files = files;
+        self.index = index;
+        self.given = true;
+    }
+
+    /// Put a path that is not a member in the list: where its name sorts, or
+    /// at `beside` in a list whose order is not ours. Its index.
+    fn place(&mut self, path: PathBuf, beside: usize) -> usize {
+        if self.given {
+            let at = beside.min(self.files.len());
+            self.files.insert(at, path);
+            return at;
+        }
+        self.files.push(path.clone());
+        sort(&mut self.files);
+        self.files.iter().position(|p| p == &path).unwrap_or(0)
     }
 
     pub fn len(&self) -> usize {
@@ -277,9 +359,7 @@ impl Siblings {
             self.index = i;
             return;
         }
-        self.files.push(path.clone());
-        sort(&mut self.files);
-        self.index = self.files.iter().position(|p| p == &path).unwrap_or(0);
+        self.index = self.place(path, self.index);
     }
 
     /// A rename: the current entry leaves the listing under its old name and
@@ -307,12 +387,7 @@ impl Siblings {
 
     /// Re-insert `path` at its sorted position and select it (trash undo).
     pub fn insert(&mut self, path: &Path) {
-        let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-        if !self.files.iter().any(|p| p == &path) {
-            self.files.push(path.clone());
-            sort(&mut self.files);
-        }
-        self.rebind(&path);
+        self.rebind(path);
     }
 
     /// Fold a file that has just appeared in the folder into the list, at its
@@ -331,8 +406,7 @@ impl Siblings {
         // is held by *identity* across the sort rather than by number — the
         // one thing an index cannot survive is an insertion before it.
         let current = self.files.get(self.index).cloned();
-        self.files.push(path);
-        sort(&mut self.files);
+        self.place(path, self.index + 1);
         if let Some(current) = current {
             self.index = self
                 .files
@@ -471,6 +545,63 @@ mod tests {
     /// An overwrite writes a name that is already in the listing, and a page
     /// set's second export writes forty of them: adding twice must not double
     /// the folder.
+    /// delightfile's listing is walked in delightfile's order, less what does
+    /// not open here, and what joins or changes its name stays beside the file
+    /// on screen: there is no order to sort it into.
+    #[test]
+    fn a_given_listing_keeps_its_own_order() {
+        let tmp = dir_with(&["a.png", "b.png", "c.png", "notes.txt"]);
+        let dir = tmp.path().canonicalize().unwrap();
+        let rows = dir.join("rows");
+        let listing = ["c.png", "notes.txt", "a.png", "b.png"]
+            .map(|name| format!("{}\0", dir.join(name).display()))
+            .concat();
+        std::fs::write(&rows, listing).unwrap();
+
+        assert_eq!(given_rows(&rows, &dir.join("elsewhere.png")), None);
+        assert_eq!(given_rows(&dir.join("gone"), &dir.join("a.png")), None);
+        let files = given_rows(&rows, &dir.join("a.png")).unwrap();
+        assert_eq!(names(&files), ["c.png", "a.png", "b.png"]);
+
+        let mut s = Siblings::single(&dir.join("a.png"));
+        s.adopt_given(files);
+        assert_eq!(s.index(), 1);
+        std::fs::write(dir.join("a-v2.png"), b"x").unwrap();
+        assert!(s.add(&dir.join("a-v2.png")));
+        assert_eq!(names(s.files()), ["c.png", "a.png", "a-v2.png", "b.png"]);
+        assert_eq!(s.current(), Some(dir.join("a.png").as_path()));
+
+        s.replace_current(&dir.join("zebra.png"));
+        assert_eq!(names(s.files())[1], "zebra.png");
+        s.remove_current();
+        s.insert(&dir.join("zebra.png"));
+        assert_eq!(
+            names(s.files()),
+            ["c.png", "zebra.png", "a-v2.png", "b.png"]
+        );
+    }
+
+    /// The opened row can be a link, or in a folder reached through one.
+    #[cfg(unix)]
+    #[test]
+    fn a_given_listing_finds_the_opened_file_through_links() {
+        let tmp = dir_with(&["a.png", "b.png"]);
+        let dir = tmp.path().canonicalize().unwrap();
+        std::os::unix::fs::symlink(dir.join("a.png"), dir.join("link.png")).unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let through = other.path().join("folder");
+        std::os::unix::fs::symlink(&dir, &through).unwrap();
+        let rows = dir.join("rows");
+        let listing = ["link.png", "b.png"]
+            .map(|name| format!("{}\0", through.join(name).display()))
+            .concat();
+        std::fs::write(&rows, listing).unwrap();
+        assert_eq!(
+            given_rows(&rows, &dir.join("a.png")).unwrap(),
+            [dir.join("a.png"), dir.join("b.png")]
+        );
+    }
+
     #[test]
     fn adding_a_file_that_is_already_indexed_changes_nothing() {
         let dir = dir_with(&["a.png", "b.png"]);

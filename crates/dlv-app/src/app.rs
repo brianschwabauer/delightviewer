@@ -2531,9 +2531,13 @@ impl App {
                 // The folder, listed off the event loop. Only adopted for the
                 // file it was asked about: a scan that answers about somewhere
                 // the viewer has since left would move the picture.
-                Msg::Siblings(anchor, files) => {
-                    if Some(anchor.as_path()) == self.siblings.current() {
-                        self.siblings.adopt(files);
+                Msg::Siblings { path, files, given } => {
+                    if Some(path.as_path()) == self.siblings.current() {
+                        if given {
+                            self.siblings.adopt_given(files);
+                        } else {
+                            self.siblings.adopt(files);
+                        }
                         // There are neighbours now — which is both something to
                         // warm and something for the n/total indicator and the
                         // info bar to say.
