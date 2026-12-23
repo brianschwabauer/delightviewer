@@ -39,7 +39,7 @@ pub const MAX_SIDE: u32 = 512;
 pub const CLIP_SHOWN: f32 = 0.0005;
 
 /// The well the graph sits in: a step under the panel's ground.
-const WELL: Color32 = Color32::from_rgb(9, 9, 12);
+const WELL: Color32 = Color32::from_rgb(12, 12, 17);
 /// Each channel's contribution where it is the only one there. Blue is a
 /// touch stronger because the eye reads pure blue as darker than the others.
 const RED: [f32; 3] = [150.0, 26.0, 26.0];

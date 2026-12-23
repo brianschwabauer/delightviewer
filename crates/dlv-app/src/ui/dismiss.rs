@@ -60,7 +60,7 @@ pub fn draw(painter: &Painter, area: Rect, drop: f32, threshold: f32) {
         if past {
             a(ACCENT, 0.92)
         } else {
-            a(Color32::from_rgb(12, 12, 16), 0.72)
+            a(Color32::from_rgb(22, 22, 30), 0.72)
         },
     );
     // The ring is the progress bar: it closes as the drag approaches the
@@ -80,7 +80,7 @@ pub fn draw(painter: &Painter, area: Rect, drop: f32, threshold: f32) {
     // The glyph. A chevron pointing the way you are dragging while there is
     // still further to go; an × once letting go would close the window.
     let ink = if past {
-        a(Color32::from_rgb(10, 12, 18), 1.0)
+        a(Color32::from_rgb(22, 22, 30), 1.0)
     } else {
         a(Color32::WHITE, 0.92)
     };
@@ -136,7 +136,7 @@ pub fn draw(painter: &Painter, area: Rect, drop: f32, threshold: f32) {
         if past {
             a(ACCENT, 1.0)
         } else {
-            a(Color32::from_rgb(196, 196, 206), 0.9)
+            a(Color32::from_rgb(169, 177, 214), 0.9)
         },
     );
 }

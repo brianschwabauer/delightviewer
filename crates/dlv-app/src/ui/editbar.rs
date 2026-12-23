@@ -1144,7 +1144,7 @@ pub fn draw(painter: &Painter, layout: &Layout, state: &EditState, hovers: &Hove
                 egui::pos2(*x, layout.rect.top() + 11.0),
                 egui::pos2(*x, layout.rect.bottom() - 11.0),
             ],
-            Stroke::new(1.0, Color32::from_rgb(52, 52, 62)),
+            Stroke::new(1.0, Color32::from_rgb(47, 53, 73)),
         );
     }
 
@@ -1154,7 +1154,7 @@ pub fn draw(painter: &Painter, layout: &Layout, state: &EditState, hovers: &Hove
     // sitting where a control goes, in the one spot on the strip that is not
     // an icon. The border already says which mode you are in; this says how to
     // leave it, and an X is how everything says that.
-    button_face(
+    let face = button_face(
         painter,
         layout.chip,
         false,
@@ -1163,6 +1163,7 @@ pub fn draw(painter: &Painter, layout: &Layout, state: &EditState, hovers: &Hove
         0.0,
         close_icon,
     );
+    hovers.ripple(painter, Hit::Chip, face, PLATE_ROUND);
 
     // Tools: the picture and the key, boxed when active.
     for (i, (tool, r)) in layout.tools.iter().enumerate() {
@@ -1183,7 +1184,7 @@ pub fn draw(painter: &Painter, layout: &Layout, state: &EditState, hovers: &Hove
         // hand lit beside it would be two boxes claiming the same thing.
         let active = *tool == state.tool && !state.grade_open;
         let Some((caret_r, caret_target, open)) = menu else {
-            button_face(
+            let face = button_face(
                 painter,
                 *r,
                 active,
@@ -1192,6 +1193,7 @@ pub fn draw(painter: &Painter, layout: &Layout, state: &EditState, hovers: &Hove
                 0.0,
                 |p, at, ink| icon(p, *tool, at, ink),
             );
+            hovers.ripple(painter, target, face, PLATE_ROUND);
             continue;
         };
         split_slot(
@@ -1206,6 +1208,8 @@ pub fn draw(painter: &Painter, layout: &Layout, state: &EditState, hovers: &Hove
             open,
             |p, at, ink| icon(p, *tool, at, ink),
         );
+        hovers.ripple(painter, target, *r, OUT_LEFT);
+        hovers.ripple(painter, caret_target, caret_r, OUT_RIGHT);
     }
 
     // The stroke in hand, as one button: a sample of the line it would draw,
@@ -1218,6 +1222,7 @@ pub fn draw(painter: &Painter, layout: &Layout, state: &EditState, hovers: &Hove
         // is a highlight you have to work out. The caret is already pointing
         // the other way, and the plate is hanging underneath.
         plate(painter, button, false, hovers.hover(Hit::Stroke));
+        hovers.ripple(painter, Hit::Stroke, button, PLATE_ROUND);
         stroke_sample(
             painter,
             Rect::from_center_size(
@@ -1240,7 +1245,7 @@ pub fn draw(painter: &Painter, layout: &Layout, state: &EditState, hovers: &Hove
         let active = *action == Action::Grade && state.grade_open
             || *action == Action::Cut && state.pending_cut.is_some();
         let target = Hit::Action(*action);
-        button_face(
+        let face = button_face(
             painter,
             *r,
             active,
@@ -1249,30 +1254,19 @@ pub fn draw(painter: &Painter, layout: &Layout, state: &EditState, hovers: &Hove
             0.0,
             |p, at, ink| action_icon(p, *action, at, ink),
         );
+        hovers.ripple(painter, target, face, PLATE_ROUND);
     }
 
     // Save, at the far end: the one control that is not about *making* an edit
     // — and the one that is really two, which is why each half lights on its
     // own and is rounded only on the side that faces out.
     if let Some((button, caret_button)) = layout.save {
-        let left = CornerRadius {
-            nw: PLATE_ROUND,
-            sw: PLATE_ROUND,
-            ne: 0,
-            se: 0,
-        };
-        let right = CornerRadius {
-            nw: 0,
-            sw: 0,
-            ne: PLATE_ROUND,
-            se: PLATE_ROUND,
-        };
-        split_half(
+        let face = split_half(
             painter,
             button,
             hovers.hover(Hit::Save),
             hovers.press(Hit::Save),
-            left,
+            OUT_LEFT,
             |p, r, ink| {
                 save_icon(
                     p,
@@ -1281,14 +1275,16 @@ pub fn draw(painter: &Painter, layout: &Layout, state: &EditState, hovers: &Hove
                 )
             },
         );
+        hovers.ripple(painter, Hit::Save, face, OUT_LEFT);
         let face = split_half(
             painter,
             caret_button,
             hovers.hover(Hit::SaveMenu),
             hovers.press(Hit::SaveMenu),
-            right,
+            OUT_RIGHT,
             |_, _, _| {},
         );
+        hovers.ripple(painter, Hit::SaveMenu, face, OUT_RIGHT);
         caret(painter, face.center(), state.save_menu_open);
     }
 
@@ -1334,7 +1330,7 @@ pub fn draw(painter: &Painter, layout: &Layout, state: &EditState, hovers: &Hove
                     egui::pos2(plate_rect.left() + MENU_PAD, y),
                     egui::pos2(plate_rect.right() - MENU_PAD, y),
                 ],
-                Stroke::new(1.0, Color32::from_rgb(52, 52, 62)),
+                Stroke::new(1.0, Color32::from_rgb(47, 53, 73)),
             );
         }
         for (i, r) in &layout.swatches {
@@ -1351,6 +1347,7 @@ pub fn draw(painter: &Painter, layout: &Layout, state: &EditState, hovers: &Hove
                     Color32::from_rgba_unmultiplied(255, 255, 255, (16.0 * warm) as u8),
                 );
             }
+            hovers.ripple(painter, Hit::Color(*i), r.shrink(1.0), 5);
             painter.rect_filled(
                 sw,
                 CornerRadius::same(4),
@@ -1379,7 +1376,7 @@ pub fn draw(painter: &Painter, layout: &Layout, state: &EditState, hovers: &Hove
                 Align2::CENTER_BOTTOM,
                 format!("{}", i + 1),
                 FontId::proportional(9.0),
-                Color32::from_rgb(132, 132, 144),
+                Color32::from_rgb(130, 139, 184),
             );
         }
 
@@ -1398,6 +1395,7 @@ pub fn draw(painter: &Painter, layout: &Layout, state: &EditState, hovers: &Hove
                 active,
                 hovers.hover(target),
             );
+            hovers.ripple(painter, target, r.shrink2(Vec2::new(1.0, 2.0)), PLATE_ROUND);
             stroke_sample(
                 painter,
                 Rect::from_center_size(r.center(), Vec2::new(r.width() - 10.0, r.height())),
@@ -1451,7 +1449,7 @@ pub fn draw(painter: &Painter, layout: &Layout, state: &EditState, hovers: &Hove
                         egui::pos2(control.left() + DURATION_PAD, control.bottom() - 5.0),
                         egui::pos2(control.right() - DURATION_PAD, control.bottom() - 5.0),
                     ],
-                    Stroke::new(1.0, mix(Color32::from_rgb(72, 72, 84), ACCENT, warm)),
+                    Stroke::new(1.0, mix(Color32::from_rgb(65, 72, 104), ACCENT, warm)),
                 );
             }
         }
@@ -1470,6 +1468,7 @@ pub fn draw(painter: &Painter, layout: &Layout, state: &EditState, hovers: &Hove
                 tool.key(),
                 |p, at, ink| icon(p, *tool, at, ink),
             );
+            hovers.ripple(painter, Hit::Shape(*tool), *r, PLATE_ROUND);
         }
     }
 
@@ -1489,6 +1488,7 @@ pub fn draw(painter: &Painter, layout: &Layout, state: &EditState, hovers: &Hove
                 item.key(state.doc.orient),
                 |p, at, ink| crop_item_icon(p, *item, at, ink),
             );
+            hovers.ripple(painter, target, *r, PLATE_ROUND);
         }
     }
 
@@ -1498,6 +1498,7 @@ pub fn draw(painter: &Painter, layout: &Layout, state: &EditState, hovers: &Hove
             let target = Hit::Signature(*row);
             let (hover, press) = (hovers.hover(target), hovers.press(target));
             let r = pressed_rect(*r, press);
+            hovers.ripple(painter, target, r, PLATE_ROUND);
             match row {
                 SignatureRow::Pick(i) => {
                     let Some(sig) = state.signatures.get(*i) else {
@@ -1577,6 +1578,7 @@ pub fn draw(painter: &Painter, layout: &Layout, state: &EditState, hovers: &Hove
                 item.key(),
                 |p, at, ink| save_item_icon(p, *item, at, ink),
             );
+            hovers.ripple(painter, Hit::SaveAction(*item), *r, PLATE_ROUND);
         }
     }
 
@@ -1742,6 +1744,21 @@ fn tool_command(tool: Tool) -> Command {
     }
 }
 
+/// The corners of a control's two halves: rounded on the side that faces out,
+/// square where they meet.
+const OUT_LEFT: CornerRadius = CornerRadius {
+    nw: PLATE_ROUND,
+    sw: PLATE_ROUND,
+    ne: 0,
+    se: 0,
+};
+const OUT_RIGHT: CornerRadius = CornerRadius {
+    nw: 0,
+    sw: 0,
+    ne: PLATE_ROUND,
+    se: PLATE_ROUND,
+};
+
 /// A button's backing: the accent box when it is on, a wash of white under the
 /// pointer, and nothing at all at rest.
 fn plate(painter: &Painter, r: Rect, active: bool, hover: f32) {
@@ -1755,7 +1772,7 @@ fn plate_rounded(painter: &Painter, r: Rect, active: bool, hover: f32, round: Co
         painter.rect_filled(
             r,
             round,
-            Color32::from_rgba_unmultiplied(126, 178, 255, 46 + (26.0 * hover) as u8),
+            Color32::from_rgba_unmultiplied(122, 162, 247, 46 + (26.0 * hover) as u8),
         );
     } else if hover > 0.0 {
         painter.rect_filled(
@@ -1818,18 +1835,6 @@ fn split_slot(
 ) {
     let (icon_r, icon_hover, icon_press) = icon;
     let (caret_r, caret_hover, caret_press) = caret_half;
-    let left = CornerRadius {
-        nw: PLATE_ROUND,
-        sw: PLATE_ROUND,
-        ne: 0,
-        se: 0,
-    };
-    let right = CornerRadius {
-        nw: 0,
-        sw: 0,
-        ne: PLATE_ROUND,
-        se: PLATE_ROUND,
-    };
     let near = icon_hover.max(caret_hover);
     let icon_r = pressed_rect(icon_r, icon_press);
     let caret_r = pressed_rect(caret_r, caret_press);
@@ -1838,7 +1843,7 @@ fn split_slot(
     // wash that reveals there are two halves here at all. An *active* tool
     // already wears its accent box, so it does not also take this.
     if near > 0.0 && !active {
-        for (r, round) in [(icon_r, left), (caret_r, right)] {
+        for (r, round) in [(icon_r, OUT_LEFT), (caret_r, OUT_RIGHT)] {
             painter.rect_filled(
                 r,
                 round,
@@ -1846,8 +1851,8 @@ fn split_slot(
             );
         }
     }
-    plate_rounded(painter, icon_r, active, icon_hover, left);
-    plate_rounded(painter, caret_r, false, caret_hover, right);
+    plate_rounded(painter, icon_r, active, icon_hover, OUT_LEFT);
+    plate_rounded(painter, caret_r, false, caret_hover, OUT_RIGHT);
     let ink = if active {
         ACCENT
     } else {
@@ -1872,8 +1877,8 @@ fn split_slot(
         Stroke::new(
             1.0,
             mix(
-                Color32::from_rgb(58, 58, 68),
-                Color32::from_rgb(96, 96, 110),
+                Color32::from_rgb(59, 66, 97),
+                Color32::from_rgb(86, 95, 137),
                 near,
             ),
         ),
@@ -1986,7 +1991,7 @@ fn menu_row(
         Align2::RIGHT_CENTER,
         key,
         key_font(ROW_FONT - 0.5),
-        mix(Color32::from_rgb(112, 112, 124), TEXT_DIM, hover),
+        mix(Color32::from_rgb(115, 122, 162), TEXT_DIM, hover),
     );
 }
 
@@ -2911,7 +2916,7 @@ mod tests {
             let area = Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(875.0, 600.0));
             let layout = super::layout(area, &state, ui.painter());
             let mut hovers = Hovers::new();
-            hovers.tick(Some(Hit::Tool(Tool::Crop)), None, std::time::Instant::now());
+            hovers.tick(Some(Hit::Tool(Tool::Crop)), None, None, std::time::Instant::now());
             draw(ui.painter(), &layout, &state, &hovers);
         });
     }

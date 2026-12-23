@@ -382,7 +382,7 @@ pub fn draw_choices(painter: &Painter, area: Rect, menu: &Choices) {
         let ink = if current {
             ACCENT
         } else {
-            mix(Color32::from_rgb(206, 206, 216), TEXT, warm)
+            mix(Color32::from_rgb(169, 177, 214), TEXT, warm)
         };
         painter.text(
             egui::pos2(r.left() + ROW_PAD, r.center().y),

@@ -145,7 +145,7 @@ pub fn draw(
             egui::pos2(rect.left() + PAD, rect.bottom() - 4.0),
             egui::pos2(rect.right() - PAD, rect.bottom() - 4.0),
         ],
-        Stroke::new(1.0, mix(Color32::from_rgb(72, 72, 84), ACCENT, warmth)),
+        Stroke::new(1.0, mix(Color32::from_rgb(65, 72, 104), ACCENT, warmth)),
     );
     Some(rect)
 }

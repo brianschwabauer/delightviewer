@@ -152,7 +152,7 @@ const PIPETTE_SECTION: &str = "colour";
 
 /// The panel's ground: the overlays' card colour, opaque — a sidebar is
 /// beside the picture, not over it.
-const PANEL_BG: Color32 = Color32::from_rgb(17, 17, 21);
+const PANEL_BG: Color32 = Color32::from_rgb(22, 22, 30);
 /// Washes over a flat control: hovered, and pressed.
 const HOVER: Color32 = Color32::from_rgba_premultiplied(18, 18, 18, 18);
 const PRESSED: Color32 = Color32::from_rgba_premultiplied(30, 30, 30, 30);
@@ -1859,6 +1859,7 @@ impl Panel {
                 BUTTON_RADIUS,
                 ground.lerp_to_gamma(HOVER, bh).lerp_to_gamma(PRESSED, bp),
             );
+            super::hover::ripple_in(ctx, painter, bid, held && !moving, wash, BUTTON_RADIUS);
             if hot == Hot::Compare {
                 let ink = if lit {
                     ACCENT
@@ -1936,6 +1937,7 @@ impl Panel {
                             .lerp_to_gamma(HOVER, h)
                             .lerp_to_gamma(PRESSED, pr),
                     );
+                    super::hover::ripple_in(ctx, &clip, id, held, wash, CONTROL_RADIUS);
                     let cy = r.center().y;
                     let ink = TEXT_DIM.lerp_to_gamma(TEXT, 0.5 * h);
                     clip.text(
@@ -2081,6 +2083,14 @@ impl Panel {
             if h > 0.0 {
                 painter.circle_filled(c, CHIP_CELL / 2.0 - 2.0, HOVER.gamma_multiply(h * 2.0));
             }
+            super::hover::ripple_in(
+                ctx,
+                painter,
+                id,
+                held,
+                Rect::from_center_size(c, Vec2::splat(CHIP_CELL - 4.0)),
+                CHIP_CELL / 2.0 - 2.0,
+            );
             let radius = CHIP_R - 1.0 * pr;
             painter.circle_filled(c, radius, chip_color(band));
             if band == self.band {
@@ -2112,6 +2122,7 @@ impl Panel {
             BUTTON_RADIUS,
             fill.lerp_to_gamma(HOVER, h * 0.6).lerp_to_gamma(PRESSED, pr),
         );
+        super::hover::ripple_in(ctx, painter, id, held, wash, BUTTON_RADIUS);
         let ink = if armed {
             ACCENT
         } else {

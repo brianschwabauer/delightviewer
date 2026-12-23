@@ -33,7 +33,7 @@ pub const HIDDEN_FRAME: Duration = Duration::from_millis(100);
 
 /// The window background, and the letterbox color behind the image. Near-black
 /// but not black — it reads as "a viewer", not as a hole in the screen.
-pub const BG: egui::Color32 = egui::Color32::from_rgb(14, 14, 18);
+pub const BG: egui::Color32 = egui::Color32::from_rgb(16, 16, 22);
 
 impl Gfx {
     pub fn new(window: Arc<Window>) -> Result<Gfx, GfxError> {

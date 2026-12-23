@@ -109,13 +109,13 @@ const SEG_ROUNDING: u8 = 9;
 /// as *fast and settled* rather than as a thing you are waiting for.
 const ANIM: Duration = Duration::from_millis(200);
 
-const AMBER: Color32 = Color32::from_rgb(240, 196, 120);
+const AMBER: Color32 = Color32::from_rgb(224, 175, 104);
 /// The focused control's outline. Deliberately *not* the accent: the label
 /// above it is already accent, and two full-strength blues on one row shout
 /// where one and a tint would do.
-const FOCUS: Color32 = Color32::from_rgb(96, 124, 172);
-const PLATE: Color32 = Color32::from_rgb(26, 26, 32);
-const EDGE: Color32 = Color32::from_rgb(56, 56, 66);
+const FOCUS: Color32 = Color32::from_rgb(95, 121, 180);
+const PLATE: Color32 = Color32::from_rgb(31, 35, 53);
+const EDGE: Color32 = Color32::from_rgb(59, 66, 97);
 
 /// The format that means "do not re-encode anything — just cut on keyframes".
 /// It is a format in the picker rather than a checkbox beside it because
@@ -2196,7 +2196,7 @@ pub fn draw(painter: &Painter, area: Rect, d: &SaveAs, hovers: &Hovers, now: Ins
     painter.rect_filled(
         l.panel,
         CornerRadius::same(PANEL_ROUNDING),
-        Color32::from_rgb(16, 16, 20),
+        Color32::from_rgb(22, 22, 30),
     );
     painter.rect_filled(l.panel, CornerRadius::same(PANEL_ROUNDING), super::CARD_BG);
 
@@ -2440,7 +2440,7 @@ fn draw_label(
             note,
             FontId::proportional(11.0),
             if bad {
-                Color32::from_rgb(152, 112, 112)
+                Color32::from_rgb(170, 100, 118)
             } else {
                 TEXT_DIM
             },
@@ -2480,7 +2480,7 @@ fn draw_seg(
             painter.rect_filled(
                 r,
                 CornerRadius::same(5),
-                Color32::from_rgba_unmultiplied(126, 178, 255, 44 + (26.0 * hover) as u8),
+                Color32::from_rgba_unmultiplied(122, 162, 247, 44 + (26.0 * hover) as u8),
             );
         } else if hover > 0.0 && live {
             painter.rect_filled(
@@ -2489,6 +2489,7 @@ fn draw_seg(
                 Color32::from_rgba_unmultiplied(255, 255, 255, (22.0 * hover) as u8),
             );
         }
+        hovers.ripple(painter, key, r, 5);
         // A hairline between neighbours — but never beside the filled one,
         // where a divider touching a selection reads as part of it.
         if i > 0 && !on && i != selected + 1 {
@@ -2497,7 +2498,7 @@ fn draw_seg(
                     egui::pos2(cell.left(), cell.top() + 7.0),
                     egui::pos2(cell.left(), cell.bottom() - 7.0),
                 ],
-                Stroke::new(1.0, Color32::from_rgb(44, 44, 54)),
+                Stroke::new(1.0, Color32::from_rgb(47, 53, 73)),
             );
         }
         painter.text(
@@ -2506,7 +2507,7 @@ fn draw_seg(
             labels.get(i).copied().unwrap_or_default(),
             FontId::proportional(size),
             if !live {
-                Color32::from_rgb(78, 78, 88)
+                Color32::from_rgb(84, 92, 126)
             } else if on {
                 TEXT
             } else {
@@ -2558,7 +2559,7 @@ fn draw_slider(painter: &Painter, track: Rect, knob: &Knob, focused: bool, hover
                 egui::pos2(at(start), y - 4.0),
                 egui::pos2(at(start), y + 4.0),
             ],
-            Stroke::new(1.0, Color32::from_rgb(52, 52, 62)),
+            Stroke::new(1.0, Color32::from_rgb(47, 53, 73)),
         );
     }
     painter.line_segment(
@@ -2572,7 +2573,7 @@ fn draw_slider(painter: &Painter, track: Rect, knob: &Knob, focused: bool, hover
             if focused {
                 ACCENT
             } else {
-                Color32::from_rgb(86, 110, 150)
+                Color32::from_rgb(83, 110, 175)
             },
         ),
     );
@@ -2597,7 +2598,7 @@ fn draw_slider(painter: &Painter, track: Rect, knob: &Knob, focused: bool, hover
             if here {
                 mix(TEXT_DIM, TEXT, 0.7)
             } else {
-                Color32::from_rgb(84, 84, 94)
+                Color32::from_rgb(86, 95, 137)
             },
         );
     }
@@ -2614,7 +2615,7 @@ fn draw_slider(painter: &Painter, track: Rect, knob: &Knob, focused: bool, hover
             mix(TEXT_DIM, TEXT, hover)
         },
     );
-    painter.circle_filled(egui::pos2(x, y), r - 2.5, Color32::from_rgb(16, 16, 20));
+    painter.circle_filled(egui::pos2(x, y), r - 2.5, Color32::from_rgb(22, 22, 30));
 }
 
 /// The `×`. Small, quiet, and in the corner every window's close button is in.
@@ -2638,6 +2639,8 @@ fn draw_close(painter: &Painter, r: Rect, hovers: &Hovers) {
             Color32::from_rgba_unmultiplied(255, 255, 255, (26.0 * hover) as u8),
         );
     }
+    let wash = Rect::from_center_size(r.center(), Vec2::splat(r.width() + 2.0 * CLOSE_WASH));
+    hovers.ripple(painter, key, wash, (wash.width() / 2.0) as u8);
     let ink = mix(TEXT_DIM, TEXT, hover);
     let c = r.center();
     let d = 4.5;
@@ -2673,6 +2676,7 @@ fn draw_button(painter: &Painter, rect: Rect, d: &SaveAs, hovers: &Hovers) {
             (base.b() as f32 * dim) as u8,
         ),
     );
+    hovers.ripple(painter, key, r, BTN_ROUNDING);
     if d.focus == Stop::Save {
         // A ring *outside* the fill: a focus line drawn inside a solid block of
         // colour is a focus line nobody can see.
@@ -2688,7 +2692,7 @@ fn draw_button(painter: &Painter, rect: Rect, d: &SaveAs, hovers: &Hovers) {
         Align2::CENTER_CENTER,
         d.button_label(),
         FontId::proportional(13.0),
-        Color32::from_rgb(12, 12, 16),
+        Color32::from_rgb(22, 22, 30),
     );
 }
 

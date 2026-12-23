@@ -13,6 +13,10 @@
 //! in 40 ms, and a depress that vanished with it would never be seen. It snaps
 //! in on mouse-down and eases out over [`PRESS_FADE`] — the "release" half of
 //! delightstack's `:active` transition.
+//!
+//! And a press *lands somewhere*: a ripple spreads from the pointer to the
+//! edges of the control and fades ([`splash`]), with delightfile's numbers, so
+//! the two programs answer a click alike.
 
 use std::time::Instant;
 
@@ -36,6 +40,15 @@ pub const PRESS_FADE: f32 = 0.16;
 /// stops the app repainting forever for a fade nobody can see.
 const EPSILON: f32 = 0.004;
 
+/// How long one ripple lives, in seconds, and the part of that it stays at its
+/// brightest before it goes.
+const RIPPLE_LIFE: f32 = 0.45;
+const RIPPLE_HOLD: f32 = 0.25;
+/// Its radius on the first frame, and its alpha over the control at its peak:
+/// the surface brightening from under the pointer, not a shape on top of it.
+const RIPPLE_SEED: f32 = 6.0;
+const RIPPLE_ALPHA: f32 = 0.08;
+
 pub struct Hovers<K: Key = Hit> {
     /// `(control, hover amount, press amount)`. A `Vec` rather than a map: the
     /// toolbar has a couple of dozen controls and at most a handful of them are
@@ -50,6 +63,8 @@ pub struct Hovers<K: Key = Hit> {
     /// how an idle viewer ends up costing a battery.
     hot: Option<K>,
     pressed: Option<K>,
+    /// Every press still spreading: the control, where, and since when.
+    ripples: Vec<(K, egui::Pos2, Instant)>,
 }
 
 // Derived `Default` would demand `K: Default`, which a key never needs to be.
@@ -60,6 +75,7 @@ impl<K: Key> Default for Hovers<K> {
             last: None,
             hot: None,
             pressed: None,
+            ripples: Vec::new(),
         }
     }
 }
@@ -70,8 +86,20 @@ impl<K: Key> Hovers<K> {
     }
 
     /// Advance every amount one frame: `hot` is snapped to 1, `pressed` is
-    /// snapped to 1, and everything else decays.
-    pub fn tick(&mut self, hot: Option<K>, pressed: Option<K>, now: Instant) {
+    /// snapped to 1, and everything else decays. A press that begins starts a
+    /// ripple at `pointer`.
+    pub fn tick(
+        &mut self,
+        hot: Option<K>,
+        pressed: Option<K>,
+        pointer: Option<egui::Pos2>,
+        now: Instant,
+    ) {
+        self.ripples
+            .retain(|(_, _, since)| ripple_progress(*since, now) < 1.0);
+        if let (Some(hit), Some(at)) = (pressed.filter(|p| Some(*p) != self.pressed), pointer) {
+            self.ripples.push((hit, at, now));
+        }
         let dt = self
             .last
             .map(|t| now.saturating_duration_since(t).as_secs_f32())
@@ -138,10 +166,142 @@ impl<K: Key> Hovers<K> {
     /// `tick`'s retain). A pointer parked on a button holds a 1.0 that will be
     /// exactly 1.0 next frame too — nothing to draw, so nothing to ask for.
     pub fn animating(&self) -> bool {
-        self.items.iter().any(|(hit, hover, press)| {
+        !self.ripples.is_empty() || self.items.iter().any(|(hit, hover, press)| {
             (*hover > 0.0 && Some(*hit) != self.hot) || (*press > 0.0 && Some(*hit) != self.pressed)
         })
     }
+}
+
+impl<K: Key> Hovers<K> {
+    /// Paint the ripples on `hit`, inside `rect` with its corners `round`.
+    pub fn ripple(
+        &self,
+        painter: &egui::Painter,
+        hit: K,
+        rect: egui::Rect,
+        round: impl Into<egui::CornerRadius>,
+    ) {
+        let (Some(now), round) = (self.last, round.into()) else {
+            return;
+        };
+        for (_, at, since) in self.ripples.iter().filter(|(k, _, _)| *k == hit) {
+            splash(painter, rect, round, *at, ripple_progress(*since, now));
+        }
+    }
+}
+
+/// Linear 0…1 progress through a ripple's life.
+fn ripple_progress(since: Instant, now: Instant) -> f32 {
+    now.saturating_duration_since(since).as_secs_f32() / RIPPLE_LIFE
+}
+
+/// The ripple of a control whose fades live in egui's memory rather than in a
+/// [`Hovers`] (the grade panel's): one at a time, from where the pointer went
+/// down.
+pub fn ripple_in(
+    ctx: &egui::Context,
+    painter: &egui::Painter,
+    id: egui::Id,
+    held: bool,
+    rect: egui::Rect,
+    round: f32,
+) {
+    let id = id.with("ripple");
+    let now = ctx.input(|i| i.time);
+    let (was, mut live): (bool, Option<(egui::Pos2, f64)>) =
+        ctx.data(|d| d.get_temp(id)).unwrap_or_default();
+    if held && !was {
+        live = ctx.pointer_latest_pos().map(|at| (at, now));
+    }
+    let t = live.map(|(_, since)| (now - since) as f32 / RIPPLE_LIFE);
+    if let (Some((at, _)), Some(t)) = (live, t.filter(|t| *t < 1.0)) {
+        splash(painter, rect, egui::CornerRadius::same(round as u8), at, t);
+        ctx.request_repaint();
+    } else {
+        live = None;
+    }
+    if held || was || live.is_some() {
+        ctx.data_mut(|d| d.insert_temp(id, (held, live)));
+    }
+}
+
+/// One ripple at `t` of its life: a circle about `at`, cut to the control's own
+/// rounded shape. egui only clips to rectangles, so the shape is drawn as what
+/// the two have in common: from a point inside both, each ray ends at whichever
+/// edge it meets first.
+fn splash(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    round: egui::CornerRadius,
+    at: egui::Pos2,
+    t: f32,
+) {
+    const RAYS: usize = 96;
+    if !(0.0..1.0).contains(&t) || rect.width() < 2.0 || rect.height() < 2.0 {
+        return;
+    }
+    let at = rect.shrink(1.0).clamp(at);
+    let cover = [
+        rect.left_top(),
+        rect.right_top(),
+        rect.left_bottom(),
+        rect.right_bottom(),
+    ]
+    .iter()
+    .map(|c| c.distance(at))
+    .fold(0.0f32, f32::max);
+    let radius = RIPPLE_SEED + (cover - RIPPLE_SEED).max(0.0) * (1.0 - (1.0 - t).powi(5));
+    let fade = ((t - RIPPLE_HOLD) / (1.0 - RIPPLE_HOLD)).max(0.0);
+    let alpha = RIPPLE_ALPHA * (1.0 - fade * fade);
+    let points = (0..RAYS)
+        .map(|i| {
+            let ray = egui::Vec2::angled(i as f32 / RAYS as f32 * std::f32::consts::TAU);
+            at + ray * radius.min(reach(rect, round, at, ray))
+        })
+        .collect();
+    painter.add(egui::Shape::convex_polygon(
+        points,
+        egui::Color32::from_white_alpha((alpha * 255.0).round() as u8),
+        egui::Stroke::NONE,
+    ));
+}
+
+/// How far `ray` goes from `at`, inside `rect`, before it leaves the rounded
+/// shape.
+fn reach(rect: egui::Rect, round: egui::CornerRadius, at: egui::Pos2, ray: egui::Vec2) -> f32 {
+    let along = |from: f32, step: f32, low: f32, high: f32| match step {
+        s if s > 1e-6 => (high - from) / s,
+        s if s < -1e-6 => (low - from) / s,
+        _ => f32::INFINITY,
+    };
+    let edge = along(at.x, ray.x, rect.left(), rect.right())
+        .min(along(at.y, ray.y, rect.top(), rect.bottom()));
+    let end = at + ray * edge;
+    let most = rect.width().min(rect.height()) / 2.0;
+    let (right, below) = (end.x > rect.center().x, end.y > rect.center().y);
+    let r = f32::from(match (right, below) {
+        (false, false) => round.nw,
+        (true, false) => round.ne,
+        (false, true) => round.sw,
+        (true, true) => round.se,
+    })
+    .min(most);
+    let c = egui::pos2(
+        if right { rect.right() - r } else { rect.left() + r },
+        if below { rect.bottom() - r } else { rect.top() + r },
+    );
+    // Outside the square the corner's circle sits in, the edge is straight.
+    let past = |end: f32, c: f32, far: bool| if far { end > c } else { end < c };
+    if r <= 0.0 || !past(end.x, c.x, right) || !past(end.y, c.y, below) {
+        return edge;
+    }
+    let to = at - c;
+    let b = to.dot(ray);
+    let inside = b * b - (to.length_sq() - r * r);
+    if inside <= 0.0 {
+        return edge;
+    }
+    (-b + inside.sqrt()).clamp(0.0, edge)
 }
 
 /// A pressed control's rectangle: shrunk and nudged down, which is the painter's
@@ -176,11 +336,11 @@ mod tests {
         let mut h = Hovers::new();
         let t0 = Instant::now();
         let hit = Hit::Tool(Tool::Arrow);
-        h.tick(Some(hit), None, t0);
+        h.tick(Some(hit), None, None, t0);
         assert_eq!(h.hover(hit), 1.0);
         // Still fully on a frame later — a pointer that has not moved has not
         // left.
-        h.tick(Some(hit), None, t0 + Duration::from_millis(16));
+        h.tick(Some(hit), None, None, t0 + Duration::from_millis(16));
         assert_eq!(h.hover(hit), 1.0);
         // …and a pointer that has not moved is not an animation: a highlight
         // held at 1.0 must not keep the repaint clock running.
@@ -189,11 +349,11 @@ mod tests {
             "a hover parked under the pointer must not ask for frames"
         );
 
-        h.tick(None, None, t0 + Duration::from_millis(16 + 120));
+        h.tick(None, None, None, t0 + Duration::from_millis(16 + 120));
         let half = h.hover(hit);
         assert!(half > 0.3 && half < 0.7, "got {half}");
         assert!(h.animating());
-        h.tick(None, None, t0 + Duration::from_millis(16 + 400));
+        h.tick(None, None, None, t0 + Duration::from_millis(16 + 400));
         assert_eq!(h.hover(hit), 0.0);
         assert!(
             !h.animating(),
@@ -207,18 +367,18 @@ mod tests {
         let mut h = Hovers::new();
         let t0 = Instant::now();
         let hit = Hit::Save;
-        h.tick(Some(hit), Some(hit), t0);
+        h.tick(Some(hit), Some(hit), None, t0);
         assert_eq!(h.press(hit), 1.0);
         // A button held down is as static as one merely hovered.
         assert!(!h.animating());
-        h.tick(Some(hit), None, t0 + Duration::from_millis(40));
+        h.tick(Some(hit), None, None, t0 + Duration::from_millis(40));
         assert!(h.press(hit) > 0.0 && h.press(hit) < 1.0);
         // …and the hover it is under is untouched by the release.
         assert_eq!(h.hover(hit), 1.0);
         // The release *is* moving, even though the pointer has not: the
         // depress is on its way back up under a hover that is staying put.
         assert!(h.animating());
-        h.tick(Some(hit), None, t0 + Duration::from_millis(400));
+        h.tick(Some(hit), None, None, t0 + Duration::from_millis(400));
         assert_eq!(h.press(hit), 0.0);
         assert!(!h.animating(), "a spent release stops the clock too");
     }
@@ -234,5 +394,36 @@ mod tests {
         assert!((dw - dn).abs() < 1e-4);
         assert!(pressed_rect(wide, 1.0).center().y > wide.center().y);
         assert_eq!(pressed_rect(wide, 0.0), wide);
+    }
+
+    /// A press starts one ripple however long it is held, and the app is asked
+    /// for frames until that one is over.
+    #[test]
+    fn a_press_ripples_once_and_then_rests() {
+        let mut h: Hovers = Hovers::new();
+        let t0 = Instant::now();
+        let (key, at) = (Hit::Tool(Tool::Crop), Some(egui::pos2(4.0, 4.0)));
+        h.tick(Some(key), Some(key), at, t0);
+        h.tick(Some(key), Some(key), at, t0 + Duration::from_millis(16));
+        assert_eq!(h.ripples.len(), 1);
+        assert!(h.animating());
+        h.tick(Some(key), Some(key), at, t0 + Duration::from_millis(500));
+        assert!(!h.animating(), "held, and nothing moves");
+    }
+
+    /// A ripple stays inside the control's rounded corners.
+    #[test]
+    fn a_ripple_is_cut_to_the_rounded_shape() {
+        let rect = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(100.0, 40.0));
+        let round = egui::CornerRadius::same(10);
+        let ray = |x: f32, y: f32| egui::vec2(x, y).normalized();
+        let from = egui::pos2(30.0, 30.0);
+        assert!((reach(rect, round, from, ray(1.0, 0.0)) - 70.0).abs() < 1e-3);
+        // Down and left at 45° it meets the corner's arc, not its point.
+        let got = reach(rect, round, from, ray(-1.0, 0.0));
+        assert!((got - 30.0).abs() < 1e-3, "{got}");
+        let end = from + ray(-3.0, 1.0) * reach(rect, round, from, ray(-3.0, 1.0));
+        let corner = egui::pos2(10.0, 30.0);
+        assert!((end.distance(corner) - 10.0).abs() < 1e-2, "{end:?}");
     }
 }

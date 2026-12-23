@@ -47,7 +47,7 @@ const MAX_NORMALIZE: f32 = 8.0;
 const CURVE: f32 = 2.0;
 
 /// The body: the mean of each column, and the layer that carries the dynamics.
-const BODY: Color32 = Color32::from_rgb(62, 74, 96);
+const BODY: Color32 = Color32::from_rgb(61, 74, 110);
 /// The envelope behind it — the same colour, faint enough to read as the reach
 /// of the loudest sample in the column rather than as the fill itself. A
 /// brickwalled master still shows as brickwalled; it just no longer swallows
@@ -137,7 +137,7 @@ pub fn draw(painter: &Painter, area: Rect, has_art: bool, waveform: &Waveform, p
     // like, and it is the thing the playhead crosses.
     painter.line_segment(
         [egui::pos2(rect.left(), mid), egui::pos2(rect.right(), mid)],
-        egui::Stroke::new(1.0, Color32::from_rgb(46, 46, 56)),
+        egui::Stroke::new(1.0, Color32::from_rgb(47, 53, 73)),
     );
 
     let peaks = &waveform.peaks;

@@ -77,11 +77,11 @@ const FIELD_W: f32 = 100.0;
 const FIELD_GAP: f32 = 8.0;
 
 /// Save-as's palette, for the same controls.
-const FOCUS: Color32 = Color32::from_rgb(96, 124, 172);
-const PLATE: Color32 = Color32::from_rgb(26, 26, 32);
-const EDGE: Color32 = Color32::from_rgb(56, 56, 66);
-const INERT: Color32 = Color32::from_rgb(78, 78, 88);
-const BAD_EDGE: Color32 = Color32::from_rgb(152, 112, 112);
+const FOCUS: Color32 = Color32::from_rgb(95, 121, 180);
+const PLATE: Color32 = Color32::from_rgb(31, 35, 53);
+const EDGE: Color32 = Color32::from_rgb(59, 66, 97);
+const INERT: Color32 = Color32::from_rgb(84, 92, 126);
+const BAD_EDGE: Color32 = Color32::from_rgb(170, 100, 118);
 
 /// One row of the card — a stop on the vertical walk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -909,7 +909,7 @@ pub fn draw(
     painter.rect_filled(
         l.panel,
         CornerRadius::same(PANEL_ROUNDING),
-        Color32::from_rgb(16, 16, 20),
+        Color32::from_rgb(22, 22, 30),
     );
     painter.rect_filled(l.panel, CornerRadius::same(PANEL_ROUNDING), super::CARD_BG);
 
@@ -1019,6 +1019,8 @@ fn draw_close(painter: &Painter, r: Rect, hovers: &Hovers) {
             Color32::from_rgba_unmultiplied(255, 255, 255, (26.0 * hover) as u8),
         );
     }
+    let wash = Rect::from_center_size(r.center(), Vec2::splat(r.width() + 2.0 * CLOSE_WASH));
+    hovers.ripple(painter, key, wash, (wash.width() / 2.0) as u8);
     let ink = mix(TEXT_DIM, TEXT, hover);
     let c = r.center();
     let d = 4.5;
@@ -1112,6 +1114,7 @@ fn draw_cycler(
                 Color32::from_rgba_unmultiplied(255, 255, 255, (22.0 * hover) as u8),
             );
         }
+        hovers.ripple(painter, key, r, 5);
         // A chevron drawn rather than typed, so it sits on the centre line
         // whatever the font thinks a `‹` is.
         let c = r.center();
@@ -1184,7 +1187,7 @@ fn draw_seg(
             painter.rect_filled(
                 r,
                 CornerRadius::same(5),
-                Color32::from_rgba_unmultiplied(126, 178, 255, 44 + (26.0 * hover) as u8),
+                Color32::from_rgba_unmultiplied(122, 162, 247, 44 + (26.0 * hover) as u8),
             );
         } else if hover > 0.0 {
             painter.rect_filled(
@@ -1193,6 +1196,7 @@ fn draw_seg(
                 Color32::from_rgba_unmultiplied(255, 255, 255, (22.0 * hover) as u8),
             );
         }
+        hovers.ripple(painter, key, r, 5);
         // Never beside the filled one, where a divider touching a selection
         // reads as part of it.
         if i > 0 && !on && i != selected + 1 {
@@ -1201,7 +1205,7 @@ fn draw_seg(
                     egui::pos2(cell.left(), cell.top() + 7.0),
                     egui::pos2(cell.left(), cell.bottom() - 7.0),
                 ],
-                Stroke::new(1.0, Color32::from_rgb(44, 44, 54)),
+                Stroke::new(1.0, Color32::from_rgb(47, 53, 73)),
             );
         }
         painter.text(
@@ -1242,6 +1246,7 @@ fn draw_button(painter: &Painter, rect: Rect, d: &PrintDialog, hovers: &Hovers) 
         false => PLATE,
     };
     painter.rect_filled(r, CornerRadius::same(BTN_ROUNDING), fill);
+    hovers.ripple(painter, key, r, BTN_ROUNDING);
     if d.focus == Stop::Print {
         // Outside the fill: a focus line inside a solid block of colour is a
         // focus line nobody can see.
@@ -1258,7 +1263,7 @@ fn draw_button(painter: &Painter, rect: Rect, d: &PrintDialog, hovers: &Hovers) 
         "Print",
         FontId::proportional(13.0),
         match ready {
-            true => Color32::from_rgb(12, 12, 16),
+            true => Color32::from_rgb(22, 22, 30),
             false => INERT,
         },
     );

@@ -158,7 +158,7 @@ fn hint(painter: &Painter, area: Rect, anchor: Rect, text: &str, alpha: f32) {
     painter.rect_stroke(
         rect,
         CornerRadius::same(5),
-        Stroke::new(1.0, fade(Color32::from_rgb(58, 58, 70), alpha)),
+        Stroke::new(1.0, fade(Color32::from_rgb(59, 66, 97), alpha)),
         StrokeKind::Inside,
     );
     painter.text(

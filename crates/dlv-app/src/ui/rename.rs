@@ -154,7 +154,7 @@ impl Rename {
                 Align2::LEFT_TOP,
                 "Enter to rename · Esc to cancel",
                 FontId::proportional(11.0),
-                Color32::from_rgb(104, 104, 116),
+                Color32::from_rgb(86, 95, 137),
             ),
         };
 

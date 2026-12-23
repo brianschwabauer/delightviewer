@@ -10470,7 +10470,7 @@ impl App {
             }
         }
         // Last, so the fades see this frame's hover and this frame's press.
-        menu.tick(input.now);
+        menu.tick(pos, input.now);
         self.menu = Some(menu);
         None
     }
@@ -11890,19 +11890,21 @@ impl App {
             .filter(|_| input.pointer_down)
             .map(|(hit, _, _)| hit)
             .filter(|hit| Some(*hit) == hot);
-        self.hovers.tick(hot, pressed, input.now);
+        self.hovers.tick(hot, pressed, pointer_pos, input.now);
         // The form's fields have a tracker of their own: they are keyed by
         // where they are on the page rather than by which control they are, so
         // they cannot share the chrome's.
         self.field_hovers.tick(
             self.field_hot,
             self.field_press.as_ref().map(|p| p.which),
+            pointer_pos,
             input.now,
         );
         // The links keep a third, for the reason the second one exists.
         self.link_hovers.tick(
             self.link_hot,
             self.link_press.as_ref().map(|p| p.which),
+            pointer_pos,
             input.now,
         );
 
@@ -12147,7 +12149,7 @@ impl App {
         self.track_zoom(&input);
         if self.has_file() {
             self.blank_hits = None;
-            self.blank_hovers.tick(None, None, input.now);
+            self.blank_hovers.tick(None, None, None, input.now);
             self.draw_content(&painter, area, input.now, pointer_pos, input.pointer_down);
         } else {
             self.draw_blank(&painter, area, &input, pointer_pos);
@@ -12183,7 +12185,12 @@ impl App {
             self.blank_press = None;
         }
         self.blank_hovers
-            .tick(hot, self.blank_press.filter(|p| Some(*p) == hot), input.now);
+            .tick(
+                hot,
+                self.blank_press.filter(|p| Some(*p) == hot),
+                pointer,
+                input.now,
+            );
         self.blank_hits = Some(ui::blank::draw(painter, area, &self.blank_hovers));
     }
 

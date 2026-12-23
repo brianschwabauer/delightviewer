@@ -128,7 +128,7 @@ pub fn draw(painter: &Painter, area: Rect, hovers: &Hovers<BlankHit>) -> Hits {
         Align2::CENTER_CENTER,
         "delightviewer <file>",
         key_font(10.5),
-        Color32::from_gray(96),
+        Color32::from_rgb(86, 95, 137),
     );
 
     Hits {
@@ -161,11 +161,11 @@ fn mark(painter: &Painter, at: egui::Pos2) {
         // rounded-rect treatment. At this size the difference is a couple of
         // pixels of corner on shapes that are 22 % opaque anyway.
         if rot == 0.0 {
-            painter.rect_filled(rect, CornerRadius::same(8), Color32::from_gray(fill));
+            painter.rect_filled(rect, CornerRadius::same(8), dusk(fill));
             painter.rect_stroke(
                 rect,
                 CornerRadius::same(8),
-                Stroke::new(1.0, Color32::from_gray(edge)),
+                Stroke::new(1.0, dusk(edge)),
                 StrokeKind::Inside,
             );
         } else {
@@ -182,8 +182,8 @@ fn mark(painter: &Painter, at: egui::Pos2) {
             .collect();
             painter.add(egui::Shape::convex_polygon(
                 corners,
-                Color32::from_gray(fill),
-                Stroke::new(1.0, Color32::from_gray(edge)),
+                dusk(fill),
+                Stroke::new(1.0, dusk(edge)),
             ));
         }
     }
@@ -247,8 +247,9 @@ fn button(
             hover,
         )
     } else {
-        mix(CARD_EDGE, Color32::from_gray(96), hover)
+        mix(CARD_EDGE, Color32::from_rgb(86, 95, 137), hover)
     };
+    hovers.ripple(painter, hit, rect, rounding);
     painter.rect_stroke(rect, rounding, Stroke::new(1.0, edge), StrokeKind::Inside);
 
     // Label and key sit as one group, centred together, so the pair reads as
@@ -274,11 +275,11 @@ fn button(
         egui::pos2(left + label_w + 10.0 + kw / 2.0, rect.center().y),
         Vec2::new(kw, 19.0),
     );
-    painter.rect_filled(cap, CornerRadius::same(5), Color32::from_gray(24));
+    painter.rect_filled(cap, CornerRadius::same(5), Color32::from_rgb(31, 35, 53));
     painter.rect_stroke(
         cap,
         CornerRadius::same(5),
-        Stroke::new(1.0, mix(CARD_EDGE, Color32::from_gray(104), hover)),
+        Stroke::new(1.0, mix(CARD_EDGE, Color32::from_rgb(86, 95, 137), hover)),
         StrokeKind::Inside,
     );
     painter.text(
@@ -301,6 +302,11 @@ fn lerp_rgba(a: Color32, b: Color32, t: f32) -> Color32 {
         l(a.b(), b.b()),
         l(a.a(), b.a()),
     )
+}
+
+/// A grey of the window's own blue, `v` being its red and green.
+fn dusk(v: u8) -> Color32 {
+    Color32::from_rgb(v, v, (v as f32 * 1.4) as u8)
 }
 
 #[cfg(test)]

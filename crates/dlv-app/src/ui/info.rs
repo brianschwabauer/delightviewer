@@ -33,9 +33,9 @@ const BAR_FONT: f32 = 13.5;
 /// The facts on the right. Well above the overlays' `TEXT_DIM`: they are the
 /// content of the bar, not a caption on it, and only the separators between
 /// them are meant to recede.
-const BAR_TEXT: Color32 = Color32::from_rgb(206, 206, 216);
+const BAR_TEXT: Color32 = Color32::from_rgb(169, 177, 214);
 /// The separators, and only the separators.
-const BAR_FAINT: Color32 = Color32::from_rgb(120, 120, 132);
+const BAR_FAINT: Color32 = Color32::from_rgb(115, 122, 162);
 /// The one dot between two fields. Named so the glyph-coverage test can check
 /// it against the font — see `every_character_the_bar_can_print_has_a_glyph`.
 const SEPARATOR: &str = "\u{00B7}";

@@ -819,7 +819,7 @@ pub fn axis_icon(painter: &Painter, r: Rect, axis: Axis, ink: Color32) {
 fn plate(painter: &Painter, r: Rect, on: bool, hover: f32) {
     let round = CornerRadius::same(BUTTON_RADIUS as u8);
     if on {
-        painter.rect_filled(r, round, Color32::from_rgba_unmultiplied(126, 178, 255, 46 + (26.0 * hover) as u8));
+        painter.rect_filled(r, round, Color32::from_rgba_unmultiplied(122, 162, 247, 46 + (26.0 * hover) as u8));
     } else if hover > 0.0 {
         painter.rect_filled(r, round, Color32::from_rgba_unmultiplied(255, 255, 255, (20.0 * hover) as u8));
     }
@@ -1267,7 +1267,7 @@ fn draw_line(painter: &Painter, a: Pos2, b: Pos2, pill: Option<String>, alpha: f
     painter.rect_filled(
         pill,
         CornerRadius::same((size.y / 2.0) as u8),
-        Color32::from_rgba_unmultiplied(17, 17, 21, 225),
+        Color32::from_rgba_unmultiplied(22, 22, 30, 225),
     );
     painter.galley(pill.center() - galley.size() / 2.0, galley, Color32::WHITE);
 }

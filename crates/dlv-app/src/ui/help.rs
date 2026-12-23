@@ -351,7 +351,7 @@ pub fn draw(painter: &Painter, area: Rect, keymap: &Keymap, help: &mut Help) -> 
     painter.rect_filled(
         rect,
         egui::CornerRadius::same(super::CARD_ROUNDING),
-        Color32::from_rgb(16, 16, 20),
+        Color32::from_rgb(22, 22, 30),
     );
     card(painter, rect);
 
@@ -371,12 +371,12 @@ pub fn draw(painter: &Painter, area: Rect, keymap: &Keymap, help: &mut Help) -> 
     painter.rect_filled(
         field,
         egui::CornerRadius::same(6),
-        Color32::from_rgb(28, 28, 34),
+        Color32::from_rgb(31, 35, 53),
     );
     painter.rect_stroke(
         field,
         egui::CornerRadius::same(6),
-        egui::Stroke::new(1.0, Color32::from_rgb(52, 52, 62)),
+        egui::Stroke::new(1.0, Color32::from_rgb(47, 53, 73)),
         egui::StrokeKind::Inside,
     );
     let showing = sections.iter().map(|(_, r)| r.len()).sum::<usize>();
@@ -499,7 +499,7 @@ pub fn draw(painter: &Painter, area: Rect, keymap: &Keymap, help: &mut Help) -> 
                 Vec2::new(2.0, thumb),
             ),
             egui::CornerRadius::same(1),
-            Color32::from_rgb(72, 72, 84),
+            Color32::from_rgb(65, 72, 104),
         );
     }
 
@@ -508,7 +508,7 @@ pub fn draw(painter: &Painter, area: Rect, keymap: &Keymap, help: &mut Help) -> 
         Align2::CENTER_BOTTOM,
         FOOTER,
         FontId::proportional(11.0),
-        Color32::from_rgb(96, 96, 108),
+        Color32::from_rgb(86, 95, 137),
     );
     scroll
 }

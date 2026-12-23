@@ -70,10 +70,10 @@ pub const PRESS: f32 = 0.12;
 
 /// The track at rest — the darks are this app's (the old panel's track) —
 /// and the neutral tick, a step brighter.
-const TRACK: Color32 = Color32::from_rgb(52, 52, 62);
-pub const TEXT_FAINT: Color32 = Color32::from_rgb(84, 84, 96);
+const TRACK: Color32 = Color32::from_rgb(47, 53, 73);
+pub const TEXT_FAINT: Color32 = Color32::from_rgb(86, 95, 137);
 /// The well a number is typed into: a step under the panel's own ground.
-const DEEP: Color32 = Color32::from_rgb(9, 9, 12);
+const DEEP: Color32 = Color32::from_rgb(12, 12, 17);
 
 /// Where a row's parts are, for a row whose content spans `row`.
 #[derive(Debug, Clone, Copy, PartialEq)]

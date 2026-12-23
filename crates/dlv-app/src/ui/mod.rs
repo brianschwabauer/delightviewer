@@ -48,12 +48,12 @@ use egui::{Color32, CornerRadius, Stroke, StrokeKind};
 /// The overlay card look, shared by every panel here so they read as one
 /// surface: a near-opaque plate over the image, a hairline edge to lift it off
 /// whatever it is covering, and generous corner rounding.
-pub const CARD_BG: Color32 = Color32::from_rgba_premultiplied(17, 17, 21, 238);
-pub const CARD_EDGE: Color32 = Color32::from_rgb(48, 48, 58);
-pub const TEXT: Color32 = Color32::from_rgb(226, 226, 232);
-pub const TEXT_DIM: Color32 = Color32::from_rgb(138, 138, 150);
-pub const ACCENT: Color32 = Color32::from_rgb(126, 178, 255);
-pub const DANGER: Color32 = Color32::from_rgb(255, 138, 128);
+pub const CARD_BG: Color32 = Color32::from_rgba_premultiplied(21, 21, 28, 238);
+pub const CARD_EDGE: Color32 = Color32::from_rgb(47, 53, 73);
+pub const TEXT: Color32 = Color32::from_rgb(192, 202, 245);
+pub const TEXT_DIM: Color32 = Color32::from_rgb(130, 139, 184);
+pub const ACCENT: Color32 = Color32::from_rgb(122, 162, 247);
+pub const DANGER: Color32 = Color32::from_rgb(247, 118, 142);
 /// The plate under a field that is being typed into — the dark ground the
 /// accent border sits on, and the one thing on screen that says the keyboard is
 /// going *there*. Shared by the page number and the form field (§6 M8), which

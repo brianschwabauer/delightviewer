@@ -54,11 +54,11 @@ const BTN_H: f32 = 34.0;
 /// one takes.
 const BTN_GAP: f32 = 10.0;
 
-const PLATE: Color32 = Color32::from_rgb(26, 26, 32);
-const EDGE: Color32 = Color32::from_rgb(56, 56, 66);
+const PLATE: Color32 = Color32::from_rgb(31, 35, 53);
+const EDGE: Color32 = Color32::from_rgb(59, 66, 97);
 /// The canvas's baseline: present enough to write on, quiet enough not to be
 /// mistaken for part of the signature.
-const BASELINE: Color32 = Color32::from_rgb(58, 58, 70);
+const BASELINE: Color32 = Color32::from_rgb(59, 66, 97);
 /// The ink the pad draws with. Not the palette's — the palette is for marks
 /// *about* a document, and this card is about the signature itself, which is
 /// shown as ink on paper whatever colour it is later placed in.
@@ -382,7 +382,7 @@ pub fn draw(painter: &Painter, area: Rect, pad: &Pad, hovers: &Hovers) -> Layout
     painter.rect_filled(
         l.panel,
         CornerRadius::same(PANEL_ROUNDING),
-        Color32::from_rgb(16, 16, 20),
+        Color32::from_rgb(22, 22, 30),
     );
     painter.rect_filled(l.panel, CornerRadius::same(PANEL_ROUNDING), super::CARD_BG);
 
@@ -408,7 +408,7 @@ pub fn draw(painter: &Painter, area: Rect, pad: &Pad, hovers: &Hovers) -> Layout
             painter.rect_filled(
                 r,
                 CornerRadius::same(5),
-                Color32::from_rgba_unmultiplied(126, 178, 255, 44 + (26.0 * hover) as u8),
+                Color32::from_rgba_unmultiplied(122, 162, 247, 44 + (26.0 * hover) as u8),
             );
         } else if hover > 0.0 {
             painter.rect_filled(
@@ -417,6 +417,7 @@ pub fn draw(painter: &Painter, area: Rect, pad: &Pad, hovers: &Hovers) -> Layout
                 Color32::from_rgba_unmultiplied(255, 255, 255, (22.0 * hover) as u8),
             );
         }
+        hovers.ripple(painter, key, r, 5);
         painter.text(
             r.center(),
             Align2::CENTER_CENTER,
@@ -503,7 +504,7 @@ pub fn draw(painter: &Painter, area: Rect, pad: &Pad, hovers: &Hovers) -> Layout
                 Align2::CENTER_CENTER,
                 "your name, in your hand",
                 FontId::proportional(12.0),
-                Color32::from_rgb(84, 84, 94),
+                Color32::from_rgb(86, 95, 137),
             );
         } else {
             crate::edit::annotate::draw_hand(painter, name, box_.shrink(14.0), 0.0, INK);
@@ -590,13 +591,14 @@ fn button(
             StrokeKind::Inside,
         );
     }
+    hovers.ripple(painter, key, r, BTN_ROUNDING);
     painter.text(
         r.center(),
         Align2::CENTER_CENTER,
         text,
         FontId::proportional(13.0),
         if primary {
-            Color32::from_rgb(12, 12, 16)
+            Color32::from_rgb(22, 22, 30)
         } else {
             mix(TEXT_DIM, TEXT, hover)
         },
@@ -617,6 +619,8 @@ fn draw_close(painter: &Painter, r: Rect, hovers: &Hovers) {
             Color32::from_rgba_unmultiplied(255, 255, 255, (26.0 * hover) as u8),
         );
     }
+    let wash = Rect::from_center_size(r.center(), Vec2::splat(r.width() + 2.0 * CLOSE_WASH));
+    hovers.ripple(painter, key, wash, (wash.width() / 2.0) as u8);
     let ink = mix(TEXT_DIM, TEXT, hover);
     let c = r.center();
     let d = 4.5;

@@ -98,11 +98,11 @@ impl Menu {
 
     /// Advance the fades one frame. Called by the pointer pass, which runs
     /// every frame the menu is up.
-    pub fn tick(&mut self, now: std::time::Instant) {
+    pub fn tick(&mut self, pointer: Option<Pos2>, now: std::time::Instant) {
         // The press only counts while the button is actually down on the row
         // it went down on — a press that wandered off is a press that is over.
         let held = self.pressed.filter(|p| Some(*p) == self.hot);
-        self.hovers.tick(self.hot, held, now);
+        self.hovers.tick(self.hot, held, pointer, now);
     }
 
     /// Is a fade still running? A menu that stopped being repainted would
@@ -202,7 +202,7 @@ pub fn draw(painter: &Painter, area: Rect, menu: &Menu, keymap: &Keymap) {
                         egui::pos2(layout.plate.left() + PAD, cursor + RULE_H / 2.0),
                         egui::pos2(layout.plate.right() - PAD, cursor + RULE_H / 2.0),
                     ],
-                    Stroke::new(1.0, Color32::from_rgb(48, 48, 58)),
+                    Stroke::new(1.0, Color32::from_rgb(47, 53, 73)),
                 );
                 cursor += RULE_H;
             }
@@ -231,10 +231,11 @@ pub fn draw(painter: &Painter, area: Rect, menu: &Menu, keymap: &Keymap) {
                 Color32::from_rgba_unmultiplied(255, 255, 255, (18.0 * warm + 14.0 * press) as u8),
             );
         }
+        menu.hovers.ripple(painter, *i, r, 5);
         let ink = if active {
             ACCENT
         } else {
-            mix(Color32::from_rgb(206, 206, 216), TEXT, warm)
+            mix(Color32::from_rgb(169, 177, 214), TEXT, warm)
         };
         if active {
             // A tick, not a filled chip: the row is a thing you can do, and it
@@ -265,7 +266,7 @@ pub fn draw(painter: &Painter, area: Rect, menu: &Menu, keymap: &Keymap) {
                 Align2::RIGHT_CENTER,
                 key,
                 key_font(FONT - 0.5),
-                mix(Color32::from_rgb(112, 112, 124), TEXT_DIM, warm),
+                mix(Color32::from_rgb(115, 122, 162), TEXT_DIM, warm),
             );
         }
     }
@@ -345,19 +346,19 @@ mod tests {
         let mut m = menu();
         let t0 = std::time::Instant::now();
         m.hot = Some(2);
-        m.tick(t0);
+        m.tick(None, t0);
         assert_eq!(m.hovers.hover(2), 1.0);
         // An open menu with the pointer resting on a row is a still picture —
         // it must not hold the event loop open for as long as you deliberate.
-        m.tick(t0 + std::time::Duration::from_millis(16));
+        m.tick(None, t0 + std::time::Duration::from_millis(16));
         assert!(!m.animating(), "a lit row under the pointer is not motion");
 
         m.hot = None;
-        m.tick(t0 + std::time::Duration::from_millis(120));
+        m.tick(None, t0 + std::time::Duration::from_millis(120));
         let half = m.hovers.hover(2);
         assert!(half > 0.2 && half < 0.8, "got {half}");
         assert!(m.animating(), "a fade nobody repaints freezes half-lit");
-        m.tick(t0 + std::time::Duration::from_millis(500));
+        m.tick(None, t0 + std::time::Duration::from_millis(500));
         assert_eq!(m.hovers.hover(2), 0.0);
         assert!(!m.animating());
     }
@@ -370,13 +371,13 @@ mod tests {
         let t0 = std::time::Instant::now();
         m.hot = Some(0);
         m.pressed = Some(0);
-        m.tick(t0);
+        m.tick(None, t0);
         assert_eq!(m.hovers.press(0), 1.0);
 
         // Still held, but now over a different row: the first row's depress
         // starts coming back up and the new one never took it.
         m.hot = Some(2);
-        m.tick(t0 + std::time::Duration::from_millis(80));
+        m.tick(None, t0 + std::time::Duration::from_millis(80));
         assert!(m.hovers.press(0) < 1.0);
         assert_eq!(m.hovers.press(2), 0.0);
         assert_eq!(m.hovers.hover(2), 1.0, "but it is hovered");

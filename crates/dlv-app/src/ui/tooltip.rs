@@ -54,7 +54,7 @@ const CAP_GAP: f32 = 3.0;
 const OFFSET: f32 = 6.0;
 const EDGE: f32 = 4.0;
 
-const CAP_FILL: Color32 = Color32::from_rgb(34, 34, 42);
+const CAP_FILL: Color32 = Color32::from_rgb(41, 46, 66);
 
 /// What a tip says after its label.
 #[derive(Debug, Clone, PartialEq)]
