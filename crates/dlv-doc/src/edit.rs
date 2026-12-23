@@ -18,7 +18,7 @@ use crate::grade::{Finish, GradeParams};
 use crate::still::Orientation;
 
 /// A point in display-oriented source pixels.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, serde::Serialize, serde::Deserialize)]
 pub struct Point {
     pub x: f32,
     pub y: f32,
@@ -32,7 +32,7 @@ impl Point {
 
 /// An axis-aligned rectangle in display-oriented source pixels, always stored
 /// min-first.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, serde::Serialize, serde::Deserialize)]
 pub struct Rect {
     pub x0: f32,
     pub y0: f32,
@@ -1194,7 +1194,7 @@ pub fn pixelate_block_for(width: f32) -> f32 {
 }
 
 /// Colour and thickness, shared by every op that has an outline.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Style {
     pub color: Color,
     /// Stroke width in source pixels.
@@ -1226,7 +1226,7 @@ impl Default for Style {
 /// drawn at an angle. Turning a note therefore meant typing into an upright
 /// field over a note that was lying on its side, which is a worse experience
 /// than not being able to turn a note.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum AnnotOp {
     Arrow {
         from: Point,
@@ -1597,7 +1597,7 @@ pub fn arrow_geometry(from: Point, to: Point, width: f32) -> ArrowGeometry {
 ///
 /// Half-open, `[start_us, end_us)`, so two windows that abut do not both claim
 /// the frame where they meet.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Span {
     pub start_us: i64,
     pub end_us: i64,
@@ -1688,7 +1688,7 @@ impl Viewing {
 /// identity, so `EditDoc::default()` and every existing test mean what they
 /// always meant. Nothing carries both: a page has no clock and a clip has no
 /// pages.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Annot {
     pub op: AnnotOp,
     pub shown: Option<Span>,

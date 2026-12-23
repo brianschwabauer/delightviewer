@@ -73,7 +73,7 @@ const NIB: f32 = 0.014;
 const NIB_MIN: f32 = 0.6;
 
 /// The ink a signature is made of.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Ink {
     /// Strokes in a **unit box**: x and y both 0…1, the bounding box of the
     /// drawing mapped exactly onto it. Scale-free by construction.

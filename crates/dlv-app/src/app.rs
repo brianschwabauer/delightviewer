@@ -1676,8 +1676,8 @@ fn resolve(
     screenshot: Option<&(PathBuf, PathBuf)>,
 ) -> (PathBuf, bool) {
     // A stdin screenshot's *default* saves — `s`, `Ctrl`+`s`, the `s` chords —
-    // land in the screenshots folder under the temp file's own timestamped
-    // name, not beside a temp file that is deleted on quit. A Save-as that
+    // land in the screenshots folder under the kept file's own timestamped
+    // name, not beside a file the cache drops after a day. A Save-as that
     // typed a path (`Dest::Exact`) said where it wants to go and is left
     // alone. The extension follows the save (`s j` writes a `.jpg`).
     let dest = match (screenshot, dest) {
@@ -1767,6 +1767,15 @@ struct SaveAsKeys {
     reset: bool,
 }
 
+/// Where a departure held up by unsaved edits was going.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Leaving {
+    /// To another file, by `App::proceed_navigation`'s offset.
+    Go(i32),
+    /// Out: the window closes.
+    Quit,
+}
+
 /// What the command line asked the session to start as (`--edit`, `--info`,
 /// `--autoplay`, and a stdin screenshot's two paths). Parsed in `main`,
 /// applied here — the flags that need a document wait for the first one.
@@ -1775,7 +1784,7 @@ pub struct LaunchOptions {
     pub edit: bool,
     pub info: bool,
     pub autoplay: bool,
-    /// `delightviewer -`: (the temp file being viewed, the screenshots-folder
+    /// `delightviewer -`: (the kept file being viewed, the screenshots-folder
     /// path its default save goes to instead).
     pub screenshot: Option<(PathBuf, PathBuf)>,
 }
@@ -1852,11 +1861,13 @@ pub struct App {
     /// *file name* for the gap between the two, a flash of text standing in
     /// for a picture that was about to arrive.
     video_swap_pending: bool,
-    /// A stdin screenshot session (`delightviewer -`): the temp file that was
+    /// A stdin screenshot session (`delightviewer -`): the kept file that was
     /// actually opened, and the path its *default* save is redirected to —
-    /// the screenshots folder, under the timestamped name the temp file
+    /// the screenshots folder, under the timestamped name the kept file
     /// already wears. `Some` is also what arms Enter as copy-and-quit.
     screenshot: Option<(PathBuf, PathBuf)>,
+    /// The annotations a kept screenshot has on disk (`App::write_marks`).
+    marks_on_disk: Vec<dlv_doc::edit::Annot>,
     /// The graded copy of the picture, when the grade is not the identity.
     /// `_handle: None` — `GradePreview` owns its lifetime, exactly as
     /// `rerender::PageCache` owns a page's.
@@ -1906,7 +1917,10 @@ pub struct App {
     /// expires *with its own toast* ([`ui::toast::CONFIRM_LIFETIME`]), because
     /// a question nobody can see must not still be rebinding keys. Expiring
     /// unanswered is the Esc answer: stay, keep the edits.
-    nav_confirm: Option<(i32, Instant)>,
+    nav_confirm: Option<(Leaving, Instant)>,
+    /// The window was asked to close while a save was running: it closes when
+    /// the save has landed (`App::finish_save`).
+    quit_after_save: bool,
     /// The overwrites submitted and not yet answered, oldest first
     /// (`App::note_overwrite`).
     overwrites: Vec<PendingOverwrite>,
@@ -2223,6 +2237,7 @@ impl App {
             launch_autoplay: launch.autoplay,
             video_swap_pending: false,
             screenshot: launch.screenshot,
+            marks_on_disk: Vec::new(),
             graded: None,
             grade_preview: None,
             developing: None,
@@ -2237,6 +2252,7 @@ impl App {
             sigpad: None,
             signatures: None,
             nav_confirm: None,
+            quit_after_save: false,
             overwrites: Vec::new(),
             delete_confirm: None,
             preview_bake: None,
@@ -2553,7 +2569,9 @@ impl App {
                     // failed copy must not be a closed window with nothing on
                     // the clipboard.
                     if quit && !result.is_error() {
-                        self.quit = true;
+                        if !self.hold_for_saves() {
+                            self.quit = true;
+                        }
                     } else {
                         self.toasts
                             .notify(result.message().to_string(), result.is_error());
@@ -3432,7 +3450,7 @@ impl App {
             self.ensure_save_session();
         }
         match cmd {
-            Command::Quit => self.quit = true,
+            Command::Quit => self.request_quit(),
             Command::Escape => self.escape(input),
             Command::Help => self.help.toggle(),
 
@@ -4164,6 +4182,10 @@ impl App {
             return;
         };
         let entry = store.load_fp(fingerprint);
+        let marks = match self.is_kept(&path) {
+            true => dlv_doc::kept::load_marks(&path),
+            false => Vec::new(),
+        };
         let mut restored = false;
         let mut withheld = dlv_doc::store::Withheld::default();
         let mut held = None;
@@ -4175,6 +4197,14 @@ impl App {
                 if withheld.any() {
                     held = Some(dlv_doc::store::StoredEdit::from_doc(&state.doc));
                 }
+            }
+        }
+        if let Some(state) = self.edit.as_mut().filter(|_| !marks.is_empty()) {
+            let fresh = !state.history.can_undo() && !state.history.can_redo();
+            if fresh && state.doc.annots.is_empty() {
+                state.doc.annots = marks.clone();
+                self.marks_on_disk = marks;
+                restored = true;
             }
         }
         self.stored = Some(StoreLink {
@@ -4222,6 +4252,9 @@ impl App {
     /// otherwise a write waits for the pointer to come up and for a second
     /// since the last one, and asks for the frame that will make it.
     fn store_write(&mut self, now: Option<(Instant, bool, &egui::Context)>) {
+        if !now.is_some_and(|(_, pointer_down, _)| pointer_down) {
+            self.write_marks();
+        }
         let Some(settings) = self.store_settings() else { return };
         // A file just written over is decoded again before its size is
         // known; until then only a write that cannot wait goes ahead.
@@ -4267,6 +4300,29 @@ impl App {
         }
         // A failed write is not retried every frame either.
         link.written_at = Some(Instant::now());
+    }
+
+    /// Is `path` a screenshot that is kept, with its marks, whether it is
+    /// saved or not (`dlv_doc::kept`)?
+    fn is_kept(&self, path: &Path) -> bool {
+        self.screenshot
+            .as_ref()
+            .is_some_and(|(kept, _)| kept == path)
+    }
+
+    /// Write a kept screenshot's annotations beside it, if they have changed.
+    fn write_marks(&mut self) {
+        let Some(state) = self.edit.as_ref().filter(|s| self.is_kept(&s.path)) else {
+            return;
+        };
+        if state.doc.annots == self.marks_on_disk {
+            return;
+        }
+        if let Err(e) = dlv_doc::kept::save_marks(&state.path, &state.doc.annots) {
+            log::warn!("keeping the annotations: {e}");
+        }
+        // A failed write is not retried every frame.
+        self.marks_on_disk = state.doc.annots.clone();
     }
 
     /// Write the entry out now and let the session's link go.
@@ -8626,7 +8682,7 @@ impl App {
         }
         let what = d.what();
         // A stdin screenshot's Save-as writes where its defaults write — the
-        // screenshots folder — not beside a temp file deleted on quit.
+        // screenshots folder — not beside a file the cache drops.
         let dir = match &self.screenshot {
             Some((tmp, to)) if *tmp == self.path() => to.parent().map(Path::to_path_buf),
             _ => self.path().parent().map(Path::to_path_buf),
@@ -9557,6 +9613,8 @@ impl App {
             return false;
         }
         saver.cancel_all();
+        // Calling the save off is also "never mind, stay here".
+        self.quit_after_save = false;
         // The worker answers with `Cancelled` (or `PrintCancelled`) and that
         // is what writes the toast; saying so here as well would be two
         // messages for one press.
@@ -9570,6 +9628,13 @@ impl App {
     /// on another file, or one that has moved on since, is left alone
     /// ([`overwrite_landed`]).
     fn finish_save(&mut self, seq: u64, done: crate::export::Done) {
+        self.settle_save(seq, &done);
+        if !matches!(done, crate::export::Done::Progress { .. }) {
+            self.finish_quit(&done);
+        }
+    }
+
+    fn settle_save(&mut self, seq: u64, done: &crate::export::Done) {
         if matches!(done, crate::export::Done::Progress { .. }) {
             // A running encode is a state: it is still running, and it will go
             // on running. The percentage used to expire two seconds after the
@@ -9581,8 +9646,12 @@ impl App {
             // notice carries the button that does it — and says which key does
             // the same thing, because a minutes-long encode is exactly the
             // moment nobody wants to go looking for the mouse.
+            let then = match self.quit_after_save {
+                true => "closes when it's done",
+                false => "Esc to cancel",
+            };
             self.toasts.notify_sticky_with(
-                format!("{} · Esc to cancel", done.message()),
+                format!("{} · {then}", done.message()),
                 false,
                 &[("Cancel", ui::toast::ToastAction::Cancel, true)],
             );
@@ -9624,7 +9693,7 @@ impl App {
             dests,
             overwrite,
             ..
-        } = &done
+        } = done
         else {
             // A save that did not happen has nothing to show anybody, and the
             // request must not sit armed for the next one.
@@ -9709,8 +9778,8 @@ impl App {
             }
         }
         // The pending navigation the save was standing in for.
-        if let Some((offset, _)) = self.nav_confirm.take() {
-            self.proceed_navigation(offset, Instant::now());
+        if let Some((leaving, _)) = self.nav_confirm.take() {
+            self.proceed(leaving);
         }
     }
 
@@ -9782,6 +9851,12 @@ impl App {
     /// (`discard_edits`). Everything the store does not keep — a clip, a
     /// page, a drawing, a model — is asked about whole, as it always was.
     fn guard_navigation(&mut self, offset: i32) -> bool {
+        self.guard_leaving(Leaving::Go(offset))
+    }
+
+    /// `guard_navigation` for any way of leaving the file, closing the window
+    /// among them.
+    fn guard_leaving(&mut self, leaving: Leaving) -> bool {
         let Some(lost) = self.edits_lost_by_leaving() else {
             return false;
         };
@@ -9795,7 +9870,7 @@ impl App {
             // A stale question is no question — fall through and ask afresh.
         }
         let summary = lost.summary();
-        self.nav_confirm = Some((offset, Instant::now()));
+        self.nav_confirm = Some((leaving, Instant::now()));
         // The question and its toast expire together (`route` drops
         // `nav_confirm` at the same CONFIRM_LIFETIME the toast fades at), and
         // expiring unanswered is the Esc answer: stay, keep the edits.
@@ -9815,7 +9890,10 @@ impl App {
     fn edits_lost_by_leaving(&self) -> Option<dlv_doc::edit::EditDoc> {
         let state = self.edit.as_ref().filter(|s| s.is_dirty())?;
         let kept = self.stored.as_ref().is_some_and(|l| l.path == state.path);
-        let lost = lost_on_leaving(&state.doc, kept);
+        let mut lost = lost_on_leaving(&state.doc, kept);
+        if self.is_kept(&state.path) {
+            lost.annots.clear();
+        }
         (!lost.is_clean()).then_some(lost)
     }
 
@@ -9836,11 +9914,72 @@ impl App {
     /// toast's Discard button, which still knows the offset the question was
     /// asked about.
     fn discard_and_navigate(&mut self) {
-        let Some((offset, _)) = self.nav_confirm.take() else {
+        let Some((leaving, _)) = self.nav_confirm.take() else {
             return;
         };
         self.discard_edits();
-        self.proceed_navigation(offset, Instant::now());
+        self.proceed(leaving);
+    }
+
+    /// Go where a held-up departure was going.
+    fn proceed(&mut self, leaving: Leaving) {
+        match leaving {
+            Leaving::Go(offset) => self.proceed_navigation(offset, Instant::now()),
+            Leaving::Quit => self.quit = true,
+        }
+    }
+
+    /// Close the window, unless that would lose something: `q`, `Esc` on a
+    /// plain view, the swipe down, the title bar's × and the compositor's
+    /// close all come here. A running save is waited for, and unsaved edits
+    /// are asked about; asking again goes ahead.
+    fn request_quit(&mut self) {
+        // A note still being typed is an edit like any other.
+        if let Some(state) = &mut self.edit {
+            annotate::commit_text(state);
+        }
+        if self.hold_for_saves() || self.guard_leaving(Leaving::Quit) {
+            return;
+        }
+        self.quit = true;
+    }
+
+    /// Is a save (or a print) still running? Closing then waits for it, and
+    /// closing again stops it: nothing is left half-written either way, since
+    /// the window goes only once the worker has answered.
+    fn hold_for_saves(&mut self) -> bool {
+        let Some(saver) = self.saver.as_mut().filter(|s| s.is_busy()) else {
+            return false;
+        };
+        if self.quit_after_save {
+            saver.cancel_all();
+        } else {
+            self.quit_after_save = true;
+            self.toasts.notify_sticky_with(
+                "Still saving — closes when it's done",
+                false,
+                &[("Cancel", ui::toast::ToastAction::Cancel, true)],
+            );
+        }
+        true
+    }
+
+    /// The end of a job the window was waiting to close behind.
+    fn finish_quit(&mut self, done: &crate::export::Done) {
+        if !self.quit_after_save || self.saver.as_ref().is_some_and(Saver::is_busy) {
+            return;
+        }
+        self.quit_after_save = false;
+        match done {
+            // Its toast says what went wrong, in a window that is still there.
+            crate::export::Done::Failed(_) | crate::export::Done::PrintFailed(_) => {}
+            crate::export::Done::Cancelled { .. } | crate::export::Done::PrintCancelled { .. } => {
+                self.quit = true
+            }
+            // Edits made since the save, or never part of it (a print), are
+            // still asked about.
+            _ => self.request_quit(),
+        }
     }
 
     /// `D`, the first time: arm the confirm and say what a second `D` would
@@ -10572,7 +10711,7 @@ impl App {
             self.info_open = false;
             return;
         }
-        self.quit = true;
+        self.request_quit();
     }
 
     fn toggle_fullscreen(&mut self) {
@@ -11800,7 +11939,7 @@ impl App {
             for event in self.gestures.update(&input) {
                 match event {
                     GestureEvent::Navigate(offset) => self.navigate(offset, input.now, true),
-                    GestureEvent::Dismiss => self.quit = true,
+                    GestureEvent::Dismiss => self.request_quit(),
                     // The one page turn that slides: the hand was already
                     // carrying the page across the window, and the transition
                     // is the rest of that motion.
@@ -14344,7 +14483,12 @@ impl ApplicationHandler<crate::Wake> for App {
             }
         }
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                self.request_quit();
+                if let Some(gfx) = &self.gfx {
+                    gfx.request_redraw();
+                }
+            }
             WindowEvent::Resized(size) => {
                 gfx.resize(size.width, size.height);
                 gfx.request_redraw();
@@ -15879,7 +16023,7 @@ mod tests {
     }
 
     /// A stdin screenshot's default saves are redirected to the screenshots
-    /// folder under the temp file's own name — `s` and `Ctrl`+`s` alike, with
+    /// folder under the kept file's own name — `s` and `Ctrl`+`s` alike, with
     /// the export's extension honoured. A typed destination is left alone,
     /// and a file that is not the screenshot is not redirected at all.
     #[test]

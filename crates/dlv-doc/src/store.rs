@@ -23,8 +23,8 @@
 //! the grade ([`GradeParams`], every field), the finish ([`Finish`], the
 //! mixer included), the crop, the user's own orientation and the straighten
 //! and keystones on top of it. Annotations are not kept — they are drawn *on* a picture for
-//! a reason that rarely outlives the sitting — and neither is the undo
-//! history.
+//! a reason that rarely outlives the sitting (a screenshot's are, for a day:
+//! `crate::kept`) — and neither is the undo history.
 //!
 //! **How.** Read tolerantly: a field this version does not know is ignored, a
 //! field it expects and does not find is that field's default, and a file that
@@ -721,7 +721,7 @@ fn now_secs() -> u64 {
 
 /// `text` at `dest`, all or nothing: written beside it under a temporary
 /// name and renamed over it, which on one filesystem is a single step.
-fn write_atomic(dest: &Path, text: &str) -> std::io::Result<()> {
+pub(crate) fn write_atomic(dest: &Path, text: &str) -> std::io::Result<()> {
     if let Some(dir) = dest.parent() {
         std::fs::create_dir_all(dir)?;
     }

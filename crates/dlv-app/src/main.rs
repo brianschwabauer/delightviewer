@@ -64,7 +64,9 @@ usage:
                            view-only — no seeking, no edit, and it reconnects
                            by itself when the stream drops
   delightviewer -          read an image from stdin (a screenshot pipe):
-                           nothing is saved unless you save; s s / Ctrl+s
+                           nothing is saved unless you save, but it is kept
+                           for a day with what was drawn on it (in
+                           ~/.cache/delightviewer/screenshots); s s / Ctrl+s
                            write to the screenshots folder, and Enter or
                            Ctrl+c put the result on the clipboard and quit
   delightviewer            open with nothing in it — press o for a file
@@ -140,20 +142,39 @@ fn main() {
         Err(code) => std::process::exit(code),
     };
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
-    let (path, screenshot, temp_dir) = match source {
-        Source::Open(p) => (Some(p), None, None),
+    let (path, screenshot) = match source {
+        // A kept screenshot opened again is the screenshot session it was.
+        Source::Open(p) => {
+            let dest = dlv_doc::kept::root()
+                .filter(|root| dlv_doc::kept::is_kept(root, &p))
+                .and(p.file_name())
+                .map(|name| screenshots_dir().join(name));
+            let screenshot = dest.map(|dest| (p.clone(), dest));
+            (Some(p), screenshot)
+        }
         // A bare `delightviewer` opens a window with nothing in it rather than
         // printing usage and leaving. Usage is what `--help` is for; a viewer
         // that can open a file from inside itself has somewhere to put you.
-        Source::Blank => (None, None, None),
+        Source::Blank => (None, None),
         Source::Stdin => match stdin_screenshot() {
-            Ok(s) => (Some(s.temp.clone()), Some((s.temp, s.dest)), Some(s.dir)),
+            Ok(s) => (Some(s.kept.clone()), Some((s.kept, s.dest))),
             Err(e) => {
                 eprintln!("error: {e}");
                 std::process::exit(1);
             }
         },
     };
+
+    // Yesterday's screenshots go, and this one is off limits to that sweep, in
+    // this window and any other, until this window closes.
+    let _held = screenshot
+        .as_ref()
+        .and_then(|(kept, _)| dlv_doc::kept::hold(kept));
+    std::thread::spawn(|| {
+        if let Some(root) = dlv_doc::kept::root() {
+            dlv_doc::kept::sweep(&root, std::time::SystemTime::now());
+        }
+    });
 
     // Workers first, window second — the decode is already running while wgpu
     // negotiates an adapter (§4.1).
@@ -178,11 +199,6 @@ fn main() {
     };
     let mut app = app::App::new(path, library, options);
     let result = event_loop.run_app(&mut app);
-    // The stdin picture lived in a private directory of its own; whatever was
-    // worth keeping was saved or copied out of it by now.
-    if let Some(dir) = temp_dir {
-        let _ = std::fs::remove_dir_all(&dir);
-    }
     if let Err(e) = result {
         eprintln!("error: {e}");
         std::process::exit(1);
@@ -344,21 +360,17 @@ fn batch(request: &dlv_doc::batch::Request) -> i32 {
 
 /// A stdin picture, parked on disk where the decode pipeline can reach it.
 struct StdinScreenshot {
-    /// The private directory holding `temp`, removed on exit.
-    dir: PathBuf,
-    /// The file actually opened.
-    temp: PathBuf,
+    /// The file actually opened (`dlv_doc::kept`).
+    kept: PathBuf,
     /// Where a default save puts it instead: the screenshots folder, same name.
     dest: PathBuf,
 }
 
-/// Read the whole of stdin into a temp file of its own.
+/// Read the whole of stdin into a file of its own.
 ///
 /// A file rather than an in-memory decode because everything downstream —
 /// the worker pipeline, the sibling scan, the file watcher — speaks paths,
-/// and one write to a runtime directory is not measurable next to a decode.
-/// A directory *per process* so the sibling scan sees exactly one file: a
-/// screenshot session has no neighbours to swipe to.
+/// and one write is not measurable next to a decode.
 fn stdin_screenshot() -> Result<StdinScreenshot, String> {
     use std::io::Read;
     let mut bytes = Vec::new();
@@ -369,19 +381,12 @@ fn stdin_screenshot() -> Result<StdinScreenshot, String> {
     if bytes.is_empty() {
         return Err("stdin was empty".to_string());
     }
-    let name = format!("screenshot-{}.{}", timestamp(), sniff_ext(&bytes));
-    let base = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    let dir = base.join(format!("delightviewer-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let temp = dir.join(&name);
-    std::fs::write(&temp, &bytes).map_err(|e| format!("{}: {e}", temp.display()))?;
-    Ok(StdinScreenshot {
-        dir,
-        temp,
-        dest: screenshots_dir().join(name),
-    })
+    let root = dlv_doc::kept::root().ok_or("no cache directory (HOME is not set)")?;
+    let stem = format!("screenshot-{}", timestamp());
+    let kept = dlv_doc::kept::keep(&root, &stem, sniff_ext(&bytes), &bytes)
+        .map_err(|e| format!("{}: {e}", root.display()))?;
+    let dest = screenshots_dir().join(kept.file_name().unwrap_or_default());
+    Ok(StdinScreenshot { kept, dest })
 }
 
 /// Where a screenshot's default save lands: the desktop's own screenshot

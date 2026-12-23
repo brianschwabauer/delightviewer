@@ -64,6 +64,7 @@ pub mod exifcarry;
 pub mod form;
 pub mod gcode;
 pub mod grade;
+pub mod kept;
 pub mod link;
 pub mod meta;
 pub mod model;
