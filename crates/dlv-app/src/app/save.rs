@@ -56,6 +56,24 @@ impl PendingSave {
             reveal: false,
         }
     }
+
+    /// A running save of the whole session `doc` on `path`, as
+    /// `submit_save` would record it: over `path` itself, with the entry its
+    /// old bytes had, when `overwrite` says so.
+    pub(super) fn of_session(
+        seq: u64,
+        path: &Path,
+        doc: dlv_doc::edit::EditDoc,
+        overwrite: Option<Option<dlv_doc::store::Fingerprint>>,
+    ) -> PendingSave {
+        PendingSave {
+            seq,
+            session: Some((path.to_path_buf(), doc)),
+            cleans: true,
+            overwrite: overwrite.map(|fp| (path.to_path_buf(), fp)),
+            reveal: false,
+        }
+    }
 }
 
 impl PendingSave {

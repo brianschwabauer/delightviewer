@@ -895,6 +895,10 @@ pub struct App {
     picking_white: bool,
     /// The edit session's entry in the edit store, when it has one.
     stored: Option<StoreLink>,
+    /// The edit store a test runs against (`App::edit_store`). `None` is no
+    /// store at all, so no test reaches the real one.
+    #[cfg(test)]
+    store_at: Option<dlv_doc::store::Store>,
     /// The whole window this frame. `area`, which everything else is laid
     /// out in, is what the docked grade panel leaves of it.
     window: egui::Rect,
@@ -1055,6 +1059,8 @@ impl App {
             clipping: false,
             picking_white: false,
             stored: None,
+            #[cfg(test)]
+            store_at: None,
             window: egui::Rect::NOTHING,
             #[cfg(test)]
             headless: None,
@@ -2829,8 +2835,8 @@ impl App {
         }
     }
 
-    /// Is the session on screen a still's? The histogram, the pipette and the
-    /// edit store are a still's alone.
+    /// Is the session on screen a still's? The histogram and the pipette are
+    /// a still's alone.
     fn editing_still(&self) -> bool {
         self.edit
             .as_ref()
@@ -2945,7 +2951,7 @@ impl App {
             },
             None => {
                 let kept = (kind == Some(DocKind::Still))
-                    .then(|| dlv_doc::store::load(&path))
+                    .then(|| self.edit_store().and_then(|store| store.load(&path)))
                     .flatten()
                     .unwrap_or_default();
                 dlv_doc::store::StoredLook {
@@ -3350,8 +3356,9 @@ impl App {
         if !matches!(&self.edit, Some(state) if state.path == path) {
             self.edit = Some(EditState::new(&path, media));
         }
-        // A still's kept edits come back with the mode (`link_store`) — and
-        // only with the mode: view mode shows the file.
+        // Kept edits come back with the mode (`link_store`), before whatever
+        // opened it acts on the session — and only with the mode: view mode
+        // shows the file.
         self.link_store();
         // The adopted signatures follow the session in, and are refreshed when
         // the list has grown — a session opened by a *save* (`ensure_save_
@@ -3479,6 +3486,11 @@ impl App {
         }
         let path = self.path();
         if self.edit.as_ref().is_some_and(|s| s.path == path) {
+            // A session brought back without its link (a trash that failed)
+            // is tied to its entry again once its file is back.
+            if self.stored.is_none() {
+                self.link_store();
+            }
             return;
         }
         // A RAW swiped onto with the mode on is developed first, as `Tab`

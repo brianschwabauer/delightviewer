@@ -1,7 +1,7 @@
-//! Edits kept **beside the viewer, not beside the picture**: the grade, the
-//! finish, the crop and the turn a still was given, remembered between
-//! sessions without a single file landing in the folder the photographs are
-//! in.
+//! Edits kept **beside the viewer, not beside the file**: everything an edit
+//! session did to a picture, an animation, a page, a drawing, a clip or a
+//! sound, remembered between sessions without a single file landing in the
+//! folder the files are in.
 //!
 //! **Where.** `$XDG_DATA_HOME/delightviewer/edits/` (`~/.local/share/…` when
 //! the variable is unset) — the same spelling `signature.rs` uses for the
@@ -19,12 +19,16 @@
 //! whatever the file's size (a smaller file is read whole), so it is cheap
 //! enough to take when an edit session opens.
 //!
-//! **What.** Only the parts of an edit that are settings rather than marks:
-//! the grade ([`GradeParams`], every field), the finish ([`Finish`], the
-//! mixer included), the crop, the user's own orientation and the straighten
-//! and keystones on top of it. Annotations are not kept — they are drawn *on* a picture for
-//! a reason that rarely outlives the sitting (a screenshot's are, for a day:
-//! `crate::kept`) — and neither is the undo history.
+//! **What.** The whole edit document but two parts: the annotations, the
+//! grade ([`GradeParams`], every field), the finish ([`Finish`], the mixer
+//! included), the crop, the user's own orientation, the straighten and
+//! keystones on top of it, a clip's trim and cuts, and its gain. Form answers
+//! are not kept: they can be private, and an unsaved one has no business on
+//! disk. Nor is the undo history. A kept screenshot's annotations live beside
+//! it in `marks.json` (`crate::kept`), so its entry holds none.
+//!
+//! **Version 2** added the annotations, the trim, the cuts and the gain. A
+//! version 1 entry reads as one with none of them.
 //!
 //! **How.** Read tolerantly: a field this version does not know is ignored, a
 //! field it expects and does not find is that field's default, and a file that
@@ -45,13 +49,13 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::edit::{EditDoc, Rect};
+use crate::edit::{Annot, EditDoc, Rect};
 use crate::grade::{Band, Finish, GradeParams, Mixer};
 use crate::still::Orientation;
 
 /// The entry format's version. A later version's entry is still read field
 /// by field, which is what tolerant means.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// How much of each end of a file the fingerprint reads.
 const EDGE: u64 = 64 * 1024;
@@ -195,9 +199,11 @@ impl SourceKind {
     }
 }
 
-/// The settings part of an edit — what an entry holds.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+/// What an entry holds: an edit document without its form answers.
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct StoredEdit {
+    /// As `EditDoc::annots` are: in the grid the crop is in.
+    pub annots: Vec<Annot>,
     pub grade: GradeParams,
     pub finish: Finish,
     /// In display-oriented source pixels, as `EditDoc::crop` is.
@@ -212,9 +218,15 @@ pub struct StoredEdit {
     /// `keystone_h` are; absent from an older entry, and then zero.
     pub keystone_v: f64,
     pub keystone_h: f64,
+    /// A clip's in and out points, as marked (`EditDoc::trim`).
+    pub trim: Option<(i64, i64)>,
+    /// A clip's cuts, as `EditDoc::cuts` are.
+    pub cuts: Vec<(i64, i64)>,
+    /// A clip's or a sound's gain, in decibels.
+    pub gain_db: f32,
     /// The front end the grade and the finish were made through. `None` in
     /// an entry written before it was recorded, which is taken to be made on
-    /// whatever it is opened on.
+    /// whatever it is opened on, and in any entry that is not a still's.
     pub source: Option<SourceKind>,
     /// The size of the picture the crop and the straighten were made
     /// against: its pixels with the file's own orientation applied, before
@@ -230,7 +242,8 @@ pub struct StoredEdit {
 pub struct Withheld {
     /// The grade and the finish, made through the other front end.
     pub look: bool,
-    /// The crop and the straighten, made against another size.
+    /// The crop, the straighten and the annotations, made against another
+    /// size.
     pub frame: bool,
 }
 
@@ -241,10 +254,11 @@ impl Withheld {
 }
 
 impl StoredEdit {
-    /// What of `doc` an entry keeps. Not what it was made against: that is
-    /// the caller's to say ([`StoredEdit::on`]).
+    /// What of `doc` an entry keeps: all of it but the form answers. Not what
+    /// it was made against: that is the caller's to say ([`StoredEdit::on`]).
     pub fn from_doc(doc: &EditDoc) -> StoredEdit {
         StoredEdit {
+            annots: doc.annots.clone(),
             grade: doc.grade,
             finish: doc.finish,
             crop: doc.crop,
@@ -252,12 +266,15 @@ impl StoredEdit {
             straighten: doc.straighten,
             keystone_v: doc.keystone_v,
             keystone_h: doc.keystone_h,
+            trim: doc.trim,
+            cuts: doc.cuts.clone(),
+            gain_db: doc.gain_db,
             source: None,
             size: None,
         }
     }
 
-    /// The same settings, made on `source` at `size`.
+    /// The same edit, made on `source` at `size`.
     pub fn on(self, source: SourceKind, size: Option<(u32, u32)>) -> StoredEdit {
         StoredEdit {
             source: Some(source),
@@ -266,7 +283,7 @@ impl StoredEdit {
         }
     }
 
-    /// The settings alone, without what they were made against — for asking
+    /// The edit alone, without what it was made against — for asking
     /// whether two entries would put the same edit on a picture.
     pub fn settings(self) -> StoredEdit {
         StoredEdit {
@@ -276,10 +293,30 @@ impl StoredEdit {
         }
     }
 
-    /// Put it into `doc`, leaving everything an entry does not keep — the
-    /// annotations, a clip's trim — as it was. All of it, whatever it was
-    /// made on: see [`StoredEdit::apply_for`] for a picture that may differ.
+    /// Would an entry made of `doc` now put the same edit on the file as this
+    /// one? What either was made on is not compared, and the form answers are
+    /// not in the question. With `annots` false the annotations are left out
+    /// of it too, for an entry that holds none (a kept screenshot's). Compared
+    /// field by field, so asking every frame costs no allocation.
+    pub fn holds(&self, doc: &EditDoc, annots: bool) -> bool {
+        (!annots || self.annots == doc.annots)
+            && self.grade == doc.grade
+            && self.finish == doc.finish
+            && self.crop == doc.crop
+            && self.orient == doc.orient
+            && self.straighten == doc.straighten
+            && self.keystone_v == doc.keystone_v
+            && self.keystone_h == doc.keystone_h
+            && self.trim == doc.trim
+            && self.cuts == doc.cuts
+            && self.gain_db == doc.gain_db
+    }
+
+    /// Put it into `doc`, leaving the form answers as they were. All of it,
+    /// whatever it was made on: see [`StoredEdit::apply_for`] for a picture
+    /// that may differ.
     pub fn apply_to(&self, doc: &mut EditDoc) {
+        doc.annots.clone_from(&self.annots);
         doc.grade = self.grade;
         doc.finish = self.finish;
         doc.crop = self.crop;
@@ -287,17 +324,25 @@ impl StoredEdit {
         doc.straighten = self.straighten;
         doc.keystone_v = self.keystone_v;
         doc.keystone_h = self.keystone_h;
+        doc.trim = self.trim;
+        doc.cuts.clone_from(&self.cuts);
+        doc.gain_db = self.gain_db;
     }
 
-    /// Put into `doc` what still means the same thing on a picture seen
-    /// through `source` at `size`: the grade and the finish only when the
-    /// entry was made through the same front end, the crop and the straighten
-    /// only when it was made at the same size, and the turn always. An entry
-    /// that does not say what it was made on matches anything.
+    /// Put into a still's `doc` what still means the same thing on a picture
+    /// seen through `source` at `size`: the grade and the finish only when
+    /// the entry was made through the same front end; the crop, the
+    /// straighten and the annotations, which are coordinates on the picture,
+    /// only when it was made at the same size; the turn always. An entry that
+    /// does not say what it was made on matches anything.
     pub fn apply_for(&self, doc: &mut EditDoc, source: SourceKind, size: (u32, u32)) -> Withheld {
         let look_fits = self.source.is_none_or(|s| s == source);
         let frame_fits = self.size.is_none_or(|s| s == size);
         doc.orient = self.orient;
+        // A still has none of these; they go back as they are, like the turn.
+        doc.trim = self.trim;
+        doc.cuts.clone_from(&self.cuts);
+        doc.gain_db = self.gain_db;
         if look_fits {
             doc.grade = self.grade;
             doc.finish = self.finish;
@@ -307,6 +352,7 @@ impl StoredEdit {
             doc.straighten = self.straighten;
             doc.keystone_v = self.keystone_v;
             doc.keystone_h = self.keystone_h;
+            doc.annots.clone_from(&self.annots);
         }
         Withheld {
             look: !look_fits && !(self.grade.is_identity() && self.finish.is_identity()),
@@ -314,19 +360,24 @@ impl StoredEdit {
                 && (self.crop.is_some()
                     || self.straighten != 0.0
                     || self.keystone_v != 0.0
-                    || self.keystone_h != 0.0),
+                    || self.keystone_h != 0.0
+                    || !self.annots.is_empty()),
         }
     }
 
     /// Nothing worth keeping: an entry for this is an entry to remove.
     pub fn is_neutral(&self) -> bool {
-        self.grade.is_identity()
+        self.annots.is_empty()
+            && self.grade.is_identity()
             && self.finish.is_identity()
             && self.crop.is_none()
             && self.orient == Orientation::Normal
             && self.straighten == 0.0
             && self.keystone_v == 0.0
             && self.keystone_h == 0.0
+            && self.trim.is_none()
+            && self.cuts.is_empty()
+            && self.gain_db == 0.0
     }
 }
 
@@ -393,6 +444,11 @@ struct RectJson {
 #[derive(Serialize, Deserialize, Default)]
 #[serde(default)]
 struct EditJson {
+    /// In the JSON `crate::kept` writes for a screenshot's marks
+    /// ([`annots_to_json`]). Each one is read on its own, so one this version
+    /// cannot read costs only itself.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    annots: Vec<serde_json::Value>,
     grade: GradeParams,
     finish: FinishJson,
     crop: Option<RectJson>,
@@ -404,6 +460,14 @@ struct EditJson {
     keystone_v: f64,
     #[serde(skip_serializing_if = "is_zero")]
     keystone_h: f64,
+    /// `[in, out]` in source microseconds. Absent is no trim.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trim: Option<[i64; 2]>,
+    /// `[start, end]` pairs in source microseconds.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    cuts: Vec<[i64; 2]>,
+    #[serde(skip_serializing_if = "is_zero_f32")]
+    gain_db: f32,
     /// `"raw"` or `"srgb"`. Absent, or anything else, is not known.
     #[serde(skip_serializing_if = "Option::is_none")]
     source: Option<String>,
@@ -431,6 +495,28 @@ struct LookJson {
 
 fn is_zero(v: &f64) -> bool {
     *v == 0.0
+}
+
+fn is_zero_f32(v: &f32) -> bool {
+    *v == 0.0
+}
+
+/// Annotations as JSON values: the `Annot` derive's own spelling. An entry
+/// and a kept screenshot's `marks.json` both write them through here.
+pub(crate) fn annots_to_json(annots: &[Annot]) -> Vec<serde_json::Value> {
+    annots
+        .iter()
+        .filter_map(|a| serde_json::to_value(a).ok())
+        .collect()
+}
+
+/// Annotations back from [`annots_to_json`]'s values. One that does not read
+/// is left out and the rest are kept.
+pub(crate) fn annots_from_json(values: Vec<serde_json::Value>) -> Vec<Annot> {
+    values
+        .into_iter()
+        .filter_map(|v| serde_json::from_value(v).ok())
+        .collect()
 }
 
 /// A number from a file, or the neutral value when it is not a real one —
@@ -499,6 +585,7 @@ fn grade_from_json(g: GradeParams) -> GradeParams {
 
 fn edit_to_json(e: &StoredEdit) -> EditJson {
     EditJson {
+        annots: annots_to_json(&e.annots),
         grade: e.grade,
         finish: finish_to_json(&e.finish),
         crop: e.crop.map(|r| RectJson {
@@ -511,12 +598,15 @@ fn edit_to_json(e: &StoredEdit) -> EditJson {
         straighten: e.straighten,
         keystone_v: e.keystone_v,
         keystone_h: e.keystone_h,
+        trim: e.trim.map(|(a, b)| [a, b]),
+        cuts: e.cuts.iter().map(|&(a, b)| [a, b]).collect(),
+        gain_db: e.gain_db,
         source: e.source.map(|k| k.name().to_string()),
         size: e.size.map(|(w, h)| [w, h]),
     }
 }
 
-fn edit_from_json(j: &EditJson) -> StoredEdit {
+fn edit_from_json(j: EditJson) -> StoredEdit {
     let crop = j
         .crop
         .as_ref()
@@ -529,6 +619,7 @@ fn edit_from_json(j: &EditJson) -> StoredEdit {
         })
         .filter(|r| r.width() > 0.0 && r.height() > 0.0);
     StoredEdit {
+        annots: annots_from_json(j.annots),
         grade: grade_from_json(j.grade),
         finish: finish_from_json(&j.finish),
         crop,
@@ -541,6 +632,15 @@ fn edit_from_json(j: &EditJson) -> StoredEdit {
         straighten: crate::edit::straighten_clamped(real(j.straighten, 0.0)),
         keystone_v: crate::edit::keystone_clamped(real(j.keystone_v, 0.0)),
         keystone_h: crate::edit::keystone_clamped(real(j.keystone_h, 0.0)),
+        // As marked: the app sorts and clamps them against the real
+        // duration, as it does a fresh mark.
+        trim: j.trim.map(|[a, b]| (a, b)),
+        cuts: j.cuts.iter().map(|&[a, b]| (a, b)).collect(),
+        gain_db: if j.gain_db.is_finite() {
+            j.gain_db
+        } else {
+            0.0
+        },
         source: j.source.as_deref().and_then(SourceKind::from_name),
         size: j
             .size
@@ -549,15 +649,20 @@ fn edit_from_json(j: &EditJson) -> StoredEdit {
     }
 }
 
+/// An entry's JSON, from its parts.
+fn entry_to_json(version: u32, path: &Path, saved_at: u64, edit: &StoredEdit) -> String {
+    let j = EntryJson {
+        version,
+        path: path.to_string_lossy().into_owned(),
+        saved_at,
+        edit: edit_to_json(edit),
+    };
+    serde_json::to_string_pretty(&j).unwrap_or_default()
+}
+
 impl Entry {
     pub fn to_json(&self) -> String {
-        let j = EntryJson {
-            version: self.version,
-            path: self.path.to_string_lossy().into_owned(),
-            saved_at: self.saved_at,
-            edit: edit_to_json(&self.edit),
-        };
-        serde_json::to_string_pretty(&j).unwrap_or_default()
+        entry_to_json(self.version, &self.path, self.saved_at, &self.edit)
     }
 
     /// `None` for anything that is not a JSON object.
@@ -570,7 +675,7 @@ impl Entry {
             version: j.version,
             path: PathBuf::from(j.path),
             saved_at: j.saved_at,
-            edit: edit_from_json(&j.edit),
+            edit: edit_from_json(j.edit),
         })
     }
 }
@@ -650,13 +755,8 @@ impl Store {
         source: &Path,
         edit: &StoredEdit,
     ) -> std::io::Result<()> {
-        let entry = Entry {
-            version: VERSION,
-            path: source.to_path_buf(),
-            saved_at: now_secs(),
-            edit: *edit,
-        };
-        write_atomic(&self.entry_path(fp), &entry.to_json())
+        let text = entry_to_json(VERSION, source, now_secs(), edit);
+        write_atomic(&self.entry_path(fp), &text)
     }
 
     /// Forget `fp`. Forgetting what was never kept is not an error.
@@ -785,8 +885,100 @@ mod tests {
             straighten: -2.9,
             keystone_v: 18.0,
             keystone_h: -7.0,
-            source: None,
-            size: None,
+            ..StoredEdit::default()
+        }
+    }
+
+    /// One of every annotation there is.
+    fn every_annot() -> Vec<Annot> {
+        use crate::edit::{AnnotOp, Point, Span, Style};
+        let style = Style {
+            color: [200, 30, 40, 255],
+            width: 6.5,
+        };
+        let rect = Rect {
+            x0: 1.5,
+            y0: 2.0,
+            x1: 90.25,
+            y1: 70.0,
+        };
+        vec![
+            Annot::always(AnnotOp::Arrow {
+                from: Point::new(1.0, 2.0),
+                to: Point::new(30.5, 40.25),
+                style,
+            }),
+            Annot::paged(
+                AnnotOp::Rect {
+                    rect,
+                    style,
+                    angle: 0.3,
+                },
+                1,
+            ),
+            Annot::timed(
+                AnnotOp::Ellipse {
+                    rect,
+                    style,
+                    angle: -0.2,
+                },
+                Span {
+                    start_us: 1_000_000,
+                    end_us: 6_000_000,
+                },
+            ),
+            Annot::always(AnnotOp::Freehand {
+                points: vec![Point::new(0.0, 0.0), Point::new(3.0, 4.0)],
+                style,
+            }),
+            Annot::always(AnnotOp::Text {
+                at: Point::new(5.0, 6.0),
+                text: "two\nlines — “quoted”".to_string(),
+                color: style.color,
+                size: 22.4,
+            }),
+            Annot::always(AnnotOp::Highlight {
+                rect,
+                color: [255, 230, 0, 255],
+                angle: 0.0,
+            }),
+            Annot::always(AnnotOp::Pixelate {
+                rect,
+                block: 6.0,
+                angle: 0.1,
+            }),
+            Annot::paged(
+                AnnotOp::Signature {
+                    rect,
+                    angle: 0.05,
+                    ink: crate::signature::Ink::Drawn(vec![vec![
+                        Point::new(0.0, 0.5),
+                        Point::new(1.0, 0.25),
+                    ]]),
+                    color: [10, 10, 60, 255],
+                },
+                0,
+            ),
+            Annot::always(AnnotOp::Signature {
+                rect,
+                angle: 0.0,
+                ink: crate::signature::Ink::Typed {
+                    text: "A. Name".to_string(),
+                    font: "hand".to_string(),
+                },
+                color: [10, 10, 60, 255],
+            }),
+        ]
+    }
+
+    /// Every field an entry holds, set.
+    fn everything() -> StoredEdit {
+        StoredEdit {
+            annots: every_annot(),
+            trim: Some((500_000, 2_500_000)),
+            cuts: vec![(1_000_000, 1_200_000), (1_800_000, 2_000_000)],
+            gain_db: -4.5,
+            ..edited()
         }
     }
 
@@ -830,27 +1022,149 @@ mod tests {
     }
 
     /// The whole of a document goes in and comes out through `from_doc` and
-    /// `apply_to`, and what an entry does not keep is left alone.
+    /// `apply_to`, and the form answers, which an entry does not keep, are
+    /// left alone.
     #[test]
     fn a_document_round_trips_through_an_entry() {
+        use crate::edit::FillValue;
         let mut doc = EditDoc::default();
-        edited().apply_to(&mut doc);
-        doc.gain_db = 3.0;
-        assert_eq!(StoredEdit::from_doc(&doc), edited());
-        let mut other = EditDoc {
-            gain_db: -2.0,
-            ..EditDoc::default()
-        };
+        everything().apply_to(&mut doc);
+        doc.set_fill(0, 3, FillValue::Text("secret".to_string()));
+        assert_eq!(StoredEdit::from_doc(&doc), everything());
+        assert!(everything().holds(&doc, true));
+        let mut other = EditDoc::default();
+        other.set_fill(1, 0, FillValue::Toggle(true));
         StoredEdit::from_doc(&doc).apply_to(&mut other);
+        assert_eq!(other.annots, doc.annots);
         assert_eq!(other.grade, doc.grade);
         assert_eq!(other.finish, doc.finish);
         assert_eq!(other.crop, doc.crop);
         assert_eq!(other.orient, doc.orient);
         assert_eq!(other.straighten, -2.9);
         assert_eq!((other.keystone_v, other.keystone_h), (18.0, -7.0));
-        assert_eq!(other.gain_db, -2.0, "not an entry's to change");
+        assert_eq!(other.trim, doc.trim);
+        assert_eq!(other.cuts, doc.cuts);
+        assert_eq!(other.gain_db, -4.5);
+        assert_eq!(
+            other.fill_for(1, 0),
+            Some(&FillValue::Toggle(true)),
+            "not an entry's to change"
+        );
+        assert_eq!(other.fill_for(0, 3), None);
         assert!(StoredEdit::from_doc(&EditDoc::default()).is_neutral());
         assert!(!edited().is_neutral());
+
+        // `holds` asks about everything but the answers, and leaves the
+        // annotations out when asked to.
+        let mut moved = doc.clone();
+        moved.annots.pop();
+        assert!(!everything().holds(&moved, true));
+        assert!(everything().holds(&moved, false));
+        moved.trim = None;
+        assert!(!everything().holds(&moved, false));
+        assert!(StoredEdit::default().holds(&EditDoc::default(), true));
+    }
+
+    /// Everything an entry holds goes to disk and comes back: every kind of
+    /// annotation, on a page or for a span, the trim, the cuts and the gain.
+    /// The form answers never reach the file.
+    #[test]
+    fn a_whole_document_round_trips_on_disk() {
+        use crate::edit::FillValue;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::at(dir.path());
+        let clip = dir.path().join("clip.pdf");
+        write(&clip, &picture(5000, 4));
+        let mut doc = EditDoc::default();
+        everything().apply_to(&mut doc);
+        doc.set_fill(0, 1, FillValue::Text("my passport number".to_string()));
+        store
+            .save(&clip, &StoredEdit::from_doc(&doc))
+            .expect("save");
+        assert_eq!(store.load(&clip), Some(everything()));
+        let text = std::fs::read_to_string(store.entry_path(Fingerprint::of(&clip).expect("fp")))
+            .expect("read");
+        assert!(!text.contains("fills"), "{text}");
+        assert!(!text.contains("passport"), "{text}");
+        let v: serde_json::Value = serde_json::from_str(&text).expect("json");
+        assert_eq!(v["version"], 2);
+        assert_eq!(v["edit"]["trim"], serde_json::json!([500_000, 2_500_000]));
+        assert_eq!(v["edit"]["gain_db"], -4.5);
+        assert_eq!(v["edit"]["annots"].as_array().map(Vec::len), Some(9));
+        // The annotations are written as a screenshot's marks are.
+        assert_eq!(
+            v["edit"]["annots"],
+            serde_json::to_value(every_annot()).expect("json")
+        );
+        // An edit without them writes none of their fields.
+        store.save(&clip, &edited()).expect("save");
+        let text = std::fs::read_to_string(store.entry_path(Fingerprint::of(&clip).expect("fp")))
+            .expect("read");
+        for absent in ["annots", "trim", "cuts", "gain_db"] {
+            assert!(!text.contains(absent), "{absent} in {text}");
+        }
+    }
+
+    /// A version 1 entry, written before the annotations, the trim, the cuts
+    /// and the gain were kept, reads as one without them. An annotation this
+    /// version cannot read costs only itself.
+    #[test]
+    fn a_version_1_entry_still_loads() {
+        let text = r#"{
+            "version": 1,
+            "path": "/pics/a.jpg",
+            "saved_at": 1700000000,
+            "edit": {
+                "grade": { "exposure": 0.5 },
+                "finish": { "pop": 0.25 },
+                "crop": { "x0": 1, "y0": 2, "x1": 30, "y1": 40 },
+                "orientation": 6,
+                "straighten": 1.5,
+                "source": "srgb",
+                "size": [800, 600]
+            }
+        }"#;
+        let e = Entry::from_json(text).expect("an entry");
+        assert_eq!(e.version, 1);
+        assert_eq!(e.edit.grade.exposure, 0.5);
+        assert_eq!(e.edit.orient, Orientation::Rotate90);
+        assert!(e.edit.crop.is_some());
+        assert!(e.edit.annots.is_empty());
+        assert_eq!((e.edit.trim, e.edit.gain_db), (None, 0.0));
+        assert!(e.edit.cuts.is_empty());
+        assert_eq!(e.edit.source, Some(SourceKind::Srgb));
+
+        let one = serde_json::to_value(&every_annot()[0]).expect("json");
+        let mixed = format!(r#"{{"edit":{{"annots":[{one},{{"Bogus":1}},7]}}}}"#);
+        let e = Entry::from_json(&mixed).expect("an entry");
+        assert_eq!(e.edit.annots, vec![every_annot()[0].clone()]);
+    }
+
+    /// An entry that holds only annotations, only a trim, only cuts or only
+    /// a gain is an edit, not an entry to remove.
+    #[test]
+    fn an_entry_with_only_marks_or_a_trim_is_not_neutral() {
+        let marks = StoredEdit {
+            annots: every_annot()[..1].to_vec(),
+            ..StoredEdit::default()
+        };
+        assert!(!marks.is_neutral());
+        let trimmed = StoredEdit {
+            trim: Some((0, 1_000_000)),
+            ..StoredEdit::default()
+        };
+        assert!(!trimmed.is_neutral());
+        let cut = StoredEdit {
+            cuts: vec![(1, 2)],
+            ..StoredEdit::default()
+        };
+        assert!(!cut.is_neutral());
+        let louder = StoredEdit {
+            gain_db: 2.0,
+            ..StoredEdit::default()
+        };
+        assert!(!louder.is_neutral());
+        assert!(StoredEdit::default().is_neutral());
     }
 
     /// Unknown fields are ignored, missing ones are their defaults, numbers
@@ -1039,14 +1353,24 @@ mod tests {
     /// fits anything.
     #[test]
     fn an_entry_made_on_another_picture_puts_back_only_what_still_fits() {
-        let made = edited().on(SourceKind::Raw, Some((5202, 3465)));
-        assert_eq!(made.settings(), edited());
+        let made = StoredEdit {
+            annots: every_annot(),
+            ..edited()
+        }
+        .on(SourceKind::Raw, Some((5202, 3465)));
+        assert_eq!(
+            made.clone().settings(),
+            StoredEdit {
+                annots: every_annot(),
+                ..edited()
+            }
+        );
         let dir = tempfile::tempdir().expect("tempdir");
         let store = Store::at(dir.path());
         let pic = dir.path().join("IMG_1.CR2");
         write(&pic, &picture(4000, 2));
         store.save(&pic, &made).expect("save");
-        assert_eq!(store.load(&pic), Some(made), "both round-trip");
+        assert_eq!(store.load(&pic), Some(made.clone()), "both round-trip");
         let text = std::fs::read_to_string(store.entry_path(Fingerprint::of(&pic).expect("fp")))
             .expect("read");
         let v: serde_json::Value = serde_json::from_str(&text).expect("json");
@@ -1059,7 +1383,7 @@ mod tests {
             made.apply_for(&mut doc, SourceKind::Raw, (5202, 3465)),
             Withheld::default()
         );
-        assert_eq!(StoredEdit::from_doc(&doc), edited());
+        assert_eq!(StoredEdit::from_doc(&doc), made.clone().settings());
 
         // On the camera's preview, which is another front end and another
         // size: the turn and nothing else.
@@ -1080,7 +1404,27 @@ mod tests {
             (0.0, 0.0),
             "dropped with the crop"
         );
+        assert!(doc.annots.is_empty(), "the marks follow the crop");
         assert_eq!(doc.orient, Orientation::Rotate90);
+
+        // Marks alone, at another size, are a frame withheld.
+        let marked = StoredEdit {
+            annots: every_annot(),
+            ..StoredEdit::default()
+        }
+        .on(SourceKind::Srgb, Some((800, 600)));
+        let mut doc = EditDoc::default();
+        assert!(
+            marked
+                .apply_for(&mut doc, SourceKind::Srgb, (600, 800))
+                .frame
+        );
+        assert!(doc.annots.is_empty());
+        let mut doc = EditDoc::default();
+        assert!(!marked
+            .apply_for(&mut doc, SourceKind::Srgb, (800, 600))
+            .any());
+        assert_eq!(doc.annots, every_annot());
 
         // The same front end at another size: the look, not the frame.
         let mut doc = EditDoc::default();

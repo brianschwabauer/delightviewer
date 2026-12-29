@@ -96,12 +96,23 @@ pub(super) const HELD: &str = "Still saving — moves on when it's done · press
 /// The notice for a window waiting on a save to close.
 pub(super) const QUIT_HELD: &str = "Still saving — closes when it's done";
 
-/// What of `doc` is lost when its session is left: all of it, or — when the
-/// edit store keeps the session (`kept`) — only what an entry does not hold.
-pub(super) fn lost_on_leaving(doc: &dlv_doc::edit::EditDoc, kept: bool) -> dlv_doc::edit::EditDoc {
+/// What of `doc` is lost when its session is left. When the edit store
+/// keeps the session (`kept`), only what an entry does not hold: the form
+/// answers, and the annotations unless something keeps those (`marks_kept`:
+/// the entry itself, or a kept screenshot's `marks.json`).
+pub(super) fn lost_on_leaving(
+    doc: &dlv_doc::edit::EditDoc,
+    kept: bool,
+    marks_kept: bool,
+) -> dlv_doc::edit::EditDoc {
     let mut lost = doc.clone();
     if kept {
+        let annots = std::mem::take(&mut lost.annots);
         dlv_doc::store::StoredEdit::default().apply_to(&mut lost);
+        lost.annots = annots;
+    }
+    if marks_kept {
+        lost.annots.clear();
     }
     lost
 }
@@ -117,14 +128,15 @@ impl App {
     /// second press does not have to repeat the first exactly: whatever
     /// navigation it is, that is where the discard goes.
     ///
-    /// **What is asked about is what would be lost.** A still's session is
-    /// kept by the edit store — its grade, finish, crop, turn and straighten
-    /// are written to its entry on the way out and come back with it — so a
-    /// navigation away from one costs nothing and asks nothing, and only its
-    /// annotations, which the store does not hold, are worth the question.
-    /// Answering it throws those away and still keeps the rest
-    /// (`discard_edits`). Everything the store does not keep — a clip, a
-    /// page, a drawing, a model — is asked about whole, as it always was.
+    /// **What is asked about is what would be lost.** A session is kept by
+    /// the edit store — everything but its form answers is written to its
+    /// entry on the way out and comes back with it — so a navigation away
+    /// from one costs nothing and asks nothing. What is still worth the
+    /// question: a PDF's form answers, which the store does not hold; a kept
+    /// screenshot's marks when its `marks.json` could not be written; any
+    /// session whose entry's last write failed; and a model, which has no
+    /// entry. Answering throws that away and still keeps the rest
+    /// (`discard_edits`).
     ///
     /// **A save of the session that is still running holds the navigation**
     /// rather than counting as saved: the save may yet fail, and the session
@@ -254,24 +266,25 @@ impl App {
     }
 
     /// What leaving the file now would throw away, when anything: the
-    /// session's unsaved edits, less what the store keeps of a still's.
-    /// An entry or a screenshot's marks whose last write failed keep
-    /// nothing until a write succeeds.
+    /// session's unsaved edits, less what the store keeps. An entry or a
+    /// screenshot's marks whose last write failed keep nothing until a write
+    /// succeeds.
     pub(super) fn edits_lost_by_leaving(&self) -> Option<dlv_doc::edit::EditDoc> {
         let state = self.edit.as_ref().filter(|s| s.is_dirty())?;
         let kept = self.stored.as_ref().is_some_and(|l| l.keeps(&state.path));
-        let mut lost = lost_on_leaving(&state.doc, kept);
-        if self.is_kept(&state.path) && self.marks_failed.is_none() {
-            lost.annots.clear();
-        }
+        // A kept screenshot's marks are in its `marks.json`, not its entry.
+        let marks_kept = match self.is_kept(&state.path) {
+            true => self.marks_failed.is_none(),
+            false => kept,
+        };
+        let lost = lost_on_leaving(&state.doc, kept, marks_kept);
         (!lost.is_clean()).then_some(lost)
     }
 
     /// Throw the edit session away, and the chrome that hangs off it. What
-    /// the store keeps of a still's session is not thrown away with it: the
-    /// entry is written as the session leaves, as on any navigation, and
-    /// what goes is what the store does not hold — the annotations
-    /// (`guard_navigation`).
+    /// the store keeps of the session is not thrown away with it: the entry
+    /// is written as the session leaves, as on any navigation, and what goes
+    /// is what the store does not hold (`guard_navigation`).
     fn discard_edits(&mut self) {
         self.store_close();
         self.edit = None;
@@ -364,41 +377,57 @@ mod tests {
 
     use crate::edit::EditState;
 
-    /// Leaving a still the store keeps loses nothing but its annotations:
-    /// its grade, finish, crop, turn and straighten go to the entry. Leaving
-    /// anything the store does not keep loses everything unsaved.
+    /// Leaving a session the store keeps loses nothing but its form answers:
+    /// its marks, grade, finish, crop, turn, straighten and trim go to the
+    /// entry. A kept screenshot's marks are kept only while its `marks.json`
+    /// is written. Leaving a session nothing keeps loses everything unsaved.
     #[test]
-    fn leaving_a_kept_still_loses_only_its_annotations() {
-        use dlv_doc::edit::{AnnotOp, EditDoc, Point};
+    fn leaving_a_kept_session_loses_only_its_form_answers() {
+        use dlv_doc::edit::{AnnotOp, EditDoc, FillValue, Point};
         let mut graded = EditDoc::default();
         graded.grade.exposure = 0.8;
         graded.finish.vignette = -0.3;
         graded.crop = Some(dlv_doc::edit::Rect::from_size(10.0, 10.0));
         graded.orient = Orientation::Rotate90;
         graded.straighten = 1.5;
-        assert!(
-            lost_on_leaving(&graded, true).is_clean(),
-            "the store keeps all of that"
-        );
-        assert_eq!(lost_on_leaving(&graded, false), graded, "nothing keeps it");
-
-        let mut marked = graded.clone();
+        graded.trim = Some((0, 1_000_000));
+        graded.cuts.push((100, 200));
+        graded.gain_db = 2.0;
         let mut state = EditState::new(Path::new("/pics/a.jpg"), crate::edit::Media::Still);
         state.push(AnnotOp::Arrow {
             from: Point::new(1.0, 1.0),
             to: Point::new(50.0, 40.0),
             style: dlv_doc::edit::Style::default(),
         });
-        marked.annots = state.doc.annots.clone();
-        let lost = lost_on_leaving(&marked, true);
-        assert_eq!(lost.annots, marked.annots, "the annotations are lost");
+        graded.annots = state.doc.annots.clone();
         assert!(
-            lost.grade.is_identity() && lost.crop.is_none(),
-            "and nothing else"
+            lost_on_leaving(&graded, true, true).is_clean(),
+            "the store keeps all of that"
         );
         assert_eq!(
+            lost_on_leaving(&graded, false, false),
+            graded,
+            "nothing keeps it"
+        );
+
+        // A screenshot whose marks could not be written: the marks are lost,
+        // and nothing else.
+        let lost = lost_on_leaving(&graded, true, false);
+        assert_eq!(lost.annots, graded.annots, "the annotations are lost");
+        assert!(
+            lost.grade.is_identity() && lost.crop.is_none() && lost.trim.is_none(),
+            "and nothing else"
+        );
+        assert_eq!(lost.summary(), "1 annotation");
+
+        // A form answer is never the store's.
+        let mut answered = graded.clone();
+        answered.set_fill(0, 2, FillValue::Text("123-45-6789".to_string()));
+        let lost = lost_on_leaving(&answered, true, true);
+        assert_eq!(lost.fills, answered.fills);
+        assert_eq!(
             lost.summary(),
-            "1 annotation",
+            "1 field",
             "which is what the question names"
         );
     }

@@ -25,8 +25,9 @@
 //!
 //! The `XDG_*` folders keep the run off the real ones: the edit store, the
 //! copied look and the panel's `layout.json` all live under them, so a script
-//! starts from nothing and leaves nothing behind. Leave `XDG_CONFIG_HOME` out
-//! to run with your own `keymap.toml`.
+//! starts from nothing and leaves nothing behind. Keep `XDG_DATA_HOME` between
+//! two runs to see kept edits come back. Leave `XDG_CONFIG_HOME` out to run
+//! with your own `keymap.toml`.
 //!
 //! Script lines (points, not pixels; `#` starts a comment):
 //!
@@ -668,7 +669,9 @@ fn snapshot() {
         autoplay: false,
         screenshot: None,
     };
-    let app = App::new(Some(file), library, launch);
+    let mut app = App::new(Some(file), library, launch);
+    // The run's own `XDG_DATA_HOME`, as the window would use it.
+    app.store_at = dlv_doc::store::Store::user();
     let mut driver = Driver::new(app, out);
     driver.frames(3);
     driver.run(&script);

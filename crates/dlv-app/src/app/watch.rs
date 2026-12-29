@@ -207,12 +207,23 @@ impl App {
 
     /// Read the file on screen again, keeping the view: the zoom and pan, a
     /// document's page, a model's camera and the background all stay. The old
-    /// picture stays up until the new one is ready (`upload_pending`).
+    /// picture stays up until the new one is ready (`upload_pending`). The
+    /// edit session does not: it was of the old bytes.
     fn reload_in_place(&mut self, path: &Path) {
         log::info!("reloading {} — it changed on disk", path.display());
         #[cfg(test)]
         {
             self.reloads += 1;
+        }
+        // The session was made on the old bytes, and its entry is theirs: it
+        // is written out under their fingerprint now and let go of, with
+        // the session. A reload only runs with nothing unsaved in it. The
+        // next session is tied to the new bytes and gets their own entry.
+        if self.stored.as_ref().is_some_and(|l| l.path == path) {
+            self.store_close();
+        }
+        if self.edit.as_ref().is_some_and(|s| s.path == path) {
+            self.edit = None;
         }
         self.library.forget(path);
         self.forget_meta(path);
@@ -498,6 +509,57 @@ mod tests {
         assert_eq!(polls(&mut app, &mut clock, 2), 1);
         assert_eq!(app.reloads, 1);
         until(&mut app, "the reload", |app| width(app, &a) == Some(20));
+    }
+
+    /// A reload lets go of the session and its link to the old bytes' entry.
+    /// The next session is tied to the new bytes: it restores their own
+    /// entry, and what it writes goes under their fingerprint, never under
+    /// the old one.
+    #[test]
+    fn a_reload_ties_the_next_session_to_the_new_bytes() {
+        use dlv_doc::store::{Fingerprint, Store, StoredEdit};
+        let (_tmp, dir) = folder();
+        let a = dir.join("a.png");
+        png(&a, 8, 8, 10);
+        let old = Fingerprint::of(&a).expect("fp");
+        // The new bytes, and the entry they already have.
+        let next = dir.join("next.bin");
+        png(&dir.join("next.png"), 16, 8, 200);
+        std::fs::rename(dir.join("next.png"), &next).expect("rename");
+        let store = Store::at(dir.join("data"));
+        let mut theirs = StoredEdit::default();
+        theirs.grade.exposure = 0.7;
+        store.save(&next, &theirs).expect("save");
+        let new = Fingerprint::of(&next).expect("fp");
+
+        let mut app = app_on(&a, None);
+        app.store_at = Some(store.clone());
+        until(&mut app, "the decode", |app| width(app, &a) == Some(8));
+        app.toggle_edit();
+        assert!(app.stored.as_ref().is_some_and(|l| l.fingerprint == old));
+        let mut clock = Instant::now();
+        polls(&mut app, &mut clock, 2);
+
+        std::fs::copy(&next, &a).expect("replace");
+        assert_eq!(polls(&mut app, &mut clock, 6), 1, "one reload");
+        assert!(app.edit.is_none(), "the session of the old bytes is gone");
+        assert!(app.stored.is_none(), "and its link");
+        until(&mut app, "the reload", |app| width(app, &a) == Some(16));
+        app.ensure_edit_session();
+        let link = app.stored.as_ref().expect("linked again");
+        assert_eq!(link.fingerprint, new);
+        let doc = &app.edit.as_ref().expect("a session").doc;
+        assert_eq!(doc.grade.exposure, 0.7, "the new bytes' own entry");
+        assert_eq!(app.toasts.message(), Some("Edits restored"));
+
+        if let Some(state) = &mut app.edit {
+            state.checkpoint();
+            state.doc.grade.contrast = 1.3;
+        }
+        app.store_write(None);
+        assert_eq!(store.load_fp(old), None, "nothing under the old bytes");
+        let written = store.load_fp(new).expect("the new bytes' entry");
+        assert_eq!((written.grade.exposure, written.grade.contrast), (0.7, 1.3));
     }
 
     /// The app's own writes are not changes from outside: a save over the

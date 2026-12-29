@@ -8,8 +8,9 @@
 //! **Where.** `$XDG_CACHE_HOME/delightviewer/screenshots/<name>/`
 //! (`~/.cache/…` when the variable is unset): the picture under its own
 //! timestamped name, and its annotations beside it in `marks.json`. One folder
-//! each, so the viewer's folder walk finds one file. The grade, the crop and
-//! the turn are in the edit store like any other still's (`crate::store`).
+//! each, so the viewer's folder walk finds one file. The rest of its edit, the
+//! grade, the crop and the turn, is in the edit store like any other still's
+//! (`crate::store`), whose entry for it holds no annotations.
 //!
 //! **For how long.** A day since the picture or its marks last changed. The
 //! sweep leaves alone one that is open in a window ([`hold`]).
@@ -75,15 +76,17 @@ pub fn hold(path: &Path) -> Option<File> {
 }
 
 /// What was drawn on `path`. Nothing, when nothing readable says otherwise.
+/// Written and read as an edit store entry's annotations are.
 pub fn load_marks(path: &Path) -> Vec<Annot> {
     std::fs::read_to_string(path.with_file_name(MARKS))
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
+        .map(crate::store::annots_from_json)
         .unwrap_or_default()
 }
 
 pub fn save_marks(path: &Path, marks: &[Annot]) -> Result<()> {
-    let text = serde_json::to_string(marks).map_err(Error::other)?;
+    let text = serde_json::to_string(&crate::store::annots_to_json(marks)).map_err(Error::other)?;
     crate::store::write_atomic(&path.with_file_name(MARKS), &text)
 }
 

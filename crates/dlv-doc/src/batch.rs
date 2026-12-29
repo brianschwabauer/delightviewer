@@ -44,7 +44,7 @@
 //! (`store::StoredEdit::apply_for`) — and an export whose pixels differ gets
 //! only what still means the same thing on them: a grade made on the
 //! developed RAW is not put on its camera preview when the RAW cannot be
-//! developed here, nor a crop on a picture of another size.
+//! developed here, nor a crop or annotations on a picture of another size.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -385,8 +385,9 @@ fn edit_of(source: &Path, store: &Store) -> Option<StoredEdit> {
     store.load(source).filter(|e| !e.is_neutral())
 }
 
-/// `None` for a still, the reason for anything else. Only a still has an
-/// entry in the store: the app keeps none for a clip, a page or an animation.
+/// `None` for a still, the reason for anything else. A clip, a page or an
+/// animation has an entry too, but only a still's is exported or given a
+/// pasted look here.
 fn not_a_still(source: &Path) -> Option<String> {
     match classify(source) {
         Ok(DocKind::Still) => None,
@@ -851,13 +852,15 @@ mod tests {
             )),
             ..brighter()
         };
-        let Outcome::Ok(Some(dest)) = export(cropped.on(SourceKind::Srgb, Some((80, 60)))) else {
+        let Outcome::Ok(Some(dest)) = export(cropped.clone().on(SourceKind::Srgb, Some((80, 60))))
+        else {
             panic!("the look is worth exporting");
         };
         assert_eq!(image::open(&dest).unwrap().to_rgb8().dimensions(), (40, 30));
         assert!(mean(&dest) > mean(&source) + 20.0, "the grade");
         // …and at the right size, the crop too.
-        let Outcome::Ok(Some(dest)) = export(cropped.on(SourceKind::Srgb, Some((40, 30)))) else {
+        let Outcome::Ok(Some(dest)) = export(cropped.clone().on(SourceKind::Srgb, Some((40, 30))))
+        else {
             panic!("all of it");
         };
         assert_eq!(image::open(&dest).unwrap().to_rgb8().dimensions(), (20, 10));
@@ -1026,7 +1029,7 @@ mod tests {
 
         // Nothing copied: the run does not start.
         assert!(run(&req, &store, &|_| {}).is_err());
-        assert_eq!(store.load(&a), Some(framed), "and touched nothing");
+        assert_eq!(store.load(&a), Some(framed.clone()), "and touched nothing");
 
         let mut look = StoredLook {
             grade: brighter().grade,
@@ -1104,6 +1107,63 @@ mod tests {
         assert_eq!(store.load(&a), None);
         let (lines, _) = go(&request(Mode::HasEdits, &[&a, &b]), &store);
         assert!(lines.iter().all(|l| l.render(&Mode::HasEdits).is_none()));
+    }
+
+    /// An entry that holds only annotations is an edit: `--has-edits` names
+    /// the file, and `--export` bakes the marks into the picture. A clip's
+    /// entry with only a trim is an edit too, and still not a still to
+    /// export.
+    #[test]
+    fn an_entry_of_marks_alone_is_an_edit_and_exports_with_them() {
+        use crate::edit::{Annot, AnnotOp};
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path().join("store"));
+        let source = dir.path().join("plain.png");
+        image::RgbaImage::from_pixel(40, 30, image::Rgba([20, 20, 20, 255]))
+            .save(&source)
+            .unwrap();
+        let marked = StoredEdit {
+            annots: vec![Annot::always(AnnotOp::Highlight {
+                rect: Rect::from_corners(Point::new(0.0, 0.0), Point::new(40.0, 30.0)),
+                color: [255, 255, 255, 255],
+                angle: 0.0,
+            })],
+            ..StoredEdit::default()
+        }
+        .on(SourceKind::Srgb, Some((40, 30)));
+        store.save(&source, &marked).unwrap();
+        let clip = dir.path().join("clip.mp4");
+        std::fs::write(&clip, b"not really a clip").unwrap();
+        let trimmed = StoredEdit {
+            trim: Some((0, 1_000_000)),
+            ..StoredEdit::default()
+        };
+        store.save(&clip, &trimmed).unwrap();
+
+        let (lines, _) = go(&request(Mode::HasEdits, &[&source, &clip]), &store);
+        let mut printed: Vec<String> = lines
+            .iter()
+            .filter_map(|l| l.render(&Mode::HasEdits))
+            .collect();
+        printed.sort();
+        let mut want = vec![
+            source.to_string_lossy().into_owned(),
+            clip.to_string_lossy().into_owned(),
+        ];
+        want.sort();
+        assert_eq!(printed, want);
+
+        let out = dir.path().join("out");
+        let (lines, _) = go(&request(export_mode(Some(&out)), &[&source]), &store);
+        let Outcome::Ok(Some(dest)) = &lines[0].outcome else {
+            panic!("{lines:?}");
+        };
+        assert!(
+            mean(dest) > mean(&source) + 20.0,
+            "the highlight is in the pixels"
+        );
+        let (lines, _) = go(&request(export_mode(Some(&out)), &[&clip]), &store);
+        assert!(matches!(lines[0].outcome, Outcome::Skip(_)), "{lines:?}");
     }
 
     /// Real photographs from `DLV_RAW_DIR`: the first four CR2s there are
