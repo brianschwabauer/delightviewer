@@ -30,7 +30,7 @@
 //!    **command**, which is the finest thing a G-code file has (a clip's frame),
 //!    and `PgUp`/`PgDn` move by one **layer**, which is the unit a print is
 //!    discussed in — and is the PDF's page grammar on the one other file that
-//!    has a stack of numbered things in it. `J`/`L` keep their role as the
+//!    has a stack of numbered things in it. `<`/`>` keep their role as the
 //!    coarse skip and move **ten layers**, which is a clip's ±10 s: far enough
 //!    to be somewhere else, near enough to still be reading the same print.
 //! 3. **`[` and `]` are the ends of the print**, as they are the ends of a clip.
@@ -52,7 +52,7 @@ use crate::playback::{TransportState, SHUTTLE_MAX, STRIP_LINGER};
 /// a time, short enough that you would sit through it twice.
 const TARGET_PLAY_S: f64 = 20.0;
 
-/// The coarse skip, in layers — what `J`/`L` move by (see the module note).
+/// The coarse skip, in layers — what `<`/`>` move by (see the module note).
 pub const SKIP_LAYERS: i64 = 10;
 
 /// The transport over one open toolpath.
@@ -286,7 +286,7 @@ impl PrintTransport {
         };
     }
 
-    /// `PgUp` / `PgDn`, and `J` / `L` at ten of them — one layer of the print.
+    /// `PgUp` / `PgDn`, and `<` / `>` at ten of them — one layer of the print.
     ///
     /// It lands on the **start** of a layer, which is the only position on it a
     /// person means: "show me layer 12" is a request to see it printed, not to
@@ -582,7 +582,7 @@ mod tests {
         assert_eq!(t.position_us, t.duration_us);
     }
 
-    /// `PgUp`/`PgDn` walk layers and land on the start of one; `J`/`L` do the
+    /// `PgUp`/`PgDn` walk layers and land on the start of one; `<`/`>` do the
     /// same ten at a time.
     #[test]
     fn a_layer_step_lands_on_the_start_of_a_layer() {

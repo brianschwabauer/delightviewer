@@ -205,7 +205,7 @@ batch (no window; the mode is the first argument; folders are not walked):
                 bake each still's stored edit into a JPEG (quality 90 unless
                 told), EXIF carried, under the name s would use — <name>-vN.jpg
                 beside the source, or in <dir> (made if missing) against the
-                names already there. A RAW is developed with its edit or
+                names already there. A CR2 is developed with its edit or
                 without one; any other still with no edit is skipped. Nothing
                 is ever written over. A few files at a time.
   delightviewer --paste-look <file>...
@@ -231,31 +231,44 @@ options:
 
 keys:
   ?             show the full keymap
-  o             open a file — the desktop's own chooser
-  q, Esc        quit
+  o             open another file — the desktop's own chooser
+  q, Esc        quit (Esc first puts away whatever is on top)
+  f             fullscreen
   ←/→, Home/End previous / next file, first / last
-  PgUp/PgDn     back / forward 10 files
-  ↑/↓           volume — in edit mode, the clip's own gain
-  =/-, z, 1, 2  zoom, fit to window, 100%, 200%
+  PgUp/PgDn     back / forward 10 files (a PDF: a page · a print: a layer)
+  ↑/↓           volume — in edit mode, the clip's own gain; a PDF: pages
+  =/-, z, 1-4   zoom, fit to window, 100% to 400%
                 (0 also fits — until something is edited, when it resets)
   k, Space      play / pause · j / l shuttle · , / . frame step
-  [ / ]         jump to the previous / next mark (in, out, cut edges)
-  i             info bar — name, format, size and dates along the top
+                < / > skip 10 s · m mute · L loop
+                (Space on a transparent still cycles the background, on a
+                model the wireframe)
+  [ / ]         previous / next chapter; in edit mode, the previous / next
+                mark (in, out, cut edges)
+  i / I         info bar (name, format, size, dates) · every detail
+  w / W         a model's section plane x/y/z/off · flip the cut
   y / Y         copy image / copy path
-  o             open another file (the desktop's own chooser)
   d / u         trash / undo · D delete permanently
                 (Del and Ctrl+Del do the same two things)
   r / R         rename · rename from scratch (keeps the extension)
+  /, Ctrl+f     find in a PDF · Ctrl+a / Ctrl+c select the page / copy
+  Ctrl+p        print
+  Ctrl+Shift+c  copy the look (grade and finish) · Ctrl+Shift+v paste it
   Tab, a b e …  edit mode — Tab toggles it, and any tool key enters it:
                 v pan · a arrow · c crop · x pixelate · g grade
+                n signature (N adopts a new one)
                 b e h p t box/ellipse/highlight/pen/text — one toolbar
                 slot, wearing the last one used (hold it for the list)
                 1-9 color · +/- stroke size · 0 reset all edits
-                u / Ctrl+r undo / redo
-                video: i/o trim in/out · X cut range
-                s save -vN · S save as… (format, quality, name, audio,
-                keyframe copy) · Alt+s save this frame · Alt+S save
-                frame as… · Ctrl+s overwrite in place
+                u / U undo / redo · r / R rotate · H / V flip
+                video: i/o trim in/out · ; / ' start / end a cut
+  s …           save: s s a new version (-vN) · s p/j/a/w/g/m/d/v export
+                PNG/JPEG/AVIF/WebP or WebM/GIF/MP4/PDF/SVG · s f this frame
+                · s y clipboard · s . repeat · s o save and show it
+                (a capital second letter opens that save's settings)
+                S save as… (format, quality, name, audio, keyframe copy)
+                · Alt+s save this frame · Alt+S save frame as…
+                Ctrl+s overwrite in place
 ";
 
 fn main() {

@@ -1,5 +1,5 @@
 //! Keymap engine (§3, §5): one table of `(context, chord-sequence) → Command`,
-//! most-specific-context-wins, chord prefixes (`gg`/`G`), transport keys
+//! most-specific-context-wins, chord prefixes (`s s`), transport keys
 //! `j k l [ ]` hard-reserved, and user overrides from
 //! `~/.config/delightviewer/keymap.toml`.
 //!
@@ -1106,8 +1106,8 @@ impl Keymap {
         reg(Pdf, vec![Chord::plain(Key::ArrowDown)], Command::PageDown);
         reg(Pdf, vec![Chord::plain(Key::PageUp)], Command::PageUp);
         reg(Pdf, vec![Chord::plain(Key::PageDown)], Command::PageDown);
-        // Home/End are the document's ends here, where `gg`/`G` are the
-        // folder's — the same distinction every document reader makes.
+        // Home/End are the document's ends here; in the plain view they are
+        // the folder's — the same distinction every document reader makes.
         reg(Pdf, vec![Chord::plain(Key::Home)], Command::PageFirst);
         reg(Pdf, vec![Chord::plain(Key::End)], Command::PageLast);
         // The text layer: find, and the selection's own copy and select-all.

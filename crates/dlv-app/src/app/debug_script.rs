@@ -17,7 +17,7 @@ pub(super) enum Step {
     /// A command, plus the text a step may carry (`rename=new.png`,
     /// `text=hello`, `export=avif`) for the commands that open a field.
     Cmd(Command, Option<String>),
-    /// `drag=x1,y1,x2,y2` in window points.
+    /// `drag=x1:y1:x2:y2` in window points.
     Drag(egui::Pos2, egui::Pos2),
     /// `handdrag=x1:y1:x2:y2` — the same four numbers, delivered as a **real
     /// pointer** (2026-08-08).
@@ -225,7 +225,7 @@ impl DebugScript {
                 let hand = canonical == "handdrag";
                 match parse_drag(arg.as_deref(), hand) {
                     Some(step) => steps.push(step),
-                    None => log::warn!("DLV_DEBUG_CMDS: {canonical} wants x1,y1,x2,y2"),
+                    None => log::warn!("DLV_DEBUG_CMDS: {canonical} wants x1:y1:x2:y2"),
                 }
                 continue;
             }
