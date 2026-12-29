@@ -91,6 +91,11 @@ pub trait VectorDoc {
     fn text(&self, _page: usize) -> crate::text::TextLayer {
         crate::text::TextLayer::default()
     }
+
+    /// Whether this open needed a password. Only a PDF ever does.
+    fn needs_password(&self) -> bool {
+        false
+    }
 }
 
 /// §4.4's density ceiling. Four times the fitted size is already a 3500×2400
@@ -180,6 +185,9 @@ pub struct VectorInfo {
     /// (§6 M12) — an SVG's `viewBox`. `None` for a PDF, whose points *are* the
     /// space.
     pub view_box: Option<crate::edit::Rect>,
+    /// The open that read this needed a password. Such a document is never
+    /// edited: a save would write it out without its encryption.
+    pub protected: bool,
 }
 
 impl VectorInfo {
@@ -225,6 +233,7 @@ pub fn info(doc: &dyn VectorDoc, kind: DocKind) -> VectorInfo {
         fields: doc.fields(),
         links: doc.links(),
         view_box: doc.view_box(),
+        protected: doc.needs_password(),
     }
 }
 
@@ -401,6 +410,7 @@ mod tests {
             fields: Vec::new(),
             links: Vec::new(),
             view_box: None,
+            protected: false,
         };
         assert_eq!(info.page_count(), 1);
         assert_eq!(info.page_size(0), (100.0, 200.0));

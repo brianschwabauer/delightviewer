@@ -455,14 +455,14 @@ pub fn draw_position(painter: &Painter, area: Rect, index: usize, total: usize, 
 /// — and one slot with two numbers taking turns in it is a slot you have to
 /// read before you know which fact you are looking at.
 ///
-/// `under_bar` drops it below the info bar, which owns the whole top strip
-/// while it is up: this is the one fact the bar does not carry itself, so
-/// unlike the position it cannot simply stand down for it.
-pub fn draw_zoom(painter: &Painter, area: Rect, percent: u32, alpha: f32, under_bar: bool) {
+/// `top` is its top edge: [`zoom_top`] in its own corner, which drops it
+/// below the info bar, since the bar owns the whole top strip while it is up
+/// and this is the one fact the bar does not carry itself. The app moves it
+/// under the find card while that card holds the corner.
+pub fn draw_zoom(painter: &Painter, area: Rect, percent: u32, alpha: f32, top: f32) {
     if alpha <= 0.01 {
         return;
     }
-    let top = area.top() + MARGIN + if under_bar { HEIGHT } else { 0.0 };
     let at = egui::pos2(area.right() - MARGIN, top);
     transient(
         painter,
@@ -471,6 +471,12 @@ pub fn draw_zoom(painter: &Painter, area: Rect, percent: u32, alpha: f32, under_
         &format!("{percent}%"),
         alpha,
     );
+}
+
+/// The zoom readout's top edge in its own corner: under the bar when the bar
+/// is up.
+pub fn zoom_top(area: Rect, under_bar: bool) -> f32 {
+    area.top() + MARGIN + if under_bar { HEIGHT } else { 0.0 }
 }
 
 /// One transient number, in the bar's type with a shadow under it.
@@ -690,7 +696,13 @@ mod tests {
             for alpha in [0.0, 0.01, 0.5, 1.0, 2.0] {
                 draw_position(ui.painter(), area(), 2, 42, alpha);
                 for under_bar in [false, true] {
-                    draw_zoom(ui.painter(), area(), 240, alpha, under_bar);
+                    draw_zoom(
+                        ui.painter(),
+                        area(),
+                        240,
+                        alpha,
+                        zoom_top(area(), under_bar),
+                    );
                 }
             }
         });

@@ -116,7 +116,7 @@ pub fn read(document: &PdfDocument) -> Vec<Link> {
         }
         // Page points, y-down from the top-left of the box the viewer is
         // looking through — the frame every rectangle in this crate is in.
-        let frame = crate::pdfsave::frame_of(&page);
+        let frame = crate::pdfsave::shown_of(&page);
         for index in 0..annot_count {
             let Ok(annot) = annots.get(index) else {
                 continue;
@@ -152,8 +152,8 @@ pub fn read(document: &PdfDocument) -> Vec<Link> {
                 }
             }
             let Ok(bounds) = annot.bounds() else { continue };
-            let top_left = frame.to_viewer(bounds.left().value, bounds.top().value);
-            let bottom_right = frame.to_viewer(bounds.right().value, bounds.bottom().value);
+            let top_left = frame.point(bounds.left().value, bounds.top().value);
+            let bottom_right = frame.point(bounds.right().value, bounds.bottom().value);
             out.push(Link {
                 page: page_index as usize,
                 index,

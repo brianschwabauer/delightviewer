@@ -846,6 +846,8 @@ pub struct App {
     find: Option<text::Find>,
     /// The card a protected PDF asks for its password with.
     password: Option<ui::password::Card>,
+    /// A password try waiting for its answer.
+    unlocking: Option<text::Unlock>,
 
     /// Deadline for the next scheduled repaint (repaint-on-event policy).
     repaint_at: Option<Instant>,
@@ -1045,6 +1047,7 @@ impl App {
             page_text: Default::default(),
             find: None,
             password: None,
+            unlocking: None,
             toasts: ui::toast::Toasts::new(),
             meta: None,
             meta_reader: None,
@@ -1290,7 +1293,9 @@ impl App {
                     }
                 }
                 Msg::Loaded(path, doc) => {
-                    if path == current {
+                    // A try whose card was closed: dropped, nothing changes.
+                    let canceled = self.unlocked(&path);
+                    if path == current && !canceled {
                         // A protected PDF that opened: its card has done its
                         // job.
                         if self.password.as_ref().is_some_and(|c| c.path == path) {
@@ -1477,14 +1482,19 @@ impl App {
                         }
                         self.error = Some(dlv_doc::DocError::Password.to_string());
                         self.locked(path);
+                    } else {
+                        self.try_answered(&path);
                     }
                 }
                 Msg::Text { path, page, layer } => {
                     self.text_arrived(&path, page, layer);
                 }
                 Msg::Found(found) => self.found(found),
+                Msg::SearchDone { path, seq } => self.search_done(&path, seq),
                 Msg::Failed(path, e) => {
                     log::warn!("{}: {e}", path.display());
+                    // A password try that failed for another reason ends.
+                    let canceled = self.unlock_failed(&path);
                     // A page render that failed is a render the view is still
                     // waiting for, and it waits for exactly one at a time: left
                     // set, it takes zoom and page navigation down with it for
@@ -1499,7 +1509,9 @@ impl App {
                         if self.reloading.as_ref() == Some(&path) {
                             self.drop_reloaded_picture();
                         }
-                        self.error = Some(e);
+                        if !canceled {
+                            self.error = Some(e);
+                        }
                     }
                 }
             }
@@ -3386,7 +3398,7 @@ impl App {
                 // A PDF opened with a password is read and printed, not
                 // changed: its edits would have to be saved into an
                 // encrypted file this app cannot write.
-                DocKind::Pdf if self.library.is_protected(&path) => Some(text::PROTECTED),
+                DocKind::Pdf if info.protected => Some(text::PROTECTED),
                 DocKind::Pdf => None,
                 DocKind::Svg if is_compressed_svg(&path) => {
                     Some(dlv_doc::svgsave::COMPRESSED_REFUSAL)
@@ -3593,9 +3605,7 @@ impl App {
             // A PDF and an SVG both keep the mode; a **compressed** drawing
             // ends it, rather than letting edit mode follow you into a file
             // that cannot take a mark.
-            Some(Doc::Vector(info))
-                if info.kind == DocKind::Pdf && self.library.is_protected(&path) =>
-            {
+            Some(Doc::Vector(info)) if info.kind == DocKind::Pdf && info.protected => {
                 self.leave_edit();
                 self.toasts.notify(text::PROTECTED.to_string(), false);
                 return;
@@ -8324,12 +8334,19 @@ impl App {
         // The page number claims its own press before anything else can read
         // it as a swipe (§6 M7) — a drag on it turns pages and nothing else.
         // The find card first: a press on it is never a pan or a selection.
-        let finding = to_view && self.find_pointer(area, &input);
-        let paging = to_view && !finding && self.page_pointer(area, &input, scripted);
+        // A selection drag owns the pointer until it is released: crossing
+        // the find card, a field or a link it passes over nothing.
+        let selecting = to_view && self.page_text.select.pressing();
+        let finding = to_view && !selecting && self.find_pointer(area, &input);
+        let paging = to_view && !selecting && !finding && self.page_pointer(area, &input, scripted);
         // Then the document's own form fields (§6 M8). A press on one is *not*
         // claimed — see `form_pointer`: a drag is a pan wherever it starts, and
         // what makes a click a fill is that it did not travel.
-        let filling = to_view && !paging && !finding && self.form_pointer(area, &input, scripted);
+        let filling = to_view
+            && !selecting
+            && !paging
+            && !finding
+            && self.form_pointer(area, &input, scripted);
         // Then the document's own links, on the same terms and **after** the
         // fields: where a link and a field overlap the field is the one that
         // can be answered, and a click that filled a box and followed a link
@@ -8339,8 +8356,13 @@ impl App {
         // out, so the link layer is still entered and still puts its own hover
         // down — a hint left glowing under an open combo list is a hint for a
         // link nothing can reach.
-        let linking =
-            to_view && self.link_pointer(area, &input, scripted, finding || paging || filling);
+        let linking = to_view
+            && self.link_pointer(
+                area,
+                &input,
+                scripted,
+                selecting || finding || paging || filling,
+            );
         // Then the text: a press on a character selects, a press anywhere
         // else is left to the pan and the swipe. After the links, so a click
         // on a link still follows it.
@@ -9960,7 +9982,8 @@ impl App {
         if let (Some((percent, _)), Some(at)) = (self.zoom_readout, self.zoom_shown_at) {
             let left = ZOOM_LINGER.saturating_sub(now.saturating_duration_since(at));
             let alpha = (left.as_secs_f32() / POSITION_FADE.as_secs_f32()).clamp(0.0, 1.0);
-            ui::info::draw_zoom(&painter, area, percent, alpha, bar_up);
+            let top = self.zoom_top(&painter, area, bar_up);
+            ui::info::draw_zoom(&painter, area, percent, alpha, top);
         }
         // The page number, which is a **control** (§6 M7): drag it to turn
         // pages, click it to type one. In view mode as much as in edit mode —

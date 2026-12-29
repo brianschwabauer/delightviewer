@@ -27,8 +27,9 @@
 //! paths, text and a redaction's mosaic as page content objects, a CropBox for
 //! the crop — which is the one save in this crate that has no pixels of its own
 //! to bake. Its annotations are in **page points**, y-down like everything else
-//! the viewer draws, and `pdfsave::Frame` is the only place that meets
-//! pdfium's y-up page space.
+//! the viewer draws, on the page as shown, and `pdfsave::Frame` with
+//! `pdfsave::Shown` (its `/Rotate`) is the only place that meets pdfium's
+//! y-up page space.
 //!
 //! M12 added [`svgsave`]: an [`edit::EditDoc`] spliced into an SVG's **own
 //! text** as one `<g id="delightviewer-annotations">` before the closing tag,

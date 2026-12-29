@@ -169,6 +169,9 @@ pub struct PdfDoc {
     /// Page sizes in points, read once at open: the app needs them to lay a
     /// page out before it has any pixels, and pdfium charges for each lookup.
     sizes: Vec<(f32, f32)>,
+    /// Whether this open needed the password: false for a file that opens
+    /// without one, whatever was passed in.
+    needs_password: bool,
 }
 
 impl PdfDoc {
@@ -177,9 +180,7 @@ impl PdfDoc {
     pub fn open(path: &Path, password: Option<&str>) -> Result<PdfDoc> {
         let pdfium = pdfium()?;
         let _guard = lock();
-        let document = pdfium
-            .load_pdf_from_file(path, password)
-            .map_err(open_error)?;
+        let (document, needs_password) = load(pdfium, path, password)?;
         let sizes = {
             let pages = document.pages();
             (0..pages.len())
@@ -190,8 +191,36 @@ impl PdfDoc {
         Ok(PdfDoc {
             document: Some(document),
             sizes,
+            needs_password,
         })
     }
+}
+
+/// Load `path`, using `password` only if the file will not open without it.
+/// The flag says whether it was needed. The caller holds [`lock`].
+///
+/// A password with a NUL byte in it is a wrong password: pdfium takes a C
+/// string, and its bindings would panic with the password's bytes in the
+/// message.
+pub(crate) fn load(
+    pdfium: &'static Pdfium,
+    path: &Path,
+    password: Option<&str>,
+) -> Result<(PdfDocument<'static>, bool)> {
+    let refused = match pdfium.load_pdf_from_file(path, None) {
+        Ok(document) => return Ok((document, false)),
+        Err(e) => open_error(e),
+    };
+    let Some(password) = password.filter(|_| matches!(refused, DocError::Password)) else {
+        return Err(refused);
+    };
+    if password.contains('\0') {
+        return Err(DocError::Password);
+    }
+    let document = pdfium
+        .load_pdf_from_file(path, Some(password))
+        .map_err(open_error)?;
+    Ok((document, true))
 }
 
 /// What a failed open says. A password problem has its own variant, so the app
@@ -219,6 +248,10 @@ impl VectorDoc for PdfDoc {
 
     fn page_size(&self, page: usize) -> Option<(f32, f32)> {
         self.sizes.get(page).copied()
+    }
+
+    fn needs_password(&self) -> bool {
+        self.needs_password
     }
 
     /// The form's fields, read once per open and carried across on the
@@ -338,12 +371,91 @@ mod tests {
         assert_eq!(wrong.to_string(), "This PDF needs a password");
         assert!(!format!("{wrong:?}").contains("guess"));
 
+        // A NUL byte cannot reach pdfium, whose bindings would panic with the
+        // password in the message: it is a wrong password like any other.
+        let nul = PdfDoc::open(&path, Some("deli\0ght"))
+            .err()
+            .expect("opened with a NUL in the password");
+        assert!(matches!(nul, DocError::Password), "{nul:?}");
+        assert!(!format!("{nul:?} {nul}").contains("deli"));
+        let printed = crate::printpdf::write(
+            &path,
+            Some("deli\0ght"),
+            &tempfile::tempdir()
+                .expect("tempdir")
+                .path()
+                .join("print.pdf"),
+            None,
+            crate::printpdf::Raster {
+                dpi: 72.0,
+                gray: false,
+            },
+            &|| false,
+        );
+        assert!(matches!(printed, Err(DocError::Password)), "{printed:?}");
+
+        // Whether the password was needed comes from the open: a file that
+        // opens without one is not protected, whatever was passed.
+        let plain = PdfDoc::open(&path.with_file_name("zc-links-2p.pdf"), Some("delight"))
+            .expect("a plain file with a password");
+        assert!(!plain.needs_password());
+        drop(plain);
         let doc = PdfDoc::open(&path, Some("delight")).expect("the right password");
+        assert!(doc.needs_password());
+        assert!(crate::vector::info(&doc, crate::DocKind::Pdf).protected);
         assert_eq!(doc.page_count(), 2);
         let first = doc.text(0);
         assert!(first.text(0..first.len()).contains("Follow me"));
         assert_eq!(doc.text(1).find("here you are").len(), 1);
         assert!(!doc.links().is_empty(), "links survive the encryption");
         assert!(doc.render(0, 100, 130).is_ok());
+
+        // A page saved as a picture opens the file with the same password;
+        // without it, or with a wrong one, the export says only that one is
+        // needed and writes nothing.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dest = dir.path().join("page.png");
+        let export = |password: Option<&str>| {
+            crate::pdfsave::export_pages(
+                &path,
+                password,
+                &crate::edit::EditDoc::default(),
+                &[0],
+                72,
+                crate::save::Format::Png,
+                std::slice::from_ref(&dest),
+                &mut |_| true,
+            )
+        };
+        let refused = export(None).expect_err("exported without a password");
+        assert!(matches!(refused, DocError::Password), "{refused:?}");
+        let refused = export(Some("deli\0ght")).expect_err("exported with a NUL");
+        assert!(matches!(refused, DocError::Password), "{refused:?}");
+        let refused = export(Some("guess")).expect_err("exported with a wrong one");
+        assert_eq!(refused.to_string(), "This PDF needs a password");
+        assert!(!format!("{refused:?}").contains("guess"));
+        assert!(!dest.exists(), "a refused export wrote a file");
+        export(Some("delight")).expect("export with the right password");
+        let saved = image::open(&dest).expect("open the page").to_rgba8();
+        // It is the page: the same pixels the viewer draws at that size.
+        let shown = doc
+            .render(0, saved.width(), saved.height())
+            .expect("render the page");
+        assert_eq!((shown.width, shown.height), saved.dimensions());
+        let diff: u64 = saved
+            .as_raw()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(shown.rgba.as_chunks::<4>().0)
+            .map(|(a, b)| (0..3).map(|i| a[i].abs_diff(b[i]) as u64).sum::<u64>())
+            .sum();
+        let mean = diff as f64 / (saved.width() as f64 * saved.height() as f64 * 3.0);
+        assert!(
+            mean < 2.0,
+            "the exported page differs from the render: {mean}"
+        );
+        let ink = saved.pixels().filter(|p| p.0[0] < 100).count();
+        assert!(ink > 50, "the exported page has no text on it");
     }
 }

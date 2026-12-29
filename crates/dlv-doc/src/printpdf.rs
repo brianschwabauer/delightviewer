@@ -125,9 +125,7 @@ impl Source {
     fn open(path: &Path, password: Option<&str>) -> Result<Source> {
         let pdfium = pdfium()?;
         let _guard = lock();
-        let document = pdfium
-            .load_pdf_from_file(path, password)
-            .map_err(crate::vector::pdf::open_error)?;
+        let (document, _) = crate::vector::pdf::load(pdfium, path, password)?;
         let count = usize::try_from(document.pages().len()).unwrap_or(0);
         Ok(Source {
             document: Some(document),

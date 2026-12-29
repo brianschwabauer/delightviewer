@@ -618,6 +618,7 @@ mod tests {
                 fields: Vec::new(),
                 links: Vec::new(),
                 view_box: None,
+                protected: false,
             },
         )
     }

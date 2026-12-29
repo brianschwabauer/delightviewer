@@ -16,7 +16,7 @@ use dlv_doc::text::TextLayer;
 use dlv_doc::DocKind;
 
 use crate::gesture;
-use crate::state::Found;
+use crate::state::{Doc, Found};
 use crate::ui;
 
 use super::App;
@@ -35,6 +35,13 @@ const MULTI_CLICK_SLOP: f32 = 32.0;
 const SELECT_THRESHOLD: f32 = 3.0;
 /// How long typing pauses before the search runs.
 pub(super) const FIND_PAUSE: Duration = Duration::from_millis(150);
+
+/// A password try in flight: the file it is for, and whether its card was
+/// closed before the answer came.
+pub(super) struct Unlock {
+    path: PathBuf,
+    canceled: bool,
+}
 
 /// What a press on text grows the selection by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -278,9 +285,8 @@ pub(super) struct Find {
     seq: u64,
     /// Matches by page, each one box per line it covers. Only pages with any.
     pages: BTreeMap<usize, Vec<Vec<Rect>>>,
-    /// Pages that have answered.
-    answered: usize,
-    page_count: usize,
+    /// The worker said the search is over.
+    ended: bool,
     /// Did any page that answered have text?
     any_text: bool,
     /// The match Enter last went to: page, and index on it.
@@ -295,7 +301,7 @@ pub(super) struct Find {
 }
 
 impl Find {
-    fn new(page_count: usize) -> Find {
+    fn new() -> Find {
         Find {
             query: String::new(),
             fresh: true,
@@ -305,8 +311,7 @@ impl Find {
             searched: None,
             seq: 0,
             pages: BTreeMap::new(),
-            answered: 0,
-            page_count,
+            ended: false,
             any_text: false,
             current: None,
             step: None,
@@ -322,7 +327,7 @@ impl Find {
     }
 
     fn done(&self) -> bool {
-        self.searched.is_some() && self.answered >= self.page_count
+        self.searched.is_some() && self.ended
     }
 
     /// Matches per page.
@@ -452,9 +457,13 @@ impl App {
                 .is_some_and(|v| v.info.kind == DocKind::Pdf)
     }
 
-    /// Was the file on screen opened with a password?
+    /// Did the open of the document on screen need a password?
     pub(super) fn is_protected(&self) -> bool {
-        self.has_file() && self.library.is_protected(&self.path())
+        self.has_file()
+            && matches!(
+                self.library.get(&self.path()),
+                Some(Doc::Vector(info)) if info.protected
+            )
     }
 
     /// Refuse an edit on a protected PDF: the toast, and true.
@@ -479,7 +488,11 @@ impl App {
             if self.page_text.path.is_some() {
                 self.page_text.forget();
             }
-            self.close_find();
+            // Between one PDF and the next (an overwrite, the arrows) the
+            // card waits for the document; anything else closes it.
+            if !self.pdf_coming() {
+                self.close_find();
+            }
             return;
         };
         if self.edit_mode {
@@ -487,9 +500,12 @@ impl App {
             self.close_find();
             return;
         }
+        // Another document, or the same one read again: its text is new,
+        // and a search that was up runs again on it.
         if self.page_text.path.as_deref() != Some(path.as_path()) {
             self.page_text.forget();
             self.page_text.path = Some(path.clone());
+            self.restart_find(input.now);
         }
         if self.page_text.page != Some(page) {
             self.page_text.select.clear();
@@ -514,19 +530,32 @@ impl App {
         state.layers.truncate(LAYERS_KEPT);
     }
 
-    /// The document was read again in place: its text and the selection go,
-    /// and a search that was up runs again on the new bytes.
+    /// The document was read again in place: its text and the selection go.
+    /// The next tick sees a new document and runs a search that was up again.
     pub(super) fn text_reloaded(&mut self) {
         self.page_text.forget();
-        if let Some(find) = &mut self.find {
-            find.seen.clear();
-            find.typed_at = Some(Instant::now() - FIND_PAUSE);
+    }
+
+    /// Is a PDF on its way for the file on screen: loading, or loaded and
+    /// not yet taken up?
+    fn pdf_coming(&self) -> bool {
+        if !self.has_file() || self.error.is_some() {
+            return false;
+        }
+        match self.library.get(&self.path()) {
+            None => true,
+            Some(Doc::Vector(info)) => info.kind == DocKind::Pdf,
+            Some(_) => false,
         }
     }
 
     /// The text layer's share of the pointer: the I-beam over text, and a
     /// press on it selecting. A press anywhere else is left to the layers
     /// below. True while it holds a press.
+    ///
+    /// A press that started on text owns the pointer until it comes up,
+    /// whatever it is dragged across: the frame keeps every other layer out
+    /// while [`Selector::pressing`] holds.
     pub(super) fn text_pointer(
         &mut self,
         area: egui::Rect,
@@ -535,11 +564,13 @@ impl App {
         taken: bool,
     ) -> bool {
         self.page_text.hot = false;
-        if taken
+        let held = self.page_text.select.pressing();
+        if (taken && !held)
             || !self.reading_pdf()
-            || self.field_choices.is_some()
-            || self.field_hot.is_some()
-            || self.field_entry.is_some()
+            || (!held
+                && (self.field_choices.is_some()
+                    || self.field_hot.is_some()
+                    || self.field_entry.is_some()))
         {
             self.page_text.select.abandon();
             return false;
@@ -555,15 +586,21 @@ impl App {
             double: input.pointer_double,
             shift: input.shift,
         });
-        let Some(pos) = pointer.pos else { return false };
-        let Some(mapping) = self.field_mapping(area, input.now) else {
+        // A press whose release was never seen (it came up off the window,
+        // or while a card had the pointer) is over.
+        if held && !pointer.down && !pointer.released {
+            self.page_text.select.abandon();
             return false;
+        }
+        let Some(pos) = pointer.pos else { return held };
+        let Some(mapping) = self.field_mapping(area, input.now) else {
+            return held;
         };
         let Some(page) = self.vector.as_ref().map(|v| v.page) else {
-            return false;
+            return held;
         };
         let Some(layer) = self.page_text.layer(page) else {
-            return false;
+            return held;
         };
         let point = mapping.to_image(pos);
         let select = &mut self.page_text.select;
@@ -662,10 +699,9 @@ impl App {
         if !self.reading_pdf() {
             return;
         }
-        let pages = self.vector.as_ref().map(|v| v.page_count()).unwrap_or(0);
         match &mut self.find {
             Some(find) => find.fresh = true,
-            None => self.find = Some(Find::new(pages)),
+            None => self.find = Some(Find::new()),
         }
     }
 
@@ -693,10 +729,25 @@ impl App {
         if !here {
             return;
         }
-        find.answered += 1;
         find.any_text |= found.has_text;
         if !found.matches.is_empty() {
             find.pages.insert(found.page, found.matches);
+        }
+    }
+
+    /// The worker finished a search, for whatever reason.
+    pub(super) fn search_done(&mut self, path: &Path, seq: u64) {
+        let here = self.vector.as_ref().map(|v| v.path.as_path()) == Some(path);
+        if let Some(find) = self.find.as_mut().filter(|f| f.seq == seq && here) {
+            find.ended = true;
+        }
+    }
+
+    /// Run the current query again, now, against the document as it is.
+    fn restart_find(&mut self, now: Instant) {
+        if let Some(find) = &mut self.find {
+            find.seen = find.query.clone();
+            find.typed_at = Some(now.checked_sub(FIND_PAUSE).unwrap_or(now));
         }
     }
 
@@ -715,11 +766,12 @@ impl App {
             let seq = self.page_text.find_seq;
             find.seq = seq;
             find.pages.clear();
-            find.answered = 0;
+            find.ended = false;
             find.any_text = false;
             find.current = None;
             find.reveal = None;
-            if find.query.is_empty() {
+            // Spaces alone would only find the ones pdfium makes up.
+            if find.query.trim().is_empty() {
                 find.searched = None;
                 self.library.stop_search();
             } else {
@@ -814,6 +866,15 @@ impl App {
             &find.count_label(),
             find.note().is_some(),
         ))
+    }
+
+    /// The zoom readout's top edge: in its corner, or with the find card in
+    /// that corner, under the card with the gap the card keeps to the edge.
+    pub(super) fn zoom_top(&self, painter: &egui::Painter, area: egui::Rect, bar_up: bool) -> f32 {
+        match self.find_layout(painter, area) {
+            Some(layout) => layout.card.bottom() + ui::MARGIN,
+            None => ui::info::zoom_top(area, bar_up),
+        }
     }
 
     /// The card's share of the pointer: its buttons, and every press on it so
@@ -920,8 +981,10 @@ impl App {
     // ── Passwords ───────────────────────────────────────────────────────────
 
     /// A protected PDF did not open: ask for the password, or say the one
-    /// just tried was wrong.
+    /// just tried was wrong. The answer to a try whose card was closed
+    /// changes nothing on screen.
     pub(super) fn locked(&mut self, path: PathBuf) {
+        let answered = self.try_answered(&path);
         match &mut self.password {
             Some(card) if card.path == path => {
                 if card.trying {
@@ -931,7 +994,57 @@ impl App {
                     card.fresh = true;
                 }
             }
+            _ if answered == Some(true) => {}
             _ => self.password = Some(ui::password::Card::new(path)),
+        }
+    }
+
+    /// The try for `path`, if one was in flight, is over: whether its card
+    /// was closed before the answer came.
+    pub(super) fn try_answered(&mut self, path: &Path) -> Option<bool> {
+        let canceled = self
+            .unlocking
+            .as_ref()
+            .filter(|u| u.path == path)
+            .map(|u| u.canceled)?;
+        self.unlocking = None;
+        Some(canceled)
+    }
+
+    /// A protected PDF opened. True when it answers a try whose card was
+    /// closed: the document is dropped and the file stays locked, so the
+    /// screen does not change.
+    pub(super) fn unlocked(&mut self, path: &Path) -> bool {
+        if self.try_answered(path) != Some(true) {
+            return false;
+        }
+        self.library.relock(path);
+        true
+    }
+
+    /// A file failed to open for a reason other than its password. If a try
+    /// was in flight for it, the try is over: its card closes and the
+    /// password it sent is forgotten. True when that try had been canceled,
+    /// so the error is not shown.
+    pub(super) fn unlock_failed(&mut self, path: &Path) -> bool {
+        let Some(canceled) = self.try_answered(path) else {
+            return false;
+        };
+        self.library.forget_password(path);
+        if self.password.as_ref().is_some_and(|c| c.path == path) {
+            self.password = None;
+        }
+        canceled
+    }
+
+    /// Put the card away (Cancel or Esc). A try still in flight is canceled:
+    /// its answer will change nothing on screen.
+    fn close_password(&mut self) {
+        let Some(card) = self.password.take() else {
+            return;
+        };
+        if let Some(u) = self.unlocking.as_mut().filter(|u| u.path == card.path) {
+            u.canceled = true;
         }
     }
 
@@ -941,7 +1054,8 @@ impl App {
             return false;
         }
         let path = self.path();
-        if !self.library.is_locked(&path) {
+        let asking = self.error == Some(dlv_doc::DocError::Password.to_string());
+        if !asking && !self.library.is_locked(&path) {
             return false;
         }
         self.password = Some(ui::password::Card::new(path));
@@ -949,6 +1063,9 @@ impl App {
     }
 
     /// Hand what was typed to the library, which opens the file with it.
+    ///
+    /// A password with a NUL byte in it is wrong without being tried: pdfium
+    /// takes a C string, and it never leaves the card.
     fn submit_password(&mut self) {
         let Some(card) = &mut self.password else {
             return;
@@ -957,9 +1074,18 @@ impl App {
             return;
         }
         let password = std::mem::take(&mut card.text);
+        if password.contains('\0') {
+            card.wrong = true;
+            card.fresh = true;
+            return;
+        }
         card.trying = true;
         card.wrong = false;
         let path = card.path.clone();
+        self.unlocking = Some(Unlock {
+            path: path.clone(),
+            canceled: false,
+        });
         self.library.unlock(&path, password);
     }
 
@@ -1009,7 +1135,7 @@ impl App {
         }
         match action {
             Some(ui::password::Hit::Open) => self.submit_password(),
-            Some(ui::password::Hit::Cancel) => self.password = None,
+            Some(ui::password::Hit::Cancel) => self.close_password(),
             None => {}
         }
         pos.is_some_and(|p| layout.card.contains(p))
@@ -1021,7 +1147,7 @@ impl App {
         };
         match ui::password::draw(ui, area, card) {
             ui::password::Outcome::Pending => {}
-            ui::password::Outcome::Cancel => self.password = None,
+            ui::password::Outcome::Cancel => self.close_password(),
             ui::password::Outcome::Submit => self.submit_password(),
         }
     }
@@ -1031,6 +1157,7 @@ impl App {
 mod tests {
     use super::*;
     use dlv_doc::text::TextChar;
+    use std::sync::Mutex;
 
     /// Lines of 10×12 chars, 20 apart, with pdfium's `\r\n` between them.
     fn layer(lines: &[&str]) -> TextLayer {
@@ -1184,20 +1311,20 @@ mod tests {
 
     #[test]
     fn the_count_reads_total_then_position_and_the_note_waits_for_the_end() {
-        let mut f = Find::new(3);
+        let mut f = Find::new();
         assert_eq!(f.count_label(), "");
         f.searched = Some("fox".into());
         f.pages.insert(0, vec![vec![Rect::default()]; 2]);
-        f.answered = 1;
         f.any_text = true;
         assert_eq!(f.count_label(), "2");
         assert_eq!(f.note(), None, "not finished yet");
         f.pages.insert(2, vec![vec![Rect::default()]; 3]);
         f.current = Some((2, 1));
         assert_eq!(f.count_label(), "4 / 5");
-        let mut none = Find::new(2);
+        let mut none = Find::new();
         none.searched = Some("zebra".into());
-        none.answered = 2;
+        assert_eq!(none.note(), None, "the worker has not said it is over");
+        none.ended = true;
         none.any_text = true;
         assert_eq!(none.note(), Some("No results"));
         none.any_text = false;
@@ -1278,7 +1405,7 @@ mod tests {
             end: 3,
             anchor: 0,
         });
-        app.find = Some(Find::new(3));
+        app.find = Some(Find::new());
         let input = input();
         app.escape(&input);
         assert_eq!(
@@ -1299,7 +1426,7 @@ mod tests {
     #[test]
     fn the_find_field_swallows_every_key_while_it_has_focus() {
         let mut app = App::new(None, crate::state::Library::start(None, None), launch());
-        let mut find = Find::new(3);
+        let mut find = Find::new();
         find.focused = true;
         app.find = Some(find);
         assert_eq!(app.key_taker(), Some(super::super::KeyTaker::Find));
@@ -1472,8 +1599,9 @@ mod tests {
         let card = app.password.as_ref().expect("the card stays up");
         assert!(card.text.is_empty(), "the field is cleared");
         assert!(!card.trying);
-        assert!(
-            !app.library.is_protected(&path),
+        assert_eq!(
+            app.library.password(&path),
+            None,
             "a wrong password is not kept"
         );
         let shown = [
@@ -1543,6 +1671,320 @@ mod tests {
         {
             assert!(!s.contains(right), "the password is in {s:?}");
         }
+    }
+
+    /// Every log line written while the capture is installed. The logger is
+    /// the process's; other tests' lines land here too, which only makes
+    /// the check stricter.
+    fn logged() -> &'static Mutex<Vec<String>> {
+        static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        struct Capture;
+        impl log::Log for Capture {
+            fn enabled(&self, _: &log::Metadata) -> bool {
+                true
+            }
+            fn log(&self, record: &log::Record) {
+                LINES
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(record.args().to_string());
+            }
+            fn flush(&self) {}
+        }
+        static INSTALLED: std::sync::Once = std::sync::Once::new();
+        INSTALLED.call_once(|| {
+            if log::set_boxed_logger(Box::new(Capture)).is_ok() {
+                log::set_max_level(log::LevelFilter::Trace);
+            }
+        });
+        &LINES
+    }
+
+    /// Poll the workers for `ms` milliseconds, to let anything late arrive.
+    fn settle(app: &mut App, ms: u64) {
+        let end = Instant::now() + Duration::from_millis(ms);
+        while Instant::now() < end {
+            app.poll_workers();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// `name` from the fixtures, copied into `dir` as `as_name`.
+    fn copy_fixture(dir: &Path, name: &str, as_name: &str) -> PathBuf {
+        let to = dir.join(as_name);
+        std::fs::copy(fixture(name), &to).expect("copy the fixture");
+        to
+    }
+
+    /// A password with a NUL byte in it is wrong without being tried: it is
+    /// not remembered, no open is asked for, and nothing the app shows or
+    /// logs carries it.
+    #[test]
+    fn a_password_with_a_nul_never_reaches_the_worker() {
+        let lines = logged();
+        let path = fixture("zs-locked-2p.pdf");
+        let mut app = app_on(&path);
+        until(&mut app, "the password card", |app| app.password.is_some());
+        let secret = "deli\0ght-nul-secret";
+        if let Some(card) = &mut app.password {
+            card.text = secret.into();
+        }
+        app.submit_password();
+        let card = app.password.as_ref().expect("the card stays up");
+        assert!(card.wrong, "the card says the password is wrong");
+        assert!(!card.trying, "nothing is in flight");
+        assert!(card.text.is_empty());
+        assert!(app.unlocking.is_none());
+        assert_eq!(app.library.password(&path), None, "never remembered");
+        assert!(app.library.is_locked(&path), "no open was asked for");
+        settle(&mut app, 300);
+        assert!(app.library.is_locked(&path));
+        assert!(app.password.as_ref().is_some_and(|c| c.wrong));
+        let shown = [
+            app.error.clone(),
+            app.library.error(&path).map(str::to_string),
+            app.toasts.message().map(str::to_string),
+        ];
+        let lines = lines.lock().unwrap_or_else(|e| e.into_inner());
+        for s in shown.iter().flatten().chain(lines.iter()) {
+            assert!(!s.contains("nul-secret"), "the password is in {s:?}");
+        }
+    }
+
+    /// Every answer ends a try. A failure that is not about the password
+    /// closes the card, forgets the password and shows the error; after
+    /// Cancel a late answer, wrong or right, changes nothing on screen, and
+    /// Enter on the password view always brings the card back.
+    #[test]
+    fn every_answer_ends_a_password_try() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // The file goes away while the card is up.
+        let path = copy_fixture(dir.path(), "zs-locked-2p.pdf", "gone.pdf");
+        let mut app = app_on(&path);
+        until(&mut app, "the password card", |app| app.password.is_some());
+        std::fs::remove_file(&path).expect("remove");
+        if let Some(card) = &mut app.password {
+            card.text = "delight".into();
+        }
+        app.submit_password();
+        until(&mut app, "the try to end", |app| app.unlocking.is_none());
+        assert!(app.password.is_none(), "the card closed");
+        assert_eq!(
+            app.library.password(&path),
+            None,
+            "the password is forgotten"
+        );
+        let error = app.error.clone().expect("the error is shown");
+        assert_ne!(error, dlv_doc::DocError::Password.to_string());
+        assert!(!error.contains("delight"));
+        drop(app);
+
+        // Cancel while a wrong try is in flight: no fresh card pops up.
+        let path = fixture("zs-locked-2p.pdf");
+        let mut app = app_on(&path);
+        until(&mut app, "the password card", |app| app.password.is_some());
+        if let Some(card) = &mut app.password {
+            card.text = "wrong".into();
+        }
+        app.submit_password();
+        app.close_password();
+        until(&mut app, "the wrong answer", |app| app.unlocking.is_none());
+        settle(&mut app, 100);
+        assert!(app.password.is_none(), "the late answer opened nothing");
+        assert_eq!(app.error, Some(dlv_doc::DocError::Password.to_string()));
+        app.copy_quit();
+        assert!(app.password.is_some(), "Enter asks again");
+
+        // Cancel while the right try is in flight: the document it opened
+        // is dropped and the file stays locked.
+        if let Some(card) = &mut app.password {
+            card.text = "delight".into();
+        }
+        app.submit_password();
+        app.close_password();
+        until(&mut app, "the right answer", |app| app.unlocking.is_none());
+        settle(&mut app, 100);
+        assert!(app.pending_doc.is_none(), "nothing came on screen");
+        assert!(app.password.is_none());
+        assert_eq!(app.error, Some(dlv_doc::DocError::Password.to_string()));
+        assert!(app.library.is_locked(&path));
+        assert_eq!(app.library.password(&path), None);
+        app.copy_quit();
+        assert!(app.password.is_some(), "Enter asks again");
+        if let Some(card) = &mut app.password {
+            card.text = "delight".into();
+        }
+        app.submit_password();
+        until(&mut app, "the document", |app| app.pending_doc.is_some());
+        assert!(app.password.is_none());
+    }
+
+    /// Whether a document is protected comes from the open that read it: the
+    /// same path replaced by a PDF without a password can be edited, and the
+    /// password that is no longer needed is forgotten.
+    #[test]
+    fn protection_comes_from_the_open_not_from_a_remembered_password() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = copy_fixture(dir.path(), "zs-locked-2p.pdf", "doc.pdf");
+        let mut app = app_on(&path);
+        until(&mut app, "the password card", |app| app.password.is_some());
+        if let Some(card) = &mut app.password {
+            card.text = "delight".into();
+        }
+        app.submit_password();
+        until(&mut app, "the document", |app| app.pending_doc.is_some());
+        take_doc(&mut app);
+        assert!(app.is_protected());
+
+        // The same name, now a PDF anyone can open, read again.
+        std::fs::copy(fixture("zc-links-2p.pdf"), &path).expect("replace");
+        app.library.forget(&path);
+        app.library.request(&path);
+        until(&mut app, "the new document", |app| {
+            app.pending_doc.is_some()
+        });
+        take_doc(&mut app);
+        assert!(!app.is_protected(), "the new bytes needed no password");
+        assert_eq!(app.library.password(&path), None, "and it is forgotten");
+        app.toggle_edit();
+        assert!(app.edit_mode, "edit mode opens");
+    }
+
+    /// The matches of `query` in the PDF at `path`, as the worker counts them.
+    fn matches_in(path: &Path, query: &str) -> usize {
+        let doc = dlv_doc::vector::open(path, DocKind::Pdf, None).expect("open");
+        (0..doc.page_count())
+            .map(|p| {
+                let layer = doc.text(p);
+                layer
+                    .find(query)
+                    .into_iter()
+                    .filter(|r| !layer.runs(r.clone()).is_empty())
+                    .count()
+            })
+            .sum()
+    }
+
+    /// A search ends when the worker says so, whatever the page count was
+    /// when the card opened: read again with more pages or fewer, the query
+    /// runs again on the new document and finishes with its count. Spaces
+    /// alone search nothing.
+    #[test]
+    fn find_runs_again_on_a_changed_document_and_always_ends() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = copy_fixture(dir.path(), "zc-links-2p.pdf", "doc.pdf");
+        let mut app = app_on(&path);
+        until(&mut app, "the document", |app| app.pending_doc.is_some());
+        take_doc(&mut app);
+        app.open_find();
+        if let Some(find) = &mut app.find {
+            find.query = "e".into();
+        }
+        let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
+        let tick = |app: &mut App| {
+            let mut input = input();
+            input.now = Instant::now() + FIND_PAUSE * 2;
+            app.tick_text(area, &input);
+        };
+        let search = |app: &mut App, what: &str| {
+            let end = Instant::now() + Duration::from_secs(20);
+            tick(app);
+            while !app.find.as_ref().is_some_and(|f| f.done()) {
+                assert!(Instant::now() < end, "timed out waiting for {what}");
+                app.poll_workers();
+                tick(app);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            app.find
+                .as_ref()
+                .map(|f| f.count_label())
+                .unwrap_or_default()
+        };
+        let two = matches_in(&path, "e");
+        assert!(two > 0);
+        assert_eq!(search(&mut app, "two pages"), two.to_string());
+
+        for (name, what) in [("n-doc-3p.pdf", "more pages"), ("zc-links-2p.pdf", "fewer")] {
+            std::fs::copy(fixture(name), &path).expect("replace");
+            let want = matches_in(&path, "e");
+            app.library.forget(&path);
+            app.library.request(&path);
+            until(&mut app, "the new document", |app| {
+                app.pending_doc.is_some()
+            });
+            take_doc(&mut app);
+            assert!(app.find.is_some(), "the card stays up");
+            assert_eq!(search(&mut app, what), want.to_string(), "{what}");
+        }
+
+        if let Some(find) = &mut app.find {
+            find.query = "   ".into();
+        }
+        tick(&mut app);
+        let mut later = input();
+        later.now = Instant::now() + FIND_PAUSE * 4;
+        app.tick_text(area, &later);
+        let find = app.find.as_ref().expect("the card");
+        assert_eq!(find.searched, None, "spaces search nothing");
+        assert_eq!(find.count_label(), "");
+        assert_eq!(find.note(), None);
+    }
+
+    /// A selection drag owns the pointer from press to release: a layer
+    /// above taking the pointer, or a field under it, neither ends it nor
+    /// gets the release.
+    #[test]
+    fn a_selection_drag_keeps_the_pointer_until_release() {
+        let path = fixture("n-doc-3p.pdf");
+        let mut app = app_on(&path);
+        until(&mut app, "the document", |app| app.pending_doc.is_some());
+        take_doc(&mut app);
+        let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
+        let input = input();
+        app.page_text.path = Some(path.clone());
+        app.page_text.page = Some(0);
+        let text = layer(&["hello world", "next line"]);
+        let chars: Vec<Rect> = text.chars().iter().map(|c| c.rect).collect();
+        app.text_arrived(&path, 0, Arc::new(text));
+        let mapping = app.field_mapping(area, input.now).expect("a mapping");
+        let at = |i: usize| mapping.rect_to_screen(chars[i]).center();
+        let pointer = |pos, down, pressed, released| crate::edit::Pointer {
+            pos: Some(pos),
+            down,
+            pressed,
+            released,
+            double: false,
+            shift: false,
+        };
+        assert!(app.text_pointer(area, &input, Some(pointer(at(0), true, true, false)), false));
+        assert!(app.page_text.select.pressing());
+        // Across the find card (a layer above taking it) and a hot field.
+        let mid = at(4);
+        assert!(app.text_pointer(area, &input, Some(pointer(mid, true, false, false)), true));
+        app.field_hot = Some(0);
+        let end = at(15);
+        assert!(app.text_pointer(area, &input, Some(pointer(end, true, false, false)), true));
+        assert!(
+            app.page_text.select.pressing(),
+            "the drag is still the selection's"
+        );
+        assert!(app.text_pointer(area, &input, Some(pointer(end, false, false, true)), true));
+        assert!(!app.page_text.select.pressing());
+        let sel = app.page_text.select.selection.expect("a selection");
+        assert_eq!((sel.start, sel.end), (0, 16));
+        // With the press over, a field under the pointer takes it again.
+        assert!(!app.text_pointer(area, &input, Some(pointer(at(0), true, true, false)), false));
+        // A press whose release was never seen ends on the next frame up.
+        app.field_hot = None;
+        assert!(app.text_pointer(area, &input, Some(pointer(at(0), true, true, false)), false));
+        assert!(!app.text_pointer(
+            area,
+            &input,
+            Some(pointer(at(0), false, false, false)),
+            false
+        ));
+        assert!(!app.page_text.select.pressing());
     }
 
     #[test]

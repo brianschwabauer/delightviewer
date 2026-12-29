@@ -14,8 +14,11 @@
 //! y-down from its top-left corner, because that is how every other picture in
 //! the app is drawn and because an annotation must not have to know what kind
 //! of document it is on. pdfium's page space is y-up from the bottom-left.
-//! [`Frame`] is the whole of the conversion — origin, height and the flip —
-//! and nothing else in this file (or this crate) does the arithmetic by hand.
+//! [`Frame`] (origin, height and the flip) and [`Shown`] (the page's own
+//! `/Rotate` on top of it) are the whole of the conversion, and nothing else in
+//! this file (or this crate) does the arithmetic by hand. A session draws on
+//! the page as shown, so every mark, region and crop is written through
+//! [`Shown`].
 //!
 //! **The order on a page is the specification:**
 //! 1. **Redact.** Every text object a pixelate region touches is removed —
@@ -52,7 +55,8 @@ use std::path::Path;
 
 use pdfium_render::prelude::{
     PdfColor, PdfDocument, PdfPage, PdfPageObjectBlendMode, PdfPageObjectCommon, PdfPageObjectType,
-    PdfPageObjectsCommon, PdfPagePathObject, PdfPoints, PdfRect, PdfRenderConfig, PdfiumError,
+    PdfPageObjectsCommon, PdfPagePathObject, PdfPageRenderRotation, PdfPoints, PdfRect,
+    PdfRenderConfig, PdfiumError,
 };
 
 use crate::edit::{Annot, AnnotOp, Color, EditDoc, Point, Rect};
@@ -239,7 +243,7 @@ pub fn apply(document: &mut PdfDocument, edit: &EditDoc) -> Result<()> {
                 page_index + 1
             )));
         };
-        let frame = frame_of(&page);
+        let shown = shown_of(&page);
         let ops: Vec<AnnotOp> = edit
             .annots
             .iter()
@@ -253,10 +257,10 @@ pub fn apply(document: &mut PdfDocument, edit: &EditDoc) -> Result<()> {
         // them however that answer comes out.
         let regions: Vec<Region> = ops.iter().filter_map(Region::of).collect();
         if !regions.is_empty() {
-            redact(document, &mut page, frame, &regions)?;
+            redact(document, &mut page, shown, &regions)?;
         }
         for op in &ops {
-            draw(document, &mut page, frame, op, bold)?;
+            draw(document, &mut page, shown, op, bold)?;
         }
         page.regenerate_content()
             .map_err(|e| DocError::Decode(format!("pdf: page {page_index}: {e}")))?;
@@ -270,10 +274,13 @@ pub fn apply(document: &mut PdfDocument, edit: &EditDoc) -> Result<()> {
             let Ok(mut page) = document.pages().get(index) else {
                 continue;
             };
-            let frame = frame_of(&page);
-            let rect = crop.clamped_to(Rect::from_size(frame.width, frame.height));
+            // The crop was framed on the page as shown, so it is clamped to
+            // the shown page and turned back into the page's own space.
+            let shown = shown_of(&page);
+            let (w, h) = shown.size();
+            let rect = crop.clamped_to(Rect::from_size(w, h));
             page.boundaries_mut()
-                .set_crop(frame.rect_to_pdf(rect))
+                .set_crop(shown.rect_to_pdf(rect))
                 .map_err(|e| DocError::Decode(format!("pdf: crop box: {e}")))?;
         }
     }
@@ -296,6 +303,99 @@ pub(crate) fn frame_of(page: &PdfPage) -> Frame {
             height: b.bounds.height().value,
         },
         Err(_) => Frame::from_size(page.width().value, page.height().value),
+    }
+}
+
+/// A page as it is shown: its [`Frame`], turned by the page's own `/Rotate`.
+///
+/// pdfium hands back the boxes of characters, links and fields in the page's
+/// unrotated space, while the raster (and the page size the viewer lays out)
+/// honors `/Rotate`. The overlays read through [`Shown::point`] so they land
+/// on what is drawn, and the save path writes through [`Shown::to_pdf`], the
+/// inverse, so a mark lands where it was drawn on the shown page.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Shown {
+    pub frame: Frame,
+    /// Clockwise quarter turns, 0 to 3.
+    pub turns: u8,
+}
+
+impl Shown {
+    /// A pdfium point (y-up, unrotated) as a point on the shown page (y-down
+    /// from its top-left).
+    pub fn point(&self, x: f32, y: f32) -> Point {
+        let u = self.frame.to_viewer(x, y);
+        let (w, h) = (self.frame.width, self.frame.height);
+        match self.turns % 4 {
+            1 => Point::new(h - u.y, u.x),
+            2 => Point::new(w - u.x, h - u.y),
+            3 => Point::new(u.y, w - u.x),
+            _ => u,
+        }
+    }
+
+    /// A pdfium rectangle, by its edges, as a rectangle on the shown page.
+    pub fn rect(&self, left: f32, top: f32, right: f32, bottom: f32) -> Rect {
+        Rect::from_corners(self.point(left, top), self.point(right, bottom))
+    }
+
+    /// The shown page's size: the frame's, swapped on a quarter turn.
+    pub fn size(&self) -> (f32, f32) {
+        match self.turns % 2 {
+            1 => (self.frame.height, self.frame.width),
+            _ => (self.frame.width, self.frame.height),
+        }
+    }
+
+    /// A point on the shown page (y-down from its top-left) as a pdfium point
+    /// (y-up, unrotated): the inverse of [`Shown::point`].
+    pub fn to_pdf(self, p: Point) -> (f32, f32) {
+        let (w, h) = (self.frame.width, self.frame.height);
+        let u = match self.turns % 4 {
+            1 => Point::new(p.y, h - p.x),
+            2 => Point::new(w - p.x, h - p.y),
+            3 => Point::new(w - p.y, p.x),
+            _ => p,
+        };
+        self.frame.to_pdf(u)
+    }
+
+    /// A rectangle on the shown page as a pdfium one. A quarter turn keeps a
+    /// rectangle a rectangle; which corner is which is sorted out here.
+    pub fn rect_to_pdf(&self, r: Rect) -> PdfRect {
+        let (ax, ay) = self.to_pdf(Point::new(r.x0, r.y0));
+        let (bx, by) = self.to_pdf(Point::new(r.x1, r.y1));
+        PdfRect::new_from_values(ay.min(by), ax.min(bx), ay.max(by), ax.max(bx))
+    }
+
+    /// The matrix that stands an object drawn upright at the origin, `w` by
+    /// `h` points as shown, up on the shown page with its turned box's
+    /// lower-left corner at `(x, y)` in page space. Text and pictures are
+    /// written through it so they read upright however the page is turned.
+    fn upright(&self, w: f32, h: f32, x: f32, y: f32) -> [f32; 6] {
+        // Counter-clockwise in page space by the page's own turn, which the
+        // viewer undoes clockwise; then the turned box's corner moved to (x, y).
+        let ([a, b, c, d], (min_x, min_y)) = match self.turns % 4 {
+            1 => ([0.0, 1.0, -1.0, 0.0], (-h, 0.0)),
+            2 => ([-1.0, 0.0, 0.0, -1.0], (-w, -h)),
+            3 => ([0.0, -1.0, 1.0, 0.0], (0.0, -w)),
+            _ => ([1.0, 0.0, 0.0, 1.0], (0.0, 0.0)),
+        };
+        [a, b, c, d, x - min_x, y - min_y]
+    }
+}
+
+/// [`frame_of`], with the page's rotation.
+pub(crate) fn shown_of(page: &PdfPage) -> Shown {
+    let turns = match page.rotation() {
+        Ok(PdfPageRenderRotation::Degrees90) => 1,
+        Ok(PdfPageRenderRotation::Degrees180) => 2,
+        Ok(PdfPageRenderRotation::Degrees270) => 3,
+        _ => 0,
+    };
+    Shown {
+        frame: frame_of(page),
+        turns,
     }
 }
 
@@ -337,9 +437,13 @@ pub fn page_pixels(page_pt: (f32, f32), dpi: u32) -> (u32, u32) {
 /// is looking through, and pdfium rasterizes the same one.
 ///
 /// `dests` is one path per page, already versioned as a set
-/// (`crate::naming::next_versioned_set`). Returns the total bytes written.
+/// (`crate::naming::next_versioned_set`). `password` opens an encrypted
+/// `source`; it is never written into an error. Returns the total bytes
+/// written.
+#[allow(clippy::too_many_arguments)]
 pub fn export_pages(
     source: &Path,
+    password: Option<&str>,
     edit: &EditDoc,
     pages: &[usize],
     dpi: u32,
@@ -370,10 +474,13 @@ pub fn export_pages(
         crate::form::apply_to_file(source, &staged, &edit.fills)?;
         Some(Staged(staged))
     };
-    let read_from = filled.as_ref().map(|s| s.0.as_path()).unwrap_or(source);
-    let mut document = pdfium
-        .load_pdf_from_file(read_from, None)
-        .map_err(crate::vector::pdf::open_error)?;
+    // The password is for the file as it is on disk; a filled copy is
+    // written out by pdfium without one.
+    let (read_from, password) = match &filled {
+        Some(staged) => (staged.0.as_path(), None),
+        None => (source, password),
+    };
+    let (mut document, _) = crate::vector::pdf::load(pdfium, read_from, password)?;
     let edited = apply(&mut document, edit);
     drop(guard);
 
@@ -410,8 +517,7 @@ fn write_pages(
                 .pages()
                 .get(index)
                 .map_err(|e| DocError::Decode(format!("pdf: page {index}: {e}")))?;
-            let frame = frame_of(&page);
-            let (w, h) = page_pixels((frame.width, frame.height), dpi);
+            let (w, h) = page_pixels(shown_of(&page).size(), dpi);
             let config = PdfRenderConfig::new().set_target_size(w as i32, h as i32);
             let bitmap = page.render_with_config(&config).map_err(pdf_error)?;
             let (bw, bh) = (bitmap.width() as u32, bitmap.height() as u32);
@@ -486,12 +592,23 @@ impl Region {
 fn redact<'a>(
     document: &PdfDocument<'a>,
     page: &mut PdfPage<'a>,
-    frame: Frame,
+    shown: Shown,
     regions: &[Region],
 ) -> Result<()> {
+    // A region with none of the page under it cannot be placed. Saving anyway
+    // would write a file that says it was redacted and is not.
+    let (w, h) = shown.size();
+    if regions
+        .iter()
+        .any(|r| overlap(r.bounds, Rect::from_size(w, h)).is_none())
+    {
+        return Err(DocError::Decode(
+            "Could not redact: a pixelate region is off the page".into(),
+        ));
+    }
     let mut removed = 0;
     for region in regions {
-        removed += remove_text_in(page, &frame.rect_to_pdf(region.bounds))?;
+        removed += remove_text_in(page, &shown.rect_to_pdf(region.bounds))?;
     }
     if removed > 0 {
         // Both of the things asked below — the text page and the object list —
@@ -500,19 +617,64 @@ fn redact<'a>(
         page.regenerate_content()
             .map_err(|e| DocError::Decode(format!("pdf: redact: {e}")))?;
     }
-    let flatten = survives_under(page, frame, regions);
+    let flatten = survives_under(page, shown, regions);
     // **One render for the whole page, whichever way this goes.** Rendering
     // per region cost the page's full raster once per pixelate op — four
     // regions on a poster page was four 4× renders of the poster.
-    let Some(render) = render_page(page, frame)? else {
-        return Ok(());
+    let Some(render) = render_page(page, shown)? else {
+        return Err(DocError::Decode(
+            "Could not redact: the page has no area to draw on".into(),
+        ));
     };
     if flatten {
         log::info!("pdf redact: content survives under a region — rasterizing the page");
-        flatten_page(document, page, frame, regions, render)
+        flatten_page(document, page, shown, regions, render)?;
     } else {
-        patch_regions(document, page, frame, regions, render)
+        patch_regions(document, page, shown, regions, render)?;
     }
+    // The guarantee, checked rather than assumed: once the page is written
+    // out, no character is left under any region.
+    page.regenerate_content()
+        .map_err(|e| DocError::Decode(format!("Could not redact: {e}")))?;
+    if text_under(page, &region_boxes(shown, regions)) {
+        return Err(DocError::Decode(
+            "Could not redact: text is still under a pixelate region".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The regions as page-space boxes, for asking what is under them.
+fn region_boxes(shown: Shown, regions: &[Region]) -> Vec<PdfRect> {
+    regions
+        .iter()
+        .map(|r| shown.rect_to_pdf(r.bounds))
+        .collect()
+}
+
+/// Does any character pdfium can read on the page sit in one of `boxes`?
+/// A space is not something anybody can read out of the file, and a page of
+/// justified text is full of them.
+fn text_under(page: &PdfPage, boxes: &[PdfRect]) -> bool {
+    let Ok(text) = page.text() else {
+        return false;
+    };
+    text.chars().iter().any(|c| {
+        !c.unicode_char().is_none_or(|ch| ch.is_whitespace())
+            && c.loose_bounds()
+                .is_ok_and(|bounds| boxes.iter().any(|b| bounds.does_overlap(b)))
+    })
+}
+
+/// Where two rectangles overlap, if they do over any area.
+fn overlap(a: Rect, b: Rect) -> Option<Rect> {
+    let r = Rect {
+        x0: a.x0.max(b.x0),
+        y0: a.y0.max(b.y0),
+        x1: a.x1.min(b.x1),
+        y1: a.y1.min(b.y1),
+    };
+    (r.x0 < r.x1 && r.y0 < r.y1).then_some(r)
 }
 
 /// Is there anything left under any of `regions`?
@@ -528,25 +690,10 @@ fn redact<'a>(
 ///   deliberate — the cost of being wrong here is a page that became a picture
 ///   when it did not have to, and the cost of the other kind of wrong is a
 ///   redaction that leaks.
-fn survives_under(page: &PdfPage, frame: Frame, regions: &[Region]) -> bool {
-    let boxes: Vec<PdfRect> = regions
-        .iter()
-        .map(|r| frame.rect_to_pdf(r.bounds))
-        .collect();
-    if let Ok(text) = page.text() {
-        for c in text.chars().iter() {
-            // A space under a region is not something anybody can read out of
-            // the file, and a page of justified text is full of them.
-            if c.unicode_char().is_none_or(|ch| ch.is_whitespace()) {
-                continue;
-            }
-            let Ok(bounds) = c.loose_bounds() else {
-                continue;
-            };
-            if boxes.iter().any(|b| bounds.does_overlap(b)) {
-                return true;
-            }
-        }
+fn survives_under(page: &PdfPage, shown: Shown, regions: &[Region]) -> bool {
+    let boxes = region_boxes(shown, regions);
+    if text_under(page, &boxes) {
+        return true;
     }
     let count = page.objects().len();
     for index in 0..count {
@@ -576,15 +723,18 @@ struct Render {
     rgba: Vec<u8>,
 }
 
-fn render_page(page: &PdfPage, frame: Frame) -> Result<Option<Render>> {
-    if frame.width < 1.0 || frame.height < 1.0 {
+/// The raster is of the page as shown, turned by its `/Rotate` the way pdfium
+/// draws it, so it is in the same space as the regions.
+fn render_page(page: &PdfPage, shown: Shown) -> Result<Option<Render>> {
+    let (w, h) = shown.size();
+    if w < 1.0 || h < 1.0 {
         return Ok(None);
     }
     // One scale for the whole page, so a sub-rectangle taken out of it lands on
     // whole pixels and a patch cannot be half a pixel off.
-    let scale = PATCH_SCALE.min(MAX_PATCH_SIDE / frame.width.max(frame.height).max(1.0));
-    let page_w = ((frame.width * scale).round() as i32).max(1);
-    let page_h = ((frame.height * scale).round() as i32).max(1);
+    let scale = PATCH_SCALE.min(MAX_PATCH_SIDE / w.max(h).max(1.0));
+    let page_w = ((w * scale).round() as i32).max(1);
+    let page_h = ((h * scale).round() as i32).max(1);
     let config = PdfRenderConfig::new().set_target_size(page_w, page_h);
     let bitmap = page.render_with_config(&config).map_err(pdf_error)?;
     let (width, height) = (bitmap.width() as u32, bitmap.height() as u32);
@@ -606,18 +756,18 @@ fn render_page(page: &PdfPage, frame: Frame) -> Result<Option<Render>> {
 fn patch_regions<'a>(
     document: &PdfDocument<'a>,
     page: &mut PdfPage<'a>,
-    frame: Frame,
+    shown: Shown,
     regions: &[Region],
     render: Render,
 ) -> Result<()> {
+    let (page_w, page_h) = shown.size();
     for region in regions {
-        if region.bounds.width() < 1.0 || region.bounds.height() < 1.0 {
+        // The part of the region on the page (`redact` refused any region
+        // with none), in the raster's own pixels.
+        let Some(visible) = overlap(region.bounds, Rect::from_size(page_w, page_h)) else {
             continue;
-        }
-        // The region, in the raster's own pixels. `to_pixels` clamps and is
-        // never empty, which is what keeps a region hanging off the edge of the
-        // page a patch of the part that is on it.
-        let scaled = scale_rect(region.bounds, render.scale);
+        };
+        let scaled = scale_rect(visible, render.scale);
         let (x, y, w, h) = scaled.to_pixels(render.width, render.height);
         let mut pixels = Vec::with_capacity((w as usize) * (h as usize) * 4);
         for row in y..y + h {
@@ -631,13 +781,22 @@ fn patch_regions<'a>(
         let pixels = crate::save::annotate_region(w, h, pixels, x, y, &[&op])?;
         let buffer = image::RgbaImage::from_raw(w, h, pixels)
             .ok_or_else(|| DocError::Decode("pdf: mosaic buffer".into()))?;
+        // Back exactly where its pixels came from.
+        let at = scale_rect(
+            Rect {
+                x0: x as f32,
+                y0: y as f32,
+                x1: (x + w) as f32,
+                y1: (y + h) as f32,
+            },
+            1.0 / render.scale,
+        );
         place_image(
             document,
             page,
+            shown,
             image::DynamicImage::ImageRgba8(buffer),
-            frame.rect_to_pdf(region.bounds),
-            w as f32 / render.scale,
-            h as f32 / render.scale,
+            at,
         )?;
     }
     Ok(())
@@ -648,7 +807,7 @@ fn patch_regions<'a>(
 fn flatten_page<'a>(
     document: &PdfDocument<'a>,
     page: &mut PdfPage<'a>,
-    frame: Frame,
+    shown: Shown,
     regions: &[Region],
     render: Render,
 ) -> Result<()> {
@@ -671,43 +830,43 @@ fn flatten_page<'a>(
         }
     }
     // The whole box the viewer is looking through — which is the box pdfium
-    // just rendered, CropBox and all, so the picture lands exactly where the
-    // page it replaces was.
-    let page_box = frame.rect_to_pdf(Rect::from_size(frame.width, frame.height));
+    // just rendered, CropBox, turn and all, so the picture lands exactly where
+    // the page it replaces was.
+    let (page_w, page_h) = shown.size();
     place_image(
         document,
         page,
+        shown,
         image::DynamicImage::ImageRgba8(picture),
-        page_box,
-        frame.width,
-        frame.height,
+        Rect::from_size(page_w, page_h),
     )
 }
 
-/// An image object, sized in points and put where it belongs.
+/// An image object, upright on the shown page and covering `at` there.
 fn place_image<'a>(
     document: &PdfDocument<'a>,
     page: &mut PdfPage<'a>,
+    shown: Shown,
     image: image::DynamicImage,
-    at: PdfRect,
-    w_pt: f32,
-    h_pt: f32,
+    at: Rect,
 ) -> Result<()> {
     let mut object = pdfium_render::prelude::PdfPageImageObject::new_with_size(
         document,
         &image,
-        PdfPoints::new(w_pt),
-        PdfPoints::new(h_pt),
+        PdfPoints::new(at.width()),
+        PdfPoints::new(at.height()),
     )
     .map_err(pdf_error)?;
     // `new_with_size` scales the unit square about the origin, so the object
-    // sits at the page's own corner until it is told where to be.
-    object
-        .translate(
-            PdfPoints::new(at.left().value),
-            PdfPoints::new(at.bottom().value),
-        )
-        .map_err(pdf_error)?;
+    // sits at the page's own corner, unturned, until it is told where to be.
+    let corner = shown.rect_to_pdf(at);
+    let [a, b, c, d, e, f] = shown.upright(
+        at.width(),
+        at.height(),
+        corner.left().value,
+        corner.bottom().value,
+    );
+    object.transform(a, b, c, d, e, f).map_err(pdf_error)?;
     page.objects_mut()
         .add_image_object(object)
         .map_err(pdf_error)?;
@@ -758,7 +917,7 @@ fn remove_text_in(page: &mut PdfPage, region: &PdfRect) -> Result<usize> {
 fn draw<'a>(
     document: &PdfDocument<'a>,
     page: &mut PdfPage<'a>,
-    frame: Frame,
+    shown: Shown,
     op: &AnnotOp,
     bold: pdfium_render::prelude::PdfFontToken,
 ) -> Result<()> {
@@ -768,7 +927,7 @@ fn draw<'a>(
             stroke_path(
                 document,
                 page,
-                frame,
+                shown,
                 &[*from, geometry.shaft_end],
                 false,
                 style.color,
@@ -777,14 +936,14 @@ fn draw<'a>(
             // The head is a solid triangle, from the same geometry the preview
             // and the still bake draw — an arrow that changed shape when it was
             // saved would be the one thing nobody would forgive.
-            fill_path(document, page, frame, &geometry.head, style.color, None)?;
+            fill_path(document, page, shown, &geometry.head, style.color, None)?;
         }
         AnnotOp::Rect { rect, style, angle } => {
             let corners = corners(*rect, *angle);
             stroke_path(
                 document,
                 page,
-                frame,
+                shown,
                 &corners,
                 true,
                 style.color,
@@ -796,7 +955,7 @@ fn draw<'a>(
             stroke_path(
                 document,
                 page,
-                frame,
+                shown,
                 &points,
                 true,
                 style.color,
@@ -807,7 +966,7 @@ fn draw<'a>(
             stroke_path(
                 document,
                 page,
-                frame,
+                shown,
                 points,
                 false,
                 style.color,
@@ -825,7 +984,7 @@ fn draw<'a>(
             fill_path(
                 document,
                 page,
-                frame,
+                shown,
                 &corners,
                 *color,
                 Some(PdfPageObjectBlendMode::Multiply),
@@ -854,10 +1013,10 @@ fn draw<'a>(
         } => {
             let width = crate::signature::nib_width(*rect);
             for line in ink.strokes_in(*rect, *angle) {
-                stroke_path(document, page, frame, &line, false, *color, width)?;
+                stroke_path(document, page, shown, &line, false, *color, width)?;
             }
             if let crate::signature::Ink::Typed { text, .. } = ink {
-                typed_signature(document, page, frame, text, *rect, *angle, *color)?;
+                typed_signature(document, page, shown, text, *rect, *angle, *color)?;
             }
         }
         AnnotOp::Text {
@@ -869,18 +1028,22 @@ fn draw<'a>(
             // `at` is the top-left of the text box, as the preview and the
             // still bake both place it; a PDF text object sits on its
             // baseline, so it drops by the same ascent the bake uses.
+            // It is made at the origin and turned about its baseline start so
+            // it reads upright on a turned page.
             let baseline = Point::new(at.x, at.y + size * ASCENT);
-            let (x, y) = frame.to_pdf(baseline);
+            let (x, y) = shown.to_pdf(baseline);
             let mut object = page
                 .objects_mut()
                 .create_text_object(
-                    PdfPoints::new(x),
-                    PdfPoints::new(y),
+                    PdfPoints::new(0.0),
+                    PdfPoints::new(0.0),
                     text.replace(['\n', '\r'], " "),
                     bold,
                     PdfPoints::new(*size),
                 )
                 .map_err(pdf_error)?;
+            let [a, b, c, d, e, f] = shown.upright(0.0, 0.0, x, y);
+            object.transform(a, b, c, d, e, f).map_err(pdf_error)?;
             object.set_fill_color(color_of(*color)).map_err(pdf_error)?;
         }
     }
@@ -896,7 +1059,7 @@ const ASCENT: f32 = 0.80;
 fn stroke_path<'a>(
     document: &PdfDocument<'a>,
     page: &mut PdfPage<'a>,
-    frame: Frame,
+    shown: Shown,
     points: &[Point],
     close: bool,
     color: Color,
@@ -905,7 +1068,7 @@ fn stroke_path<'a>(
     let Some((first, rest)) = points.split_first() else {
         return Ok(());
     };
-    let (x, y) = frame.to_pdf(*first);
+    let (x, y) = shown.to_pdf(*first);
     let mut path = PdfPagePathObject::new(
         document,
         PdfPoints::new(x),
@@ -916,7 +1079,7 @@ fn stroke_path<'a>(
     )
     .map_err(pdf_error)?;
     for p in rest {
-        let (x, y) = frame.to_pdf(*p);
+        let (x, y) = shown.to_pdf(*p);
         path.line_to(PdfPoints::new(x), PdfPoints::new(y))
             .map_err(pdf_error)?;
     }
@@ -933,7 +1096,7 @@ fn stroke_path<'a>(
 fn fill_path<'a>(
     document: &PdfDocument<'a>,
     page: &mut PdfPage<'a>,
-    frame: Frame,
+    shown: Shown,
     points: &[Point],
     color: Color,
     blend: Option<PdfPageObjectBlendMode>,
@@ -941,7 +1104,7 @@ fn fill_path<'a>(
     let Some((first, rest)) = points.split_first() else {
         return Ok(());
     };
-    let (x, y) = frame.to_pdf(*first);
+    let (x, y) = shown.to_pdf(*first);
     let mut path = PdfPagePathObject::new(
         document,
         PdfPoints::new(x),
@@ -952,7 +1115,7 @@ fn fill_path<'a>(
     )
     .map_err(pdf_error)?;
     for p in rest {
-        let (x, y) = frame.to_pdf(*p);
+        let (x, y) = shown.to_pdf(*p);
         path.line_to(PdfPoints::new(x), PdfPoints::new(y))
             .map_err(pdf_error)?;
     }
@@ -977,7 +1140,7 @@ fn fill_path<'a>(
 fn typed_signature<'a>(
     document: &PdfDocument<'a>,
     page: &mut PdfPage<'a>,
-    frame: Frame,
+    shown: Shown,
     text: &str,
     rect: Rect,
     angle: f32,
@@ -1010,24 +1173,13 @@ fn typed_signature<'a>(
     }
     let buffer = image::RgbaImage::from_raw(w, h, rgba)
         .ok_or_else(|| DocError::Decode("pdf: signature buffer".into()))?;
-    let region = frame.rect_to_pdf(bounds);
-    let mut object = pdfium_render::prelude::PdfPageImageObject::new_with_size(
+    place_image(
         document,
-        &image::DynamicImage::ImageRgba8(buffer),
-        PdfPoints::new(bounds.width()),
-        PdfPoints::new(bounds.height()),
+        page,
+        shown,
+        image::DynamicImage::ImageRgba8(buffer),
+        bounds,
     )
-    .map_err(pdf_error)?;
-    object
-        .translate(
-            PdfPoints::new(region.left().value),
-            PdfPoints::new(region.bottom().value),
-        )
-        .map_err(pdf_error)?;
-    page.objects_mut()
-        .add_image_object(object)
-        .map_err(pdf_error)?;
-    Ok(())
 }
 
 // ── Geometry ───────────────────────────────────────────────────────────────
@@ -1105,6 +1257,7 @@ pub(crate) mod tests {
         };
         let err = export_pages(
             &fixture("q-form.pdf"),
+            None,
             &edit,
             &[],
             150,
@@ -1382,6 +1535,7 @@ pub(crate) mod tests {
         let mut seen = Vec::new();
         let total = export_pages(
             &source,
+            None,
             &doc,
             &[0, 1, 2],
             150,
@@ -1456,6 +1610,396 @@ pub(crate) mod tests {
         a_page_written_inside_a_form_xobject_is_redacted(dir.path());
         a_page_that_is_one_scan_is_redacted(dir.path());
         a_mark_with_no_page_fails_the_save(dir.path());
+        marks_land_where_they_were_drawn_on_every_turn(dir.path());
+    }
+
+    /// Pixels per point the turn checks render at.
+    const K: f32 = 2.0;
+
+    /// Page 1 of `path` as shown, at [`K`] pixels per point, with its size in
+    /// points and its text layer.
+    fn shown_page(path: &Path) -> (image::RgbaImage, (f32, f32), crate::text::TextLayer) {
+        use crate::vector::VectorDoc;
+        let doc = crate::vector::pdf::PdfDoc::open(path, None).expect("open the pdf");
+        let (w, h) = doc.page_size(0).expect("page size");
+        let img = doc
+            .render(0, (w * K).round() as u32, (h * K).round() as u32)
+            .expect("render");
+        let picture = image::RgbaImage::from_raw(img.width, img.height, img.rgba).expect("pixels");
+        (picture, (w, h), doc.text(0))
+    }
+
+    /// The box, in points, of the pixels that differ between `a` and `b`
+    /// inside `within` (points) by more than `by` in some channel.
+    fn changed(a: &image::RgbaImage, b: &image::RgbaImage, within: Rect, by: u8) -> Option<Rect> {
+        let (w, h) = (a.width().min(b.width()), a.height().min(b.height()));
+        let px = |v: f32, max: u32| ((v * K).round().max(0.0) as u32).min(max);
+        let mut found: Option<Rect> = None;
+        for y in px(within.y0, h)..px(within.y1, h) {
+            for x in px(within.x0, w)..px(within.x1, w) {
+                let (p, q) = (a.get_pixel(x, y).0, b.get_pixel(x, y).0);
+                if (0..3).any(|i| p[i].abs_diff(q[i]) > by) {
+                    let r = Rect {
+                        x0: x as f32 / K,
+                        y0: y as f32 / K,
+                        x1: (x + 1) as f32 / K,
+                        y1: (y + 1) as f32 / K,
+                    };
+                    found = Some(match found {
+                        Some(f) => Rect {
+                            x0: f.x0.min(r.x0),
+                            y0: f.y0.min(r.y0),
+                            x1: f.x1.max(r.x1),
+                            y1: f.y1.max(r.y1),
+                        },
+                        None => r,
+                    });
+                }
+            }
+        }
+        found
+    }
+
+    fn grown(r: Rect, by: f32) -> Rect {
+        Rect {
+            x0: r.x0 - by,
+            y0: r.y0 - by,
+            x1: r.x1 + by,
+            y1: r.y1 + by,
+        }
+    }
+
+    /// The largest gap between matching edges of two boxes.
+    fn edge_error(a: Rect, b: Rect) -> f32 {
+        [
+            (a.x0 - b.x0).abs(),
+            (a.y0 - b.y0).abs(),
+            (a.x1 - b.x1).abs(),
+            (a.y1 - b.y1).abs(),
+        ]
+        .into_iter()
+        .fold(0.0, f32::max)
+    }
+
+    /// The box the characters of `query` take on the page.
+    fn text_box(layer: &crate::text::TextLayer, query: &str) -> Rect {
+        let range = layer.find(query)[0].clone();
+        layer
+            .runs(range)
+            .into_iter()
+            .reduce(|a, b| Rect {
+                x0: a.x0.min(b.x0),
+                y0: a.y0.min(b.y0),
+                x1: a.x1.max(b.x1),
+                y1: a.y1.max(b.y1),
+            })
+            .expect("a box for the text")
+    }
+
+    fn dark_in(picture: &image::RgbaImage, r: Rect) -> usize {
+        let px = |v: f32, max: u32| ((v * K).round().max(0.0) as u32).min(max);
+        let (w, h) = (picture.width(), picture.height());
+        (px(r.y0, h)..px(r.y1, h))
+            .flat_map(|y| (px(r.x0, w)..px(r.x1, w)).map(move |x| (x, y)))
+            .filter(|(x, y)| picture.get_pixel(*x, *y).0[0] < 128)
+            .count()
+    }
+
+    /// Everything a session draws is in the page **as shown**. On a page with
+    /// `/Rotate` 0, 90, 180 and 270, and on one whose crop box does not start
+    /// at the origin, a box, a note and a redaction land where they were
+    /// drawn, the note reads upright, the redacted words are gone from the
+    /// file and the rest are not, a crop keeps what was framed, and a
+    /// redaction that cannot be placed fails the save. Every position is
+    /// checked against the saved file's own pixels.
+    fn marks_land_where_they_were_drawn_on_every_turn(dir: &Path) {
+        let red = Style {
+            color: [220, 30, 30, 255],
+            width: 3.0,
+        };
+        for name in [
+            "zc-links-2p.pdf",
+            "zt-rotate-90.pdf",
+            "zt-rotate-180.pdf",
+            "zt-rotate-270.pdf",
+        ] {
+            let source = fixture(name);
+            let (before, (w, h), layer) = shown_page(&source);
+            let mut worst = 0.0f32;
+
+            // ── A box, a note and a redaction ──────────────────────────────
+            let follow = text_box(&layer, "Follow me");
+            let pixelate = grown(follow, 4.0);
+            let boxed = Rect {
+                x0: (w * 0.45).round(),
+                y0: (h * 0.45).round(),
+                x1: (w * 0.45).round() + 120.0,
+                y1: (h * 0.45).round() + 60.0,
+            };
+            let at = Point::new((w * 0.3).round(), (h * 0.8).round());
+            let size = 20.0;
+            let edit = EditDoc {
+                annots: vec![
+                    Annot::paged(
+                        AnnotOp::Rect {
+                            rect: boxed,
+                            style: red,
+                            angle: 0.0,
+                        },
+                        0,
+                    ),
+                    Annot::paged(
+                        AnnotOp::Text {
+                            at,
+                            text: "HELLO".into(),
+                            color: [0, 0, 0, 255],
+                            size,
+                        },
+                        0,
+                    ),
+                    Annot::paged(
+                        AnnotOp::Pixelate {
+                            rect: pixelate,
+                            block: 8.0,
+                            angle: 0.0,
+                        },
+                        0,
+                    ),
+                ],
+                ..EditDoc::default()
+            };
+            let marked = dir.join(format!("marked-{name}"));
+            save(&source, &marked, &edit).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let (after, size_after, saved) = shown_page(&marked);
+            assert_eq!(size_after, (w, h), "{name}: the page keeps its shape");
+
+            // The box: its stroke straddles the rectangle by half its width.
+            let stroke = changed(&before, &after, grown(boxed, 12.0), 40).expect("the box");
+            let error = edge_error(stroke, grown(boxed, red.width / 2.0));
+            assert!(error <= 2.0, "{name}: box {stroke:?} vs {boxed:?}");
+            worst = worst.max(error);
+
+            // The note: starts at `at`, sits on its baseline, reads upright.
+            let window = Rect {
+                x0: at.x - 12.0,
+                y0: at.y - 12.0,
+                x1: at.x + 120.0,
+                y1: at.y + 40.0,
+            };
+            let ink = changed(&before, &after, window, 40).expect("the note");
+            let baseline = at.y + size * ASCENT;
+            let note_error = [
+                (ink.x0 - at.x).abs(),
+                (ink.y0 - at.y).abs(),
+                (ink.y1 - baseline).abs(),
+            ]
+            .into_iter()
+            .fold(0.0f32, f32::max);
+            assert!(note_error <= 2.0, "{name}: note ink {ink:?} for {at:?}");
+            assert!(
+                ink.width() > 2.5 * ink.height(),
+                "{name}: the note does not read upright: {ink:?}"
+            );
+            worst = worst.max(note_error);
+
+            // The redaction: nothing dark is left under it, the words are gone
+            // from the file, and the line outside it is still there.
+            assert_eq!(dark_in(&after, pixelate), 0, "{name}: ink under the mosaic");
+            assert!(
+                saved.find("Follow").is_empty(),
+                "{name}: the redacted words survive"
+            );
+            assert_eq!(
+                saved.find("Page two").len(),
+                1,
+                "{name}: the words outside it went too"
+            );
+            let two = text_box(&layer, "Page two");
+            assert!(
+                dark_in(&after, two) > 20,
+                "{name}: the line outside lost its ink"
+            );
+            poppler_cannot_read(&marked, &["Follow"]);
+
+            // ── The page becoming a picture lands where the page was ───────
+            // A region over the box's left side has a path under it, so the
+            // page is rasterized; only the region may change.
+            let over = Rect {
+                x0: boxed.x0 - 10.0,
+                y0: boxed.y0 - 10.0,
+                x1: boxed.x0 + 30.0,
+                y1: boxed.y1 + 10.0,
+            };
+            let flat = dir.join(format!("flat-{name}"));
+            let again = EditDoc {
+                annots: vec![Annot::paged(
+                    AnnotOp::Pixelate {
+                        rect: over,
+                        block: 8.0,
+                        angle: 0.0,
+                    },
+                    0,
+                )],
+                ..EditDoc::default()
+            };
+            save(&marked, &flat, &again).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let (flattened, _, _) = shown_page(&flat);
+            let whole = Rect::from_size(w, h);
+            // A picture of type is not the type: their edges are drawn a little
+            // differently, so only a change a misplaced page would make counts.
+            if let Some(moved) = changed(&after, &flattened, whole, 160) {
+                let outside = Rect {
+                    x0: moved.x0.min(over.x0),
+                    y0: moved.y0.min(over.y0),
+                    x1: moved.x1.max(over.x1),
+                    y1: moved.y1.max(over.y1),
+                };
+                let spill = edge_error(outside, over);
+                assert!(
+                    spill <= 2.0,
+                    "{name}: change {moved:?} outside the region {over:?}"
+                );
+            }
+            // The crisp red stroke under the region is mosaic now; the one
+            // outside it, and the note, are where they were.
+            let red_in = |picture: &image::RgbaImage, r: Rect| {
+                let px = |v: f32, max: u32| ((v * K).round().max(0.0) as u32).min(max);
+                let (pw, ph) = (picture.width(), picture.height());
+                (px(r.y0, ph)..px(r.y1, ph))
+                    .flat_map(|y| (px(r.x0, pw)..px(r.x1, pw)).map(move |x| (x, y)))
+                    .filter(|(x, y)| {
+                        let p = picture.get_pixel(*x, *y).0;
+                        p[0] > 150 && p[1] < 90
+                    })
+                    .count()
+            };
+            assert!(
+                red_in(&after, over) > 50,
+                "{name}: no stroke under the region"
+            );
+            assert_eq!(
+                red_in(&flattened, over),
+                0,
+                "{name}: the stroke is not mosaic"
+            );
+            let right_side = Rect {
+                x0: boxed.x1 - 4.0,
+                y0: boxed.y0 - 4.0,
+                x1: boxed.x1 + 4.0,
+                y1: boxed.y1 + 4.0,
+            };
+            let kept_red = red_in(&flattened, right_side) as f32;
+            assert!(
+                kept_red > 0.7 * red_in(&after, right_side) as f32,
+                "{name}: the stroke outside the region moved"
+            );
+
+            // ── A crop keeps what was framed ───────────────────────────────
+            let crop = Rect {
+                x0: (w * 0.1).round(),
+                y0: (h * 0.1).round(),
+                x1: (w * 0.75).round(),
+                y1: (h * 0.85).round(),
+            };
+            let cropped = dir.join(format!("cropped-{name}"));
+            let framed = EditDoc {
+                crop: Some(crop),
+                ..EditDoc::default()
+            };
+            save(&source, &cropped, &framed).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let (kept, (cw, ch), _) = shown_page(&cropped);
+            assert!(
+                (cw - crop.width()).abs() < 0.5 && (ch - crop.height()).abs() < 0.5,
+                "{name}: cropped to {cw}x{ch}, framed {crop:?}"
+            );
+            let (ox, oy) = ((crop.x0 * K) as u32, (crop.y0 * K) as u32);
+            let mut diff = 0u64;
+            for y in 0..kept.height().min(before.height() - oy) {
+                for x in 0..kept.width().min(before.width() - ox) {
+                    let (p, q) = (kept.get_pixel(x, y).0, before.get_pixel(x + ox, y + oy).0);
+                    diff += (0..3).map(|i| p[i].abs_diff(q[i]) as u64).sum::<u64>();
+                }
+            }
+            let mean = diff as f64 / (kept.width() as f64 * kept.height() as f64 * 3.0);
+            assert!(mean < 2.0, "{name}: the crop shows another region ({mean})");
+
+            // A mark on the cropped page, whose box no longer starts at the
+            // origin, lands where it was drawn too.
+            let small = Rect {
+                x0: 40.0,
+                y0: 30.0,
+                x1: 140.0,
+                y1: 90.0,
+            };
+            let on_crop = dir.join(format!("on-crop-{name}"));
+            let mark = EditDoc {
+                annots: vec![Annot::paged(
+                    AnnotOp::Rect {
+                        rect: small,
+                        style: red,
+                        angle: 0.0,
+                    },
+                    0,
+                )],
+                ..EditDoc::default()
+            };
+            save(&cropped, &on_crop, &mark).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let (drawn, _, _) = shown_page(&on_crop);
+            let stroke =
+                changed(&kept, &drawn, grown(small, 12.0), 40).expect("the box on the crop");
+            let error = edge_error(stroke, grown(small, red.width / 2.0));
+            assert!(
+                error <= 2.0,
+                "{name}: box on the crop {stroke:?} vs {small:?}"
+            );
+            worst = worst.max(error);
+
+            // ── A redaction that cannot be placed fails the save ───────────
+            let off = dir.join(format!("off-{name}"));
+            let nowhere = EditDoc {
+                annots: vec![Annot::paged(
+                    AnnotOp::Pixelate {
+                        rect: Rect {
+                            x0: w + 50.0,
+                            y0: h + 50.0,
+                            x1: w + 150.0,
+                            y1: h + 100.0,
+                        },
+                        block: 8.0,
+                        angle: 0.0,
+                    },
+                    0,
+                )],
+                ..EditDoc::default()
+            };
+            let err = save(&source, &off, &nowhere).expect_err("a region off the page");
+            assert!(err.to_string().contains("off the page"), "{name}: {err}");
+            assert!(!off.exists(), "{name}: a failed redaction wrote a file");
+            // Hanging over the edge, the part on the page is redacted.
+            let edge = dir.join(format!("edge-{name}"));
+            let hanging = EditDoc {
+                annots: vec![Annot::paged(
+                    AnnotOp::Pixelate {
+                        rect: Rect {
+                            x0: -40.0,
+                            ..pixelate
+                        },
+                        block: 8.0,
+                        angle: 0.0,
+                    },
+                    0,
+                )],
+                ..EditDoc::default()
+            };
+            save(&source, &edge, &hanging).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let (_, _, edged) = shown_page(&edge);
+            assert!(
+                edged.find("Follow").is_empty(),
+                "{name}: the edge region missed"
+            );
+
+            eprintln!("{name}: worst placement error {worst:.2} pt");
+        }
     }
 
     /// A mark on a page the document does not have is not left out of a copy

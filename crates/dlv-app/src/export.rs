@@ -278,6 +278,9 @@ pub struct PdfImagesJob {
     /// A snapshot of the document, applied before anything is rasterized — so
     /// what comes out is the page that would have been *saved*.
     pub edit: EditDoc,
+    /// The password a protected PDF was opened with, for the worker's own
+    /// open. Never logged or shown.
+    pub password: Option<String>,
 }
 
 /// One still save.
@@ -619,6 +622,7 @@ impl Saver {
                             };
                             dlv_doc::pdfsave::export_pages(
                                 &j.src,
+                                j.password.as_deref(),
                                 &j.edit,
                                 &j.pages,
                                 j.dpi,
@@ -1396,6 +1400,7 @@ mod tests {
             format: Format::Png,
             dpi: 150,
             edit: EditDoc::default(),
+            password: None,
         })));
         saver.cancel_all();
 

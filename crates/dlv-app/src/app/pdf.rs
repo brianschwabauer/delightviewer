@@ -204,9 +204,9 @@ impl App {
         self.pending_pages.clear();
         self.page_turned = None;
         self.page_jump = None;
-        // The text, the selection and a search belong to the document.
+        // The text and the selection belong to the document. A search stays
+        // up and runs again on the next one (`tick_text`).
         self.page_text.forget();
-        self.close_find();
         // The neighbors' ids have just been freed with the rest of the cache;
         // nothing may go on holding one.
         self.page_above = None;

@@ -211,7 +211,7 @@ pub fn read(document: &PdfDocument) -> Vec<Field> {
         };
         // Page points, y-down from the top-left of the page's own box — the
         // same frame every mark on this document is stored in.
-        let frame = crate::pdfsave::frame_of(&page);
+        let frame = crate::pdfsave::shown_of(&page);
         let annots = page.annotations();
         for index in 0..annots.len() {
             let Ok(annot) = annots.get(index) else {
@@ -229,8 +229,8 @@ pub fn read(document: &PdfDocument) -> Vec<Field> {
                 _ => FieldKind::Other,
             };
             let Ok(bounds) = annot.bounds() else { continue };
-            let top_left = frame.to_viewer(bounds.left().value, bounds.top().value);
-            let bottom_right = frame.to_viewer(bounds.right().value, bounds.bottom().value);
+            let top_left = frame.point(bounds.left().value, bounds.top().value);
+            let bottom_right = frame.point(bounds.right().value, bounds.bottom().value);
             let (value, checked, options, multiline) = match &kind {
                 FieldKind::Text => {
                     let text = field.as_text_field();

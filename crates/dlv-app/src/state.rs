@@ -202,6 +202,25 @@ fn password_for(passwords: &Passwords, path: &Path) -> Option<String> {
         .cloned()
 }
 
+/// Open the vector document at `path` with its remembered password, if any.
+/// A password the open did not need is forgotten: the file was decrypted in
+/// place, or replaced by one without a password.
+fn open_vector(
+    path: &Path,
+    kind: DocKind,
+    passwords: &Passwords,
+) -> Result<Box<dyn dlv_doc::VectorDoc>, dlv_doc::DocError> {
+    let password = password_for(passwords, path);
+    let doc = vector::open(path, kind, password.as_deref())?;
+    if password.is_some() && !doc.needs_password() {
+        passwords
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(path);
+    }
+    Ok(doc)
+}
+
 /// One page's worth of a search ([`Msg::Found`]).
 pub struct Found {
     pub path: PathBuf,
@@ -299,6 +318,9 @@ pub enum Msg {
     },
     /// One page searched ([`Library::search`]).
     Found(Found),
+    /// A search is over, for any reason: every page answered, its document
+    /// could not be read, it failed, or it was replaced or stopped.
+    SearchDone { path: PathBuf, seq: u64 },
     /// A RAW developed for edit mode ([`Library::develop`]): the still that
     /// replaces its camera preview, with its upload-ready pixels, or the
     /// sentence saying why it stays the preview.
@@ -901,10 +923,23 @@ impl Library {
         self.locked.contains(path)
     }
 
-    /// Was `path` opened with a password? Such a document is viewed and
-    /// printed, never edited.
-    pub fn is_protected(&self, path: &Path) -> bool {
-        self.password(path).is_some()
+    /// Drop what a canceled password try opened: the file is locked again
+    /// and its password forgotten, as if the try had not been made.
+    pub fn relock(&mut self, path: &Path) {
+        self.forget_password(path);
+        self.forget(path);
+        self.locked.insert(path.to_path_buf());
+        self.failed
+            .insert(path.to_path_buf(), dlv_doc::DocError::Password.to_string());
+    }
+
+    /// Drop the password remembered for `path`: one that was tried and never
+    /// confirmed by an open.
+    pub fn forget_password(&mut self, path: &Path) {
+        self.passwords
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(path);
     }
 
     /// The password that opened `path`, for the print path's own open.
@@ -1054,6 +1089,7 @@ impl Library {
                 }
                 Msg::Failed(path, e) => {
                     self.in_flight.remove(&path);
+                    self.locked.remove(&path);
                     // The error view shows this, and a stream's error can
                     // carry its URL with the password in it.
                     let e = dlv_doc::without_userinfo(&e).into_owned();
@@ -1885,32 +1921,39 @@ fn spawn_vector_worker(
             };
             let request = match request {
                 Some(VecRequest::Search { path, query, seq }) => {
-                    search = Some(Search {
+                    let replaced = search.replace(Search {
                         path,
                         query,
                         seq,
                         next: 0,
                     });
+                    if !search_ended(replaced, &tx, &waker) {
+                        return;
+                    }
                     continue;
                 }
                 Some(VecRequest::StopSearch) => {
-                    search = None;
+                    if !search_ended(search.take(), &tx, &waker) {
+                        return;
+                    }
                     continue;
                 }
                 Some(r) => r,
                 None => {
                     let Some(job) = search.as_mut() else { continue };
                     let path = job.path.clone();
-                    match contain(&path, || {
+                    let more = match contain(&path, || {
                         search_page(job, &mut open, &tx, &waker, &passwords)
                     }) {
-                        Ok(Some(true)) => {}
-                        Ok(Some(false)) => search = None,
+                        Ok(Some(more)) => more,
                         Ok(None) => return, // the app is gone
                         Err(e) => {
                             log::warn!("search {}: {e}", path.display());
-                            search = None;
+                            false
                         }
+                    };
+                    if !more && !search_ended(search.take(), &tx, &waker) {
+                        return;
                     }
                     continue;
                 }
@@ -1931,7 +1974,9 @@ fn spawn_vector_worker(
                 Ok(false) => return, // the app is gone
                 Err(e) => {
                     open = None;
-                    search = None;
+                    if !search_ended(search.take(), &tx, &waker) {
+                        return;
+                    }
                     if tx.send(Msg::Failed(path, e)).is_err() {
                         return;
                     }
@@ -1940,6 +1985,21 @@ fn spawn_vector_worker(
             }
         }
     });
+}
+
+/// Tell the app that `search`, if there was one, is over. `false` means the
+/// app is gone.
+fn search_ended(search: Option<Search>, tx: &Sender<Msg>, waker: &Arc<OnceLock<Waker>>) -> bool {
+    let Some(job) = search else { return true };
+    let done = Msg::SearchDone {
+        path: job.path,
+        seq: job.seq,
+    };
+    if tx.send(done).is_err() {
+        return false;
+    }
+    wake(waker);
+    true
 }
 
 /// A search the vector worker is part-way through.
@@ -1971,10 +2031,13 @@ fn search_page(
     let page = job.next;
     job.next += 1;
     let layer = doc.text(page);
+    // A match with nothing to draw (only the spaces and line breaks pdfium
+    // makes up) is not a match.
     let matches = layer
         .find(&job.query)
         .into_iter()
         .map(|range| layer.runs(range))
+        .filter(|runs| !runs.is_empty())
         .collect();
     let found = Found {
         path: job.path.clone(),
@@ -2009,8 +2072,7 @@ fn ensure<'a>(
     // as they were before they were saved, forever.
     {
         let t = Instant::now();
-        let password = password_for(passwords, path);
-        let doc = vector::open(path, kind, password.as_deref())?;
+        let doc = open_vector(path, kind, passwords)?;
         log::info!(
             "t+{:>6.1}ms  vector-opened  {} page(s) in {:.1}ms  {}",
             crate::since_start_ms(),
@@ -2035,8 +2097,7 @@ fn hold<'a>(
 ) -> Result<&'a dyn dlv_doc::VectorDoc, dlv_doc::DocError> {
     if !open.as_ref().is_some_and(|(p, _, _)| p == path) {
         let kind = dlv_doc::classify(path)?;
-        let password = password_for(passwords, path);
-        let doc = vector::open(path, kind, password.as_deref())?;
+        let doc = open_vector(path, kind, passwords)?;
         *open = Some((path.to_path_buf(), kind, doc));
     }
     match open {
@@ -2145,17 +2206,14 @@ fn render_page(
     let t = Instant::now();
     let rendered = match open {
         Some((p, _, doc)) if p == path => doc.render(page, width, height),
-        _ => {
-            let password = password_for(passwords, path);
-            match vector::open(path, kind, password.as_deref()) {
-                Ok(doc) => {
-                    let out = doc.render(page, width, height);
-                    *open = Some((path.to_path_buf(), kind, doc));
-                    out
-                }
-                Err(e) => Err(e),
+        _ => match open_vector(path, kind, passwords) {
+            Ok(doc) => {
+                let out = doc.render(page, width, height);
+                *open = Some((path.to_path_buf(), kind, doc));
+                out
             }
-        }
+            Err(e) => Err(e),
+        },
     };
     let msg = match rendered {
         Ok(image) => {

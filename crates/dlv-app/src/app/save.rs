@@ -1081,6 +1081,7 @@ impl App {
             n => format!("{n} pages"),
         };
         let job = crate::export::Job::PdfImages(Box::new(crate::export::PdfImagesJob {
+            password: self.library.password(&path),
             src: path,
             pages,
             dests,

@@ -315,7 +315,7 @@ pub(crate) fn read(page: &PdfPage) -> TextLayer {
     };
     let all = text.chars();
     let count = all.len().min(MAX_CHARS);
-    let frame = crate::pdfsave::frame_of(page);
+    let frame = crate::pdfsave::shown_of(page);
     let mut chars = Vec::with_capacity(count);
     for index in 0..count {
         let Ok(c) = all.get(index) else { continue };
@@ -332,9 +332,7 @@ pub(crate) fn read(page: &PdfPage) -> TextLayer {
                 if !edges.iter().all(|v| v.is_finite()) {
                     continue;
                 }
-                let a = frame.to_viewer(edges[0], edges[1]);
-                let z = frame.to_viewer(edges[2], edges[3]);
-                Rect::from_corners(a, z)
+                frame.rect(edges[0], edges[1], edges[2], edges[3])
             }
             // No box at all is what pdfium answers for some of the
             // characters it made up itself; they still read as text.
@@ -559,5 +557,205 @@ mod tests {
         // A scan has pixels and no characters.
         let scan = crate::vector::pdf::PdfDoc::open(&fixture("s-scan-1p.pdf"), None).expect("scan");
         assert!(scan.text(0).is_empty());
+        drop(scan);
+
+        rotated_pages_put_every_overlay_on_its_ink();
+        a_landscape_page_reads_by_word_and_line_on_screen();
+    }
+
+    /// A landscape page stored portrait with `/Rotate 90`, its text turned in
+    /// page space so it reads left to right on screen: words, lines and runs
+    /// come from the boxes as shown, so it selects like any page.
+    fn a_landscape_page_reads_by_word_and_line_on_screen() {
+        use crate::vector::VectorDoc;
+        let doc = crate::vector::pdf::PdfDoc::open(&fixture("zu-landscape-90.pdf"), None)
+            .expect("the landscape fixture");
+        let (w, h) = doc.page_size(0).expect("page size");
+        assert!(w > h, "shown landscape: {w}x{h}");
+        let layer = doc.text(0);
+        assert_eq!(
+            layer.text(0..layer.len()),
+            "Landscape scan first line\nsecond line of words"
+        );
+        let first = layer.find("first")[0].start + 2;
+        assert_eq!(layer.text(layer.word_at(first)), "first");
+        assert_eq!(
+            layer.text(layer.line_at(first)),
+            "Landscape scan first line"
+        );
+        // Across the break: one box per line, each a wide strip, the first
+        // above the second.
+        let span = layer.find("scan")[0].start..layer.find("second")[0].end;
+        let runs = layer.runs(span);
+        assert_eq!(runs.len(), 2, "{runs:?}");
+        for r in &runs {
+            assert!(r.width() > 2.0 * r.height(), "a line box is wide: {r:?}");
+        }
+        assert!(runs[0].y1 <= runs[1].y0, "{runs:?}");
+        // And the first line's box is on its ink.
+        let img = doc.render(0, w as u32, h as u32).expect("render");
+        let drawn = ink(&img, grown(runs[0], 3.0)).expect("ink of the first line");
+        let error = [
+            (runs[0].x0 - drawn.x0).abs(),
+            (runs[0].x1 - drawn.x1).abs(),
+            (runs[0].y0 - drawn.y0).abs(),
+            (runs[0].y1 - drawn.y1).abs(),
+        ]
+        .into_iter()
+        .fold(0.0f32, f32::max);
+        assert!(error < 6.0, "{:?} vs ink {drawn:?}", runs[0]);
+    }
+
+    /// The box around the dark pixels of `img` inside `within`.
+    fn ink(img: &crate::vector::PageImage, within: Rect) -> Option<Rect> {
+        let (w, h) = (img.width as i32, img.height as i32);
+        let x0 = (within.x0.floor() as i32).clamp(0, w);
+        let x1 = (within.x1.ceil() as i32).clamp(0, w);
+        let y0 = (within.y0.floor() as i32).clamp(0, h);
+        let y1 = (within.y1.ceil() as i32).clamp(0, h);
+        let mut found: Option<Rect> = None;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let p = &img.rgba[((y * w + x) * 4) as usize..][..4];
+                if (p[0] as u32 + p[1] as u32 + p[2] as u32) < 384 {
+                    let px = Rect {
+                        x0: x as f32,
+                        y0: y as f32,
+                        x1: x as f32 + 1.0,
+                        y1: y as f32 + 1.0,
+                    };
+                    found = Some(match found {
+                        Some(r) => Rect {
+                            x0: r.x0.min(px.x0),
+                            y0: r.y0.min(px.y0),
+                            x1: r.x1.max(px.x1),
+                            y1: r.y1.max(px.y1),
+                        },
+                        None => px,
+                    });
+                }
+            }
+        }
+        found
+    }
+
+    fn grown(r: Rect, by: f32) -> Rect {
+        Rect {
+            x0: r.x0 - by,
+            y0: r.y0 - by,
+            x1: r.x1 + by,
+            y1: r.y1 + by,
+        }
+    }
+
+    fn inside(inner: Rect, outer: Rect, slack: f32) -> bool {
+        inner.x0 >= outer.x0 - slack
+            && inner.y0 >= outer.y0 - slack
+            && inner.x1 <= outer.x1 + slack
+            && inner.y1 <= outer.y1 + slack
+    }
+
+    /// A page with `/Rotate` is drawn turned, so its characters, links and
+    /// fields must be turned with it. Each fixture is `zc-links-2p.pdf` with
+    /// its first page turned and a text field added around "Page two".
+    fn rotated_pages_put_every_overlay_on_its_ink() {
+        use crate::vector::VectorDoc;
+        // The unturned page, in points.
+        let (uw, uh) = (612.0, 792.0);
+        for (turns, name) in [
+            (1u8, "zt-rotate-90.pdf"),
+            (2, "zt-rotate-180.pdf"),
+            (3, "zt-rotate-270.pdf"),
+        ] {
+            let doc = crate::vector::pdf::PdfDoc::open(&fixture(name), None).expect(name);
+            let (w, h) = doc.page_size(0).expect("page size");
+            let turned = if turns % 2 == 1 { (uh, uw) } else { (uw, uh) };
+            assert_eq!((w, h), turned, "{name}: the page is laid out turned");
+            let img = doc.render(0, w as u32, h as u32).expect("render");
+
+            // The characters of "Follow" sit on its ink, edge for edge.
+            let layer = doc.text(0);
+            let follow = layer.find("Follow")[0].clone();
+            let boxed = layer
+                .runs(follow)
+                .into_iter()
+                .reduce(|a, b| Rect {
+                    x0: a.x0.min(b.x0),
+                    y0: a.y0.min(b.y0),
+                    x1: a.x1.max(b.x1),
+                    y1: a.y1.max(b.y1),
+                })
+                .expect("a box for Follow");
+            // Grown by less than a space, so the "m" of "me" stays out.
+            let drawn = ink(&img, grown(boxed, 3.0)).expect("ink around Follow");
+            let error = [
+                (boxed.x0 - drawn.x0).abs(),
+                (boxed.y0 - drawn.y0).abs(),
+                (boxed.x1 - drawn.x1).abs(),
+                (boxed.y1 - drawn.y1).abs(),
+            ]
+            .into_iter()
+            .fold(0.0f32, f32::max);
+            // Where the box was before the turn: the same corners, unturned.
+            let unturn = |p: Point| match turns {
+                1 => Point::new(p.y, uh - p.x),
+                2 => Point::new(uw - p.x, uh - p.y),
+                _ => Point::new(uw - p.y, p.x),
+            };
+            let old = Rect::from_corners(
+                unturn(Point::new(boxed.x0, boxed.y0)),
+                unturn(Point::new(boxed.x1, boxed.y1)),
+            );
+            let old_miss = {
+                let (a, b) = (old.center(), drawn.center());
+                ((a.x - b.x).powi(2) + (a.y - b.y).powi(2)).sqrt()
+            };
+            eprintln!(
+                "{name}: Follow box {boxed:?}, ink {drawn:?}, worst edge {error:.1} pt; \
+                 unturned it would miss by {old_miss:.0} pt"
+            );
+            assert!(error < 6.0, "{name}: {boxed:?} vs ink {drawn:?}");
+            assert!(
+                ink(&img, old).is_none(),
+                "{name}: the unturned box has no ink"
+            );
+
+            // The link around "Follow me" and the field around "Page two"
+            // hold the text they were drawn around.
+            let links = doc.links();
+            let link = links
+                .iter()
+                .find(|l| l.page == 0 && l.index == 0)
+                .expect("link 0");
+            assert!(
+                inside(boxed, link.rect, 1.0),
+                "{name}: {boxed:?} in {:?}",
+                link.rect
+            );
+            let two = layer.find("Page two")[0].clone();
+            let two_box = layer
+                .runs(two)
+                .into_iter()
+                .reduce(|a, b| Rect {
+                    x0: a.x0.min(b.x0),
+                    y0: a.y0.min(b.y0),
+                    x1: a.x1.max(b.x1),
+                    y1: a.y1.max(b.y1),
+                })
+                .expect("a box for Page two");
+            let fields = doc.fields();
+            let field = fields
+                .iter()
+                .find(|f| f.page == 0 && f.name == "around")
+                .expect("the field");
+            assert!(
+                inside(two_box, field.rect, 1.0),
+                "{name}: {two_box:?} in {:?}",
+                field.rect
+            );
+            // And the link is the turned shape: tall on a quarter turn.
+            let tall = link.rect.height() > link.rect.width();
+            assert_eq!(tall, turns % 2 == 1, "{name}: {:?}", link.rect);
+        }
     }
 }
