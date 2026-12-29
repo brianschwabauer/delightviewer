@@ -13,7 +13,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender};
-use dv_media::{ColorMatrix, DecodePath, HwDevice, KeyframeIndex, Nv12Frame, VideoDecoder};
+use dv_media::{
+    ColorMatrix, DecodePath, HwDevice, KeyframeIndex, Nv12Frame, Transfer, VideoDecoder,
+};
 use parking_lot::Mutex;
 
 use crate::audio::{AudioCmd, AudioSys};
@@ -27,6 +29,7 @@ pub struct VideoFrameTex {
     pub y: wgpu::TextureView,
     pub uv: wgpu::TextureView,
     pub matrix: ColorMatrix,
+    pub transfer: Transfer,
     pub limited_range: bool,
     /// Bumps on every source change — stale frames are never drawn over a
     /// new source (§4.3 thumbnail-first placeholder decides with this).
@@ -2404,6 +2407,7 @@ fn publish_black(
         y: vec![16u8; 16 * 16],
         uv: vec![128u8; 16 * 16 / 2],
         matrix: ColorMatrix::Bt709,
+        transfer: Transfer::Sdr,
         limited_range: true,
     };
     publish(shared, device, queue, &f, tl_pts, serial);
@@ -2491,6 +2495,7 @@ fn publish(
         y: y_tex.create_view(&wgpu::TextureViewDescriptor::default()),
         uv: uv_tex.create_view(&wgpu::TextureViewDescriptor::default()),
         matrix: frame.matrix,
+        transfer: frame.transfer,
         limited_range: frame.limited_range,
         source_serial: serial,
     };
@@ -2635,6 +2640,7 @@ mod tests {
             y: vec![0; bytes * 2 / 3],
             uv: vec![0; bytes / 3],
             matrix: ColorMatrix::Bt709,
+            transfer: Transfer::Sdr,
             limited_range: true,
         }
     }

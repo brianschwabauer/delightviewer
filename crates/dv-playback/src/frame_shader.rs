@@ -39,7 +39,8 @@ pub const UV_IDENTITY: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FrameUniforms {
     /// x: 1 = limited (studio) range, y: fade-to-black multiply,
-    /// z: 1 = BT.709 else BT.601, w: unused.
+    /// z: matrix, 0 = BT.601, 1 = BT.709, 2 = BT.2020,
+    /// w: transfer, 0 = SDR, 1 = PQ, 2 = HLG.
     pub params: [f32; 4],
     /// exposure (stops, 0), contrast (1), saturation (1), temperature (0) —
     /// the §15 grade, filled by [`FrameUniforms::set_grade`].
@@ -56,13 +57,26 @@ pub struct FrameUniforms {
 
 impl FrameUniforms {
     /// Identity placement: the whole source into the whole viewport.
-    pub fn new(limited_range: bool, fade: f32, bt709: bool) -> FrameUniforms {
+    pub fn new(
+        limited_range: bool,
+        fade: f32,
+        matrix: dv_media::ColorMatrix,
+        transfer: dv_media::Transfer,
+    ) -> FrameUniforms {
         FrameUniforms {
             params: [
                 if limited_range { 1.0 } else { 0.0 },
                 fade,
-                if bt709 { 1.0 } else { 0.0 },
-                0.0,
+                match matrix {
+                    dv_media::ColorMatrix::Bt601 => 0.0,
+                    dv_media::ColorMatrix::Bt709 => 1.0,
+                    dv_media::ColorMatrix::Bt2020 => 2.0,
+                },
+                match transfer {
+                    dv_media::Transfer::Sdr => 0.0,
+                    dv_media::Transfer::Pq => 1.0,
+                    dv_media::Transfer::Hlg => 2.0,
+                },
             ],
             grade_a: [0.0, 1.0, 1.0, 0.0],
             grade_b: [0.0, 0.0, 0.0, 0.0],
@@ -187,6 +201,67 @@ fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
     return select(hi, lo, c <= vec3<f32>(0.0031308));
 }
 
+// SMPTE ST 2084 (PQ) constants.
+const PQ_M1: f32 = 0.1593017578125;
+const PQ_M2: f32 = 78.84375;
+const PQ_C1: f32 = 0.8359375;
+const PQ_C2: f32 = 18.8515625;
+const PQ_C3: f32 = 18.6875;
+
+// PQ signal to nits (the EOTF).
+fn pq_to_nits(e: vec3<f32>) -> vec3<f32> {
+    let p = pow(max(e, vec3<f32>(0.0)), vec3<f32>(1.0 / PQ_M2));
+    let l = max(p - PQ_C1, vec3<f32>(0.0)) / (PQ_C2 - PQ_C3 * p);
+    return 10000.0 * pow(l, vec3<f32>(1.0 / PQ_M1));
+}
+
+// Nits to PQ signal (the inverse EOTF).
+fn nits_to_pq(l: f32) -> f32 {
+    let y = pow(max(l, 0.0) / 10000.0, PQ_M1);
+    return pow((PQ_C1 + PQ_C2 * y) / (1.0 + PQ_C3 * y), PQ_M2);
+}
+
+// HLG signal to display nits: the BT.2100 inverse OETF, then the OOTF for a
+// nominal 1000-nit display.
+fn hlg_to_nits(e: vec3<f32>) -> vec3<f32> {
+    let a = 0.17883277;
+    let b = 0.28466892;
+    let c = 0.55991073;
+    let lo = e * e / 3.0;
+    let hi = (exp((e - c) / a) + b) / 12.0;
+    let s = select(hi, lo, e <= vec3<f32>(0.5));
+    let ys = dot(s, vec3<f32>(0.2627, 0.6780, 0.0593));
+    return 1000.0 * pow(ys, 0.2) * s;
+}
+
+// HDR nits to SDR linear light: the BT.2390 EETF on max(R, G, B) from a
+// 1000-nit source to a 203-nit target, the channels scaled by the same ratio,
+// then 203 nits (HDR reference white) = 1.0. Identity under the knee.
+fn tone_map(nits: vec3<f32>) -> vec3<f32> {
+    let m = max(nits.r, max(nits.g, nits.b));
+    let peak = nits_to_pq(1000.0);
+    let max_lum = nits_to_pq(203.0) / peak;
+    let ks = 1.5 * max_lum - 0.5;
+    let e1 = nits_to_pq(min(m, 1000.0)) / peak;
+    let t = (e1 - ks) / (1.0 - ks);
+    let t2 = t * t;
+    let t3 = t2 * t;
+    let e2 = (2.0 * t3 - 3.0 * t2 + 1.0) * ks + (t3 - 2.0 * t2 + t) * (1.0 - ks)
+        + (-2.0 * t3 + 3.0 * t2) * max_lum;
+    let m_out = pq_to_nits(vec3<f32>(e2 * peak)).r;
+    let ratio = select(m_out / m, 1.0, e1 < ks || m <= 0.0);
+    return nits * ratio / 203.0;
+}
+
+// Linear BT.2020 to linear BT.709; out-of-gamut colors clip at 0.
+fn bt2020_to_bt709(c: vec3<f32>) -> vec3<f32> {
+    return max(vec3<f32>(
+        dot(c, vec3<f32>(1.660491, -0.587641, -0.072850)),
+        dot(c, vec3<f32>(-0.124550, 1.132900, -0.008349)),
+        dot(c, vec3<f32>(-0.018151, -0.100579, 1.118730)),
+    ), vec3<f32>(0.0));
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let suv = vec2<f32>(
@@ -202,7 +277,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         inside = 0.0;
     }
     var y = textureSample(tex_y, samp, clamp(suv, u.bounds.xy, u.bounds.zw)).r;
-    var uv = textureSample(tex_uv, samp, clamp(suv, u.bounds.xy, u.bounds.zw)).rg - vec2<f32>(0.5, 0.5);
+    // 128 is the zero point of 8-bit chroma.
+    var uv = textureSample(tex_uv, samp, clamp(suv, u.bounds.xy, u.bounds.zw)).rg - vec2<f32>(128.0 / 255.0);
 
     // Limited (studio) range expansion.
     if (u.params.x > 0.5) {
@@ -211,9 +287,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
     y = clamp(y, 0.0, 1.0);
 
-    // BT.709 / BT.601 YCbCr → gamma-encoded RGB (§4.1).
+    // BT.2020 / BT.709 / BT.601 YCbCr → gamma-encoded RGB (§4.1).
     var rgb: vec3<f32>;
-    if (u.params.z > 0.5) {
+    if (u.params.z > 1.5) {
+        rgb = vec3<f32>(
+            y + 1.4746 * uv.y,
+            y - 0.16455312684366 * uv.x - 0.57135312684366 * uv.y,
+            y + 1.8814 * uv.x,
+        );
+    } else if (u.params.z > 0.5) {
         rgb = vec3<f32>(
             y + 1.5748 * uv.y,
             y - 0.18732 * uv.x - 0.46812 * uv.y,
@@ -228,10 +310,23 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
     rgb = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
 
-    // Linear light: the §15 color grade, then fade multiply (§4.2).
+    // Linear light. PQ and HLG are tone mapped to SDR; BT.2020 primaries
+    // are converted to BT.709. Branches on uniforms only, after sampling.
+    var lin: vec3<f32>;
+    if (u.params.w > 1.5) {
+        lin = tone_map(hlg_to_nits(rgb));
+    } else if (u.params.w > 0.5) {
+        lin = tone_map(pq_to_nits(rgb));
+    } else {
+        lin = srgb_to_linear(rgb);
+    }
+    if (u.params.z > 1.5) {
+        lin = bt2020_to_bt709(lin);
+    }
+
+    // The §15 color grade, then fade multiply (§4.2).
     // grade_a = exposure, contrast, saturation, temperature;
     // grade_b = tint, highlights, shadows, vibrance — all identity-neutral.
-    var lin = srgb_to_linear(rgb);
     lin = lin * exp2(u.grade_a.x);                       // exposure (stops)
     // White balance: opposing R/B gains for temperature, G gain for tint.
     lin = lin * vec3<f32>(
@@ -525,13 +620,21 @@ mod tests {
 
     #[test]
     fn uniform_packing_is_six_vec4s() {
-        let mut u = FrameUniforms::new(true, 0.5, true);
+        use dv_media::{ColorMatrix, Transfer};
+        let mut u = FrameUniforms::new(true, 0.5, ColorMatrix::Bt2020, Transfer::Hlg);
         u.set_window([0.1, 0.2, 0.8, 0.6]);
         let b = u.to_bytes();
         assert_eq!(b.len(), 96);
-        // params.x (limited) at offset 0, fade at 4.
+        // params.x (limited) at offset 0, fade at 4, matrix at 8, transfer at 12.
         assert_eq!(f32::from_le_bytes(b[0..4].try_into().unwrap()), 1.0);
         assert_eq!(f32::from_le_bytes(b[4..8].try_into().unwrap()), 0.5);
+        assert_eq!(f32::from_le_bytes(b[8..12].try_into().unwrap()), 2.0);
+        assert_eq!(f32::from_le_bytes(b[12..16].try_into().unwrap()), 2.0);
+        // BT.709 SDR packs as before: matrix 1, transfer 0.
+        let p = FrameUniforms::new(false, 1.0, ColorMatrix::Bt709, Transfer::Sdr).params;
+        assert_eq!(p, [0.0, 1.0, 1.0, 0.0]);
+        let p = FrameUniforms::new(false, 1.0, ColorMatrix::Bt601, Transfer::Pq).params;
+        assert_eq!(p, [0.0, 1.0, 0.0, 1.0]);
         // uv_mat starts at float 12: window scale on the diagonal.
         assert_eq!(f32::from_le_bytes(b[48..52].try_into().unwrap()), 0.8);
         assert_eq!(f32::from_le_bytes(b[60..64].try_into().unwrap()), 0.6);
@@ -546,7 +649,12 @@ mod tests {
     #[test]
     fn window_matches_old_uv_rect_semantics() {
         // set_window([off, scale]) must reproduce suv = uv*scale + off.
-        let mut u = FrameUniforms::new(false, 1.0, false);
+        let mut u = FrameUniforms::new(
+            false,
+            1.0,
+            dv_media::ColorMatrix::Bt601,
+            dv_media::Transfer::Sdr,
+        );
         u.set_window([0.25, 0.0, 0.5, 1.0]);
         let (uv_x, uv_y) = (0.5f32, 0.5f32);
         let sx = u.uv_mat[0] * uv_x + u.uv_mat[1] * uv_y + u.uv_off[0];

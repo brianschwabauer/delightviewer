@@ -161,7 +161,14 @@ impl FrameConverter {
         let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("dlv-frame-uniforms"),
             // Asked of the packing itself, so the size cannot drift from it.
-            size: FrameUniforms::new(false, 1.0, false).to_bytes().len() as u64,
+            size: FrameUniforms::new(
+                false,
+                1.0,
+                dv_playback::ColorMatrix::Bt601,
+                dv_playback::Transfer::Sdr,
+            )
+            .to_bytes()
+            .len() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -219,11 +226,8 @@ impl FrameConverter {
         // and the app's view transform does the framing. The grade is the one
         // thing that is *not* left to the view transform — it is a color
         // operation and belongs in the shader that is already decoding color.
-        let mut uniforms = FrameUniforms::new(
-            frame.limited_range,
-            1.0,
-            matches!(frame.matrix, dv_playback::ColorMatrix::Bt709),
-        );
+        let mut uniforms =
+            FrameUniforms::new(frame.limited_range, 1.0, frame.matrix, frame.transfer);
         uniforms.set_grade(grade);
         queue.write_buffer(&self.uniforms, 0, &uniforms.to_bytes());
         if self.bind.as_ref().is_none_or(|(k, _)| *k != key) {

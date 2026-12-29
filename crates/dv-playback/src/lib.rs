@@ -15,4 +15,4 @@ pub mod mix;
 pub mod ring;
 
 pub use controller::{Playback, Segment, SegmentFx, SegmentSource, SourceSpec, VideoFrameTex};
-pub use dv_media::{ColorMatrix, DecodePath};
+pub use dv_media::{ColorMatrix, DecodePath, Transfer};

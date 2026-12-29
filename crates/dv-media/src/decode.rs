@@ -51,6 +51,20 @@ impl DecodePath {
 pub enum ColorMatrix {
     Bt601,
     Bt709,
+    /// BT.2020 non-constant luminance (HDR10, HLG and wide-gamut SDR).
+    Bt2020,
+}
+
+/// Transfer curve of the signal, so the shader can turn an HDR picture into
+/// SDR light.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transfer {
+    /// Gamma-encoded SDR, decoded as sRGB.
+    Sdr,
+    /// SMPTE ST 2084 (HDR10).
+    Pq,
+    /// ARIB STD-B67 hybrid log-gamma.
+    Hlg,
 }
 
 /// One decoded frame as tightly-packed CPU NV12 planes.
@@ -65,6 +79,7 @@ pub struct Nv12Frame {
     /// `(width/2) * (height/2)` interleaved UV pairs = `width * height / 2` bytes.
     pub uv: Vec<u8>,
     pub matrix: ColorMatrix,
+    pub transfer: Transfer,
     /// True = limited/studio range (16–235), the video default.
     pub limited_range: bool,
 }
@@ -77,6 +92,7 @@ pub struct VideoDecoder {
     time_base: (i32, i32),
     scaler: Option<(ffmpeg::format::Pixel, u32, u32, Scaler)>,
     matrix: ColorMatrix,
+    color_transfer: Transfer,
     limited_range: bool,
     frame_duration_us: i64,
     duration_us: i64,
@@ -192,12 +208,24 @@ impl VideoDecoder {
             0
         };
 
-        // §4.1: BT.601/BT.709 from stream metadata; unspecified guesses by
-        // resolution (SD → 601, HD → 709 — the universal convention).
-        use ffmpeg::color::Space;
+        // §4.1: BT.601/BT.709/BT.2020 from stream metadata; unspecified guesses
+        // BT.2020 for an HDR transfer or BT.2020 primaries, else by resolution
+        // (SD → 601, HD → 709 — the universal convention).
+        use ffmpeg::color::{Primaries, Space, TransferCharacteristic};
+        let color_transfer = match decoder.color_transfer_characteristic() {
+            TransferCharacteristic::SMPTE2084 => Transfer::Pq,
+            TransferCharacteristic::ARIB_STD_B67 => Transfer::Hlg,
+            _ => Transfer::Sdr,
+        };
         let matrix = match decoder.color_space() {
             Space::BT709 => ColorMatrix::Bt709,
             Space::BT470BG | Space::SMPTE170M | Space::SMPTE240M => ColorMatrix::Bt601,
+            Space::BT2020NCL | Space::BT2020CL => ColorMatrix::Bt2020,
+            _ if color_transfer != Transfer::Sdr
+                || decoder.color_primaries() == Primaries::BT2020 =>
+            {
+                ColorMatrix::Bt2020
+            }
             _ => {
                 if decoder.height() >= 720 {
                     ColorMatrix::Bt709
@@ -215,6 +243,7 @@ impl VideoDecoder {
             time_base,
             scaler: None,
             matrix,
+            color_transfer,
             limited_range,
             frame_duration_us,
             duration_us,
@@ -374,6 +403,7 @@ impl VideoDecoder {
             y,
             uv,
             matrix: self.matrix,
+            transfer: self.color_transfer,
             limited_range: self.limited_range,
         })
     }

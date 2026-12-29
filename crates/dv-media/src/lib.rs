@@ -40,8 +40,8 @@ pub mod waveform;
 pub use cache::CacheDir;
 pub use cover::{cover_art, CoverArt};
 pub use decode::{
-    AudioChunk, AudioDecoder, ColorMatrix, DecodePath, HwDevice, Nv12Frame, VideoDecoder,
-    AUDIO_CHANNELS, AUDIO_RATE,
+    AudioChunk, AudioDecoder, ColorMatrix, DecodePath, HwDevice, Nv12Frame, Transfer,
+    VideoDecoder, AUDIO_CHANNELS, AUDIO_RATE,
 };
 pub use keyframe::{KeyframeEntry, KeyframeIndex};
 pub use probe::{probe, Chapter, ProbeInfo};
