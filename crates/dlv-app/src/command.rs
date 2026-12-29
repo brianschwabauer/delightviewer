@@ -96,6 +96,7 @@ commands! {
     JumpForward,      "jump-forward",     "Forward 10 files, or one layer", Navigation;
     PageFirst,        "page-first",       "First page",                Navigation;
     PageLast,         "page-last",        "Last page",                 Navigation;
+    Find,             "find",             "Find in the document",      Navigation;
 
     // View transform (§4.3).
     ZoomIn,           "zoom-in",          "Zoom in",                   View;
@@ -259,6 +260,8 @@ commands! {
     // because a viewer that quits on Enter is a viewer that eats a stray key.
     CopyQuit,         "copy-quit",        "Copy the result and quit (screenshot)", File;
     CopyPath,         "copy-path",        "Copy file path",            File;
+    CopyText,         "copy-text",        "Copy the selected text",    File;
+    SelectAll,        "select-all",       "Select all text on the page", File;
     Trash,            "trash",            "Move to trash",             File;
     Delete,           "delete",           "Delete permanently",        File;
     Rename,           "rename",           "Rename",                    File;

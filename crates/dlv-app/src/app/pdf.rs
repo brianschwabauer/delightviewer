@@ -204,6 +204,9 @@ impl App {
         self.pending_pages.clear();
         self.page_turned = None;
         self.page_jump = None;
+        // The text, the selection and a search belong to the document.
+        self.page_text.forget();
+        self.close_find();
         // The neighbors' ids have just been freed with the rest of the cache;
         // nothing may go on holding one.
         self.page_above = None;
@@ -361,7 +364,7 @@ impl App {
     /// It does **not** slide. A number that was named is a place, not a
     /// journey; and a scrub names sixty of them in a second, each of which
     /// would otherwise start a 240 ms transition the next one interrupts.
-    fn jump_to_page(&mut self, page: usize, input: &gesture::Input) {
+    pub(super) fn jump_to_page(&mut self, page: usize, input: &gesture::Input) {
         let Some(view) = &self.vector else { return };
         let delta = page as i32 - view.page as i32;
         if delta != 0 {
@@ -714,6 +717,10 @@ impl App {
     fn open_field(&mut self, page: usize, spot: ui::formfill::Spot) {
         use dlv_doc::edit::FillValue;
         use dlv_doc::form::FieldKind;
+        // A protected PDF is read and printed, not filled in.
+        if self.refuse_protected() {
+            return;
+        }
         let Some(field) = self
             .vector
             .as_ref()
@@ -812,7 +819,10 @@ impl App {
     /// Record an answer, opening a save session for the file if there is not
     /// one — a fill is an edit like any other (§6 M8), so it goes on the undo
     /// stack, it makes the document dirty, and `s` writes it.
-    fn answer(&mut self, page: usize, index: usize, value: dlv_doc::edit::FillValue) {
+    pub(super) fn answer(&mut self, page: usize, index: usize, value: dlv_doc::edit::FillValue) {
+        if self.refuse_protected() {
+            return;
+        }
         self.ensure_save_session();
         let Some(state) = &mut self.edit else { return };
         // Answering the same field the same way twice is not an edit, and must

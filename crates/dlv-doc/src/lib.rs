@@ -83,6 +83,7 @@ pub mod signature;
 pub mod still;
 pub mod store;
 pub mod svgsave;
+pub mod text;
 pub mod trim;
 pub mod vector;
 pub mod yazi_cache;
@@ -147,6 +148,11 @@ pub enum DocError {
     /// always left the destination exactly as it found it.
     #[error("canceled")]
     Canceled,
+
+    /// An encrypted PDF, opened without its password or with the wrong one.
+    /// The message never carries the password that was tried.
+    #[error("This PDF needs a password")]
+    Password,
 }
 
 /// Result alias for this crate.

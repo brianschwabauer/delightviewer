@@ -951,6 +951,10 @@ impl App {
 
     /// The same, with the Save-as card's own answer about the form fields.
     fn save_document_with(&mut self, dest: Dest, flatten: bool) {
+        // A PDF opened with a password is not written back out.
+        if self.refuse_protected() {
+            return;
+        }
         let Some(state) = &self.edit else { return };
         let path = state.path.clone();
         let edit = state.doc.clone();

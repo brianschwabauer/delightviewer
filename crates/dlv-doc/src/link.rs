@@ -244,7 +244,7 @@ mod tests {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../fixtures")
             .join("zc-links-2p.pdf");
-        let doc = match crate::vector::pdf::PdfDoc::open(&path) {
+        let doc = match crate::vector::pdf::PdfDoc::open(&path, None) {
             Ok(d) => d,
             Err(e) => {
                 // A machine without libpdfium cannot run this; it must not be

@@ -1099,7 +1099,7 @@ mod tests {
     /// Page 1, rasterized at one pixel per point through the *viewer's own*
     /// back end — so what this looks at is what the app would put on screen.
     fn render_page(path: &Path) -> Result<crate::vector::PageImage> {
-        let doc = crate::vector::pdf::PdfDoc::open(path)?;
+        let doc = crate::vector::pdf::PdfDoc::open(path, None)?;
         let (w, h) = doc.page_size(0).unwrap_or((595.0, 842.0));
         doc.render(0, w.round() as u32, h.round() as u32)
     }

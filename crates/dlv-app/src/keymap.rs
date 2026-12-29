@@ -1110,6 +1110,28 @@ impl Keymap {
         // folder's — the same distinction every document reader makes.
         reg(Pdf, vec![Chord::plain(Key::Home)], Command::PageFirst);
         reg(Pdf, vec![Chord::plain(Key::End)], Command::PageLast);
+        // The text layer: find, and the selection's own copy and select-all.
+        // Ctrl+c with nothing selected still does what it does everywhere
+        // else (`App::copy_text`).
+        reg(Pdf, vec![Chord::plain(Key::Slash)], Command::Find);
+        for (key, cmd) in [
+            (Key::F, Command::Find),
+            (Key::C, Command::CopyText),
+            (Key::A, Command::SelectAll),
+        ] {
+            reg(
+                Pdf,
+                vec![Chord {
+                    mods: Mods {
+                        ctrl: true,
+                        shift: false,
+                        alt: false,
+                    },
+                    key,
+                }],
+                cmd,
+            );
+        }
 
         km
     }

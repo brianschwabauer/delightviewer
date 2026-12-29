@@ -46,7 +46,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
-use pdfium_render::prelude::{PdfDocument, PdfRenderConfig, Pdfium};
+use pdfium_render::prelude::{
+    PdfDocument, PdfRenderConfig, Pdfium, PdfiumError, PdfiumInternalError,
+};
 
 use crate::vector::{PageImage, VectorDoc};
 use crate::{DocError, Result};
@@ -170,12 +172,14 @@ pub struct PdfDoc {
 }
 
 impl PdfDoc {
-    pub fn open(path: &Path) -> Result<PdfDoc> {
+    /// Open `path`, with `password` for an encrypted file. A missing or wrong
+    /// password is [`DocError::Password`].
+    pub fn open(path: &Path, password: Option<&str>) -> Result<PdfDoc> {
         let pdfium = pdfium()?;
         let _guard = lock();
         let document = pdfium
-            .load_pdf_from_file(path, None)
-            .map_err(|e| DocError::Decode(format!("pdf: {e}")))?;
+            .load_pdf_from_file(path, password)
+            .map_err(open_error)?;
         let sizes = {
             let pages = document.pages();
             (0..pages.len())
@@ -187,6 +191,17 @@ impl PdfDoc {
             document: Some(document),
             sizes,
         })
+    }
+}
+
+/// What a failed open says. A password problem has its own variant, so the app
+/// can ask for one instead of showing a decode error.
+pub(crate) fn open_error(e: PdfiumError) -> DocError {
+    match e {
+        PdfiumError::PdfiumLibraryInternalError(PdfiumInternalError::PasswordError) => {
+            DocError::Password
+        }
+        e => DocError::Decode(format!("pdf: {e}")),
     }
 }
 
@@ -236,6 +251,22 @@ impl VectorDoc for PdfDoc {
         }
     }
 
+    /// The page's text layer ([`crate::text`]). A page that is not there, or
+    /// has no text, gives an empty one.
+    fn text(&self, page: usize) -> crate::text::TextLayer {
+        let Ok(index) = i32::try_from(page) else {
+            return crate::text::TextLayer::default();
+        };
+        let _guard = lock();
+        let Some(document) = &self.document else {
+            return crate::text::TextLayer::default();
+        };
+        match document.pages().get(index) {
+            Ok(page) => crate::text::read(&page),
+            Err(_) => crate::text::TextLayer::default(),
+        }
+    }
+
     fn render(&self, page: usize, width: u32, height: u32) -> Result<PageImage> {
         let index =
             i32::try_from(page).map_err(|_| DocError::Decode(format!("pdf: no page {page}")))?;
@@ -276,5 +307,43 @@ impl VectorDoc for PdfDoc {
             height: h,
             rgba,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// **One** PDF test in this module, for the reason `vector.rs` gives.
+    /// The fixture is `zc-links-2p.pdf` encrypted by Ghostscript with the
+    /// user password `delight`.
+    #[test]
+    fn a_locked_pdf_opens_only_with_its_password() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures")
+            .join("zs-locked-2p.pdf");
+        if let Err(e) = pdfium() {
+            eprintln!("skipping: {e}");
+            return;
+        }
+        let missing = PdfDoc::open(&path, None)
+            .err()
+            .expect("opened without a password");
+        assert!(matches!(missing, DocError::Password), "{missing:?}");
+        let wrong = PdfDoc::open(&path, Some("guess"))
+            .err()
+            .expect("opened with a wrong one");
+        assert!(matches!(wrong, DocError::Password), "{wrong:?}");
+        // The message says what is wrong and never what was tried.
+        assert_eq!(wrong.to_string(), "This PDF needs a password");
+        assert!(!format!("{wrong:?}").contains("guess"));
+
+        let doc = PdfDoc::open(&path, Some("delight")).expect("the right password");
+        assert_eq!(doc.page_count(), 2);
+        let first = doc.text(0);
+        assert!(first.text(0..first.len()).contains("Follow me"));
+        assert_eq!(doc.text(1).find("here you are").len(), 1);
+        assert!(!doc.links().is_empty(), "links survive the encryption");
+        assert!(doc.render(0, 100, 130).is_ok());
     }
 }

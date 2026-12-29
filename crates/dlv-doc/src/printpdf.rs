@@ -75,17 +75,18 @@ pub fn pixels_for(width: f32, height: f32, dpi: f32) -> (u32, u32) {
 /// order given; `None` for every page), each a picture drawn at `raster`, on
 /// a page the size the source's is. The number of pages written comes back.
 ///
-/// `canceled` is asked between pages; a canceled write returns an error
-/// and leaves `out` half written for the caller to remove, as it removes the
-/// finished one.
+/// `password` opens an encrypted source. `canceled` is asked between pages; a
+/// canceled write returns an error and leaves `out` half written for the
+/// caller to remove, as it removes the finished one.
 pub fn write(
     src: &Path,
+    password: Option<&str>,
     out: &Path,
     pages: Option<&[usize]>,
     raster: Raster,
     canceled: &dyn Fn() -> bool,
 ) -> Result<usize> {
-    let doc = Source::open(src)?;
+    let doc = Source::open(src, password)?;
     let wanted: Vec<usize> = match pages {
         Some(list) => list.to_vec(),
         None => (0..doc.count).collect(),
@@ -121,12 +122,12 @@ struct Source {
 }
 
 impl Source {
-    fn open(path: &Path) -> Result<Source> {
+    fn open(path: &Path, password: Option<&str>) -> Result<Source> {
         let pdfium = pdfium()?;
         let _guard = lock();
         let document = pdfium
-            .load_pdf_from_file(path, None)
-            .map_err(|e| DocError::Decode(format!("pdf: {e}")))?;
+            .load_pdf_from_file(path, password)
+            .map_err(crate::vector::pdf::open_error)?;
         let count = usize::try_from(document.pages().len()).unwrap_or(0);
         Ok(Source {
             document: Some(document),

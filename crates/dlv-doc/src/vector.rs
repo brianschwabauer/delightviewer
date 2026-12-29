@@ -85,6 +85,12 @@ pub trait VectorDoc {
     fn view_box(&self) -> Option<crate::edit::Rect> {
         None
     }
+
+    /// The characters on `page` and where they are ([`crate::text`]). Only a
+    /// PDF has text to select, so the default is an empty layer.
+    fn text(&self, _page: usize) -> crate::text::TextLayer {
+        crate::text::TextLayer::default()
+    }
 }
 
 /// §4.4's density ceiling. Four times the fitted size is already a 3500×2400
@@ -238,10 +244,11 @@ pub fn warm() {
     let _ = svg::fonts();
 }
 
-/// Open `path` as whichever kind of vector document it is.
-pub fn open(path: &Path, kind: DocKind) -> Result<Box<dyn VectorDoc>> {
+/// Open `path` as whichever kind of vector document it is. `password` is for
+/// an encrypted PDF and is ignored by every other kind.
+pub fn open(path: &Path, kind: DocKind, password: Option<&str>) -> Result<Box<dyn VectorDoc>> {
     match kind {
-        DocKind::Pdf => Ok(Box::new(pdf::PdfDoc::open(path)?)),
+        DocKind::Pdf => Ok(Box::new(pdf::PdfDoc::open(path, password)?)),
         DocKind::Svg => Ok(Box::new(svg::SvgDoc::open(path)?)),
         DocKind::Font => Ok(Box::new(font::FontDoc::open(path)?)),
         other => Err(DocError::Unsupported(format!(
@@ -283,7 +290,7 @@ mod tests {
     /// proved here, on one thread, against the real three-page fixture.
     #[test]
     fn a_pdf_has_pages_that_render_bigger_with_density() {
-        let doc = match open(&fixture("n-doc-3p.pdf"), DocKind::Pdf) {
+        let doc = match open(&fixture("n-doc-3p.pdf"), DocKind::Pdf, None) {
             Ok(d) => d,
             Err(e) => {
                 // A machine without libpdfium is a machine that cannot run this
@@ -327,7 +334,7 @@ mod tests {
 
     #[test]
     fn an_svg_is_a_single_page_that_renders_at_any_density() {
-        let doc = open(&fixture("o-detail.svg"), DocKind::Svg).expect("open svg");
+        let doc = open(&fixture("o-detail.svg"), DocKind::Svg, None).expect("open svg");
         assert_eq!(doc.page_count(), 1);
         assert_eq!(doc.page_size(1), None);
         let page = doc.page_size(0).expect("size");

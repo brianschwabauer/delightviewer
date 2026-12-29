@@ -176,6 +176,42 @@ enum VecRequest {
         width: u32,
         height: u32,
     },
+    /// Read one page's text layer. The answer is [`Msg::Text`].
+    Text { path: PathBuf, page: usize },
+    /// Search the whole document for `query`, one page at a time between
+    /// other requests. Replaces any search already running.
+    Search {
+        path: PathBuf,
+        query: String,
+        seq: u64,
+    },
+    /// Stop the search that is running, if any.
+    StopSearch,
+}
+
+/// The passwords that opened protected PDFs this session, by path. Shared
+/// with the workers that open files. Kept in memory only: never written,
+/// logged or shown.
+pub type Passwords = Arc<Mutex<HashMap<PathBuf, String>>>;
+
+fn password_for(passwords: &Passwords, path: &Path) -> Option<String> {
+    passwords
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(path)
+        .cloned()
+}
+
+/// One page's worth of a search ([`Msg::Found`]).
+pub struct Found {
+    pub path: PathBuf,
+    /// The search it answers ([`Library::search`]).
+    pub seq: u64,
+    pub page: usize,
+    /// Each match on the page, as one box per line it covers, in page points.
+    pub matches: Vec<Vec<dlv_doc::edit::Rect>>,
+    /// Did the page have any text at all?
+    pub has_text: bool,
 }
 
 /// The window the first page is rasterized against, before the app has told
@@ -247,6 +283,18 @@ pub enum Msg {
     Deferred(PathBuf, DocKind),
     /// Terminal for this file: nothing more will arrive.
     Failed(PathBuf, String),
+    /// A protected PDF that the stored password (if any) did not open.
+    /// Terminal like [`Msg::Failed`], with its own variant so the app asks
+    /// for a password instead of showing an error.
+    Locked(PathBuf),
+    /// One page's text layer ([`Library::text_layer`]).
+    Text {
+        path: PathBuf,
+        page: usize,
+        layer: Arc<dlv_doc::text::TextLayer>,
+    },
+    /// One page searched ([`Library::search`]).
+    Found(Found),
     /// A RAW developed for edit mode ([`Library::develop`]): the still that
     /// replaces its camera preview, with its upload-ready pixels, or the
     /// sentence saying why it stays the preview.
@@ -535,6 +583,10 @@ pub struct Library {
     /// The develop worker ([`Library::develop`]), started by the first
     /// develop.
     develops: OnceLock<Develops>,
+    /// Passwords that opened protected PDFs ([`Passwords`]).
+    passwords: Passwords,
+    /// Protected PDFs that are waiting for a password.
+    locked: HashSet<PathBuf>,
 }
 
 impl Library {
@@ -555,11 +607,12 @@ impl Library {
         let (scans, scan_rx) = mpsc::channel::<Scan>();
         let waker: Arc<OnceLock<Waker>> = Arc::new(OnceLock::new());
         let decode = Arc::new(Decode::default());
+        let passwords: Passwords = Arc::default();
 
         if let Some(first) = first {
             spawn_placeholder(first.to_path_buf(), msg_tx.clone(), waker.clone());
         }
-        spawn_vector_worker(vec_rx, msg_tx.clone(), waker.clone());
+        spawn_vector_worker(vec_rx, msg_tx.clone(), waker.clone(), passwords.clone());
         spawn_scan_worker(scan_rx, msg_tx.clone(), waker.clone());
         for _ in 0..DECODE_WORKERS {
             spawn_worker(
@@ -567,6 +620,7 @@ impl Library {
                 msg_tx.clone(),
                 vectors.clone(),
                 waker.clone(),
+                passwords.clone(),
             );
         }
         spawn_warmup();
@@ -590,6 +644,8 @@ impl Library {
             scanned: None,
             scan_seq: 0,
             develops: OnceLock::new(),
+            passwords,
+            locked: HashSet::new(),
         };
         if let Some(first) = first {
             lib.request(first);
@@ -738,6 +794,59 @@ impl Library {
         });
     }
 
+    /// Ask the vector worker for one page's text layer. The answer arrives
+    /// as [`Msg::Text`].
+    pub fn text_layer(&self, path: &Path, page: usize) {
+        let _ = self.vectors.send(VecRequest::Text {
+            path: path.to_path_buf(),
+            page,
+        });
+    }
+
+    /// Search the document at `path` for `query`, page by page. Each page
+    /// answers as [`Msg::Found`] tagged with `seq`; a new search replaces the
+    /// one running.
+    pub fn search(&self, path: &Path, query: &str, seq: u64) {
+        let _ = self.vectors.send(VecRequest::Search {
+            path: path.to_path_buf(),
+            query: query.to_string(),
+            seq,
+        });
+    }
+
+    /// Stop the running search.
+    pub fn stop_search(&self) {
+        let _ = self.vectors.send(VecRequest::StopSearch);
+    }
+
+    /// Try `password` on the protected PDF at `path`: it is remembered for
+    /// the session and the file is opened again. A wrong one comes back as
+    /// [`Msg::Locked`], which forgets it.
+    pub fn unlock(&mut self, path: &Path, password: String) {
+        self.passwords
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(path.to_path_buf(), password);
+        self.forget(path);
+        self.request(path);
+    }
+
+    /// Is `path` a protected PDF waiting for its password?
+    pub fn is_locked(&self, path: &Path) -> bool {
+        self.locked.contains(path)
+    }
+
+    /// Was `path` opened with a password? Such a document is viewed and
+    /// printed, never edited.
+    pub fn is_protected(&self, path: &Path) -> bool {
+        self.password(path).is_some()
+    }
+
+    /// The password that opened `path`, for the print path's own open.
+    pub fn password(&self, path: &Path) -> Option<String> {
+        password_for(&self.passwords, path)
+    }
+
     /// Develop the RAW at `path` for edit mode. The answer is
     /// [`Msg::Developed`].
     ///
@@ -795,6 +904,7 @@ impl Library {
         self.deferred.remove(path);
         self.in_flight.remove(path);
         self.stamps.remove(path);
+        self.locked.remove(path);
     }
 
     pub fn get(&self, path: &Path) -> Option<&Doc> {
@@ -884,6 +994,18 @@ impl Library {
                     let e = dlv_doc::without_userinfo(&e).into_owned();
                     self.failed.insert(path.clone(), e.clone());
                     out.push(Msg::Failed(path, e));
+                }
+                // A password that did not open it is not kept.
+                Msg::Locked(path) => {
+                    self.in_flight.remove(&path);
+                    self.passwords
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&path);
+                    self.locked.insert(path.clone());
+                    self.failed
+                        .insert(path.clone(), dlv_doc::DocError::Password.to_string());
+                    out.push(Msg::Locked(path));
                 }
                 // Filed on the way past: the app wants it *now* if it is the
                 // file on screen, and the neighbor slot wants it later either
@@ -1167,7 +1289,13 @@ fn yazi_thumb(path: &Path) -> Option<Frame> {
 ///
 /// Every one of these is best-effort and silent on failure: a warm that comes
 /// back with nothing costs the keystroke exactly what it costs today.
-fn warm_neighbor(path: &Path, kind: DocKind, tx: &Sender<Msg>, waker: &Arc<OnceLock<Waker>>) {
+fn warm_neighbor(
+    path: &Path,
+    kind: DocKind,
+    tx: &Sender<Msg>,
+    waker: &Arc<OnceLock<Waker>>,
+    passwords: &Passwords,
+) {
     match kind {
         DocKind::Video => {
             if let Some(frame) = yazi_thumb(path) {
@@ -1201,7 +1329,8 @@ fn warm_neighbor(path: &Path, kind: DocKind, tx: &Sender<Msg>, waker: &Arc<OnceL
         // (`from_rgba_unmultiplied`) would multiply a second time. A font's
         // specimen sheet is composed rather than read, and is just as fast.
         DocKind::Pdf => {
-            if let Some(frame) = warm_first_page(path, kind) {
+            let password = password_for(passwords, path);
+            if let Some(frame) = warm_first_page(path, kind, password.as_deref()) {
                 let _ = tx.send(Msg::Placeholder(path.to_path_buf(), Arc::new(frame)));
                 wake(waker);
             }
@@ -1214,9 +1343,9 @@ fn warm_neighbor(path: &Path, kind: DocKind, tx: &Sender<Msg>, waker: &Arc<OnceL
 /// this call. Opaque by construction — pdfium composites a page onto white — so
 /// premultiplied and unmultiplied are the same bytes and it can go down the
 /// stand-in path as-is.
-fn warm_first_page(path: &Path, kind: DocKind) -> Option<Frame> {
+fn warm_first_page(path: &Path, kind: DocKind, password: Option<&str>) -> Option<Frame> {
     let t = Instant::now();
-    let doc = vector::open(path, kind).ok()?;
+    let doc = vector::open(path, kind, password).ok()?;
     let (w, h) = vector::raster_size(doc.page_size(0)?, DEFAULT_FIT, 1);
     let page = doc.render(0, w, h).ok()?;
     log::debug!(
@@ -1253,12 +1382,13 @@ fn spawn_worker(
     tx: Sender<Msg>,
     vectors: Sender<VecRequest>,
     waker: Arc<OnceLock<Waker>>,
+    passwords: Passwords,
 ) {
     std::thread::spawn(move || {
         while let Some((path, preload)) = decode.take() {
             // A panic in a parser is this file's failure, not the worker's.
             match contain(&path, || {
-                serve_file(&path, preload, &decode, &tx, &vectors, &waker)
+                serve_file(&path, preload, &decode, &tx, &vectors, &waker, &passwords)
             }) {
                 Ok(true) => {}
                 Ok(false) => return, // the app is gone
@@ -1282,6 +1412,7 @@ fn serve_file(
     tx: &Sender<Msg>,
     vectors: &Sender<VecRequest>,
     waker: &Arc<OnceLock<Waker>>,
+    passwords: &Passwords,
 ) -> bool {
     let path = path.to_path_buf();
     let kind = match dlv_doc::classify(&path) {
@@ -1298,7 +1429,7 @@ fn serve_file(
     // Everything else gets the cheap pass and then says so — the
     // `Deferred` is what stops the next arrow key warming it again.
     if preload && !matches!(kind, DocKind::Still) {
-        warm_neighbor(&path, kind, tx, waker);
+        warm_neighbor(&path, kind, tx, waker, passwords);
         let _ = tx.send(Msg::Deferred(path, kind));
         wake(waker);
         return true;
@@ -1663,20 +1794,75 @@ fn spawn_vector_worker(
     requests: Receiver<VecRequest>,
     tx: Sender<Msg>,
     waker: Arc<OnceLock<Waker>>,
+    passwords: Passwords,
 ) {
     std::thread::spawn(move || {
         let mut open: OpenVector = None;
-        for request in requests {
+        let mut search: Option<Search> = None;
+        loop {
+            // While a search runs, every other request still comes first: the
+            // channel is asked before each page is searched.
+            let request = if search.is_some() {
+                match requests.try_recv() {
+                    Ok(r) => Some(r),
+                    Err(mpsc::TryRecvError::Empty) => None,
+                    Err(mpsc::TryRecvError::Disconnected) => return,
+                }
+            } else {
+                match requests.recv() {
+                    Ok(r) => Some(r),
+                    Err(_) => return,
+                }
+            };
+            let request = match request {
+                Some(VecRequest::Search { path, query, seq }) => {
+                    search = Some(Search {
+                        path,
+                        query,
+                        seq,
+                        next: 0,
+                    });
+                    continue;
+                }
+                Some(VecRequest::StopSearch) => {
+                    search = None;
+                    continue;
+                }
+                Some(r) => r,
+                None => {
+                    let Some(job) = search.as_mut() else { continue };
+                    let path = job.path.clone();
+                    match contain(&path, || {
+                        search_page(job, &mut open, &tx, &waker, &passwords)
+                    }) {
+                        Ok(Some(true)) => {}
+                        Ok(Some(false)) => search = None,
+                        Ok(None) => return, // the app is gone
+                        Err(e) => {
+                            log::warn!("search {}: {e}", path.display());
+                            search = None;
+                        }
+                    }
+                    continue;
+                }
+            };
             let path = match &request {
-                VecRequest::Open { path, .. } | VecRequest::Render { path, .. } => path.clone(),
+                VecRequest::Open { path, .. }
+                | VecRequest::Render { path, .. }
+                | VecRequest::Text { path, .. }
+                | VecRequest::Search { path, .. } => path.clone(),
+                VecRequest::StopSearch => continue,
             };
             // A panic in a parser fails this request and drops the document,
             // whose state it may have left half-made; the worker carries on.
-            match contain(&path, || serve_vector(request, &mut open, &tx, &waker)) {
+            match contain(&path, || {
+                serve_vector(request, &mut open, &tx, &waker, &passwords)
+            }) {
                 Ok(true) => {}
                 Ok(false) => return, // the app is gone
                 Err(e) => {
                     open = None;
+                    search = None;
                     if tx.send(Msg::Failed(path, e)).is_err() {
                         return;
                     }
@@ -1687,6 +1873,54 @@ fn spawn_vector_worker(
     });
 }
 
+/// A search the vector worker is part-way through.
+struct Search {
+    path: PathBuf,
+    query: String,
+    seq: u64,
+    /// The next page to search.
+    next: usize,
+}
+
+/// Search the next page of `job` and post what it found. `Some(true)` means
+/// there are pages left, `Some(false)` that the search is over (finished, or
+/// its document is no longer the one in hand), `None` that the app is gone.
+fn search_page(
+    job: &mut Search,
+    open: &mut OpenVector,
+    tx: &Sender<Msg>,
+    waker: &Arc<OnceLock<Waker>>,
+    passwords: &Passwords,
+) -> Option<bool> {
+    let Ok(doc) = hold(open, &job.path, passwords) else {
+        return Some(false);
+    };
+    let count = doc.page_count();
+    if job.next >= count {
+        return Some(false);
+    }
+    let page = job.next;
+    job.next += 1;
+    let layer = doc.text(page);
+    let matches = layer
+        .find(&job.query)
+        .into_iter()
+        .map(|range| layer.runs(range))
+        .collect();
+    let found = Found {
+        path: job.path.clone(),
+        seq: job.seq,
+        page,
+        matches,
+        has_text: !layer.is_empty(),
+    };
+    if tx.send(Msg::Found(found)).is_err() {
+        return None;
+    }
+    wake(waker);
+    Some(job.next < count)
+}
+
 /// The document the vector worker holds: its path, kind, and the parse.
 type OpenVector = Option<(PathBuf, DocKind, Box<dyn dlv_doc::VectorDoc>)>;
 
@@ -1695,7 +1929,8 @@ fn ensure<'a>(
     open: &'a mut OpenVector,
     path: &Path,
     kind: DocKind,
-) -> Result<&'a dyn dlv_doc::VectorDoc, String> {
+    passwords: &Passwords,
+) -> Result<&'a dyn dlv_doc::VectorDoc, dlv_doc::DocError> {
     // **An `Open` request always re-reads the file**, even the one
     // already in hand. The worker keeps one document open so that
     // paging through it costs nothing, and that cache is exactly wrong
@@ -1705,7 +1940,8 @@ fn ensure<'a>(
     // as they were before they were saved, forever.
     {
         let t = Instant::now();
-        let doc = vector::open(path, kind).map_err(|e| e.to_string())?;
+        let password = password_for(passwords, path);
+        let doc = vector::open(path, kind, password.as_deref())?;
         log::info!(
             "t+{:>6.1}ms  vector-opened  {} page(s) in {:.1}ms  {}",
             crate::since_start_ms(),
@@ -1717,7 +1953,43 @@ fn ensure<'a>(
     }
     match open {
         Some((_, _, doc)) => Ok(&**doc),
-        None => Err("vector document vanished".into()),
+        None => Err(dlv_doc::DocError::Decode("vector document vanished".into())),
+    }
+}
+
+/// The document at `path`: the one in hand, or opened (with its password,
+/// if one worked) and put in hand.
+fn hold<'a>(
+    open: &'a mut OpenVector,
+    path: &Path,
+    passwords: &Passwords,
+) -> Result<&'a dyn dlv_doc::VectorDoc, dlv_doc::DocError> {
+    if !open.as_ref().is_some_and(|(p, _, _)| p == path) {
+        let kind = dlv_doc::classify(path)?;
+        let password = password_for(passwords, path);
+        let doc = vector::open(path, kind, password.as_deref())?;
+        *open = Some((path.to_path_buf(), kind, doc));
+    }
+    match open {
+        Some((_, _, doc)) => Ok(&**doc),
+        None => Err(dlv_doc::DocError::Decode("vector document vanished".into())),
+    }
+}
+
+/// What a failed open is sent back as: its own message for a password, a
+/// [`Msg::Failed`] for everything else.
+fn open_failed(path: &Path, e: dlv_doc::DocError) -> Msg {
+    match e {
+        dlv_doc::DocError::Password => Msg::Locked(path.to_path_buf()),
+        e => Msg::Failed(path.to_path_buf(), e.to_string()),
+    }
+}
+
+/// The kind of the document at `path`: the one in hand's, or classified.
+fn kind_of(open: &OpenVector, path: &Path) -> Result<DocKind, String> {
+    match open {
+        Some((p, k, _)) if *p == path => Ok(*k),
+        _ => dlv_doc::classify(path).map_err(|e| e.to_string()),
     }
 }
 
@@ -1728,13 +2000,14 @@ fn serve_vector(
     open: &mut OpenVector,
     tx: &Sender<Msg>,
     waker: &Arc<OnceLock<Waker>>,
+    passwords: &Passwords,
 ) -> bool {
     match request {
         VecRequest::Open { path, kind } => {
-            let info = match ensure(open, &path, kind) {
+            let info = match ensure(open, &path, kind, passwords) {
                 Ok(doc) => vector::info(doc, kind),
                 Err(e) => {
-                    let _ = tx.send(Msg::Failed(path, e));
+                    let _ = tx.send(open_failed(&path, e));
                     wake(waker);
                     return true;
                 }
@@ -1750,7 +2023,7 @@ fn serve_vector(
             // Page 1 immediately, at the default fit: the app has a
             // real picture to show as soon as there is a window.
             let (w, h) = vector::raster_size(first, DEFAULT_FIT, 1);
-            render_page(open, &path, kind, 0, w, h, tx, waker)
+            render_page(open, &path, kind, 0, w, h, tx, waker, passwords)
         }
         VecRequest::Render {
             path,
@@ -1758,19 +2031,32 @@ fn serve_vector(
             width,
             height,
         } => {
-            let kind = match &open {
-                Some((p, k, _)) if *p == path => *k,
-                _ => match dlv_doc::classify(&path) {
-                    Ok(k) => k,
-                    Err(e) => {
-                        let _ = tx.send(Msg::Failed(path, e.to_string()));
-                        wake(waker);
-                        return true;
-                    }
-                },
+            let kind = match kind_of(open, &path) {
+                Ok(k) => k,
+                Err(e) => {
+                    let _ = tx.send(Msg::Failed(path, e));
+                    wake(waker);
+                    return true;
+                }
             };
-            render_page(open, &path, kind, page, width, height, tx, waker)
+            render_page(open, &path, kind, page, width, height, tx, waker, passwords)
         }
+        // The app asks after the page has rendered, so the document is
+        // nearly always in hand; when another one was opened since, it is
+        // opened again. A page that cannot be read has no text.
+        VecRequest::Text { path, page } => {
+            let layer = match hold(open, &path, passwords) {
+                Ok(doc) => doc.text(page),
+                Err(_) => Default::default(),
+            };
+            let layer = Arc::new(layer);
+            if tx.send(Msg::Text { path, page, layer }).is_err() {
+                return false;
+            }
+            wake(waker);
+            true
+        }
+        VecRequest::Search { .. } | VecRequest::StopSearch => true,
     }
 }
 
@@ -1785,18 +2071,22 @@ fn render_page(
     height: u32,
     tx: &Sender<Msg>,
     waker: &Arc<OnceLock<Waker>>,
+    passwords: &Passwords,
 ) -> bool {
     let t = Instant::now();
     let rendered = match open {
         Some((p, _, doc)) if p == path => doc.render(page, width, height),
-        _ => match vector::open(path, kind) {
-            Ok(doc) => {
-                let out = doc.render(page, width, height);
-                *open = Some((path.to_path_buf(), kind, doc));
-                out
+        _ => {
+            let password = password_for(passwords, path);
+            match vector::open(path, kind, password.as_deref()) {
+                Ok(doc) => {
+                    let out = doc.render(page, width, height);
+                    *open = Some((path.to_path_buf(), kind, doc));
+                    out
+                }
+                Err(e) => Err(e),
             }
-            Err(e) => Err(e),
-        },
+        }
     };
     let msg = match rendered {
         Ok(image) => {
@@ -1819,7 +2109,7 @@ fn render_page(
                 },
             )
         }
-        Err(e) => Msg::Failed(path.to_path_buf(), e.to_string()),
+        Err(e) => open_failed(path, e),
     };
     if tx.send(msg).is_err() {
         return false;
@@ -2481,7 +2771,7 @@ mod tests {
     #[test]
     fn a_pdf_first_page_warms_at_the_default_fit() {
         let pdf = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/n-doc-3p.pdf");
-        let Some(frame) = warm_first_page(&pdf, DocKind::Pdf) else {
+        let Some(frame) = warm_first_page(&pdf, DocKind::Pdf, None) else {
             // No libpdfium is the documented degraded mode (README), and a warm
             // that finds nothing is a warm that costs nothing.
             eprintln!("skipped: no pdfium");
@@ -2489,7 +2779,7 @@ mod tests {
         };
         // The page's own size, through the same fit the vector worker's first
         // render uses — so the stand-in lands exactly where the real page will.
-        let page = vector::open(&pdf, DocKind::Pdf)
+        let page = vector::open(&pdf, DocKind::Pdf, None)
             .expect("open")
             .page_size(0)
             .expect("page 1");

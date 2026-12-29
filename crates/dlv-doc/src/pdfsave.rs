@@ -182,7 +182,7 @@ pub fn save_with(source: &Path, dest: &Path, edit: &EditDoc, options: Options) -
     let source = filled.as_ref().map(|s| s.0.as_path()).unwrap_or(source);
     let mut document = pdfium
         .load_pdf_from_file(source, None)
-        .map_err(|e| DocError::Decode(format!("pdf: {e}")))?;
+        .map_err(crate::vector::pdf::open_error)?;
     apply(&mut document, edit)?;
     let tmp = crate::save::temp_sibling(dest);
     let saved = document
@@ -373,7 +373,7 @@ pub fn export_pages(
     let read_from = filled.as_ref().map(|s| s.0.as_path()).unwrap_or(source);
     let mut document = pdfium
         .load_pdf_from_file(read_from, None)
-        .map_err(|e| DocError::Decode(format!("pdf: {e}")))?;
+        .map_err(crate::vector::pdf::open_error)?;
     let edited = apply(&mut document, edit);
     drop(guard);
 

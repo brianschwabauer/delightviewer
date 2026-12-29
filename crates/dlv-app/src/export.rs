@@ -155,7 +155,12 @@ pub enum PrintSource {
     /// A PDF. **An untouched one is handed to `lp` as itself** — it is already
     /// exactly what would come out of a save. One with marks, fills or a crop
     /// is written to a temp copy first, exactly as a [`PdfJob`] writes a save.
-    Pdf { src: PathBuf, edit: EditDoc },
+    /// `password` opens a protected one, which is never edited.
+    Pdf {
+        src: PathBuf,
+        edit: EditDoc,
+        password: Option<String>,
+    },
     /// A drawing, rendered the way an [`SvgImageJob`] renders one.
     Svg {
         src: PathBuf,
@@ -1002,7 +1007,11 @@ fn print(job: PrintJob, canceled: &dyn Fn() -> bool) -> Result<Option<String>, S
         PrintSource::Still { frame, edit } => {
             write_still(&temp, Format::Png, frame, edit, None, canceled)
         }
-        PrintSource::Pdf { src, edit } => {
+        PrintSource::Pdf {
+            src,
+            edit,
+            password,
+        } => {
             let from = match edit.is_clean() {
                 true => Ok(src.clone()),
                 // A save's own write — `s` never flattens, so neither does this.
@@ -1019,7 +1028,10 @@ fn print(job: PrintJob, canceled: &dyn Fn() -> bool) -> Result<Option<String>, S
                     .map_err(|e| e.to_string())
                 }
             };
-            from.and_then(|from| print_pages(&from, &temp, &mut request, canceled))
+            // The edited copy is written unencrypted; only the source
+            // itself needs the password.
+            let password = password.as_deref().filter(|_| edited.is_none());
+            from.and_then(|from| print_pages(&from, password, &temp, &mut request, canceled))
         }
         PrintSource::Svg { src, edit, scale } => {
             dlv_doc::svgsave::export_image(src, edit, *scale, Format::Png, &temp, canceled)
@@ -1071,6 +1083,7 @@ fn print_dpi(quality: Option<&str>) -> f32 {
 /// `lp` read again would count into the wrong ones.
 fn print_pages(
     from: &Path,
+    password: Option<&str>,
     out: &Path,
     request: &mut crate::cups::LpRequest,
     canceled: &dyn Fn() -> bool,
@@ -1085,7 +1098,7 @@ fn print_pages(
         dpi: print_dpi(request.quality.as_deref()),
         gray: request.gray,
     };
-    dlv_doc::printpdf::write(from, out, pages.as_deref(), raster, canceled)
+    dlv_doc::printpdf::write(from, password, out, pages.as_deref(), raster, canceled)
         .map(|_| ())
         .map_err(|e| e.to_string())
 }
@@ -1640,6 +1653,7 @@ mod tests {
             source: PrintSource::Pdf {
                 src: PathBuf::from("/nonexistent/doc.pdf"),
                 edit: EditDoc::default(),
+                password: None,
             },
             request: request.clone(),
             display_name: "doc.pdf".into(),
@@ -1661,6 +1675,7 @@ mod tests {
             source: PrintSource::Pdf {
                 src: pdf,
                 edit: EditDoc::default(),
+                password: None,
             },
             request: crate::cups::LpRequest {
                 pages: Some("1".into()),
@@ -1689,6 +1704,7 @@ mod tests {
             source: PrintSource::Pdf {
                 src: PathBuf::from("/nonexistent/doc.pdf"),
                 edit,
+                password: None,
             },
             request,
             display_name: "doc.pdf".into(),

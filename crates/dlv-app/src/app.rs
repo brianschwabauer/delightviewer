@@ -40,6 +40,7 @@ mod pdf;
 mod save;
 mod signatures;
 mod store;
+mod text;
 mod watch;
 
 use anim::AnimState;
@@ -392,6 +393,8 @@ enum KeyTaker {
     CropField,
     EditField,
     Help,
+    Find,
+    Password,
 }
 
 /// Preview mode's answer to "what would this file look like if I saved it".
@@ -831,6 +834,12 @@ pub struct App {
     /// The cursor whatever claimed the pointer this frame asked for. `None`
     /// falls back to the gesture layer's own answer (`frame`).
     cursor: Option<egui::CursorIcon>,
+    /// The open PDF's text: the pages' layers and the selection.
+    page_text: text::TextState,
+    /// The find card, while it is up.
+    find: Option<text::Find>,
+    /// The card a protected PDF asks for its password with.
+    password: Option<ui::password::Card>,
 
     /// Deadline for the next scheduled repaint (repaint-on-event policy).
     repaint_at: Option<Instant>,
@@ -1026,6 +1035,9 @@ impl App {
             synth_rest: None,
             restore_page: None,
             cursor: None,
+            page_text: Default::default(),
+            find: None,
+            password: None,
             toasts: ui::toast::Toasts::new(),
             meta: None,
             meta_reader: None,
@@ -1272,6 +1284,11 @@ impl App {
                 }
                 Msg::Loaded(path, doc) => {
                     if path == current {
+                        // A protected PDF that opened: its card has done its
+                        // job.
+                        if self.password.as_ref().is_some_and(|c| c.path == path) {
+                            self.password = None;
+                        }
                         self.pending_doc = Some((path, doc));
                         self.error = None;
                     }
@@ -1420,6 +1437,26 @@ impl App {
                         }
                     }
                 }
+                // A protected PDF without its password, or with a wrong one.
+                // The log line names the file only: what was tried is never
+                // written anywhere.
+                Msg::Locked(path) => {
+                    log::info!("{}: needs a password", path.display());
+                    if let Some(view) = self.vector.as_mut().filter(|v| v.path == path) {
+                        view.failed();
+                    }
+                    if path == current {
+                        if self.reloading.as_ref() == Some(&path) {
+                            self.drop_reloaded_picture();
+                        }
+                        self.error = Some(dlv_doc::DocError::Password.to_string());
+                        self.locked(path);
+                    }
+                }
+                Msg::Text { path, page, layer } => {
+                    self.text_arrived(&path, page, layer);
+                }
+                Msg::Found(found) => self.found(found),
                 Msg::Failed(path, e) => {
                     log::warn!("{}: {e}", path.display());
                     // A page render that failed is a render the view is still
@@ -1641,6 +1678,8 @@ impl App {
                         // Their ids went with the rest of the old pages.
                         self.page_above = None;
                         self.page_below = None;
+                        // …and the text and the selection with the old bytes.
+                        self.text_reloaded();
                         view
                     }
                     other => {
@@ -2010,6 +2049,8 @@ impl App {
         self.saveas = None;
         // A print card is about the file it was opened on, like Save-as.
         self.print_dialog = None;
+        // So is a password card: the arrows walk away from a locked file.
+        self.password = None;
         // The form's questions belong to the document that asked them, so a
         // half-typed answer does not follow the viewer to the next file.
         self.field_entry = None;
@@ -2068,6 +2109,10 @@ impl App {
                 self.pending_doc = Some((path.clone(), doc));
             } else if let Some(e) = self.library.error(&path) {
                 self.error = Some(e.to_string());
+            }
+            // Back on a protected PDF still waiting for its password.
+            if self.library.is_locked(&path) {
+                self.password = Some(ui::password::Card::new(path.clone()));
             }
             // **The stand-in for a file with no pixels yet.** A neighbor warmed
             // on the warm lane left a small picture of itself behind — yazi's
@@ -2674,6 +2719,9 @@ impl App {
 
             Command::CopyImage => self.copy_image(),
             Command::CopyQuit => self.copy_quit(),
+            Command::CopyText => self.copy_text(),
+            Command::SelectAll => self.select_all(),
+            Command::Find => self.open_find(),
             Command::OpenFile => self.open_picker(),
             Command::Print => self.open_print_dialog(),
             Command::CopyPath => self.copy_path(),
@@ -3309,6 +3357,10 @@ impl App {
             // the one drawing that stays view-only is the **compressed** one,
             // which has no source to edit until somebody gunzips it.
             Some(Doc::Vector(info)) => match info.kind {
+                // A PDF opened with a password is read and printed, not
+                // changed: its edits would have to be saved into an
+                // encrypted file this app cannot write.
+                DocKind::Pdf if self.library.is_protected(&path) => Some(text::PROTECTED),
                 DocKind::Pdf => None,
                 DocKind::Svg if is_compressed_svg(&path) => {
                     Some(dlv_doc::svgsave::COMPRESSED_REFUSAL)
@@ -3515,6 +3567,13 @@ impl App {
             // A PDF and an SVG both keep the mode; a **compressed** drawing
             // ends it, rather than letting edit mode follow you into a file
             // that cannot take a mark.
+            Some(Doc::Vector(info))
+                if info.kind == DocKind::Pdf && self.library.is_protected(&path) =>
+            {
+                self.leave_edit();
+                self.toasts.notify(text::PROTECTED.to_string(), false);
+                return;
+            }
             Some(Doc::Vector(info)) if info.kind == DocKind::Pdf => DocKind::Pdf,
             Some(Doc::Vector(info)) if info.kind == DocKind::Svg && !is_compressed_svg(&path) => {
                 DocKind::Svg
@@ -6136,7 +6195,14 @@ impl App {
                     edit,
                 })
             }
-            DocKind::Pdf => Some(PrintSource::Pdf { src: path, edit }),
+            DocKind::Pdf => {
+                let password = self.library.password(&path);
+                Some(PrintSource::Pdf {
+                    src: path,
+                    edit,
+                    password,
+                })
+            }
             DocKind::Svg => {
                 // The region that will be rendered, in the drawing's own
                 // units — the crop, if there is one — which is what the scale
@@ -6892,6 +6958,14 @@ impl App {
                 rows.push(Row::Cmd(Command::ToggleDetails, "All details".into()));
             }
             rows.push(Row::Separator);
+            // A PDF's text: the selection's copy while there is one, and find.
+            if self.reading_pdf() {
+                if self.selected_text().is_some() {
+                    rows.push(Row::Cmd(Command::CopyText, "Copy text".into()));
+                }
+                rows.push(Row::Cmd(Command::Find, "Find…".into()));
+                rows.push(Row::Separator);
+            }
             // Only when there is a picture to put on the clipboard: the key
             // falls back to copying the path, but a *row* saying "copy image"
             // that copies a path instead is the menu lying about itself.
@@ -6981,6 +7055,16 @@ impl App {
     fn escape(&mut self, input: &gesture::Input) {
         // The outermost thing on screen, so the first thing Esc puts away.
         if self.menu.take().is_some() {
+            return;
+        }
+        // A text selection, then the find card: the two lightest things on a
+        // PDF, and neither may be stepped past to close the window.
+        if self.page_text.select.selection.is_some() {
+            self.page_text.select.clear();
+            return;
+        }
+        if self.find.is_some() {
+            self.close_find();
             return;
         }
         if self.rename.take().is_some() {
@@ -7118,6 +7202,10 @@ impl App {
     /// waits for wl-copy's foreground fork to exit, so the clipboard is
     /// serving the data before the window closes.
     fn copy_quit(&mut self) {
+        // Enter on a protected PDF's error view asks for the password again.
+        if self.reopen_password() {
+            return;
+        }
         if self.screenshot.is_none() {
             return;
         }
@@ -7561,6 +7649,12 @@ impl App {
         if self.grade_panel.is_typing() {
             return Some(KeyTaker::GradeTyping);
         }
+        // The password card is a field over everything: a letter typed into
+        // it must not quit or trash. Only the arrows get through
+        // (`route_password`).
+        if self.password.is_some() {
+            return Some(KeyTaker::Password);
+        }
         // While the rename field is up the keymap is bypassed entirely, so
         // typing a file name cannot trash the file it names.
         if self.rename.is_some() {
@@ -7625,6 +7719,11 @@ impl App {
         if self.help.open {
             return Some(KeyTaker::Help);
         }
+        // The find field, while it has the keyboard: a query is words, and
+        // Space or an arrow in it must not turn the page.
+        if self.find.as_ref().is_some_and(|f| f.focused) {
+            return Some(KeyTaker::Find);
+        }
         None
     }
 
@@ -7658,10 +7757,12 @@ impl App {
                 KeyTaker::SignaturePad => self.route_signature_pad(ctx),
                 KeyTaker::CropField => self.route_crop_field(ctx),
                 KeyTaker::Help => self.route_help(ctx),
+                KeyTaker::Password => out = self.route_password(ctx),
                 KeyTaker::Rename
                 | KeyTaker::PageField
                 | KeyTaker::FormField
-                | KeyTaker::EditField => {}
+                | KeyTaker::EditField
+                | KeyTaker::Find => {}
             }
             return out;
         }
@@ -7872,6 +7973,11 @@ impl App {
             if let Some(deadline) = self.vector.as_ref().and_then(VectorView::deadline) {
                 next = Some(next.map_or(deadline, |n| n.min(deadline)));
             }
+            // The search waits for typing to pause, and the pause is the
+            // last event there is.
+            if let Some(deadline) = self.find_deadline() {
+                next = Some(next.map_or(deadline, |n| n.min(deadline)));
+            }
             // A toast that is up but standing still: one wake-up, at the
             // moment it begins to leave, rather than 480 frames of plate.
             if let Some(deadline) = self.toasts.fade_starts_at(now) {
@@ -7949,6 +8055,9 @@ impl App {
             || self.hovers.animating()
             || self.field_hovers.animating()
             || self.link_hovers.animating()
+            // The find and password cards' buttons, the same.
+            || self.find.as_ref().is_some_and(|f| f.hovers.animating())
+            || self.password.as_ref().is_some_and(|c| c.hovers.animating())
             // The blank state's buttons keep their own, for the same reason.
             || self.blank_hovers.animating()
             // …and the menu's rows have fades of their own, on their own
@@ -8095,7 +8204,8 @@ impl App {
             || self.saveas.is_some()
             || self.print_dialog.is_some()
             || self.sigpad.is_some()
-            || self.nav_confirm.is_some();
+            || self.nav_confirm.is_some()
+            || self.password.is_some();
         // **On a model the right button is the camera's**, so the menu cannot
         // open on the press — it would flash open under every pan. It opens on
         // a release that did not travel, which is the same "a click is a press
@@ -8172,11 +8282,13 @@ impl App {
             .flatten();
         // The page number claims its own press before anything else can read
         // it as a swipe (§6 M7) — a drag on it turns pages and nothing else.
-        let paging = to_view && self.page_pointer(area, &input, scripted);
+        // The find card first: a press on it is never a pan or a selection.
+        let finding = to_view && self.find_pointer(area, &input);
+        let paging = to_view && !finding && self.page_pointer(area, &input, scripted);
         // Then the document's own form fields (§6 M8). A press on one is *not*
         // claimed — see `form_pointer`: a drag is a pan wherever it starts, and
         // what makes a click a fill is that it did not travel.
-        let filling = to_view && !paging && self.form_pointer(area, &input, scripted);
+        let filling = to_view && !paging && !finding && self.form_pointer(area, &input, scripted);
         // Then the document's own links, on the same terms and **after** the
         // fields: where a link and a field overlap the field is the one that
         // can be answered, and a click that filled a box and followed a link
@@ -8186,7 +8298,18 @@ impl App {
         // out, so the link layer is still entered and still puts its own hover
         // down — a hint left glowing under an open combo list is a hint for a
         // link nothing can reach.
-        let linking = to_view && self.link_pointer(area, &input, scripted, paging || filling);
+        let linking =
+            to_view && self.link_pointer(area, &input, scripted, finding || paging || filling);
+        // Then the text: a press on a character selects, a press anywhere
+        // else is left to the pan and the swipe. After the links, so a click
+        // on a link still follows it.
+        let texting = to_view
+            && self.text_pointer(
+                area,
+                &input,
+                scripted,
+                finding || paging || filling || linking,
+            );
         // **The print's strip claims the pointer before the orbit does** (the
         // review's third item). A press on the scrubber is a scrub, and a press
         // anywhere else on a model is an orbit — which is the same ordering the
@@ -8208,8 +8331,19 @@ impl App {
         // The edit layer gets first refusal on the pointer: a drag with a tool
         // in hand is an annotation, not a pan (`edit/mod.rs`). The `Pan` tool
         // is what hands it back.
-        let claimed =
-            paneled || paging || filling || linking || (!modal && self.edit_pointer(area, &input));
+        // The password card's buttons, over everything else on the page.
+        let unlocking = !modal && self.password.is_some() && {
+            self.password_pointer(area, &input);
+            true
+        };
+        let claimed = paneled
+            || finding
+            || paging
+            || filling
+            || linking
+            || texting
+            || unlocking
+            || (!modal && self.edit_pointer(area, &input));
         // A frame in which the loupe was not told where the mouse is — the
         // panel had the pointer, a slider is held, a card is up — is a frame
         // it is not shown in, and the next showing fades in from nothing.
@@ -8586,6 +8720,7 @@ impl App {
         // seek has just changed what there is to report.
         self.sync_mpris();
         self.tick_vector(&input);
+        self.tick_text(area, &input);
         self.tick_model(&input);
         self.tick_level(ui.ctx());
         self.tick_grade();
@@ -9280,7 +9415,8 @@ impl App {
             // frame does, or a ghost slab at the file's own aspect.
             (None, None) => {
                 let moving = standing_in || x != 0.0 || self.gestures.slide().is_some();
-                if !moving {
+                // A password card stands in for the error view.
+                if !moving && self.password.is_none() {
                     draw_first_frame(painter, area, &self.title(), self.error.as_deref());
                 } else if !standing_in {
                     // No stand-in to pass: a landing file's warmed picture is
@@ -9340,6 +9476,9 @@ impl App {
                 );
             }
         }
+
+        // The selected text and find's matches, over the page and its fields.
+        self.draw_text_marks(painter, area, now);
 
         // The document's own links, on the same terms and over the top: only
         // the one under the pointer is drawn, and only while it is warm
@@ -9849,6 +9988,9 @@ impl App {
         }
 
         self.draw_page_field(ui, area);
+        if self.find.is_some() {
+            self.draw_find(ui, area);
+        }
         self.draw_field_editor(ui, area, now);
         // The combo's list, over everything on the page: a drop-down that
         // something else drew on top of would be a list you could not read.
@@ -9870,6 +10012,10 @@ impl App {
 
         if self.help.open {
             self.help.scroll = ui::help::draw(&painter, area, &self.keymap, &mut self.help);
+        }
+
+        if self.password.is_some() {
+            self.draw_password(ui, area);
         }
 
         if let Some(rename) = &mut self.rename {
