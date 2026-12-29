@@ -42,8 +42,8 @@
 //! A [`PdfDoc`] is still un-`Send` and stays on the thread that opened it: the
 //! mutex makes concurrent *calls* safe, not one handle used from two places.
 
-use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use pdfium_render::prelude::{PdfDocument, PdfRenderConfig, Pdfium};
 
@@ -232,8 +232,8 @@ impl VectorDoc for PdfDoc {
     }
 
     fn render(&self, page: usize, width: u32, height: u32) -> Result<PageImage> {
-        let index = i32::try_from(page)
-            .map_err(|_| DocError::Decode(format!("pdf: no page {page}")))?;
+        let index =
+            i32::try_from(page).map_err(|_| DocError::Decode(format!("pdf: no page {page}")))?;
         let _guard = lock();
         let Some(document) = &self.document else {
             return Err(DocError::Decode("pdf: document is closed".into()));

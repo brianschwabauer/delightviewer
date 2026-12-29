@@ -2428,7 +2428,9 @@ mod tests {
         let mut rgba = noise(n);
 
         let sequential: Vec<u8> = rgba
-            .as_chunks::<4>().0.iter()
+            .as_chunks::<4>()
+            .0
+            .iter()
             .flat_map(|px| {
                 let lin = [
                     srgb_to_linear(px[0] as f32 / 255.0),
@@ -2669,7 +2671,12 @@ mod tests {
             Frame::straightened(w, h, Orientation::Normal, None, 0.0),
             Frame::whole(w, h)
         );
-        for o in [Orientation::Normal, Orientation::Rotate90, Orientation::FlipH, Orientation::Transverse] {
+        for o in [
+            Orientation::Normal,
+            Orientation::Rotate90,
+            Orientation::FlipH,
+            Orientation::Transverse,
+        ] {
             let (dw, dh) = o.apply_to_size(w, h);
             let deg = 6.0;
             let turn = crate::edit::Straighten::new(deg, dw as f32, dh as f32);
@@ -2680,22 +2687,34 @@ mod tests {
                 y1: 110.0,
             };
             let f = Frame::straightened(w, h, o, Some(crop), deg);
-            assert!((f.hw - 50.0).abs() < 0.01 && (f.hh - 30.0).abs() < 0.01, "{o:?}: {f:?}");
+            assert!(
+                (f.hw - 50.0).abs() < 0.01 && (f.hh - 30.0).abs() < 0.01,
+                "{o:?}: {f:?}"
+            );
             assert!((f.cos * f.cos + f.sin * f.sin - 1.0).abs() < 1e-5);
             assert!(f.is_turned());
             // The crop's centre, back through the turn and the orientation.
             let d = turn.to_display(crop.center());
             let (u, v) = o.source_uv(d.x / dw as f32, d.y / dh as f32);
-            assert!((f.cx - u * w as f32).abs() < 0.01 && (f.cy - v * h as f32).abs() < 0.01, "{o:?}");
+            assert!(
+                (f.cx - u * w as f32).abs() < 0.01 && (f.cy - v * h as f32).abs() < 0.01,
+                "{o:?}"
+            );
             // The crop's corners are the frame's corners: ±1 in its own axes.
             let corner = turn.to_display(crate::edit::Point::new(crop.x1, crop.y0));
             let (u, v) = o.source_uv(corner.x / dw as f32, corner.y / dh as f32);
             let (nx, ny) = f.local(u * w as f32, v * h as f32);
-            assert!((nx.abs() - 1.0).abs() < 1e-3 && (ny.abs() - 1.0).abs() < 1e-3, "{o:?}: {nx} {ny}");
+            assert!(
+                (nx.abs() - 1.0).abs() < 1e-3 && (ny.abs() - 1.0).abs() < 1e-3,
+                "{o:?}: {nx} {ny}"
+            );
             // No crop is the frame.
             let whole = Frame::straightened(w, h, o, None, deg);
             let s = turn.scale() as f32;
-            assert!((whole.hw * 2.0 - (dw as f32 * s).round()).abs() <= 1.0, "{o:?}: {whole:?}");
+            assert!(
+                (whole.hw * 2.0 - (dw as f32 * s).round()).abs() <= 1.0,
+                "{o:?}: {whole:?}"
+            );
         }
     }
 
@@ -2727,7 +2746,12 @@ mod tests {
         let b = histogram(Source::Srgb(&src), w, h, look, &upright, 64);
         assert_eq!(a.luma[0], 0, "a black sample from outside the crop");
         assert_eq!(a.luma[255], a.samples);
-        assert!((a.samples as i64 - b.samples as i64).abs() <= 2 * 64, "{} vs {}", a.samples, b.samples);
+        assert!(
+            (a.samples as i64 - b.samples as i64).abs() <= 2 * 64,
+            "{} vs {}",
+            a.samples,
+            b.samples
+        );
     }
 
     /// A keystoned crop is a quadrilateral in source pixels. Its centre is
@@ -2747,7 +2771,12 @@ mod tests {
             vertical: 35.0,
             horizontal: -25.0,
         };
-        for o in [Orientation::Normal, Orientation::Rotate90, Orientation::FlipH, Orientation::Transverse] {
+        for o in [
+            Orientation::Normal,
+            Orientation::Rotate90,
+            Orientation::FlipH,
+            Orientation::Transverse,
+        ] {
             let (dw, dh) = o.apply_to_size(w, h);
             let turn = Straighten::of(g, dw as f32, dh as f32);
             let f0 = turn.frame();
@@ -2766,7 +2795,10 @@ mod tests {
                 (u * w as f32, v * h as f32)
             };
             let c = source(crop.center());
-            assert!((f.cx - c.0).abs() < 0.01 && (f.cy - c.1).abs() < 0.01, "{o:?}: {f:?} vs {c:?}");
+            assert!(
+                (f.cx - c.0).abs() < 0.01 && (f.cy - c.1).abs() < 0.01,
+                "{o:?}: {f:?} vs {c:?}"
+            );
             for (p, want) in [
                 (Point::new(crop.x0, crop.y0), (-1.0, -1.0)),
                 (Point::new(crop.x1, crop.y0), (1.0, -1.0)),
@@ -2776,9 +2808,15 @@ mod tests {
             ] {
                 let s = source(p);
                 let (nx, ny) = f.local(s.0, s.1);
-                assert!((nx - want.0).abs() < 1e-3 && (ny - want.1).abs() < 1e-3, "{o:?} {p:?}: {nx} {ny}");
+                assert!(
+                    (nx - want.0).abs() < 1e-3 && (ny - want.1).abs() < 1e-3,
+                    "{o:?} {p:?}: {nx} {ny}"
+                );
                 let back = f.to_source(want.0, want.1);
-                assert!((back.0 - s.0).abs() < 0.01 && (back.1 - s.1).abs() < 0.01, "{o:?} {p:?}");
+                assert!(
+                    (back.0 - s.0).abs() < 0.01 && (back.1 - s.1).abs() < 0.01,
+                    "{o:?} {p:?}"
+                );
             }
         }
     }
@@ -2964,7 +3002,10 @@ mod tests {
             };
             if t == 0.0 {
                 let d = at(-1.0);
-                assert!((240..255).contains(&d[0]) && d[0] == d[1] && d[1] == d[2], "{d:?}");
+                assert!(
+                    (240..255).contains(&d[0]) && d[0] == d[1] && d[1] == d[2],
+                    "{d:?}"
+                );
             }
             let d = at(-2.0);
             assert!(d[0] < 250 && d[0] == d[1] && d[1] == d[2], "{t}: {d:?}");

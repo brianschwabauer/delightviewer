@@ -224,7 +224,8 @@ fn spawn(waker: Waker) -> (Mailbox, Answers) {
         // A count that panics is that count's failure, not the thread's: a
         // dead thread would leave the question open for good and the graph
         // frozen on its last answer for the rest of the session.
-        let hist = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| count(&key, &frame))).ok();
+        let hist =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| count(&key, &frame))).ok();
         if tx.send((key, hist)).is_err() {
             return;
         }
@@ -332,10 +333,7 @@ pub fn paint(
             for (from, to, c) in stretches(*col) {
                 let y0 = graph.max.y - from * graph.height();
                 let y1 = graph.max.y - to * graph.height();
-                mesh.add_colored_rect(
-                    Rect::from_min_max(Pos2::new(x0, y1), Pos2::new(x1, y0)),
-                    c,
-                );
+                mesh.add_colored_rect(Rect::from_min_max(Pos2::new(x0, y1), Pos2::new(x1, y0)), c);
             }
         }
         painter.add(Shape::mesh(mesh));
@@ -349,13 +347,30 @@ pub fn paint(
                 )
             })
             .collect();
-        painter.add(Shape::line(line, Stroke::new(1.0, TEXT.gamma_multiply(0.55))));
+        painter.add(Shape::line(
+            line,
+            Stroke::new(1.0, TEXT.gamma_multiply(0.55)),
+        ));
     }
-    let (low, high) = hist.map_or((false, false), |h| (lit(h.clipped_low), lit(h.clipped_high)));
+    let (low, high) = hist.map_or((false, false), |h| {
+        (lit(h.clipped_low), lit(h.clipped_high))
+    });
     let tl = rect.min + egui::vec2(GRAPH_INSET, GRAPH_INSET);
     let tr = Pos2::new(rect.max.x - GRAPH_INSET, rect.min.y + GRAPH_INSET);
-    corner(painter, [tl, tl + egui::vec2(MARK, 0.0), tl + egui::vec2(0.0, MARK)], low, LOW_LIT, clipping);
-    corner(painter, [tr, tr + egui::vec2(0.0, MARK), tr - egui::vec2(MARK, 0.0)], high, HIGH_LIT, clipping);
+    corner(
+        painter,
+        [tl, tl + egui::vec2(MARK, 0.0), tl + egui::vec2(0.0, MARK)],
+        low,
+        LOW_LIT,
+        clipping,
+    );
+    corner(
+        painter,
+        [tr, tr + egui::vec2(0.0, MARK), tr - egui::vec2(MARK, 0.0)],
+        high,
+        HIGH_LIT,
+        clipping,
+    );
 }
 
 /// The corner marks' targets in a well at `rect` — shadows', then
@@ -384,7 +399,11 @@ pub fn corner_label(hist: Option<&Histogram>, high: bool) -> String {
 /// One corner mark: dim when nothing clips there, lit when something does,
 /// and outlined while the picture shows its warnings.
 fn corner(painter: &Painter, pts: [Pos2; 3], on: bool, lit: Color32, clipping: bool) {
-    let fill = if on { lit } else { TEXT_DIM.gamma_multiply(0.35) };
+    let fill = if on {
+        lit
+    } else {
+        TEXT_DIM.gamma_multiply(0.35)
+    };
     let stroke = if clipping {
         Stroke::new(1.25, TEXT)
     } else {
@@ -515,7 +534,11 @@ mod tests {
         let grey = additive(&[0, 1, 2]);
         assert!(grey.r() > 150 && grey.g() > 150 && grey.b() > 150);
         assert!(stretches([0.0; 3]).is_empty());
-        assert_eq!(stretches([0.4; 3]).len(), 1, "equal heights are one stretch");
+        assert_eq!(
+            stretches([0.4; 3]).len(),
+            1,
+            "equal heights are one stretch"
+        );
         assert!(lit(0.001) && !lit(0.0004));
     }
 }

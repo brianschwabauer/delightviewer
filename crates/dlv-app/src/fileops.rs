@@ -253,9 +253,11 @@ pub fn openable_uri(uri: &str) -> bool {
     // Case-insensitive on the scheme alone, which is the part the RFC says is
     // case-insensitive; the rest of the string is never touched.
     let lower = uri.to_ascii_lowercase();
-    LINK_SCHEMES
-        .iter()
-        .any(|scheme| lower.strip_prefix(scheme).is_some_and(|rest| !rest.is_empty()))
+    LINK_SCHEMES.iter().any(|scheme| {
+        lower
+            .strip_prefix(scheme)
+            .is_some_and(|rest| !rest.is_empty())
+    })
 }
 
 /// Follow a document's link with whatever the desktop opens it with (`§6 M8`'s

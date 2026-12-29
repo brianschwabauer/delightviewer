@@ -960,7 +960,11 @@ impl Keymap {
         // toggle and `;` the cut's, so neither could be; `/` was free in edit
         // mode (`?` is `Shift`+`/`, and Global's), and it sits right of `.`,
         // so the hand that steps the value is already on it.
-        reg(Edit, vec![Chord::plain(Key::Slash)], Command::StraightenAxis);
+        reg(
+            Edit,
+            vec![Chord::plain(Key::Slash)],
+            Command::StraightenAxis,
+        );
         // **The aspect lock is `X`.** Every plain letter in edit mode is
         // spoken for — `x` itself is the pixelate — and `X` was free: it was
         // the old cut, retired when the cut became `;`/`'`. It is the crop
@@ -1050,8 +1054,16 @@ impl Keymap {
         // into the crop tool. Space stays Global's — a remapper that makes
         // it a layer key never delivers a held one. The page keys walk the
         // panel's sections rather than the folder.
-        reg(Grade, vec![Chord::plain(Key::Backslash)], Command::GradeCompare);
-        reg(Grade, vec![Chord::plain(Key::PageUp)], Command::GradeSectionPrev);
+        reg(
+            Grade,
+            vec![Chord::plain(Key::Backslash)],
+            Command::GradeCompare,
+        );
+        reg(
+            Grade,
+            vec![Chord::plain(Key::PageUp)],
+            Command::GradeSectionPrev,
+        );
         reg(
             Grade,
             vec![Chord::plain(Key::PageDown)],
@@ -1061,8 +1073,16 @@ impl Keymap {
         reg(Grade, vec![Chord::plain(Key::End)], Command::GradeLast);
         reg(Grade, vec![Chord::plain(Key::Enter)], Command::GradeType);
         reg(Grade, vec![Chord::plain(Key::Num0)], Command::GradeReset);
-        reg(Grade, vec![Chord::plain(Key::Backspace)], Command::GradeResetRow);
-        reg(Grade, vec![Chord::plain(Key::Delete)], Command::GradeResetRow);
+        reg(
+            Grade,
+            vec![Chord::plain(Key::Backspace)],
+            Command::GradeResetRow,
+        );
+        reg(
+            Grade,
+            vec![Chord::plain(Key::Delete)],
+            Command::GradeResetRow,
+        );
         // With the panel open the look is the thing in hand, so the plain
         // clipboard pair carries it too — Ctrl+c still does what it does
         // everywhere else as well (`App::execute`).
@@ -1834,7 +1854,12 @@ mod tests {
     #[test]
     fn the_grade_panel_compares_on_backslash_and_leaves_space_alone() {
         let km = Keymap::default_bindings();
-        let grade = [Context::Grade, Context::Edit, Context::View, Context::Global];
+        let grade = [
+            Context::Grade,
+            Context::Edit,
+            Context::View,
+            Context::Global,
+        ];
         assert_eq!(
             km.lookup(&grade, &[], Chord::plain(Key::Backslash)),
             Lookup::Match(Command::GradeCompare)
@@ -1843,7 +1868,10 @@ mod tests {
             km.lookup(&grade, &[], Chord::plain(Key::Space)),
             Lookup::Match(Command::CycleDisplay)
         );
-        assert_eq!(km.binding_label(Command::GradeCompare).as_deref(), Some("\\"));
+        assert_eq!(
+            km.binding_label(Command::GradeCompare).as_deref(),
+            Some("\\")
+        );
     }
 
     /// `Space` is the one key with two readings and `k` is the one with none:
@@ -2168,8 +2196,12 @@ mod tests {
             Lookup::Match(Command::ToggleClipping)
         );
         assert!(
-            km.register(Context::Edit, vec![Chord::plain(Key::J)], Command::ToggleClipping)
-                .is_err(),
+            km.register(
+                Context::Edit,
+                vec![Chord::plain(Key::J)],
+                Command::ToggleClipping
+            )
+            .is_err(),
             "`j` is the shuttle's, in every context"
         );
         let chord = |key| Chord {
@@ -2195,6 +2227,9 @@ mod tests {
             km.lookup(&edit, &[], Chord::plain(Key::C)),
             Lookup::Match(Command::ToolCrop)
         );
-        assert_eq!(km.binding_label(Command::CopyLook).as_deref(), Some("Ctrl+C"));
+        assert_eq!(
+            km.binding_label(Command::CopyLook).as_deref(),
+            Some("Ctrl+C")
+        );
     }
 }

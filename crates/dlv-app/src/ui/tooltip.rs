@@ -22,7 +22,9 @@
 
 use std::hash::Hash;
 
-use egui::{Align2, Color32, FontId, Id, LayerId, Order, Painter, Pos2, Rect, Stroke, StrokeKind, Vec2};
+use egui::{
+    Align2, Color32, FontId, Id, LayerId, Order, Painter, Pos2, Rect, Stroke, StrokeKind, Vec2,
+};
 
 use crate::command::Command;
 use crate::keymap::Keymap;
@@ -192,23 +194,40 @@ pub fn target(
         label: label.into(),
         shortcut: shortcut.into(),
     };
-    ctx.data_mut(|d| d.get_temp_mut_or_default::<State>(state_id()).targets.push(t));
+    ctx.data_mut(|d| {
+        d.get_temp_mut_or_default::<State>(state_id())
+            .targets
+            .push(t)
+    });
 }
 
 /// The frame's end: pick the target under the pointer, run the clock, and
 /// draw the tip that is up. `enabled` is false while something modal has the
 /// pointer — a control under a scrim has no tip to give.
 pub fn finish(ctx: &egui::Context, window: Rect, keymap: &Keymap, enabled: bool) {
-    let mut state = ctx.data_mut(|d| std::mem::take(d.get_temp_mut_or_default::<State>(state_id())));
+    let mut state =
+        ctx.data_mut(|d| std::mem::take(d.get_temp_mut_or_default::<State>(state_id())));
     let targets = std::mem::take(&mut state.targets);
     let (now, pos, dismiss, touched, moved) = ctx.input(|i| {
-        let touched = i.events.iter().any(|e| matches!(e, egui::Event::Touch { .. }));
-        let moved = i.events.iter().any(|e| matches!(e, egui::Event::PointerMoved(_)));
+        let touched = i
+            .events
+            .iter()
+            .any(|e| matches!(e, egui::Event::Touch { .. }));
+        let moved = i
+            .events
+            .iter()
+            .any(|e| matches!(e, egui::Event::PointerMoved(_)));
         let key = i
             .events
             .iter()
             .any(|e| matches!(e, egui::Event::Key { pressed: true, .. }));
-        (i.time, i.pointer.hover_pos(), i.pointer.any_pressed() || key, touched, moved)
+        (
+            i.time,
+            i.pointer.hover_pos(),
+            i.pointer.any_pressed() || key,
+            touched,
+            moved,
+        )
     });
     if touched || ctx.input(|i| i.any_touches()) {
         state.touch = true;
@@ -237,7 +256,9 @@ pub fn finish(ctx: &egui::Context, window: Rect, keymap: &Keymap, enabled: bool)
             let painter = ctx.layer_painter(LayerId::new(Order::Tooltip, state_id()));
             let keys = match &t.shortcut {
                 Shortcut::Command(c) => keymap.binding_label(*c).map(Keys::Caps),
-                Shortcut::Twice(c) => keymap.binding_label(*c).map(|k| Keys::Caps(format!("{k} {k}"))),
+                Shortcut::Twice(c) => keymap
+                    .binding_label(*c)
+                    .map(|k| Keys::Caps(format!("{k} {k}"))),
                 Shortcut::Text(s) => Some(Keys::Text(s.clone())),
                 Shortcut::None => None,
             };
@@ -269,7 +290,14 @@ fn place(window: Rect, anchor: Rect, size: Vec2) -> Rect {
     Rect::from_min_size(Pos2::new(x, y), size)
 }
 
-fn draw(painter: &Painter, window: Rect, anchor: Rect, label: &str, keys: Option<&Keys>, alpha: f32) {
+fn draw(
+    painter: &Painter,
+    window: Rect,
+    anchor: Rect,
+    label: &str,
+    keys: Option<&Keys>,
+    alpha: f32,
+) {
     let fade = |c: Color32| c.gamma_multiply(alpha);
     let text = painter.layout_no_wrap(label.to_string(), FontId::proportional(FONT), TEXT);
     let caps: Vec<_> = match keys {
@@ -281,7 +309,9 @@ fn draw(painter: &Painter, window: Rect, anchor: Rect, label: &str, keys: Option
         _ => Vec::new(),
     };
     let dim = match keys {
-        Some(Keys::Text(s)) => Some(painter.layout_no_wrap(s.clone(), FontId::proportional(FONT), TEXT_DIM)),
+        Some(Keys::Text(s)) => {
+            Some(painter.layout_no_wrap(s.clone(), FontId::proportional(FONT), TEXT_DIM))
+        }
         _ => None,
     };
     let caps_w: f32 = caps
@@ -300,10 +330,19 @@ fn draw(painter: &Painter, window: Rect, anchor: Rect, label: &str, keys: Option
     let size = Vec2::new(PAD_X + text.size().x + after + right_pad, HEIGHT);
     let card = place(window, anchor, size);
     painter.rect_filled(card, RADIUS, fade(CARD_BG));
-    painter.rect_stroke(card, RADIUS, Stroke::new(1.0, fade(CARD_EDGE)), StrokeKind::Inside);
+    painter.rect_stroke(
+        card,
+        RADIUS,
+        Stroke::new(1.0, fade(CARD_EDGE)),
+        StrokeKind::Inside,
+    );
     let cy = card.center().y;
     let x = card.min.x + PAD_X;
-    painter.galley(Pos2::new(x, cy - text.size().y / 2.0), text.clone(), fade(TEXT));
+    painter.galley(
+        Pos2::new(x, cy - text.size().y / 2.0),
+        text.clone(),
+        fade(TEXT),
+    );
     let mut x = x + text.size().x + GAP;
     if let Some(g) = dim {
         painter.galley(Pos2::new(x, cy - g.size().y / 2.0), g, fade(TEXT_DIM));
@@ -347,7 +386,10 @@ mod tests {
     fn a_tip_waits_for_the_pointer_to_rest() {
         let mut c = Clock::default();
         assert_eq!(c.step(at(0.0, Some(1))), Some(DELAY));
-        assert_eq!(c.step(at(0.3, Some(1))).map(|w| (w * 10.0).round()), Some(2.0));
+        assert_eq!(
+            c.step(at(0.3, Some(1))).map(|w| (w * 10.0).round()),
+            Some(2.0)
+        );
         assert_eq!(shown(&c), None);
         c.step(at(0.5, Some(1)));
         assert_eq!(shown(&c), Some(Id::new(1u64)));
@@ -400,7 +442,11 @@ mod tests {
         assert_eq!(shown(&c), Some(Id::new(2u64)));
         c.step(at(2.7, None));
         c.step(at(2.8, Some(1)));
-        assert_eq!(shown(&c), Some(Id::new(1u64)), "left, and back: its own again");
+        assert_eq!(
+            shown(&c),
+            Some(Id::new(1u64)),
+            "left, and back: its own again"
+        );
     }
 
     /// The card goes under its control and stays inside the window, flipping
@@ -409,10 +455,18 @@ mod tests {
     fn the_card_is_kept_inside_the_window() {
         let window = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0));
         let size = Vec2::new(120.0, HEIGHT);
-        let under = place(window, Rect::from_min_size(Pos2::new(100.0, 100.0), Vec2::splat(30.0)), size);
+        let under = place(
+            window,
+            Rect::from_min_size(Pos2::new(100.0, 100.0), Vec2::splat(30.0)),
+            size,
+        );
         assert_eq!(under.min.y, 130.0 + OFFSET);
         assert!((under.center().x - 115.0).abs() < 1e-3);
-        let corner = place(window, Rect::from_min_size(Pos2::new(780.0, 590.0), Vec2::splat(10.0)), size);
+        let corner = place(
+            window,
+            Rect::from_min_size(Pos2::new(780.0, 590.0), Vec2::splat(10.0)),
+            size,
+        );
         assert!(window.shrink(EDGE - 1e-3).contains_rect(corner));
         assert!(corner.max.y <= 590.0, "above it, at the bottom edge");
     }

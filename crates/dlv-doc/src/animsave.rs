@@ -963,7 +963,9 @@ mod tests {
             let mean = |anim: &Animation, i: usize| -> f64 {
                 anim.frames[i]
                     .rgba
-                    .as_chunks::<4>().0.iter()
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .map(|p| p[0] as f64)
                     .sum::<f64>()
                     / (anim.width * anim.height) as f64

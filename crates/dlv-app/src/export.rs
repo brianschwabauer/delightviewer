@@ -1475,7 +1475,10 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         // The result comes back under the number its submit gave it.
-        assert!(tagged.iter().all(|(n, _)| *n == seq), "tagged with its own job");
+        assert!(
+            tagged.iter().all(|(n, _)| *n == seq),
+            "tagged with its own job"
+        );
         let results: Vec<Done> = tagged.into_iter().map(|(_, d)| d).collect();
         assert!(
             matches!(results.first(), Some(Done::Ok { .. })),

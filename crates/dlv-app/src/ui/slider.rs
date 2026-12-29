@@ -21,7 +21,9 @@
 //! `ui.interact` — and hands each row what it needs to draw itself.
 
 use egui::emath::easing;
-use egui::{Align2, Color32, CornerRadius, FontId, Id, Painter, Pos2, Rect, Stroke, StrokeKind, Vec2};
+use egui::{
+    Align2, Color32, CornerRadius, FontId, Id, Painter, Pos2, Rect, Stroke, StrokeKind, Vec2,
+};
 
 use super::{ACCENT, TEXT, TEXT_DIM};
 
@@ -256,7 +258,10 @@ pub fn paint(painter: &Painter, g: &RowGeom, look: &RowLook) {
 
     let track = g.track;
     let fill = TRACK.lerp_to_gamma(TRACK.lerp_to_gamma(TEXT, 0.12), look.hover.clamp(0.0, 1.0));
-    let knob = Pos2::new(track.min.x + look.fraction * track.width() + look.stretch, cy);
+    let knob = Pos2::new(
+        track.min.x + look.fraction * track.width() + look.stretch,
+        cy,
+    );
     // The track stretches to keep the knob on it.
     let mut bar = track.expand2(Vec2::new(TRACK_H / 2.0, 0.0));
     bar.min.x = bar.min.x.min(knob.x - TRACK_H / 2.0);
@@ -264,7 +269,10 @@ pub fn paint(painter: &Painter, g: &RowGeom, look: &RowLook) {
     painter.rect_filled(bar, TRACK_H / 2.0, fill);
     let nx = (track.min.x + look.neutral * track.width()).round() + 0.5;
     painter.line_segment(
-        [Pos2::new(nx, track.min.y - 3.0), Pos2::new(nx, track.max.y + 3.0)],
+        [
+            Pos2::new(nx, track.min.y - 3.0),
+            Pos2::new(nx, track.max.y + 3.0),
+        ],
         Stroke::new(1.0, TEXT_FAINT),
     );
     // The knob's shadow (0 1 4 black 50%), then the knob: a hair larger
@@ -289,7 +297,11 @@ pub fn paint(painter: &Painter, g: &RowGeom, look: &RowLook) {
             // A click types it: a soft box under the number says so.
             if look.value_hover > 0.0 {
                 let under = Rect::from_min_size(at, galley.size()).expand2(Vec2::new(6.0, 5.0));
-                painter.rect_filled(under, BOX_RADIUS, TEXT.gamma_multiply(0.07 * look.value_hover));
+                painter.rect_filled(
+                    under,
+                    BOX_RADIUS,
+                    TEXT.gamma_multiply(0.07 * look.value_hover),
+                );
             }
             painter.galley(at, galley, TEXT);
         }
@@ -369,7 +381,10 @@ mod tests {
         assert_eq!(g.track.height(), TRACK_H);
         assert_eq!(g.hit.height(), HIT);
         assert!(g.hit.contains(g.track.left_center()) && g.hit.contains(g.track.right_center()));
-        assert!(!g.hit.intersects(g.value_hit), "the number is not the track");
+        assert!(
+            !g.hit.intersects(g.value_hit),
+            "the number is not the track"
+        );
     }
 
     /// A plain drag keeps the knob under the pointer; a fine one moves it a
@@ -379,7 +394,10 @@ mod tests {
     fn a_fine_drag_counts_a_fifth_of_the_pointer() {
         let (left, w) = (100.0, 200.0);
         let mut d = DragMap::press(150.0, left, w);
-        assert!((d.at(150.0, w, false) - 0.25).abs() < 1e-6, "the press jumps");
+        assert!(
+            (d.at(150.0, w, false) - 0.25).abs() < 1e-6,
+            "the press jumps"
+        );
         assert!((d.at(250.0, w, false) - 0.75).abs() < 1e-6, "and follows");
         // Shift down at 250: the next 100 pt are 0.1 of the track, not 0.5.
         assert!((d.at(250.0, w, true) - 0.75).abs() < 1e-6, "no jump");
@@ -406,7 +424,10 @@ mod tests {
         assert!((spring_left(0.0) - 1.0).abs() < 1e-6);
         assert!(spring_left(1.0).abs() < 1e-6);
         assert!((0..100).any(|i| spring_left(i as f32 / 100.0) < 0.0));
-        let s = Spring { from: 12.0, since: 1.0 };
+        let s = Spring {
+            from: 12.0,
+            since: 1.0,
+        };
         assert_eq!(s.offset(1.0), Some(12.0));
         assert_eq!(s.offset(1.0 + SPRING_SECS), None);
     }
@@ -420,7 +441,11 @@ mod tests {
         assert_eq!(parse_typed(""), None);
         assert_eq!(parse_typed("-"), None);
         assert_eq!(parse_typed("1.2.3"), None);
-        assert_eq!(parse_typed("inf"), None, "not a number anybody typed on purpose");
+        assert_eq!(
+            parse_typed("inf"),
+            None,
+            "not a number anybody typed on purpose"
+        );
         assert!("0123456789.,-+−".chars().all(typeable));
         assert!(!"ae q".chars().any(typeable));
     }

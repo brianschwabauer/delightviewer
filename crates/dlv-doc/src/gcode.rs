@@ -170,7 +170,9 @@ impl Toolpath {
     /// The layer height to print in the `i` bar: what the slicer said, or what
     /// the moves measure.
     pub fn layer_height_mm(&self) -> Option<f32> {
-        self.facts.layer_height_mm.or_else(|| self.measured_layer_height())
+        self.facts
+            .layer_height_mm
+            .or_else(|| self.measured_layer_height())
     }
 
     // ── The clock (the review's third item) ────────────────────────────────
@@ -246,7 +248,10 @@ impl Toolpath {
     pub fn layer_at_us(&self, us: i64) -> usize {
         let (i, _) = self.at_us(us);
         let i = i.min(self.extrusions.len().saturating_sub(1));
-        self.extrusions.get(i).map(|e| e.layer as usize).unwrap_or(0)
+        self.extrusions
+            .get(i)
+            .map(|e| e.layer as usize)
+            .unwrap_or(0)
     }
 
     /// Every layer's start, as a fraction of the whole print — what the
@@ -626,10 +631,7 @@ fn read_fact(comment: &str, facts: &mut GcodeFacts) {
             return;
         }
     }
-    let Some((key, value)) = comment
-        .split_once('=')
-        .or_else(|| comment.split_once(':'))
-    else {
+    let Some((key, value)) = comment.split_once('=').or_else(|| comment.split_once(':')) else {
         return;
     };
     let key = key.trim().to_ascii_lowercase();
@@ -646,7 +648,9 @@ fn read_fact(comment: &str, facts: &mut GcodeFacts) {
             facts.filament_mm = facts.filament_mm.or_else(|| first_number(value));
         }
         // Prusa's wording, then Bambu/Orca's two.
-        "estimated printing time (normal mode)" | "model printing time" | "total estimated time" => {
+        "estimated printing time (normal mode)"
+        | "model printing time"
+        | "total estimated time" => {
             if facts.print_time.is_none() {
                 // **Cut at the semicolon.** Orca and Bambu write *both* figures
                 // on one line — `; model printing time: 3m 20s; total estimated
@@ -798,10 +802,7 @@ pub(crate) mod tests {
     fn the_slicers_comments_are_read_in_both_spellings() {
         let prusa = parse(&sample());
         assert_eq!(prusa.facts.filament_g, Some(4.66));
-        assert_eq!(
-            prusa.facts.print_time.as_deref(),
-            Some("1h 4m 12s")
-        );
+        assert_eq!(prusa.facts.print_time.as_deref(), Some("1h 4m 12s"));
         assert_eq!(prusa.facts.layer_height_mm, Some(0.2));
         assert!(prusa
             .facts
@@ -970,7 +971,11 @@ pub(crate) mod tests {
         // The first layer starts at zero and every one after it starts later.
         assert_eq!(toolpath.layer_start_us(0), Some(0));
         let starts: Vec<i64> = (0..24)
-            .map(|l| toolpath.layer_start_us(l).expect("a layer with moves on it"))
+            .map(|l| {
+                toolpath
+                    .layer_start_us(l)
+                    .expect("a layer with moves on it")
+            })
             .collect();
         for pair in starts.windows(2) {
             assert!(pair[1] > pair[0], "{pair:?}");

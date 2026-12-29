@@ -3201,10 +3201,7 @@ mod tests {
         );
         let format = l.format.as_ref().expect("a format row");
         for (i, cell) in format.cells.iter().enumerate().take(3) {
-            assert_eq!(
-                hit2(area(), &mut d, cell.center()),
-                Some(Target::Format(i))
-            );
+            assert_eq!(hit2(area(), &mut d, cell.center()), Some(Target::Format(i)));
         }
         let audio = l.audio.as_ref().expect("audio");
         assert_eq!(

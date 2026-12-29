@@ -1469,7 +1469,12 @@ impl Gestures {
         }
         let fitted = fit_size(input.content, input.viewport);
         self.anim = None;
-        self.view.pan = clamp_pan(self.view.pan + delta, fitted, input.viewport, self.view.scale);
+        self.view.pan = clamp_pan(
+            self.view.pan + delta,
+            fitted,
+            input.viewport,
+            self.view.scale,
+        );
     }
 
     /// Is the view zoomed past fit? `Esc`'s layering asks this (§5).

@@ -132,15 +132,15 @@ fn decode_with_ffmpeg(path: &Path) -> Result<Animation> {
     use ffmpeg::util::frame::video::Video as VideoFrame;
 
     let mut ictx = ffmpeg::format::input(&path).map_err(media)?;
-    let index = animation_stream(&ictx)
-        .ok_or_else(|| DocError::Unsupported(path.display().to_string()))?;
+    let index =
+        animation_stream(&ictx).ok_or_else(|| DocError::Unsupported(path.display().to_string()))?;
     let stream = ictx
         .stream(index)
         .ok_or_else(|| DocError::Unsupported(path.display().to_string()))?;
     let tb = stream.time_base();
     let tb_us = tb.numerator() as f64 * 1e6 / tb.denominator().max(1) as f64;
-    let ctx = ffmpeg::codec::context::Context::from_parameters(stream.parameters())
-        .map_err(media)?;
+    let ctx =
+        ffmpeg::codec::context::Context::from_parameters(stream.parameters()).map_err(media)?;
     let mut decoder = ctx.decoder().video().map_err(media)?;
     let nominal_us = decoder
         .frame_rate()
@@ -160,12 +160,12 @@ fn decode_with_ffmpeg(path: &Path) -> Result<Animation> {
     let mut complete = true;
 
     let take = |decoder: &mut ffmpeg::decoder::Video,
-                    scaler: &mut Option<Scaler>,
-                    frames: &mut Vec<AnimFrame>,
-                    pts_us: &mut Vec<i64>,
-                    bytes: &mut usize,
-                    width: &mut u32,
-                    height: &mut u32|
+                scaler: &mut Option<Scaler>,
+                frames: &mut Vec<AnimFrame>,
+                pts_us: &mut Vec<i64>,
+                bytes: &mut usize,
+                width: &mut u32,
+                height: &mut u32|
      -> Result<bool> {
         let mut decoded = VideoFrame::empty();
         while decoder.receive_frame(&mut decoded).is_ok() {

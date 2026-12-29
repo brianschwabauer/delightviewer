@@ -206,8 +206,8 @@ pub fn facts_from_bytes(data: &[u8]) -> Result<FontFacts> {
     // A collection's face count comes from its header; anything else is one
     // face, whatever its extension claims.
     let faces = ttf_parser::fonts_in_collection(data).unwrap_or(1).max(1);
-    let face = ttf_parser::Face::parse(data, 0)
-        .map_err(|e| DocError::Decode(format!("font: {e}")))?;
+    let face =
+        ttf_parser::Face::parse(data, 0).map_err(|e| DocError::Decode(format!("font: {e}")))?;
 
     // Typographic family (16) before family (1), which is the precedence
     // fontdb itself uses — so the name on the sheet is the name resvg will
@@ -424,8 +424,7 @@ impl ttf_parser::OutlineBuilder for Outline {
     fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
         let (x1, y1) = self.at(x1, y1);
         let (x, y) = self.at(x, y);
-        self.d
-            .push_str(&format!("Q{x1:.2} {y1:.2} {x:.2} {y:.2}"));
+        self.d.push_str(&format!("Q{x1:.2} {y1:.2} {x:.2} {y:.2}"));
     }
     fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
         let (x1, y1) = self.at(x1, y1);
@@ -480,10 +479,7 @@ impl FontDoc {
             None => facts.family.clone(),
         };
 
-        let sheet = SvgDoc::from_text(
-            &specimen(&facts, &label, weights.as_deref()),
-            Arc::new(db),
-        )?;
+        let sheet = SvgDoc::from_text(&specimen(&facts, &label, weights.as_deref()), Arc::new(db))?;
         Ok(FontDoc { sheet, facts })
     }
 
@@ -608,7 +604,14 @@ pub fn specimen(facts: &FontFacts, label: &str, weights: Option<&[WeightRow]>) -
                     *size as i32
                 ));
                 let sample = clip_words(PANGRAM, fits(room, *size));
-                svg.push_str(&text(MARGIN + GUTTER, y, *size, &xml(&sample), INK, &family));
+                svg.push_str(&text(
+                    MARGIN + GUTTER,
+                    y,
+                    *size,
+                    &xml(&sample),
+                    INK,
+                    &family,
+                ));
             }
         }
     }
@@ -743,7 +746,11 @@ mod tests {
     fn a_font_says_what_it_is() {
         let facts = facts(&caveat()).expect("caveat parses");
         assert_eq!(facts.family, "Caveat");
-        assert!(facts.glyphs > 50, "{} glyphs is not a text face", facts.glyphs);
+        assert!(
+            facts.glyphs > 50,
+            "{} glyphs is not a text face",
+            facts.glyphs
+        );
         assert_eq!(facts.units_per_em, 1000);
         assert_eq!(facts.faces, 1);
         assert!(!facts.name_field().is_empty());
@@ -777,10 +784,15 @@ mod tests {
         assert_eq!((one.width, one.height), (w, h));
         // The sheet paints its own paper (§6 M12's handoff), so every pixel is
         // opaque even though resvg no longer composites onto white.
-        assert!(one.rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 255), "the paper has holes");
+        assert!(
+            one.rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 255),
+            "the paper has holes"
+        );
         let inked = one
             .rgba
-            .as_chunks::<4>().0.iter()
+            .as_chunks::<4>()
+            .0
+            .iter()
             .filter(|p| p[0] < 200 && p[1] < 200 && p[2] < 200)
             .count();
         assert!(
@@ -957,7 +969,9 @@ mod tests {
         let row_bytes = w as usize * 4;
         let lower = &page.rgba[row_bytes * (h as usize * 2 / 3)..];
         let inked = lower
-            .as_chunks::<4>().0.iter()
+            .as_chunks::<4>()
+            .0
+            .iter()
             .filter(|p| p[0] < 200 && p[1] < 200 && p[2] < 200)
             .count();
         assert!(inked > 200, "the weight waterfall came out blank ({inked})");
@@ -969,4 +983,3 @@ mod tests {
         assert!(facts_from_bytes(&[]).is_err());
     }
 }
-

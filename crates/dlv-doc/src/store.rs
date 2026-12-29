@@ -521,16 +521,21 @@ fn edit_from_json(j: &EditJson) -> StoredEdit {
         .crop
         .as_ref()
         .filter(|r| [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite()))
-        .map(|r| Rect::from_corners(
-            crate::edit::Point::new(r.x0, r.y0),
-            crate::edit::Point::new(r.x1, r.y1),
-        ))
+        .map(|r| {
+            Rect::from_corners(
+                crate::edit::Point::new(r.x0, r.y0),
+                crate::edit::Point::new(r.x1, r.y1),
+            )
+        })
         .filter(|r| r.width() > 0.0 && r.height() > 0.0);
     StoredEdit {
         grade: grade_from_json(j.grade),
         finish: finish_from_json(&j.finish),
         crop,
-        orient: j.orientation.map(Orientation::from_exif).unwrap_or_default(),
+        orient: j
+            .orientation
+            .map(Orientation::from_exif)
+            .unwrap_or_default(),
         // Held to the range and the tenths the controls work in, so a hand
         // edit cannot turn a picture past what the frame arithmetic is for.
         straighten: crate::edit::straighten_clamped(real(j.straighten, 0.0)),
@@ -639,7 +644,12 @@ impl Store {
     }
 
     /// Keep `edit` for the picture `fp`, which is at `source` now.
-    pub fn save_fp(&self, fp: Fingerprint, source: &Path, edit: &StoredEdit) -> std::io::Result<()> {
+    pub fn save_fp(
+        &self,
+        fp: Fingerprint,
+        source: &Path,
+        edit: &StoredEdit,
+    ) -> std::io::Result<()> {
         let entry = Entry {
             version: VERSION,
             path: source.to_path_buf(),
@@ -704,12 +714,14 @@ pub fn save_look(look: &StoredLook) -> std::io::Result<()> {
 /// [`Store::user`]'s directory, from the two variables' values.
 fn user_root(xdg_data_home: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
     let absolute = |v: Option<OsString>| v.map(PathBuf::from).filter(|p| p.is_absolute());
-    let base = absolute(xdg_data_home).or_else(|| absolute(home).map(|h| h.join(".local/share")))?;
+    let base =
+        absolute(xdg_data_home).or_else(|| absolute(home).map(|h| h.join(".local/share")))?;
     Some(base.join("delightviewer"))
 }
 
 fn store_or_err() -> std::io::Result<Store> {
-    Store::user().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no data directory"))
+    Store::user()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no data directory"))
 }
 
 fn now_secs() -> u64 {
@@ -783,7 +795,9 @@ mod tests {
     }
 
     fn picture(n: usize, seed: u8) -> Vec<u8> {
-        (0..n).map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed)).collect()
+        (0..n)
+            .map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed))
+            .collect()
     }
 
     /// Every field the app sets comes back as it went in — the whole grade,
@@ -862,19 +876,28 @@ mod tests {
         assert_eq!(e.edit.finish.mixer.bands[1], Band::default());
         assert_eq!(e.edit.crop, None);
         assert_eq!(e.edit.orient, Orientation::Rotate180);
-        assert_eq!(e.edit.straighten, 0.0, "an entry from before the straighten is level");
+        assert_eq!(
+            e.edit.straighten, 0.0,
+            "an entry from before the straighten is level"
+        );
         assert_eq!(e.path, PathBuf::new());
         let tilted = Entry::from_json(r#"{"edit":{"straighten":91.27}}"#).expect("entry");
-        assert_eq!(tilted.edit.straighten, 45.0, "held to the range the frame is for");
+        assert_eq!(
+            tilted.edit.straighten, 45.0,
+            "held to the range the frame is for"
+        );
         assert!(!tilted.edit.is_neutral());
         assert_eq!(
             (e.edit.keystone_v, e.edit.keystone_h),
             (0.0, 0.0),
             "an entry from before the keystone has none"
         );
-        let keyed = Entry::from_json(r#"{"edit":{"keystone_v":250.4,"keystone_h":-12.6}}"#)
-            .expect("entry");
-        assert_eq!((keyed.edit.keystone_v, keyed.edit.keystone_h), (100.0, -13.0));
+        let keyed =
+            Entry::from_json(r#"{"edit":{"keystone_v":250.4,"keystone_h":-12.6}}"#).expect("entry");
+        assert_eq!(
+            (keyed.edit.keystone_v, keyed.edit.keystone_h),
+            (100.0, -13.0)
+        );
         assert!(!keyed.edit.is_neutral());
 
         let empty = Entry::from_json("{}").expect("an empty object is an empty entry");
@@ -885,11 +908,19 @@ mod tests {
         if let Some(h) = huge {
             assert!(h.edit.grade.exposure.is_finite());
         }
-        let flat = Entry::from_json(r#"{"edit":{"crop":{"x0":5,"y0":5,"x1":5,"y1":9}}}"#)
-            .expect("entry");
+        let flat =
+            Entry::from_json(r#"{"edit":{"crop":{"x0":5,"y0":5,"x1":5,"y1":9}}}"#).expect("entry");
         assert_eq!(flat.edit.crop, None, "an empty crop is no crop");
 
-        for junk in ["", "not json", "[1,2]", "42", "\"edit\"", "{\"edit\": 5}", "{\"edit\":{\"grade\":\"x\"}"] {
+        for junk in [
+            "",
+            "not json",
+            "[1,2]",
+            "42",
+            "\"edit\"",
+            "{\"edit\": 5}",
+            "{\"edit\":{\"grade\":\"x\"}",
+        ] {
             assert_eq!(Entry::from_json(junk), None, "{junk:?}");
         }
         // And on disk: a corrupt file is no entry, not an error.
@@ -967,11 +998,18 @@ mod tests {
         let n = 1_000_000;
         let reads = spans(n);
         assert_eq!(reads.len(), 2 + BLOCKS as usize);
-        assert_eq!(reads.iter().map(|r| r.1).sum::<u64>(), WHOLE, "160 KiB, no more");
+        assert_eq!(
+            reads.iter().map(|r| r.1).sum::<u64>(),
+            WHOLE,
+            "160 KiB, no more"
+        );
         assert_eq!(reads[0], (0, EDGE));
         assert_eq!(reads[reads.len() - 1], (n - EDGE, EDGE));
         for pair in reads.windows(2) {
-            assert!(pair[0].0 + pair[0].1 <= pair[1].0, "in order, no overlap: {pair:?}");
+            assert!(
+                pair[0].0 + pair[0].1 <= pair[1].0,
+                "in order, no overlap: {pair:?}"
+            );
         }
         let a = picture(n as usize, 5);
         let same = fp(&a);
@@ -1017,30 +1055,52 @@ mod tests {
 
         // On what it was made on: all of it.
         let mut doc = EditDoc::default();
-        assert_eq!(made.apply_for(&mut doc, SourceKind::Raw, (5202, 3465)), Withheld::default());
+        assert_eq!(
+            made.apply_for(&mut doc, SourceKind::Raw, (5202, 3465)),
+            Withheld::default()
+        );
         assert_eq!(StoredEdit::from_doc(&doc), edited());
 
         // On the camera's preview, which is another front end and another
         // size: the turn and nothing else.
         let mut doc = EditDoc::default();
         let left = made.apply_for(&mut doc, SourceKind::Srgb, (5184, 3456));
-        assert_eq!(left, Withheld { look: true, frame: true });
+        assert_eq!(
+            left,
+            Withheld {
+                look: true,
+                frame: true
+            }
+        );
         assert!(left.any());
         assert!(doc.grade.is_identity() && doc.finish.is_identity());
         assert_eq!((doc.crop, doc.straighten), (None, 0.0));
-        assert_eq!((doc.keystone_v, doc.keystone_h), (0.0, 0.0), "dropped with the crop");
+        assert_eq!(
+            (doc.keystone_v, doc.keystone_h),
+            (0.0, 0.0),
+            "dropped with the crop"
+        );
         assert_eq!(doc.orient, Orientation::Rotate90);
 
         // The same front end at another size: the look, not the frame.
         let mut doc = EditDoc::default();
         let left = made.apply_for(&mut doc, SourceKind::Raw, (100, 100));
-        assert_eq!(left, Withheld { look: false, frame: true });
+        assert_eq!(
+            left,
+            Withheld {
+                look: false,
+                frame: true
+            }
+        );
         assert_eq!(doc.grade, edited().grade);
         assert_eq!(doc.crop, None);
 
         // An entry that says nothing about either fits anything.
         let mut doc = EditDoc::default();
-        assert_eq!(edited().apply_for(&mut doc, SourceKind::Srgb, (1, 1)), Withheld::default());
+        assert_eq!(
+            edited().apply_for(&mut doc, SourceKind::Srgb, (1, 1)),
+            Withheld::default()
+        );
         assert_eq!(StoredEdit::from_doc(&doc), edited());
 
         // A part left out that held nothing is nothing lost.
@@ -1143,7 +1203,10 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&text).expect("json");
         assert_eq!(v["grade"]["exposure"], 0.7);
         assert_eq!(v["finish"]["mixer"]["bands"][2]["sat"], -0.5);
-        assert_eq!(v["finish"]["mixer"]["bands"].as_array().map(Vec::len), Some(8));
+        assert_eq!(
+            v["finish"]["mixer"]["bands"].as_array().map(Vec::len),
+            Some(8)
+        );
         write(&store.look_path(), b"garbage");
         assert_eq!(store.load_look(), None);
     }

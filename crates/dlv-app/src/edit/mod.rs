@@ -937,7 +937,11 @@ impl EditState {
         }
         // The crop band's ratio menu (and its field, should a script reach
         // here past the field's own keyboard) is a dropdown like those.
-        if self.crop.as_mut().is_some_and(crop::CropState::close_aspect_ui) {
+        if self
+            .crop
+            .as_mut()
+            .is_some_and(crop::CropState::close_aspect_ui)
+        {
             return true;
         }
         // **Text is always committed.** Esc leaves the field, it does not

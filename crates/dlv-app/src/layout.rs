@@ -252,8 +252,7 @@ impl Layout {
             });
         }
         let r = shown.rect_in(window, FLOAT_FIT);
-        (r.width() >= *FLOAT_WIDTH.start() && r.height() >= *FLOAT_HEIGHT.start())
-            .then_some(shown)
+        (r.width() >= *FLOAT_WIDTH.start() && r.height() >= *FLOAT_HEIGHT.start()).then_some(shown)
     }
 
     /// The panel's rectangle in `window`, for content `fit` tall: the
@@ -268,15 +267,15 @@ impl Layout {
     /// The sidebar's width in `window`: its own, unless that would leave
     /// the picture less than [`STAGE_MIN`].
     pub fn sidebar_width_in(&self, window: Rect) -> f32 {
-        self.sidebar_width
-            .min(window.width() - STAGE_MIN)
-            .max(0.0)
+        self.sidebar_width.min(window.width() - STAGE_MIN).max(0.0)
     }
 
     /// The docked sidebar's rectangle, when the panel is docked.
     pub fn sidebar(&self, window: Rect) -> Option<Rect> {
         let w = self.sidebar_width_in(window);
-        self.place.docked().map(|side| sidebar_rect(side, window, w))
+        self.place
+            .docked()
+            .map(|side| sidebar_rect(side, window, w))
     }
 
     /// What is left of `window` for the picture and everything drawn over
@@ -284,8 +283,12 @@ impl Layout {
     pub fn stage(&self, window: Rect) -> Rect {
         let w = self.sidebar_width_in(window);
         match self.place.docked() {
-            Some(Side::Left) => Rect::from_min_max(Pos2::new(window.min.x + w, window.min.y), window.max),
-            Some(Side::Right) => Rect::from_min_max(window.min, Pos2::new(window.max.x - w, window.max.y)),
+            Some(Side::Left) => {
+                Rect::from_min_max(Pos2::new(window.min.x + w, window.min.y), window.max)
+            }
+            Some(Side::Right) => {
+                Rect::from_min_max(window.min, Pos2::new(window.max.x - w, window.max.y))
+            }
             None => window,
         }
     }
@@ -334,7 +337,10 @@ impl CropAspect {
         let Some(serde_json::Value::Object(crop)) = map.get("crop") else {
             return d;
         };
-        let locked = crop.get("locked").and_then(serde_json::Value::as_bool).unwrap_or(d.locked);
+        let locked = crop
+            .get("locked")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(d.locked);
         let ratio = crop
             .get("ratio")
             .and_then(|v| <[f32; 2]>::deserialize(v).ok())
@@ -346,7 +352,10 @@ impl CropAspect {
     /// leaving everything else in it as it is.
     pub fn save(&self) {
         let mut own = serde_json::Map::new();
-        own.insert("crop".to_string(), serde_json::to_value(self).unwrap_or_default());
+        own.insert(
+            "crop".to_string(),
+            serde_json::to_value(self).unwrap_or_default(),
+        );
         write_merged(serde_json::Value::Object(own));
     }
 }
@@ -399,7 +408,10 @@ fn clamp_float(f: &mut Floating) {
 /// or relative — so a layout is neither read from nor written into whatever
 /// directory the viewer was started in.
 fn path() -> Option<PathBuf> {
-    path_from(std::env::var_os("XDG_CONFIG_HOME"), std::env::var_os("HOME"))
+    path_from(
+        std::env::var_os("XDG_CONFIG_HOME"),
+        std::env::var_os("HOME"),
+    )
 }
 
 /// [`path`], from the two variables' values.
@@ -412,7 +424,9 @@ fn path_from(xdg_config_home: Option<OsString>, home: Option<OsString>) -> Optio
 pub fn sidebar_rect(side: Side, window: Rect, width: f32) -> Rect {
     match side {
         Side::Left => Rect::from_min_max(window.min, Pos2::new(window.min.x + width, window.max.y)),
-        Side::Right => Rect::from_min_max(Pos2::new(window.max.x - width, window.min.y), window.max),
+        Side::Right => {
+            Rect::from_min_max(Pos2::new(window.max.x - width, window.min.y), window.max)
+        }
     }
 }
 
@@ -574,7 +588,10 @@ mod tests {
             size: [320.0, FLOAT_FIT],
             ..f
         };
-        assert_eq!(open_rect(&fit, window(), 5000.0).height(), 600.0 - 2.0 * MARGIN);
+        assert_eq!(
+            open_rect(&fit, window(), 5000.0).height(),
+            600.0 - 2.0 * MARGIN
+        );
         // An offset bigger than the stage is pulled back inside it.
         let far = Floating {
             corner: Corner::TopLeft,
@@ -609,17 +626,41 @@ mod tests {
         let w = window();
         let at = Rect::from_min_size(Pos2::new(300.0, 100.0), Vec2::new(320.0, 300.0));
         let docked = Place::DockRight;
-        assert_eq!(target(Pos2::new(10.0, 300.0), docked, w, 320.0, at), Target::Dock(Side::Left));
-        assert_eq!(target(Pos2::new(700.0, 300.0), docked, w, 320.0, at), Target::Stay);
-        assert_eq!(target(Pos2::new(400.0, 300.0), docked, w, 320.0, at), Target::Float(at));
+        assert_eq!(
+            target(Pos2::new(10.0, 300.0), docked, w, 320.0, at),
+            Target::Dock(Side::Left)
+        );
+        assert_eq!(
+            target(Pos2::new(700.0, 300.0), docked, w, 320.0, at),
+            Target::Stay
+        );
+        assert_eq!(
+            target(Pos2::new(400.0, 300.0), docked, w, 320.0, at),
+            Target::Float(at)
+        );
         let floating = Place::Float(Floating::default());
-        assert_eq!(target(Pos2::new(870.0, 10.0), floating, w, 320.0, at), Target::Dock(Side::Right));
-        assert_eq!(target(Pos2::new(5.0, 590.0), floating, w, 320.0, at), Target::Dock(Side::Left));
+        assert_eq!(
+            target(Pos2::new(870.0, 10.0), floating, w, 320.0, at),
+            Target::Dock(Side::Right)
+        );
+        assert_eq!(
+            target(Pos2::new(5.0, 590.0), floating, w, 320.0, at),
+            Target::Dock(Side::Left)
+        );
         // Just inside the strip, and just outside it.
-        assert_eq!(target(Pos2::new(EDGE - 1.0, 300.0), floating, w, 320.0, at), Target::Dock(Side::Left));
-        assert_eq!(target(Pos2::new(EDGE + 1.0, 300.0), floating, w, 320.0, at), Target::Float(at));
+        assert_eq!(
+            target(Pos2::new(EDGE - 1.0, 300.0), floating, w, 320.0, at),
+            Target::Dock(Side::Left)
+        );
+        assert_eq!(
+            target(Pos2::new(EDGE + 1.0, 300.0), floating, w, 320.0, at),
+            Target::Float(at)
+        );
         // Docked left, the right edge strip is the window's right edge.
-        assert_eq!(target(Pos2::new(860.0, 300.0), Place::DockLeft, w, 320.0, at), Target::Dock(Side::Right));
+        assert_eq!(
+            target(Pos2::new(860.0, 300.0), Place::DockLeft, w, 320.0, at),
+            Target::Dock(Side::Right)
+        );
     }
 
     #[test]
@@ -644,7 +685,10 @@ mod tests {
         assert!(text.contains('\n'), "pretty");
         assert_eq!(Layout::from_json(&text), l);
         for place in [Place::DockLeft, Place::DockRight] {
-            let l = Layout { place, ..Layout::default() };
+            let l = Layout {
+                place,
+                ..Layout::default()
+            };
             assert_eq!(Layout::from_json(&l.to_json()), l);
         }
     }
@@ -687,7 +731,10 @@ mod tests {
     #[test]
     fn a_narrow_window_floats_a_docked_panel_without_moving_it() {
         let narrow = Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 600.0));
-        for (place, corner) in [(Place::DockRight, Corner::TopRight), (Place::DockLeft, Corner::TopLeft)] {
+        for (place, corner) in [
+            (Place::DockRight, Corner::TopRight),
+            (Place::DockLeft, Corner::TopLeft),
+        ] {
             let l = Layout {
                 place,
                 float: Floating {
@@ -704,12 +751,24 @@ mod tests {
             assert_eq!(l.place, place, "the saved place is untouched");
             let r = shown.rect_in(narrow, 900.0);
             assert!(narrow.shrink(MARGIN).contains_rect(r), "{r:?}");
-            assert_eq!(r.width(), 420.0 - 2.0 * MARGIN, "no wider than the window less its margins");
-            assert_eq!(shown.stage(narrow), narrow, "floating takes nothing from the picture");
+            assert_eq!(
+                r.width(),
+                420.0 - 2.0 * MARGIN,
+                "no wider than the window less its margins"
+            );
+            assert_eq!(
+                shown.stage(narrow),
+                narrow,
+                "floating takes nothing from the picture"
+            );
             // Wide again: docked again.
             assert_eq!(l.shown(window()), Some(l.clone()));
             let just = Rect::from_min_size(Pos2::ZERO, Vec2::new(NARROW, 600.0));
-            assert_eq!(l.shown(just).map(|s| s.place), Some(place), "NARROW itself docks");
+            assert_eq!(
+                l.shown(just).map(|s| s.place),
+                Some(place),
+                "NARROW itself docks"
+            );
         }
         // A floating panel is shown where it is.
         let floating = Layout {
@@ -755,7 +814,10 @@ mod tests {
             ratio: Some([4.0, 5.0]),
         };
         let mut own = serde_json::Map::new();
-        own.insert("crop".to_string(), serde_json::to_value(crop).unwrap_or_default());
+        own.insert(
+            "crop".to_string(),
+            serde_json::to_value(crop).unwrap_or_default(),
+        );
         let layout = Layout {
             sidebar_width: 400.0,
             ..Layout::default()
@@ -763,8 +825,15 @@ mod tests {
         // The lock first, then the layout over it…
         let text = merged(None, serde_json::Value::Object(own.clone()));
         assert_eq!(CropAspect::from_json(&text), crop);
-        let text = merged(Some(&text), serde_json::to_value(&layout).unwrap_or_default());
-        assert_eq!(CropAspect::from_json(&text), crop, "the layout's save kept it");
+        let text = merged(
+            Some(&text),
+            serde_json::to_value(&layout).unwrap_or_default(),
+        );
+        assert_eq!(
+            CropAspect::from_json(&text),
+            crop,
+            "the layout's save kept it"
+        );
         assert_eq!(Layout::from_json(&text), layout);
         // …and the other way about.
         let text = merged(None, serde_json::to_value(&layout).unwrap_or_default());
@@ -772,7 +841,10 @@ mod tests {
         assert_eq!(Layout::from_json(&text), layout, "the lock's save kept it");
         assert_eq!(CropAspect::from_json(&text), crop);
         // A file that is not an object is started over.
-        let text = merged(Some("[1, 2]"), serde_json::to_value(&layout).unwrap_or_default());
+        let text = merged(
+            Some("[1, 2]"),
+            serde_json::to_value(&layout).unwrap_or_default(),
+        );
         assert_eq!(Layout::from_json(&text), layout);
     }
 
@@ -787,9 +859,21 @@ mod tests {
             assert_eq!(CropAspect::from_json(text), d, "{text}");
         }
         let c = CropAspect::from_json(r#"{ "crop": { "locked": false, "ratio": [0, 5] } }"#);
-        assert_eq!(c, CropAspect { locked: false, ratio: None });
+        assert_eq!(
+            c,
+            CropAspect {
+                locked: false,
+                ratio: None
+            }
+        );
         let c = CropAspect::from_json(r#"{ "crop": { "locked": "yes", "ratio": [16, 9] } }"#);
-        assert_eq!(c, CropAspect { locked: true, ratio: Some([16.0, 9.0]) });
+        assert_eq!(
+            c,
+            CropAspect {
+                locked: true,
+                ratio: Some([16.0, 9.0])
+            }
+        );
         let c = CropAspect::from_json(r#"{ "crop": { "ratio": [-1, 2, 3] } }"#);
         assert_eq!(c, d);
     }

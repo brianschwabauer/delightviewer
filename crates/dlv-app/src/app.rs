@@ -182,7 +182,8 @@ impl StoreLink {
         // What the entry was made on is written with every change, and is no
         // change on its own: an entry from before it was recorded is not
         // rewritten just for being opened.
-        let bare = |e: Option<dlv_doc::store::StoredEdit>| e.map(dlv_doc::store::StoredEdit::settings);
+        let bare =
+            |e: Option<dlv_doc::store::StoredEdit>| e.map(dlv_doc::store::StoredEdit::settings);
         (bare(want) != bare(self.on_disk)).then_some(want)
     }
 }
@@ -3622,7 +3623,11 @@ impl App {
             // shifted, the skips) they shadow — so a clip in edit mode still
             // steps.
             Command::StraightenLess | Command::StraightenMore => {
-                let sign = if cmd == Command::StraightenLess { -1.0 } else { 1.0 };
+                let sign = if cmd == Command::StraightenLess {
+                    -1.0
+                } else {
+                    1.0
+                };
                 if !self.nudge_straighten(sign, mods.shift) {
                     let fallback = match (cmd, mods.shift) {
                         (Command::StraightenLess, false) => Command::StepBack,
@@ -4012,8 +4017,10 @@ impl App {
             self.open_grade();
         }
         self.picking_white = true;
-        self.toasts
-            .notify("Click something that should be white or grey".to_string(), false);
+        self.toasts.notify(
+            "Click something that should be white or grey".to_string(),
+            false,
+        );
     }
 
     /// The pipette's click, at `p` in the picture's display grid: the patch
@@ -4030,9 +4037,10 @@ impl App {
         // goes back through the turn before it goes back through the
         // orientation.
         let (dw, dh) = orientation.apply_to_size(frame.width, frame.height);
-        let p = dlv_doc::edit::Straighten::of(self.preview_geometry(), dw as f32, dh as f32).to_display(p);
-        let picked = display_to_source(p, frame.width, frame.height, orientation).and_then(
-            |(x, y)| {
+        let p = dlv_doc::edit::Straighten::of(self.preview_geometry(), dw as f32, dh as f32)
+            .to_display(p);
+        let picked =
+            display_to_source(p, frame.width, frame.height, orientation).and_then(|(x, y)| {
                 dlv_doc::grade::pick_white_balance(
                     frame.source(),
                     frame.width,
@@ -4041,8 +4049,7 @@ impl App {
                     y,
                     4,
                 )
-            },
-        );
+            });
         let Some((temperature, tint)) = picked else {
             self.toasts
                 .notify("Nothing neutral to read there".to_string(), false);
@@ -4070,7 +4077,8 @@ impl App {
         let path = self.path();
         let kind = self.edit_kind().or_else(|| self.view_kind());
         if !kind.is_some_and(|k| crate::edit::Media::from_kind(k).has_grade()) {
-            self.toasts.notify("There is no look to copy here".to_string(), false);
+            self.toasts
+                .notify("There is no look to copy here".to_string(), false);
             return;
         }
         let look = match self.edit.as_ref().filter(|s| s.path == path) {
@@ -4109,8 +4117,10 @@ impl App {
         let kind = self.edit_kind().or_else(|| self.view_kind());
         if let Some(kind) = kind {
             if !crate::edit::Media::from_kind(kind).has_grade() {
-                self.toasts
-                    .notify("There is no grade here to paste a look onto".to_string(), false);
+                self.toasts.notify(
+                    "There is no grade here to paste a look onto".to_string(),
+                    false,
+                );
                 return;
             }
         }
@@ -4222,7 +4232,9 @@ impl App {
             self.preview_bake = None;
         }
         match entry.and_then(|e| e.source).filter(|_| withheld.look) {
-            Some(made_on) => self.toasts.notify(made_on.withheld_note().to_string(), false),
+            Some(made_on) => self
+                .toasts
+                .notify(made_on.withheld_note().to_string(), false),
             None if restored => self.toasts.notify("Edits restored".to_string(), false),
             None => {}
         }
@@ -4237,7 +4249,10 @@ impl App {
             Some(_) => dlv_doc::store::SourceKind::Raw,
             None => dlv_doc::store::SourceKind::Srgb,
         };
-        Some((source, frame.orientation.apply_to_size(frame.width, frame.height)))
+        Some((
+            source,
+            frame.orientation.apply_to_size(frame.width, frame.height),
+        ))
     }
 
     /// The settings the session's entry would hold now, when it has one.
@@ -4255,7 +4270,9 @@ impl App {
         if !now.is_some_and(|(_, pointer_down, _)| pointer_down) {
             self.write_marks();
         }
-        let Some(settings) = self.store_settings() else { return };
+        let Some(settings) = self.store_settings() else {
+            return;
+        };
         // A file just written over is decoded again before its size is
         // known; until then only a write that cannot wait goes ahead.
         if self.stored.as_ref().is_some_and(|l| l.size.is_none()) {
@@ -4979,7 +4996,8 @@ impl App {
             // compressed drawing's reason: there is nothing it could hold.
             Some(Doc::Temporal(_)) if dv_media::is_stream_url(&path) => {
                 self.leave_edit();
-                self.toasts.notify("A live stream is view-only".to_string(), false);
+                self.toasts
+                    .notify("A live stream is view-only".to_string(), false);
                 return;
             }
             Some(Doc::Temporal(info)) => info.kind,
@@ -5043,7 +5061,10 @@ impl App {
     fn set_tool(&mut self, tool: Tool) {
         // `c` with the crop tool already in hand is the way back out, as `g`
         // is for the grade panel: the crop is applied, like the band's ×.
-        if tool == Tool::Crop && self.edit_mode && self.edit.as_ref().is_some_and(|s| s.crop.is_some()) {
+        if tool == Tool::Crop
+            && self.edit_mode
+            && self.edit.as_ref().is_some_and(|s| s.crop.is_some())
+        {
             self.close_crop();
             return;
         }
@@ -5103,7 +5124,11 @@ impl App {
         // fresh one starts in the frame at the document's.
         let bounds = self.crop_bounds().unwrap_or_default();
         let start = self
-            .frame_at(self.edit.as_ref().map_or_else(Default::default, |s| s.doc.geometry()))
+            .frame_at(
+                self.edit
+                    .as_ref()
+                    .map_or_else(Default::default, |s| s.doc.geometry()),
+            )
             .unwrap_or_default();
         let lock = self.crop_aspect();
         let Some(state) = &mut self.edit else { return };
@@ -5263,8 +5288,7 @@ impl App {
         // Alt is not in the gesture input — nothing under the panel reads
         // it — and the wheel is egui's smoothed delta, which a touchpad's
         // scroll comes through as it is.
-        let (alt, scroll, time) =
-            ctx.input(|i| (i.modifiers.alt, i.smooth_scroll_delta.y, i.time));
+        let (alt, scroll, time) = ctx.input(|i| (i.modifiers.alt, i.smooth_scroll_delta.y, i.time));
         let pointer = ui::gradepanel::Pointer {
             pos: input.pointer.map(|p| area.center() + egui::vec2(p.x, p.y)),
             down: input.pointer_down,
@@ -5352,7 +5376,9 @@ impl App {
     /// The crop's aspect lock as the user left it, read the first time it is
     /// asked for.
     fn crop_aspect(&mut self) -> crate::layout::CropAspect {
-        *self.crop_aspect.get_or_insert_with(crate::layout::CropAspect::load)
+        *self
+            .crop_aspect
+            .get_or_insert_with(crate::layout::CropAspect::load)
     }
 
     /// The lock in hand has changed: remember it, here and in `layout.json`,
@@ -5378,9 +5404,16 @@ impl App {
 
     /// `X`, and the lock button: the aspect lock on or off.
     fn toggle_crop_lock(&mut self) {
-        let Some(c) = self.edit.as_mut().filter(|_| self.edit_mode).and_then(|s| s.crop.as_mut()) else {
-            self.toasts
-                .notify("The aspect lock is the crop tool's — c picks it up".to_string(), false);
+        let Some(c) = self
+            .edit
+            .as_mut()
+            .filter(|_| self.edit_mode)
+            .and_then(|s| s.crop.as_mut())
+        else {
+            self.toasts.notify(
+                "The aspect lock is the crop tool's — c picks it up".to_string(),
+                false,
+            );
             return;
         };
         c.close_aspect_ui();
@@ -5416,11 +5449,15 @@ impl App {
             let Some(c) = self.edit.as_mut().and_then(|s| s.crop.as_mut()) else {
                 return;
             };
-            let Some(field) = c.field.as_mut() else { return };
+            let Some(field) = c.field.as_mut() else {
+                return;
+            };
             match event {
                 egui::Event::Text(text) => {
                     for ch in text.chars() {
-                        if (ch.is_ascii_digit() || ":xX/×. ".contains(ch)) && field.chars().count() < 12 {
+                        if (ch.is_ascii_digit() || ":xX/×. ".contains(ch))
+                            && field.chars().count() < 12
+                        {
                             field.push(ch);
                         }
                     }
@@ -5492,7 +5529,9 @@ impl App {
     /// egui's clock, which the crop band's motion runs on — zero before
     /// there is a context.
     fn egui_time(&self) -> f64 {
-        self.egui_ctx().map(|c| c.input(|i| i.time)).unwrap_or_default()
+        self.egui_ctx()
+            .map(|c| c.input(|i| i.time))
+            .unwrap_or_default()
     }
 
     /// `/`: on to the next of the turn and the two keystones — picking the
@@ -5573,7 +5612,9 @@ impl App {
     /// tool — applied when it is put down, dropped by `Esc` — and nothing
     /// outside the tool (the look, the orientation, the marks) is touched.
     fn reset_crop(&mut self, now: Instant) {
-        let Some(full) = self.edit_bounds() else { return };
+        let Some(full) = self.edit_bounds() else {
+            return;
+        };
         let Some(crop) = self.edit.as_mut().and_then(|s| s.crop.as_mut()) else {
             return;
         };
@@ -5671,7 +5712,8 @@ impl App {
                 // The lock comes along; `Original` follows the turn by itself,
                 // since it is the frame's aspect and the frame just turned.
                 // So does the ruler's selection.
-                let mut fresh = crop::CropState::start(applied, bounds, geometry).with_aspect(aspect, locked);
+                let mut fresh =
+                    crop::CropState::start(applied, bounds, geometry).with_aspect(aspect, locked);
                 fresh.axis = axis;
                 state.crop = Some(fresh);
             }
@@ -5867,7 +5909,10 @@ impl App {
     /// will do) — the part of the grid the corrected picture covers
     /// everywhere — or the whole grid when level and unkeystoned. See
     /// `dlv_doc::edit::Straighten`.
-    fn frame_at(&self, geometry: impl Into<dlv_doc::edit::Geometry>) -> Option<dlv_doc::edit::Rect> {
+    fn frame_at(
+        &self,
+        geometry: impl Into<dlv_doc::edit::Geometry>,
+    ) -> Option<dlv_doc::edit::Rect> {
         Some(straighten::frame(self.edit_bounds()?, geometry))
     }
 
@@ -5876,7 +5921,10 @@ impl App {
     /// the document's otherwise — with the frame a crop starts as.
     fn crop_bounds(&self) -> Option<crop::Bounds> {
         let state = self.edit.as_ref()?;
-        Some(crop::Bounds::of(self.edit_bounds()?, geometry_in_hand(state)))
+        Some(crop::Bounds::of(
+            self.edit_bounds()?,
+            geometry_in_hand(state),
+        ))
     }
 
     /// Is the crop tool showing the whole corrected picture — in hand, on a
@@ -6184,7 +6232,9 @@ impl App {
         if self.showing_outline() {
             return self.crop_bounds().map(|b| b.rect);
         }
-        let frame = (!geometry.is_identity()).then(|| self.frame_at(geometry)).flatten();
+        let frame = (!geometry.is_identity())
+            .then(|| self.frame_at(geometry))
+            .flatten();
         if self.edit_mode && state.crop.is_some() {
             return frame;
         }
@@ -6852,7 +6902,11 @@ impl App {
         // frame, which is the whole grid unless the picture is turned. The
         // crop is held to the frame at the angle in hand.
         let bounds = self
-            .frame_at(self.edit.as_ref().map_or_else(Default::default, |s| s.doc.geometry()))
+            .frame_at(
+                self.edit
+                    .as_ref()
+                    .map_or_else(Default::default, |s| s.doc.geometry()),
+            )
             .unwrap_or(full);
         let crop_bounds = self.crop_bounds().unwrap_or_else(|| full.into());
         // **The loupe**, while the grade panel is open: it follows a mouse
@@ -6902,7 +6956,10 @@ impl App {
             // The armed level has the picture to itself, as the pipette does:
             // a drag on it is a line to level by, not a crop.
             if state.crop.as_ref().is_some_and(|c| c.level.is_some()) {
-                let time = ctx.as_ref().map(|c| c.input(|i| i.time)).unwrap_or_default();
+                let time = ctx
+                    .as_ref()
+                    .map(|c| c.input(|i| i.time))
+                    .unwrap_or_default();
                 let claimed = straighten::level_pointer(state, &mapping, &pointer, full, time);
                 if over_picture || pointer.down {
                     self.cursor = Some(egui::CursorIcon::Crosshair);
@@ -6989,12 +7046,18 @@ impl App {
                     self.pick_crop_aspect(aspect);
                 }
             }
-            Some(straighten::RulerHit::Menu(straighten::MenuItem::Custom)) => self.open_crop_field(""),
+            Some(straighten::RulerHit::Menu(straighten::MenuItem::Custom)) => {
+                self.open_crop_field("")
+            }
             _ => {}
         }
         // A press that put the menu or the field away was spent doing that,
         // whatever it landed on — a click off a menu is not also a crop.
-        let now = self.edit.as_ref().and_then(|s| s.crop.as_ref()).map(|c| (c.menu, c.field.is_some()));
+        let now = self
+            .edit
+            .as_ref()
+            .and_then(|s| s.crop.as_ref())
+            .map(|c| (c.menu, c.field.is_some()));
         let dismissed = pointer.pressed
             && matches!((was, now), (Some((m0, f0)), Some((m1, f1))) if (m0 && !m1 || f0 && !f1) && answer.clicked.is_none());
         answer.claimed || dismissed
@@ -7125,7 +7188,9 @@ impl App {
         let Some(tex) = graded.or(self.image.as_ref()) else {
             return;
         };
-        let Some(mapping) = self.mapping(area, now) else { return };
+        let Some(mapping) = self.mapping(area, now) else {
+            return;
+        };
         let full = tex.display_size();
         let sampler = ui::loupe::Sampler {
             at: mapping.to_image(pos),
@@ -7384,7 +7449,9 @@ impl App {
         let mut preview = match self.grade_preview.take() {
             Some(p) => p,
             None => {
-                let Some((device, _, _)) = self.gpu() else { return };
+                let Some((device, _, _)) = self.gpu() else {
+                    return;
+                };
                 GradePreview::new(device)
             }
         };
@@ -7490,7 +7557,10 @@ impl App {
                 .edit
                 .as_ref()
                 .is_some_and(|s| s.grade_open && s.path == path);
-        let holding = self.grade_preview.as_ref().is_some_and(GradePreview::is_holding);
+        let holding = self
+            .grade_preview
+            .as_ref()
+            .is_some_and(GradePreview::is_holding);
         match grade_rest(panel_here, self.graded.is_some(), holding) {
             GradeRest::Hide => self.graded = None,
             GradeRest::Free => self.close_grade(),
@@ -12327,13 +12397,12 @@ impl App {
         if !input.pointer_down {
             self.blank_press = None;
         }
-        self.blank_hovers
-            .tick(
-                hot,
-                self.blank_press.filter(|p| Some(*p) == hot),
-                pointer,
-                input.now,
-            );
+        self.blank_hovers.tick(
+            hot,
+            self.blank_press.filter(|p| Some(*p) == hot),
+            pointer,
+            input.now,
+        );
         self.blank_hits = Some(ui::blank::draw(painter, area, &self.blank_hovers));
     }
 
@@ -12961,7 +13030,8 @@ impl App {
         // away. By **host**, not by URL: a toast is as wide as its message and
         // a link with a hundred characters of query string on it would be a
         // notice wider than the window.
-        self.toasts.notify(format!("Opening {}", link_host(uri)), false);
+        self.toasts
+            .notify(format!("Opening {}", link_host(uri)), false);
         let uri = uri.to_string();
         std::thread::spawn(move || {
             if let Err(e) = fileops::open_uri(&uri) {
@@ -13560,7 +13630,9 @@ impl App {
                 draw_item_turned(painter, area, i, view, x, dismiss, fade, crop, turn, whole);
             }
             (Some(p), None) => draw_item(painter, area, p, view, x, dismiss, 1.0, None),
-            (None, Some(i)) => draw_item_turned(painter, area, i, view, x, dismiss, 1.0, crop, turn, whole),
+            (None, Some(i)) => {
+                draw_item_turned(painter, area, i, view, x, dismiss, 1.0, crop, turn, whole)
+            }
             // An audio file's picture is its waveform (§4.6) — unless the file
             // brought a picture of its own, in which case the sleeve takes the
             // top of the rect and the waveform takes a band under it.
@@ -14830,7 +14902,18 @@ fn draw_item(
     alpha: f32,
     crop: Option<dlv_doc::edit::Rect>,
 ) {
-    draw_item_turned(painter, rect, tex, view, x_offset, y_offset, alpha, crop, Default::default(), false);
+    draw_item_turned(
+        painter,
+        rect,
+        tex,
+        view,
+        x_offset,
+        y_offset,
+        alpha,
+        crop,
+        Default::default(),
+        false,
+    );
 }
 
 /// The cells a side of a keystoned picture's mesh is cut into. A homography
@@ -14844,7 +14927,10 @@ const KEYSTONE_CELLS: usize = 64;
 /// The geometry in hand on `state`: the crop tool's live straighten and
 /// keystones while it is out, the document's otherwise.
 fn geometry_in_hand(state: &EditState) -> dlv_doc::edit::Geometry {
-    state.crop.as_ref().map_or_else(|| state.doc.geometry(), |c| c.geometry())
+    state
+        .crop
+        .as_ref()
+        .map_or_else(|| state.doc.geometry(), |c| c.geometry())
 }
 
 /// [`draw_item`] with the picture straightened by `geometry` (the turn,
@@ -14899,12 +14985,28 @@ fn draw_item_turned(
         .unwrap_or(dlv_doc::edit::Rect::from_size(full.x, full.y));
     let turn = dlv_doc::edit::Straighten::of(geometry, full.x, full.y);
     if whole {
-        push_outline_mesh(&mut mesh, placed, tex.effective(), tint, window, &turn, full);
+        push_outline_mesh(
+            &mut mesh,
+            placed,
+            tex.effective(),
+            tint,
+            window,
+            &turn,
+            full,
+        );
         painter.with_clip_rect(rect).add(egui::Shape::mesh(mesh));
         return;
     }
     if turn.is_projective() {
-        push_keystoned_mesh(&mut mesh, placed, tex.effective(), tint, window, &turn, full);
+        push_keystoned_mesh(
+            &mut mesh,
+            placed,
+            tex.effective(),
+            tint,
+            window,
+            &turn,
+            full,
+        );
         painter.with_clip_rect(rect).add(egui::Shape::mesh(mesh));
         return;
     }
@@ -15136,9 +15238,16 @@ fn push_keystoned_mesh(
             let gx = window.x0 + fx * window.width();
             let gy = window.y0 + fy * window.height();
             let (dx, dy) = turn.to_display_f64(gx as f64, gy as f64);
-            let (u, v) = crate::edit::display_uv_to_source(dx as f32 / full.x, dy as f32 / full.y, orientation);
+            let (u, v) = crate::edit::display_uv_to_source(
+                dx as f32 / full.x,
+                dy as f32 / full.y,
+                orientation,
+            );
             mesh.vertices.push(egui::epaint::Vertex {
-                pos: egui::pos2(rect.left() + fx * rect.width(), rect.top() + fy * rect.height()),
+                pos: egui::pos2(
+                    rect.left() + fx * rect.width(),
+                    rect.top() + fy * rect.height(),
+                ),
                 uv: egui::pos2(u, v),
                 color,
             });
@@ -15148,7 +15257,8 @@ fn push_keystoned_mesh(
     for j in 0..n as u32 {
         for i in 0..n as u32 {
             let a = base + j * row + i;
-            mesh.indices.extend_from_slice(&[a, a + 1, a + row + 1, a, a + row + 1, a + row]);
+            mesh.indices
+                .extend_from_slice(&[a, a + 1, a + row + 1, a, a + row + 1, a + row]);
         }
     }
 }
@@ -15175,7 +15285,11 @@ fn push_outline_mesh(
     turn: &dlv_doc::edit::Straighten,
     full: Vec2,
 ) {
-    let n = if turn.is_projective() { KEYSTONE_CELLS } else { 1 };
+    let n = if turn.is_projective() {
+        KEYSTONE_CELLS
+    } else {
+        1
+    };
     let base = mesh.vertices.len() as u32;
     let (kx, ky) = (
         rect.width() as f64 / window.width().max(1e-6) as f64,
@@ -15201,7 +15315,8 @@ fn push_outline_mesh(
     for j in 0..n as u32 {
         for i in 0..n as u32 {
             let a = base + j * row + i;
-            mesh.indices.extend_from_slice(&[a, a + 1, a + row + 1, a, a + row + 1, a + row]);
+            mesh.indices
+                .extend_from_slice(&[a, a + 1, a + row + 1, a, a + row + 1, a + row]);
         }
     }
 }
@@ -15262,13 +15377,24 @@ mod tests {
             Some((3, 0))
         );
         // Off the display grid: nothing.
-        for p in [Point::new(-0.1, 1.0), Point::new(2.0, 1.0), Point::new(1.0, 4.0)] {
-            assert_eq!(display_to_source(p, 4, 2, Orientation::Rotate90), None, "{p:?}");
+        for p in [
+            Point::new(-0.1, 1.0),
+            Point::new(2.0, 1.0),
+            Point::new(1.0, 4.0),
+        ] {
+            assert_eq!(
+                display_to_source(p, 4, 2, Orientation::Rotate90),
+                None,
+                "{p:?}"
+            );
         }
         // A user's half turn on top of the file's own quarter turn: the
         // composition the drawn quad uses.
         let both = Orientation::Rotate90.then(Orientation::Rotate180);
-        assert_eq!(display_to_source(Point::new(0.5, 0.5), 4, 2, both), Some((3, 0)));
+        assert_eq!(
+            display_to_source(Point::new(0.5, 0.5), 4, 2, both),
+            Some((3, 0))
+        );
 
         // Through a crop: a 400 × 200 source turned a quarter is 200 × 400,
         // cropped to (50, 100)–(150, 300) and drawn at 1 pt a pixel.
@@ -15328,7 +15454,13 @@ mod tests {
                 let frame = turn.frame();
                 let mapping = Mapping::new(area, frame, View::FIT, egui::Vec2::ZERO);
                 let mut checked = 0;
-                for (sx, sy) in [(200u32, 150u32), (120, 90), (290, 200), (260, 70), (150, 230)] {
+                for (sx, sy) in [
+                    (200u32, 150u32),
+                    (120, 90),
+                    (290, 200),
+                    (260, 70),
+                    (150, 230),
+                ] {
                     // Source pixel centre → display grid, by the orientation's
                     // own forward map (its inverse's `source_uv`).
                     let (u, v) = o
@@ -15347,7 +15479,10 @@ mod tests {
                         "{o:?} at {deg}° {g:?}: ({sx}, {sy}) came back elsewhere"
                     );
                 }
-                assert!(checked >= 3, "{o:?} at {g:?}: only {checked} points in the frame");
+                assert!(
+                    checked >= 3,
+                    "{o:?} at {g:?}: only {checked} points in the frame"
+                );
             }
         }
     }
@@ -15390,15 +15525,29 @@ mod tests {
             let window = turn.frame();
             let rect = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(600.0, 400.0));
             let mut mesh = egui::Mesh::default();
-            push_keystoned_mesh(&mut mesh, rect, Orientation::Normal, egui::Color32::WHITE, window, &turn, full);
+            push_keystoned_mesh(
+                &mut mesh,
+                rect,
+                Orientation::Normal,
+                egui::Color32::WHITE,
+                window,
+                &turn,
+                full,
+            );
             let n = KEYSTONE_CELLS + 1;
             assert_eq!(mesh.vertices.len(), n * n);
             assert_eq!(mesh.indices.len(), KEYSTONE_CELLS * KEYSTONE_CELLS * 6);
             let first = mesh.vertices[0];
             let last = mesh.vertices[n * n - 1];
-            assert_eq!((first.pos, last.pos), (rect.left_top(), rect.right_bottom()));
+            assert_eq!(
+                (first.pos, last.pos),
+                (rect.left_top(), rect.right_bottom())
+            );
             let (dx, dy) = turn.to_display_f64(window.x1 as f64, window.y1 as f64);
-            assert!((last.uv.x - dx as f32 / full.x).abs() < 1e-5 && (last.uv.y - dy as f32 / full.y).abs() < 1e-5);
+            assert!(
+                (last.uv.x - dx as f32 / full.x).abs() < 1e-5
+                    && (last.uv.y - dy as f32 / full.y).abs() < 1e-5
+            );
             // The middle of every cell, interpolated from its corners, against
             // the true map.
             let mut worst = 0.0f64;
@@ -15447,17 +15596,41 @@ mod tests {
             let window = outline.bounds();
             let mapping = Mapping::new(area, window, View::FIT, egui::Vec2::ZERO);
             let placed = placed_rect(area, full, View::FIT, 0.0, 0.0, Some(window));
-            assert!((placed.min - mapping.screen.min).length() < 1e-3 && (placed.max - mapping.screen.max).length() < 1e-3);
+            assert!(
+                (placed.min - mapping.screen.min).length() < 1e-3
+                    && (placed.max - mapping.screen.max).length() < 1e-3
+            );
             let mut mesh = egui::Mesh::default();
-            push_outline_mesh(&mut mesh, placed, Orientation::Normal, egui::Color32::WHITE, window, &turn, full);
-            let n = if turn.is_projective() { KEYSTONE_CELLS + 1 } else { 2 };
+            push_outline_mesh(
+                &mut mesh,
+                placed,
+                Orientation::Normal,
+                egui::Color32::WHITE,
+                window,
+                &turn,
+                full,
+            );
+            let n = if turn.is_projective() {
+                KEYSTONE_CELLS + 1
+            } else {
+                2
+            };
             assert_eq!(mesh.vertices.len(), n * n, "{g:?}");
-            for (k, &(x, y)) in [0, n - 1, n * n - 1, n * (n - 1)].iter().zip(outline.corners.iter()) {
+            for (k, &(x, y)) in [0, n - 1, n * n - 1, n * (n - 1)]
+                .iter()
+                .zip(outline.corners.iter())
+            {
                 let want = mapping.to_screen(Point::new(x as f32, y as f32));
-                assert!((mesh.vertices[*k].pos - want).length() < 1e-2, "{g:?}: corner {k}");
+                assert!(
+                    (mesh.vertices[*k].pos - want).length() < 1e-2,
+                    "{g:?}: corner {k}"
+                );
             }
             for v in &mesh.vertices {
-                assert!(placed.expand(1e-2).contains(v.pos), "{g:?}: {v:?} past the box");
+                assert!(
+                    placed.expand(1e-2).contains(v.pos),
+                    "{g:?}: {v:?} past the box"
+                );
                 assert!((0.0..=1.0).contains(&v.uv.x) && (0.0..=1.0).contains(&v.uv.y));
             }
             // Screen → grid → display → source, through the box.
@@ -15465,9 +15638,16 @@ mod tests {
             for (sx, sy) in [(2u32, 3u32), (200, 150), (390, 10), (15, 290), (300, 240)] {
                 let shown = turn.to_straight(Point::new(sx as f32 + 0.5, sy as f32 + 0.5));
                 let screen = mapping.to_screen(shown);
-                assert!(mapping.screen.expand(1e-2).contains(screen), "{g:?}: ({sx}, {sy}) off the stage");
+                assert!(
+                    mapping.screen.expand(1e-2).contains(screen),
+                    "{g:?}: ({sx}, {sy}) off the stage"
+                );
                 let back = turn.to_display(mapping.to_image(screen));
-                assert_eq!(display_to_source(back, w, h, Orientation::Normal), Some((sx, sy)), "{g:?}");
+                assert_eq!(
+                    display_to_source(back, w, h, Orientation::Normal),
+                    Some((sx, sy)),
+                    "{g:?}"
+                );
                 checked += 1;
             }
             assert_eq!(checked, 5, "every corner of the source is on screen");
@@ -15483,7 +15663,11 @@ mod tests {
             .expect("a blank corner");
             let blank = mapping.to_screen(Point::new(corner.0, corner.1));
             let off = turn.to_display(mapping.to_image(blank));
-            assert_eq!(display_to_source(off, w, h, Orientation::Normal), None, "{g:?}");
+            assert_eq!(
+                display_to_source(off, w, h, Orientation::Normal),
+                None,
+                "{g:?}"
+            );
         }
     }
 
@@ -15510,7 +15694,10 @@ mod tests {
         assert_eq!(link_host("https://example.com/docs/a?b=1#c"), "example.com");
         assert_eq!(link_host("http://example.com"), "example.com");
         assert_eq!(link_host("https://example.com:8443/x"), "example.com:8443");
-        assert_eq!(link_host("mailto:someone@example.com"), "someone@example.com");
+        assert_eq!(
+            link_host("mailto:someone@example.com"),
+            "someone@example.com"
+        );
         // The host is what is shown even when the path is doing its best to
         // look like one.
         assert_eq!(
@@ -15642,7 +15829,10 @@ mod tests {
             .unwrap();
 
         let mut cache = MetaCache::default();
-        assert!(cache.any(&a).is_none(), "nothing read, nothing to hand over");
+        assert!(
+            cache.any(&a).is_none(),
+            "nothing read, nothing to hand over"
+        );
 
         let stamp = stamp_of(&a);
         cache.put(&a, stamp, Meta::read_cheap(&a));
@@ -15818,13 +16008,26 @@ mod tests {
         // file of the save's own format.
         let jpg = dir.path().join("IMG_1.JPG");
         for typed in ["IMG_1.CR2", "IMG_2.nef", "new.dng", "x.Cr3"] {
-            let (dest, overwrite) =
-                resolve(&mut saver, &jpg, Dest::Exact(dir.path().join(typed)), "jpg", None);
-            assert!(!dlv_doc::raw::is_raw_extension(&dest), "{typed}: {}", dest.display());
+            let (dest, overwrite) = resolve(
+                &mut saver,
+                &jpg,
+                Dest::Exact(dir.path().join(typed)),
+                "jpg",
+                None,
+            );
+            assert!(
+                !dlv_doc::raw::is_raw_extension(&dest),
+                "{typed}: {}",
+                dest.display()
+            );
             assert_eq!(dest.extension().and_then(|e| e.to_str()), Some("jpg"));
             assert!(!overwrite, "{typed}");
         }
-        assert_eq!(std::fs::read(&raw).expect("read"), b"", "the RAW is untouched");
+        assert_eq!(
+            std::fs::read(&raw).expect("read"),
+            b"",
+            "the RAW is untouched"
+        );
     }
 
     /// An overwrite that lands resets only the session it was written from,
@@ -15839,21 +16042,36 @@ mod tests {
         saved.grade.exposure = 1.0;
         // The session that was saved, untouched since: its edits are in the
         // file now.
-        assert_eq!(overwrite_landed(Some((a, &saved)), a, Some(&saved)), Landed::Reset);
+        assert_eq!(
+            overwrite_landed(Some((a, &saved)), a, Some(&saved)),
+            Landed::Reset
+        );
         // The viewer moved on to b: b's session is not a's save's business,
         // whatever it holds.
-        assert_eq!(overwrite_landed(Some((b, &saved)), a, Some(&saved)), Landed::Elsewhere);
+        assert_eq!(
+            overwrite_landed(Some((b, &saved)), a, Some(&saved)),
+            Landed::Elsewhere
+        );
         let other = dlv_doc::edit::EditDoc::default();
-        assert_eq!(overwrite_landed(Some((b, &other)), a, Some(&saved)), Landed::Elsewhere);
+        assert_eq!(
+            overwrite_landed(Some((b, &other)), a, Some(&saved)),
+            Landed::Elsewhere
+        );
         assert_eq!(overwrite_landed(None, a, Some(&saved)), Landed::Elsewhere);
         // Edited after the save was asked for: kept.
         let mut later = saved.clone();
         later.grade.contrast = 1.3;
-        assert_eq!(overwrite_landed(Some((a, &later)), a, Some(&saved)), Landed::Kept);
+        assert_eq!(
+            overwrite_landed(Some((a, &later)), a, Some(&saved)),
+            Landed::Kept
+        );
         // Back on a after the save, in a session that only looks the same
         // because nothing was restored into it: still a's, and not what was
         // saved, so not wiped either.
-        assert_eq!(overwrite_landed(Some((a, &other)), a, Some(&saved)), Landed::Kept);
+        assert_eq!(
+            overwrite_landed(Some((a, &other)), a, Some(&saved)),
+            Landed::Kept
+        );
         // A save made with no session on the file proves nothing about one.
         assert_eq!(overwrite_landed(Some((a, &saved)), a, None), Landed::Kept);
     }
@@ -15870,7 +16088,10 @@ mod tests {
         graded.crop = Some(dlv_doc::edit::Rect::from_size(10.0, 10.0));
         graded.orient = Orientation::Rotate90;
         graded.straighten = 1.5;
-        assert!(lost_on_leaving(&graded, true).is_clean(), "the store keeps all of that");
+        assert!(
+            lost_on_leaving(&graded, true).is_clean(),
+            "the store keeps all of that"
+        );
         assert_eq!(lost_on_leaving(&graded, false), graded, "nothing keeps it");
 
         let mut marked = graded.clone();
@@ -15883,8 +16104,15 @@ mod tests {
         marked.annots = state.doc.annots.clone();
         let lost = lost_on_leaving(&marked, true);
         assert_eq!(lost.annots, marked.annots, "the annotations are lost");
-        assert!(lost.grade.is_identity() && lost.crop.is_none(), "and nothing else");
-        assert_eq!(lost.summary(), "1 annotation", "which is what the question names");
+        assert!(
+            lost.grade.is_identity() && lost.crop.is_none(),
+            "and nothing else"
+        );
+        assert_eq!(
+            lost.summary(),
+            "1 annotation",
+            "which is what the question names"
+        );
     }
 
     /// An entry put back only in part is not written over until the session
@@ -15920,10 +16148,7 @@ mod tests {
         let mut changed = restored;
         changed.grade.contrast = 1.2;
         let want = link.behind(changed).expect("written");
-        assert_eq!(
-            want,
-            Some(changed.on(SourceKind::Srgb, Some((5184, 3456))))
-        );
+        assert_eq!(want, Some(changed.on(SourceKind::Srgb, Some((5184, 3456)))));
         assert_eq!(link.held, None, "let go of");
         link.on_disk = want;
         // Changed back, it is written back: the hold does not return.
@@ -15960,13 +16185,22 @@ mod tests {
             ..egui::Modifiers::NONE
         };
         let chord = |letter: &str, code: KeyCode, shift: bool| {
-            let e = clipboard_key(&Key::Character(letter.into()), PhysicalKey::Code(code), ctrl(shift))
-                .expect("the key handed back");
+            let e = clipboard_key(
+                &Key::Character(letter.into()),
+                PhysicalKey::Code(code),
+                ctrl(shift),
+            )
+            .expect("the key handed back");
             pressed_chord(&e).expect("a press").0
         };
         let view = [Context::View, Context::Global];
         let edit = [Context::Edit, Context::View, Context::Global];
-        let grade = [Context::Grade, Context::Edit, Context::View, Context::Global];
+        let grade = [
+            Context::Grade,
+            Context::Edit,
+            Context::View,
+            Context::Global,
+        ];
         for contexts in [&view[..], &edit[..], &grade[..]] {
             assert_eq!(
                 km.lookup(contexts, &[], chord("C", KeyCode::KeyC, true)),
@@ -16000,7 +16234,12 @@ mod tests {
         assert_eq!(pressed_chord(&e).map(|(c, _)| c.key), Some(egui::Key::C));
         // Anything else egui-winit already sends as a key, and nothing is
         // added for it.
-        assert!(clipboard_key(&Key::Character("z".into()), PhysicalKey::Code(KeyCode::KeyZ), ctrl(false)).is_none());
+        assert!(clipboard_key(
+            &Key::Character("z".into()),
+            PhysicalKey::Code(KeyCode::KeyZ),
+            ctrl(false)
+        )
+        .is_none());
         assert!(clipboard_key(
             &Key::Character("c".into()),
             PhysicalKey::Code(KeyCode::KeyC),
@@ -16016,10 +16255,22 @@ mod tests {
     #[test]
     fn a_neutral_look_with_the_panel_open_keeps_the_preview() {
         assert_eq!(grade_rest(true, true, true), GradeRest::Hide);
-        assert_eq!(grade_rest(true, false, true), GradeRest::Nothing, "hidden already, and kept");
-        assert_eq!(grade_rest(false, false, true), GradeRest::Free, "the panel closed on it");
+        assert_eq!(
+            grade_rest(true, false, true),
+            GradeRest::Nothing,
+            "hidden already, and kept"
+        );
+        assert_eq!(
+            grade_rest(false, false, true),
+            GradeRest::Free,
+            "the panel closed on it"
+        );
         assert_eq!(grade_rest(false, true, true), GradeRest::Free);
-        assert_eq!(grade_rest(false, false, false), GradeRest::Nothing, "the fast path is free");
+        assert_eq!(
+            grade_rest(false, false, false),
+            GradeRest::Nothing,
+            "the fast path is free"
+        );
     }
 
     /// A stdin screenshot's default saves are redirected to the screenshots
@@ -16389,7 +16640,10 @@ mod tests {
         assert_eq!(app.before(), None, "the compare is off");
         assert!(app.grade_shown(), "the panel is still up");
         app.escape(&input);
-        assert!(!app.edit.as_ref().is_some_and(|s| s.grade_open), "now it closes");
+        assert!(
+            !app.edit.as_ref().is_some_and(|s| s.grade_open),
+            "now it closes"
+        );
         assert!(app.edit_mode, "and edit mode stays");
     }
 }

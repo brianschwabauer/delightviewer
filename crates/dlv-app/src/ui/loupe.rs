@@ -266,8 +266,14 @@ impl Sampler {
     pub fn window_on_screen(&self, window: dlv_doc::edit::Rect, centre: Pos2) -> Rect {
         let k = self.zoom;
         Rect::from_min_max(
-            Pos2::new(centre.x + (window.x0 - self.at.x) * k, centre.y + (window.y0 - self.at.y) * k),
-            Pos2::new(centre.x + (window.x1 - self.at.x) * k, centre.y + (window.y1 - self.at.y) * k),
+            Pos2::new(
+                centre.x + (window.x0 - self.at.x) * k,
+                centre.y + (window.y0 - self.at.y) * k,
+            ),
+            Pos2::new(
+                centre.x + (window.x1 - self.at.x) * k,
+                centre.y + (window.y1 - self.at.y) * k,
+            ),
         )
     }
 }
@@ -353,7 +359,10 @@ pub fn draw(
             let t = i as f32 / SHADOW_STOPS as f32;
             let eased = (1.0 - t).powi(3);
             let a = (SHADOW_ALPHA * eased * alpha * 255.0).round() as u8;
-            (RADIUS - 1.0 + SHADOW_REACH * t, Color32::from_black_alpha(a))
+            (
+                RADIUS - 1.0 + SHADOW_REACH * t,
+                Color32::from_black_alpha(a),
+            )
         })
         .collect();
     for pair in rings.windows(2) {
@@ -368,7 +377,12 @@ pub fn draw(
         }
         for i in 0..SEGMENTS as u32 {
             let j = (i + 1) % SEGMENTS as u32;
-            let (a0, a1, b0, b1) = (base + 2 * i, base + 2 * i + 1, base + 2 * j, base + 2 * j + 1);
+            let (a0, a1, b0, b1) = (
+                base + 2 * i,
+                base + 2 * i + 1,
+                base + 2 * j,
+                base + 2 * j + 1,
+            );
             shadow.add_triangle(a0, a1, b1);
             shadow.add_triangle(a0, b1, b0);
         }
@@ -380,7 +394,10 @@ pub fn draw(
 
     // The picture: the circle clipped to the window, fanned from its first
     // corner — a convex polygon is a fan from any of its corners.
-    let shown = clip(&ring(centre, RADIUS), sampler.window_on_screen(window, centre));
+    let shown = clip(
+        &ring(centre, RADIUS),
+        sampler.window_on_screen(window, centre),
+    );
     if shown.len() >= 3 {
         let tint = Color32::from_white_alpha((alpha * 255.0).round() as u8);
         let mut mesh = Mesh::with_texture(texture);
@@ -427,11 +444,26 @@ pub fn draw(
     // The rim, a point inside the edge, and the mark at the middle: a short
     // cross with a gap at its heart so the pixel under the pointer stays
     // visible, white on a dark casing so it reads on any picture.
-    painter.circle_stroke(centre, RADIUS - 0.5, Stroke::new(1.0, fade(Color32::from_white_alpha(150))));
-    let c = Pos2::new(painter.round_to_pixel_center(centre.x), painter.round_to_pixel_center(centre.y));
-    for (width, ink) in [(3.0, Color32::from_black_alpha(130)), (1.0, Color32::from_white_alpha(230))] {
+    painter.circle_stroke(
+        centre,
+        RADIUS - 0.5,
+        Stroke::new(1.0, fade(Color32::from_white_alpha(150))),
+    );
+    let c = Pos2::new(
+        painter.round_to_pixel_center(centre.x),
+        painter.round_to_pixel_center(centre.y),
+    );
+    for (width, ink) in [
+        (3.0, Color32::from_black_alpha(130)),
+        (1.0, Color32::from_white_alpha(230)),
+    ] {
         let stroke = Stroke::new(width, fade(ink));
-        for (d, n) in [(Vec2::X, 1.0), (Vec2::X, -1.0), (Vec2::Y, 1.0), (Vec2::Y, -1.0)] {
+        for (d, n) in [
+            (Vec2::X, 1.0),
+            (Vec2::X, -1.0),
+            (Vec2::Y, 1.0),
+            (Vec2::Y, -1.0),
+        ] {
             painter.line_segment([c + d * n * 3.0, c + d * n * 8.0], stroke);
         }
     }
@@ -448,8 +480,14 @@ pub fn draw_select(painter: &Painter, area: Rect, select: &Select) {
     for band in [
         Rect::from_min_max(area.left_top(), Pos2::new(area.right(), r.top())),
         Rect::from_min_max(Pos2::new(area.left(), r.bottom()), area.right_bottom()),
-        Rect::from_min_max(Pos2::new(area.left(), r.top()), Pos2::new(r.left(), r.bottom())),
-        Rect::from_min_max(Pos2::new(r.right(), r.top()), Pos2::new(area.right(), r.bottom())),
+        Rect::from_min_max(
+            Pos2::new(area.left(), r.top()),
+            Pos2::new(r.left(), r.bottom()),
+        ),
+        Rect::from_min_max(
+            Pos2::new(r.right(), r.top()),
+            Pos2::new(area.right(), r.bottom()),
+        ),
     ] {
         if band.is_positive() {
             painter.rect_filled(band, 0, SELECT_SCRIM);
@@ -486,7 +524,13 @@ pub fn zoom_to_rect(view: View, sel: Rect, area: Rect, fitted: gesture::Vec2) ->
 /// from anywhere else. A picture already past one to one at the fit goes to
 /// [`gesture::DOUBLE_CLICK_SCALE`] instead, and a zoom the range stops short
 /// of is the fit — so a second double-click always comes back out.
-pub fn double_click_view(view: View, screen: f32, anchor: gesture::Vec2, area: Rect, fitted: gesture::Vec2) -> View {
+pub fn double_click_view(
+    view: View,
+    screen: f32,
+    anchor: gesture::Vec2,
+    area: Rect,
+    fitted: gesture::Vec2,
+) -> View {
     let viewport = gesture::Vec2::new(area.width(), area.height());
     let zoomed = view.scale > 1.0 + gesture::FIT_EPSILON;
     let below_actual = screen < 1.0 - 1e-3;
@@ -535,7 +579,11 @@ mod tests {
         let c = place(Pos2::new(20.0, 20.0), a);
         assert!(c.x > 20.0 && c.y > 20.0, "{c:?}");
         // Always inside, corners included.
-        for p in [Pos2::new(899.0, 599.0), Pos2::new(0.0, 599.0), Pos2::new(899.0, 0.0)] {
+        for p in [
+            Pos2::new(899.0, 599.0),
+            Pos2::new(0.0, 599.0),
+            Pos2::new(899.0, 0.0),
+        ] {
             let c = place(p, a);
             assert!(a.shrink(RADIUS - 0.01).contains(c), "{p:?} → {c:?}");
         }
@@ -552,7 +600,13 @@ mod tests {
         assert_eq!(magnification(3.0), 6.0);
     }
 
-    fn sampler(at: Point, zoom: f32, degrees: f64, orientation: Orientation, full: (f32, f32)) -> Sampler {
+    fn sampler(
+        at: Point,
+        zoom: f32,
+        degrees: f64,
+        orientation: Orientation,
+        full: (f32, f32),
+    ) -> Sampler {
         Sampler {
             at,
             zoom,
@@ -577,13 +631,21 @@ mod tests {
         // Upright, at 2 pt a pixel: the edge is 42 px away.
         let s = sampler(at, 2.0, 0.0, Orientation::Normal, full);
         assert!(near(s.uv(Vec2::ZERO), Pos2::new(0.25, 0.25)));
-        assert!(near(s.uv(Vec2::new(RADIUS, 0.0)), Pos2::new(142.0 / 400.0, 0.25)));
+        assert!(near(
+            s.uv(Vec2::new(RADIUS, 0.0)),
+            Pos2::new(142.0 / 400.0, 0.25)
+        ));
         assert_eq!(s.grid(Vec2::new(0.0, -RADIUS)), Point::new(100.0, 8.0));
         // At 1:1 the radius is 84 px.
         let s = sampler(at, 1.0, 0.0, Orientation::Normal, full);
         assert_eq!(s.grid(Vec2::new(RADIUS, 0.0)), Point::new(184.0, 50.0));
         // Turned: every corner is the orientation's own map of the display UV.
-        for o in [Orientation::Rotate90, Orientation::Rotate270, Orientation::FlipH, Orientation::Rotate180] {
+        for o in [
+            Orientation::Rotate90,
+            Orientation::Rotate270,
+            Orientation::FlipH,
+            Orientation::Rotate180,
+        ] {
             let s = sampler(at, 3.0, 0.0, o, full);
             for off in [Vec2::ZERO, Vec2::new(30.0, -12.0)] {
                 let g = s.grid(off);
@@ -596,9 +658,13 @@ mod tests {
         for degrees in [3.5, -12.0, 45.0] {
             let s = sampler(at, 2.0, degrees, Orientation::Normal, full);
             let d = Straighten::new(degrees, full.0, full.1).to_display(at);
-            assert!(near(s.uv(Vec2::ZERO), Pos2::new(d.x / full.0, d.y / full.1)), "{degrees}");
+            assert!(
+                near(s.uv(Vec2::ZERO), Pos2::new(d.x / full.0, d.y / full.1)),
+                "{degrees}"
+            );
             // …and its scale is the grid's, the turn being a rotation.
-            let a = Straighten::new(degrees, full.0, full.1).to_display(s.grid(Vec2::new(RADIUS, 0.0)));
+            let a =
+                Straighten::new(degrees, full.0, full.1).to_display(s.grid(Vec2::new(RADIUS, 0.0)));
             assert!(((a.x - d.x).hypot(a.y - d.y) - 42.0).abs() < 1e-3);
         }
     }
@@ -629,7 +695,10 @@ mod tests {
     #[test]
     fn a_dragged_region_fills_the_stage() {
         let a = area();
-        let fitted = gesture::fit_size(gesture::Vec2::new(3000.0, 2000.0), gesture::Vec2::new(900.0, 600.0));
+        let fitted = gesture::fit_size(
+            gesture::Vec2::new(3000.0, 2000.0),
+            gesture::Vec2::new(900.0, 600.0),
+        );
         // A region a third of the stage's width around its middle: 3×.
         let sel = Rect::from_center_size(a.center(), Vec2::new(300.0, 100.0));
         let v = zoom_to_rect(View::FIT, sel, a, fitted);
@@ -653,13 +722,19 @@ mod tests {
         assert!((v.pan.x + 400.0).abs() < 1e-3, "{v:?}");
         // A tiny region stops at the range's top; a huge one at the fit.
         let tiny = Rect::from_center_size(a.center(), Vec2::splat(9.0));
-        assert_eq!(zoom_to_rect(View::FIT, tiny, a, fitted).scale, gesture::MAX_SCALE);
+        assert_eq!(
+            zoom_to_rect(View::FIT, tiny, a, fitted).scale,
+            gesture::MAX_SCALE
+        );
         let huge = Rect::from_center_size(a.center(), Vec2::new(2000.0, 2000.0));
         assert_eq!(zoom_to_rect(View::FIT, huge, a, fitted).scale, 1.0);
         // A region at the picture's corner pans no further than the clamp.
         let corner = Rect::from_center_size(Pos2::new(890.0, 590.0), Vec2::splat(30.0));
         let v = zoom_to_rect(View::FIT, corner, a, fitted);
-        assert_eq!(v.pan, gesture::clamp_pan(v.pan, fitted, gesture::Vec2::new(900.0, 600.0), v.scale));
+        assert_eq!(
+            v.pan,
+            gesture::clamp_pan(v.pan, fitted, gesture::Vec2::new(900.0, 600.0), v.scale)
+        );
     }
 
     /// From the fit a double-click is one to one at the point; from one to
@@ -667,12 +742,18 @@ mod tests {
     #[test]
     fn a_double_click_goes_to_one_to_one_and_back() {
         let a = area();
-        let fitted = gesture::fit_size(gesture::Vec2::new(3000.0, 2000.0), gesture::Vec2::new(900.0, 600.0));
+        let fitted = gesture::fit_size(
+            gesture::Vec2::new(3000.0, 2000.0),
+            gesture::Vec2::new(900.0, 600.0),
+        );
         // At the fit the picture is 0.3 pt a pixel, so one to one is 3.33×.
         let v = double_click_view(View::FIT, 0.3, gesture::Vec2::ZERO, a, fitted);
         assert!((v.scale - 1.0 / 0.3).abs() < 1e-4, "{v:?}");
         // At one to one: the fit.
-        assert_eq!(double_click_view(v, 1.0, gesture::Vec2::ZERO, a, fitted), View::FIT);
+        assert_eq!(
+            double_click_view(v, 1.0, gesture::Vec2::ZERO, a, fitted),
+            View::FIT
+        );
         // Zoomed, but not to one to one yet: one to one.
         let half = View {
             scale: 1.5,
@@ -694,7 +775,10 @@ mod tests {
         // One to one beyond the range: clamped there, and the next one out.
         let v = double_click_view(View::FIT, 0.05, gesture::Vec2::ZERO, a, fitted);
         assert_eq!(v.scale, gesture::MAX_SCALE);
-        assert_eq!(double_click_view(v, 0.3, gesture::Vec2::ZERO, a, fitted), View::FIT);
+        assert_eq!(
+            double_click_view(v, 0.3, gesture::Vec2::ZERO, a, fitted),
+            View::FIT
+        );
     }
 
     /// Two clicks close in time and place are a double; a third straight
@@ -739,12 +823,19 @@ mod tests {
         let mid = IDLE + FADE_OUT / 2.0;
         let was = l.opacity(mid);
         l.track(Pos2::new(11.0, 10.0), false, mid);
-        assert!((l.opacity(mid) - was).abs() < 0.02, "{was} {}", l.opacity(mid));
+        assert!(
+            (l.opacity(mid) - was).abs() < 0.02,
+            "{was} {}",
+            l.opacity(mid)
+        );
         assert_eq!(l.opacity(mid + FADE_IN), 1.0);
         // A finger: nothing, and nothing until a mouse moves again.
         assert!(!l.track(p, true, 5.0));
         assert_eq!(l.opacity(5.0), 0.0);
-        assert!(!l.track(p, false, 5.1), "the finger lifted, no mouse has moved");
+        assert!(
+            !l.track(p, false, 5.1),
+            "the finger lifted, no mouse has moved"
+        );
         assert!(l.track(Pos2::new(12.0, 10.0), false, 5.2));
         // The frames it asks for: every one while it fades in, one when the
         // stillness runs out, every one while it fades out, none after.

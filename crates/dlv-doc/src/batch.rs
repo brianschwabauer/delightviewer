@@ -480,7 +480,10 @@ fn export(
         },
     };
     let (source_kind, size) = match &pixels {
-        Pixels::Raw(raw) => (SourceKind::Raw, raw.orientation.apply_to_size(raw.width, raw.height)),
+        Pixels::Raw(raw) => (
+            SourceKind::Raw,
+            raw.orientation.apply_to_size(raw.width, raw.height),
+        ),
         Pixels::Still(still) => (
             SourceKind::Srgb,
             still.orientation.apply_to_size(still.width, still.height),
@@ -842,7 +845,10 @@ mod tests {
 
         // Made on these pixels at another size: the look, not the crop.
         let cropped = StoredEdit {
-            crop: Some(Rect::from_corners(Point::new(0.0, 0.0), Point::new(20.0, 10.0))),
+            crop: Some(Rect::from_corners(
+                Point::new(0.0, 0.0),
+                Point::new(20.0, 10.0),
+            )),
             ..brighter()
         };
         let Outcome::Ok(Some(dest)) = export(cropped.on(SourceKind::Srgb, Some((80, 60)))) else {
@@ -874,8 +880,15 @@ mod tests {
         let ext = Format::Jpeg(save::JPEG_DEFAULT_QUALITY).ext();
         for source in ["/p/IMG_1.CR2", "/p/IMG_1.nef", "/p/odd.cr2.dng", "/p/noext"] {
             let beside = crate::naming::next_versioned_for(Path::new(source), ext, &[]);
-            assert!(!crate::raw::is_raw_extension(&beside), "{}", beside.display());
-            let stem = Path::new(source).file_stem().and_then(|s| s.to_str()).unwrap();
+            assert!(
+                !crate::raw::is_raw_extension(&beside),
+                "{}",
+                beside.display()
+            );
+            let stem = Path::new(source)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap();
             let into = crate::naming::next_versioned(Path::new("/out"), stem, ext, &[]);
             assert!(!crate::raw::is_raw_extension(&into), "{}", into.display());
         }

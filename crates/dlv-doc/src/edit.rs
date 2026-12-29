@@ -320,7 +320,10 @@ pub fn mat3_inverse(m: &Mat3) -> Mat3 {
 /// `m` applied to the point `(x, y)`, with the perspective divide.
 pub fn mat3_point(m: &Mat3, x: f64, y: f64) -> (f64, f64) {
     let w = m[6] * x + m[7] * y + m[8];
-    ((m[0] * x + m[1] * y + m[2]) / w, (m[3] * x + m[4] * y + m[5]) / w)
+    (
+        (m[0] * x + m[1] * y + m[2]) / w,
+        (m[3] * x + m[4] * y + m[5]) / w,
+    )
 }
 
 /// The homography `H = K·R` of showandtour's `buildGeometry`, in its
@@ -599,7 +602,8 @@ impl Straighten {
         }
         let (w, h) = (self.w, self.h);
         Outline {
-            corners: [(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)].map(|(x, y)| self.to_straight_f64(x, y)),
+            corners: [(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)]
+                .map(|(x, y)| self.to_straight_f64(x, y)),
         }
     }
 }
@@ -669,7 +673,10 @@ impl Outline {
     /// Is all of `r` on the picture — its four corners inside?
     pub fn holds(&self, r: Rect) -> bool {
         let (x0, y0, x1, y1) = (r.x0 as f64, r.y0 as f64, r.x1 as f64, r.y1 as f64);
-        self.contains(x0, y0) && self.contains(x1, y0) && self.contains(x1, y1) && self.contains(x0, y1)
+        self.contains(x0, y0)
+            && self.contains(x1, y0)
+            && self.contains(x1, y1)
+            && self.contains(x0, y1)
     }
 
     /// The box round it.
@@ -812,7 +819,8 @@ impl Outline {
             }
         };
         let (ex, ey) = (hw * s, hh * s);
-        let (cx, cy) = nearest_in(&self.centres(ex, ey), (c.x as f64, c.y as f64)).unwrap_or((c.x as f64, c.y as f64));
+        let (cx, cy) = nearest_in(&self.centres(ex, ey), (c.x as f64, c.y as f64))
+            .unwrap_or((c.x as f64, c.y as f64));
         Rect {
             x0: (cx - ex) as f32,
             y0: (cy - ey) as f32,
@@ -2020,7 +2028,10 @@ impl EditDoc {
                 let q = map.point(p);
                 ((q.x - o.x).round() as f64, (q.y - o.y).round() as f64)
             };
-            let (ex, ey) = (axis(Point::new(cx + 1.0, cy)), axis(Point::new(cx, cy + 1.0)));
+            let (ex, ey) = (
+                axis(Point::new(cx + 1.0, cy)),
+                axis(Point::new(cx, cy + 1.0)),
+            );
             let (gx, gy) = (-self.keystone_h, self.keystone_v);
             let (tx, ty) = (ex.0 * gx + ey.0 * gy, ex.1 * gx + ey.1 * gy);
             // `+ 0.0` so a negated zero is a zero.
@@ -3123,7 +3134,12 @@ mod tests {
     /// the whole grid at zero.
     #[test]
     fn the_frame_is_the_largest_same_aspect_rectangle_inside_the_turn() {
-        for (w, h) in [(6000.0f32, 4000.0f32), (4000.0, 6000.0), (500.0, 500.0), (1920.0, 300.0)] {
+        for (w, h) in [
+            (6000.0f32, 4000.0f32),
+            (4000.0, 6000.0),
+            (500.0, 500.0),
+            (1920.0, 300.0),
+        ] {
             assert_eq!(Straighten::new(0.0, w, h).frame(), Rect::from_size(w, h));
             for deg in [0.1f64, 3.0, -7.5, 20.0, 45.0, -45.0] {
                 let t = Straighten::new(deg, w, h);
@@ -3160,15 +3176,28 @@ mod tests {
     fn the_straightened_grid_and_the_display_grid_map_both_ways() {
         for deg in [0.0, 1.3, -7.5, 45.0, -33.3] {
             let t = Straighten::new(deg, 600.0, 400.0);
-            for p in [Point::new(0.0, 0.0), Point::new(600.0, 400.0), Point::new(123.4, 321.0)] {
+            for p in [
+                Point::new(0.0, 0.0),
+                Point::new(600.0, 400.0),
+                Point::new(123.4, 321.0),
+            ] {
                 let back = t.to_display(t.to_straight(p));
-                assert!(close(back.x, p.x, 1e-3) && close(back.y, p.y, 1e-3), "{deg}: {p:?}");
+                assert!(
+                    close(back.x, p.x, 1e-3) && close(back.y, p.y, 1e-3),
+                    "{deg}: {p:?}"
+                );
             }
         }
         let t = Straighten::new(10.0, 600.0, 400.0);
         let corner = t.to_straight(Point::new(600.0, 0.0));
-        assert!(corner.y > 0.0, "a clockwise turn lifts the top-right corner: {corner:?}");
-        assert_eq!(t.to_straight(Point::new(300.0, 200.0)), Point::new(300.0, 200.0));
+        assert!(
+            corner.y > 0.0,
+            "a clockwise turn lifts the top-right corner: {corner:?}"
+        );
+        assert_eq!(
+            t.to_straight(Point::new(300.0, 200.0)),
+            Point::new(300.0, 200.0)
+        );
     }
 
     /// A crop the turned picture still covers is left exactly where it was,
@@ -3197,7 +3226,11 @@ mod tests {
         for deg in [5.0, -12.3, 45.0] {
             doc.set_straighten(deg, w, h);
             assert_eq!(doc.straighten, deg);
-            assert_eq!(doc.crop, Some(crop), "{deg}°: still on the picture, so untouched");
+            assert_eq!(
+                doc.crop,
+                Some(crop),
+                "{deg}°: still on the picture, so untouched"
+            );
         }
         assert_eq!(doc.annots[0].op, arrow, "a mark is not moved by an angle");
         doc.set_straighten(0.0, w, h);
@@ -3217,8 +3250,14 @@ mod tests {
         doc.set_straighten(-12.3, w, h);
         let c = doc.crop.expect("still a crop");
         assert!(doc.straightening(w, h).outline().holds(c), "{c:?}");
-        assert!(close(c.center().x, corner.center().x, 1e-3) && close(c.center().y, corner.center().y, 1e-3));
-        assert!(close(c.width() / c.height(), 1.5, 1e-3), "its aspect: {c:?}");
+        assert!(
+            close(c.center().x, corner.center().x, 1e-3)
+                && close(c.center().y, corner.center().y, 1e-3)
+        );
+        assert!(
+            close(c.width() / c.height(), 1.5, 1e-3),
+            "its aspect: {c:?}"
+        );
         assert!(c.width() < corner.width());
         // …and the largest such: a hair bigger is off the picture.
         let grown = Rect {
@@ -3248,7 +3287,10 @@ mod tests {
                     let o = t.outline();
                     let on = |x: f32, y: f32, slack: f64| {
                         let (dx, dy) = t.to_display_f64(x as f64, y as f64);
-                        dx >= -slack && dy >= -slack && dx <= w as f64 + slack && dy <= h as f64 + slack
+                        dx >= -slack
+                            && dy >= -slack
+                            && dx <= w as f64 + slack
+                            && dy <= h as f64 + slack
                     };
                     let b = o.bounds();
                     let (mut held, mut refused) = (0, 0);
@@ -3266,11 +3308,15 @@ mod tests {
                                     x1: x0 + b.width() * sw,
                                     y1: y0 + b.height() * sh,
                                 };
-                                let corners = [(r.x0, r.y0), (r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1)];
+                                let corners =
+                                    [(r.x0, r.y0), (r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1)];
                                 // The rows: the same answer, read as spans.
-                                let spans = o.span_x(r.y0 as f64).zip(o.span_x(r.y1 as f64)).is_some_and(
-                                    |(a, c)| a.0.max(c.0) <= r.x0 as f64 && r.x1 as f64 <= a.1.min(c.1),
-                                );
+                                let spans = o
+                                    .span_x(r.y0 as f64)
+                                    .zip(o.span_x(r.y1 as f64))
+                                    .is_some_and(|(a, c)| {
+                                        a.0.max(c.0) <= r.x0 as f64 && r.x1 as f64 <= a.1.min(c.1)
+                                    });
                                 assert_eq!(o.holds(r), spans, "{g:?} {r:?}");
                                 if o.holds(r) {
                                     held += 1;
@@ -3282,7 +3328,10 @@ mod tests {
                                             (r.x0, r.y0 + f * r.height()),
                                             (r.x1, r.y0 + f * r.height()),
                                         ] {
-                                            assert!(on(x, y, 0.05), "{g:?}: {r:?} shows blank at ({x}, {y})");
+                                            assert!(
+                                                on(x, y, 0.05),
+                                                "{g:?}: {r:?} shows blank at ({x}, {y})"
+                                            );
                                         }
                                     }
                                 } else {
@@ -3295,7 +3344,10 @@ mod tests {
                             }
                         }
                     }
-                    assert!(held > 0 && refused > 0, "{g:?}: {held} held, {refused} refused");
+                    assert!(
+                        held > 0 && refused > 0,
+                        "{g:?}: {held} held, {refused} refused"
+                    );
                     // The frame is always held; level, the outline is the grid.
                     assert!(o.holds(t.frame()), "{g:?}");
                     if g.is_identity() {
@@ -3333,11 +3385,19 @@ mod tests {
         for &p in &region {
             assert!(o.holds(at(p)), "{p:?}");
         }
-        for far in [(-5000.0, -5000.0), (300.0, -900.0), (2000.0, 200.0), (300.0, 200.0)] {
+        for far in [
+            (-5000.0, -5000.0),
+            (300.0, -900.0),
+            (2000.0, 200.0),
+            (300.0, 200.0),
+        ] {
             let near = nearest_in(&region, far).expect("a place");
             assert!(o.holds(at(near)), "{far:?} → {near:?}");
         }
-        assert!(o.centres(5000.0, 10.0).is_empty(), "no picture is that wide");
+        assert!(
+            o.centres(5000.0, 10.0).is_empty(),
+            "no picture is that wide"
+        );
     }
 
     /// A crop off the new outline altogether — hanging off a keystone that
@@ -3352,7 +3412,10 @@ mod tests {
             ..Geometry::default()
         };
         let t = Straighten::of(keyed, w, h);
-        assert!(t.outline().bounds().y0 < -10.0, "a widened top reaches above the grid");
+        assert!(
+            t.outline().bounds().y0 < -10.0,
+            "a widened top reaches above the grid"
+        );
         // A strip along the top of the widened picture, above the grid.
         let top = t.outline().bounds().y0;
         let strip = Rect {
@@ -3369,8 +3432,15 @@ mod tests {
         };
         doc.set_geometry(Geometry::default(), w, h);
         let c = doc.crop.expect("still a crop");
-        assert_eq!((c.width(), c.height()), (strip.width(), strip.height()), "its own size fits");
-        assert!(close(c.y0, 0.0, 0.05) && close(c.center().x, 300.0, 0.05), "{c:?}: on the top edge");
+        assert_eq!(
+            (c.width(), c.height()),
+            (strip.width(), strip.height()),
+            "its own size fits"
+        );
+        assert!(
+            close(c.y0, 0.0, 0.05) && close(c.center().x, 300.0, 0.05),
+            "{c:?}: on the top edge"
+        );
 
         // No crop, and a crop that is the frame, follow the frame.
         let mut doc = EditDoc::default();
@@ -3437,7 +3507,10 @@ mod tests {
                 x1: c.x1 - 0.01,
                 y1: c.y1 - 0.01,
             };
-            assert!(doc.straightening(nw, nh).outline().holds(shrunk), "{delta:?}: {c:?}");
+            assert!(
+                doc.straightening(nw, nh).outline().holds(shrunk),
+                "{delta:?}: {c:?}"
+            );
         }
     }
 
@@ -3478,10 +3551,16 @@ mod tests {
         doc.set_straighten(0.04, 100.0, 100.0);
         assert!(doc.is_clean());
         assert_eq!(straighten_clamped(f64::NAN), 0.0);
-        assert!(straighten_clamped(-0.01).is_sign_positive(), "no negative zero");
+        assert!(
+            straighten_clamped(-0.01).is_sign_positive(),
+            "no negative zero"
+        );
         assert_eq!(doc.crop_or_full(100, 50), Rect::from_size(100.0, 50.0));
         doc.set_straighten(10.0, 100.0, 50.0);
-        assert_eq!(doc.crop_or_full(100, 50), doc.straightening(100.0, 50.0).frame());
+        assert_eq!(
+            doc.crop_or_full(100, 50),
+            doc.straightening(100.0, 50.0).frame()
+        );
     }
 
     /// A quarter turn leaves the angle alone and a mirror runs it the other
@@ -3497,7 +3576,10 @@ mod tests {
         let f = doc.straightening(h, w).frame();
         let c = doc.crop.expect("crop");
         for (a, b) in [(c.x0, f.x0), (c.y0, f.y0), (c.x1, f.x1), (c.y1, f.y1)] {
-            assert!(close(a, b, 0.01), "the frame turned into another frame: {c:?} vs {f:?}");
+            assert!(
+                close(a, b, 0.01),
+                "the frame turned into another frame: {c:?} vs {f:?}"
+            );
         }
         doc.reorient(Orientation::FlipH, h, w);
         assert_eq!(doc.straighten, -4.5);
@@ -3544,7 +3626,11 @@ mod tests {
         doc.set_straighten(next, 600.0, 400.0);
         assert_eq!(doc.straighten, 0.1);
         doc.set_straighten(40.0, 600.0, 400.0);
-        doc.set_straighten(doc.straighten + level_correction(5.0, 100.0) * 3.0, 600.0, 400.0);
+        doc.set_straighten(
+            doc.straighten + level_correction(5.0, 100.0) * 3.0,
+            600.0,
+            400.0,
+        );
         assert_eq!(doc.straighten, 45.0, "clamped");
     }
 
@@ -3571,12 +3657,24 @@ mod tests {
     /// closed form.
     #[test]
     fn the_fit_search_is_the_closed_form_for_a_turn() {
-        for (w, h) in [(6000.0f64, 4000.0f64), (4000.0, 6000.0), (500.0, 500.0), (1920.0, 300.0)] {
+        for (w, h) in [
+            (6000.0f64, 4000.0f64),
+            (4000.0, 6000.0),
+            (500.0, 500.0),
+            (1920.0, 300.0),
+        ] {
             let d = (w / 2.0).hypot(h / 2.0);
             for deg in [0.0, 0.1, 3.0, -7.5, 20.0, 45.0, -45.0] {
-                let searched = fit_scale(&homography(Geometry::rotation(deg)), w / 2.0 / d, h / 2.0 / d);
+                let searched = fit_scale(
+                    &homography(Geometry::rotation(deg)),
+                    w / 2.0 / d,
+                    h / 2.0 / d,
+                );
                 let closed = Straighten::new(deg, w as f32, h as f32).scale();
-                assert!((searched - closed).abs() < 1e-9, "{w}×{h} at {deg}°: {searched} vs {closed}");
+                assert!(
+                    (searched - closed).abs() < 1e-9,
+                    "{w}×{h} at {deg}°: {searched} vs {closed}"
+                );
             }
         }
     }
@@ -3591,8 +3689,14 @@ mod tests {
             for g in geometries() {
                 let t = Straighten::of(g, w, h);
                 let f = t.frame();
-                assert!(f.width() <= w && f.height() <= h, "{g:?}: never more than the source");
-                assert!(close(f.width() / f.height(), w / h, 1e-3), "{g:?}: the grid's aspect");
+                assert!(
+                    f.width() <= w && f.height() <= h,
+                    "{g:?}: never more than the source"
+                );
+                assert!(
+                    close(f.width() / f.height(), w / h, 1e-3),
+                    "{g:?}: the grid's aspect"
+                );
                 let outside = |r: Rect, slack: f64| {
                     let n = 64;
                     (0..=n).any(|i| {
@@ -3606,7 +3710,10 @@ mod tests {
                         .iter()
                         .any(|&(x, y)| {
                             let (dx, dy) = t.to_display_f64(x as f64, y as f64);
-                            dx < -slack || dy < -slack || dx > w as f64 + slack || dy > h as f64 + slack
+                            dx < -slack
+                                || dy < -slack
+                                || dx > w as f64 + slack
+                                || dy > h as f64 + slack
                         })
                     })
                 };
@@ -3636,10 +3743,16 @@ mod tests {
             for (x, y) in [(0.0, 0.0), (600.0, 400.0), (123.4, 321.0), (590.0, 7.0)] {
                 let (sx, sy) = t.to_straight_f64(x, y);
                 let (bx, by) = t.to_display_f64(sx, sy);
-                assert!((bx - x).abs() < 1e-6 && (by - y).abs() < 1e-6, "{g:?}: ({x}, {y})");
+                assert!(
+                    (bx - x).abs() < 1e-6 && (by - y).abs() < 1e-6,
+                    "{g:?}: ({x}, {y})"
+                );
             }
             let c = t.to_straight_f64(300.0, 200.0);
-            assert!((c.0 - 300.0).abs() < 1e-9 && (c.1 - 200.0).abs() < 1e-9, "{g:?}");
+            assert!(
+                (c.0 - 300.0).abs() < 1e-9 && (c.1 - 200.0).abs() < 1e-9,
+                "{g:?}"
+            );
         }
         let up = Straighten::of(
             Geometry {
@@ -3651,7 +3764,10 @@ mod tests {
         );
         let top = up.to_straight_f64(600.0, 0.0).0 - up.to_straight_f64(0.0, 0.0).0;
         let bottom = up.to_straight_f64(600.0, 400.0).0 - up.to_straight_f64(0.0, 400.0).0;
-        assert!(top > bottom, "a positive vertical widens the top: {top} vs {bottom}");
+        assert!(
+            top > bottom,
+            "a positive vertical widens the top: {top} vs {bottom}"
+        );
         let right = Straighten::of(
             Geometry {
                 horizontal: 40.0,
@@ -3662,7 +3778,10 @@ mod tests {
         );
         let r = right.to_straight_f64(600.0, 400.0).1 - right.to_straight_f64(600.0, 0.0).1;
         let l = right.to_straight_f64(0.0, 400.0).1 - right.to_straight_f64(0.0, 0.0).1;
-        assert!(r > l, "a positive horizontal enlarges the right: {r} vs {l}");
+        assert!(
+            r > l,
+            "a positive horizontal enlarges the right: {r} vs {l}"
+        );
     }
 
     /// Through any run of the three numbers a crop stays on the picture —
@@ -3702,13 +3821,19 @@ mod tests {
         );
         assert_eq!((doc.keystone_v, doc.keystone_h), (12.0, -100.0));
         assert!(!doc.is_clean());
-        assert_eq!(doc.summary(), "+12 vertical keystone, -100 horizontal keystone");
+        assert_eq!(
+            doc.summary(),
+            "+12 vertical keystone, -100 horizontal keystone"
+        );
         doc.set_geometry(Geometry::rotation(1.5), 100.0, 100.0);
         assert_eq!(doc.summary(), "+1.5° straighten");
         doc.set_straighten(0.0, 100.0, 100.0);
         assert!(doc.is_clean());
         assert_eq!(keystone_clamped(f64::NAN), 0.0);
-        assert!(keystone_clamped(-0.3).is_sign_positive(), "no negative zero");
+        assert!(
+            keystone_clamped(-0.3).is_sign_positive(),
+            "no negative zero"
+        );
     }
 
     /// A turn or a flip carries the keystones into the new grid so the
@@ -3737,9 +3862,15 @@ mod tests {
                 let q = old.to_straight(Point::new(x, y));
                 let want = map.point(q);
                 let got = new.to_straight(map.point(Point::new(x, y)));
-                assert!(close(got.x, want.x, 1e-2) && close(got.y, want.y, 1e-2), "{o:?}: {got:?} vs {want:?}");
+                assert!(
+                    close(got.x, want.x, 1e-2) && close(got.y, want.y, 1e-2),
+                    "{o:?}: {got:?} vs {want:?}"
+                );
             }
-            assert!(close(new.scale() as f32, old.scale() as f32, 1e-6), "{o:?}: the frame's scale");
+            assert!(
+                close(new.scale() as f32, old.scale() as f32, 1e-6),
+                "{o:?}: the frame's scale"
+            );
         }
 
         let start = EditDoc {
@@ -3806,9 +3937,24 @@ mod tests {
             (back(1000.0, 500.0), back(1000.0, 3500.0)),
             (back(5000.0, 500.0), back(5000.0, 3500.0)),
         ];
-        let got = upright(parallel, w as f64, h as f64, Upright::Plumb, Geometry::default());
+        let got = upright(
+            parallel,
+            w as f64,
+            h as f64,
+            Upright::Plumb,
+            Geometry::default(),
+        );
         assert_eq!(got, Some(Geometry::rotation(-4.0)));
         let one = (back(1000.0, 500.0), back(1000.0, 3500.0));
-        assert_eq!(upright([one, one], w as f64, h as f64, Upright::Plumb, Geometry::default()), None);
+        assert_eq!(
+            upright(
+                [one, one],
+                w as f64,
+                h as f64,
+                Upright::Plumb,
+                Geometry::default()
+            ),
+            None
+        );
     }
 }

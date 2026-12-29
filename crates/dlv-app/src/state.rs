@@ -1784,13 +1784,20 @@ mod tests {
         develops.request(&p("b"));
         develops.request(&p("c"));
         go.send(()).expect("go");
-        assert_eq!(started.recv_timeout(WAIT).expect("c"), p("c"), "b never started");
+        assert_eq!(
+            started.recv_timeout(WAIT).expect("c"),
+            p("c"),
+            "b never started"
+        );
         go.send(()).expect("go");
         assert_eq!(
             answers.recv_timeout(WAIT).expect("an answer"),
             (p("c"), "developed /raws/c.CR2".to_string())
         );
-        assert!(answers.recv_timeout(QUIET).is_err(), "a was superseded and said nothing");
+        assert!(
+            answers.recv_timeout(QUIET).is_err(),
+            "a was superseded and said nothing"
+        );
 
         // A cancel stops the one running, and nothing answers.
         develops.request(&p("d"));

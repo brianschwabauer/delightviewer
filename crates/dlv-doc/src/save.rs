@@ -178,13 +178,8 @@ pub fn bake_source(
     // toward the corners of the frame being saved. It belongs here rather
     // than after step 4 because the annotations go on top of it: a vignette
     // is a property of the photograph, not of the arrow drawn on it.
-    let frame = crate::grade::Frame::corrected(
-        width,
-        height,
-        orientation,
-        edit.crop,
-        edit.geometry(),
-    );
+    let frame =
+        crate::grade::Frame::corrected(width, height, orientation, edit.crop, edit.geometry());
     let pixels = crate::grade::grade_still(source, width, height, &edit.grade, &edit.finish, frame);
 
     // 2. Orientation into the pixels.
@@ -788,7 +783,14 @@ pub fn annotate_region(
 
 /// [`annotate_region`] for a region whose origin may be anywhere — a crop
 /// of a corrected picture can start left of the grid or above it.
-fn annotate_offset(w: u32, h: u32, rgba: Vec<u8>, x: f32, y: f32, ops: &[&AnnotOp]) -> Result<Vec<u8>> {
+fn annotate_offset(
+    w: u32,
+    h: u32,
+    rgba: Vec<u8>,
+    x: f32,
+    y: f32,
+    ops: &[&AnnotOp],
+) -> Result<Vec<u8>> {
     if ops.is_empty() {
         return Ok(rgba);
     }
@@ -1421,7 +1423,11 @@ mod tests {
                 exposure: 0.3,
                 ..GradeParams::default()
             },
-            finish: crate::grade::Finish { vignette, pop: 0.0, ..Default::default() },
+            finish: crate::grade::Finish {
+                vignette,
+                pop: 0.0,
+                ..Default::default()
+            },
             ..EditDoc::default()
         };
         let plain = bake(w, h, &src, Orientation::Rotate90, &doc(0.0)).unwrap();
@@ -1510,14 +1516,8 @@ mod tests {
         };
         let o = Orientation::FlipV.then(doc.orient);
         let frame = crate::grade::Frame::new(w, h, o, doc.crop);
-        let graded = crate::grade::grade_still(
-            Source::Srgb(&src),
-            w,
-            h,
-            &doc.grade,
-            &doc.finish,
-            frame,
-        );
+        let graded =
+            crate::grade::grade_still(Source::Srgb(&src), w, h, &doc.grade, &doc.finish, frame);
         let (dw, dh, turned) = orient(w, h, &graded, o);
         let drawn = rasterize(dw, dh, turned, &doc.ops_at(None)).unwrap();
         let (x, y, cw, ch) = doc.crop.unwrap().to_pixels(dw, dh);
@@ -1531,7 +1531,10 @@ mod tests {
         assert!(got.rgba == want, "a level bake moved a byte");
         // And with no crop, the whole picture, untouched by any resample.
         let plain = EditDoc::default();
-        assert_eq!(bake(w, h, &src, Orientation::Normal, &plain).unwrap().rgba, src);
+        assert_eq!(
+            bake(w, h, &src, Orientation::Normal, &plain).unwrap().rgba,
+            src
+        );
     }
 
     /// The darkest row of `baked` in each column, to a fraction of a pixel —
@@ -1581,7 +1584,10 @@ mod tests {
                 let mut shown = vec![0u8; (dw * dh * 4) as usize];
                 for y in 0..dh {
                     for x in 0..dw {
-                        let (px_, py_) = (x as f64 + 0.5 - dw as f64 / 2.0, y as f64 + 0.5 - dh as f64 / 2.0);
+                        let (px_, py_) = (
+                            x as f64 + 0.5 - dw as f64 / 2.0,
+                            y as f64 + 0.5 - dh as f64 / 2.0,
+                        );
                         let d = (py_ * c - px_ * s).abs();
                         let v = (255.0 * (1.0 - (-(d * d) / 4.0).exp())).round() as u8;
                         let i = ((y * dw + x) * 4) as usize;
@@ -1623,9 +1629,16 @@ mod tests {
             assert_eq!((baked.width, baked.height), (fw, fh), "{deg}°");
             // The aspect survives, to the rounding of a pixel.
             let aspect = baked.width as f64 / baked.height as f64;
-            assert!((aspect - 1.5).abs() < 1.5 * 2.0 / baked.height as f64, "{deg}°: {aspect}");
+            assert!(
+                (aspect - 1.5).abs() < 1.5 * 2.0 / baked.height as f64,
+                "{deg}°: {aspect}"
+            );
             for (x, y) in [(0, 0), (fw - 1, 0), (0, fh - 1), (fw - 1, fh - 1)] {
-                assert_eq!(px(&baked, x, y), [90, 90, 90, 255], "{deg}°: a blank corner at {x},{y}");
+                assert_eq!(
+                    px(&baked, x, y),
+                    [90, 90, 90, 255],
+                    "{deg}°: a blank corner at {x},{y}"
+                );
             }
             let crop = Rect {
                 x0: f.x0 + 10.0,
@@ -1648,7 +1661,11 @@ mod tests {
         for _ in 0..h {
             for x in 0..w {
                 // Left: invisible red. Right: opaque blue.
-                src.extend_from_slice(&if x < w / 2 { [255, 0, 0, 0] } else { [0, 0, 255, 255] });
+                src.extend_from_slice(&if x < w / 2 {
+                    [255, 0, 0, 0]
+                } else {
+                    [0, 0, 255, 255]
+                });
             }
         }
         let mut doc = EditDoc::default();
@@ -1738,7 +1755,9 @@ mod tests {
                             }
                         }
                         let v = got[c] as f64;
-                        let at = format!("{g:?} at {ox},{oy} channel {c}: {got:?}, the taps sum to {sum:.1}");
+                        let at = format!(
+                            "{g:?} at {ox},{oy} channel {c}: {got:?}, the taps sum to {sum:.1}"
+                        );
                         // The overshoot is the filter's, never more.
                         let slack = (hi - lo) * 9.0 / 32.0 + 1.0;
                         assert!(v >= lo - slack && v <= hi + slack, "{at}");
@@ -1751,7 +1770,10 @@ mod tests {
             }
         }
         // The edges really were hard enough to overshoot both ends.
-        assert!(over > 0 && under > 0, "{over} past white, {under} past black");
+        assert!(
+            over > 0 && under > 0,
+            "{over} past white, {under} past black"
+        );
     }
 
     /// A mark is drawn in the straightened grid and lands in the output at
@@ -1780,7 +1802,10 @@ mod tests {
         let (x0, y0, _, _) = f.to_pixels(w, h);
         let inside = px(&baked, 120 - x0, 100 - y0);
         let outside = px(&baked, 90 - x0, 100 - y0);
-        assert!(inside[2] > inside[0], "the mark is not where it was drawn: {inside:?}");
+        assert!(
+            inside[2] > inside[0],
+            "the mark is not where it was drawn: {inside:?}"
+        );
         assert_eq!(outside, [255, 255, 255, 255]);
     }
 
@@ -1818,7 +1843,11 @@ mod tests {
                 (x, y, cw as usize, ch as usize),
                 vec![0u8; (cw * ch * 4) as usize],
             );
-            let worst = walked.iter().zip(&general).map(|(a, b)| a.abs_diff(*b)).max();
+            let worst = walked
+                .iter()
+                .zip(&general)
+                .map(|(a, b)| a.abs_diff(*b))
+                .max();
             assert!(worst <= Some(1), "{deg}°: {worst:?}");
         }
     }
@@ -1847,7 +1876,10 @@ mod tests {
             for y in 0..h {
                 for x in 0..w {
                     let (qx, _) = t.to_straight_f64(x as f64 + 0.5, y as f64 + 0.5);
-                    let d = lines.iter().map(|l| (qx - l).abs()).fold(f64::MAX, f64::min);
+                    let d = lines
+                        .iter()
+                        .map(|l| (qx - l).abs())
+                        .fold(f64::MAX, f64::min);
                     let v = (255.0 * (1.0 - (-(d * d) / 4.0).exp())).round() as u8;
                     let i = ((y * w + x) * 4) as usize;
                     photo[i..i + 4].copy_from_slice(&[v, v, v, 255]);
@@ -1877,7 +1909,10 @@ mod tests {
                 height: h,
                 rgba: photo.clone(),
             };
-            assert!((lean(&raw, 150.0) - lean(&raw, 450.0)).abs() > 1.0, "{truth:?}");
+            assert!(
+                (lean(&raw, 150.0) - lean(&raw, 450.0)).abs() > 1.0,
+                "{truth:?}"
+            );
             let mut doc = EditDoc::default();
             doc.set_geometry(truth, w as f32, h as f32);
             let baked = bake(w, h, &photo, Orientation::Normal, &doc).unwrap();
@@ -1886,7 +1921,10 @@ mod tests {
             assert_eq!((baked.width, baked.height), (fw, fh));
             for l in lines {
                 let angle = lean(&baked, l - x0 as f64);
-                assert!(angle.abs() < 0.2, "{truth:?}: the line at {l} leans {angle}°");
+                assert!(
+                    angle.abs() < 0.2,
+                    "{truth:?}: the line at {l} leans {angle}°"
+                );
             }
             assert!(baked.rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
         }
@@ -1897,7 +1935,12 @@ mod tests {
     #[test]
     fn a_keystoned_bake_is_the_frame_or_the_crop_with_no_blank_corners() {
         let (w, h) = (300u32, 200u32);
-        for (deg, v, k) in [(0.0, 40.0, 0.0), (0.0, 0.0, -30.0), (3.0, 25.0, 0.0), (-8.0, -60.0, 45.0)] {
+        for (deg, v, k) in [
+            (0.0, 40.0, 0.0),
+            (0.0, 0.0, -30.0),
+            (3.0, 25.0, 0.0),
+            (-8.0, -60.0, 45.0),
+        ] {
             let mut doc = EditDoc::default();
             let g = crate::edit::Geometry {
                 degrees: deg,
@@ -1983,7 +2026,10 @@ mod tests {
                         let (sx, sy) = t.to_display_f64(gx, gy);
                         let slack = 0.05;
                         assert!(
-                            sx >= -slack && sy >= -slack && sx <= w as f64 + slack && sy <= h as f64 + slack,
+                            sx >= -slack
+                                && sy >= -slack
+                                && sx <= w as f64 + slack
+                                && sy <= h as f64 + slack,
                             "{g:?}: output ({i}, {j}) reads ({sx}, {sy}), off the source"
                         );
                         let p = px(&baked, i, j);
@@ -1992,8 +2038,16 @@ mod tests {
                         // clamped, the ramp says where the sample was.
                         let (fx, fy) = (sx - 0.5, sy - 0.5);
                         if fx > 2.0 && fy > 2.0 && fx < w as f64 - 3.0 && fy < h as f64 - 3.0 {
-                            assert!((p[0] as f64 - fx).abs() <= 1.0, "{g:?}: ({i}, {j}) red {} for {fx}", p[0]);
-                            assert!((p[1] as f64 - fy).abs() <= 1.0, "{g:?}: ({i}, {j}) green {} for {fy}", p[1]);
+                            assert!(
+                                (p[0] as f64 - fx).abs() <= 1.0,
+                                "{g:?}: ({i}, {j}) red {} for {fx}",
+                                p[0]
+                            );
+                            assert!(
+                                (p[1] as f64 - fy).abs() <= 1.0,
+                                "{g:?}: ({i}, {j}) green {} for {fy}",
+                                p[1]
+                            );
                         }
                     }
                 }
@@ -2045,13 +2099,23 @@ mod tests {
             ..EditDoc::default()
         };
         let first = bake(w, h, &src, Orientation::Normal, &start).unwrap();
-        for o in [Orientation::Rotate90, Orientation::Rotate180, Orientation::FlipH, Orientation::Transpose] {
+        for o in [
+            Orientation::Rotate90,
+            Orientation::Rotate180,
+            Orientation::FlipH,
+            Orientation::Transpose,
+        ] {
             let (tw, th, want) = orient(first.width, first.height, &first.rgba, o);
             let mut doc = start.clone();
             doc.reorient(o, w as f32, h as f32);
             let got = bake(w, h, &src, Orientation::Normal, &doc).unwrap();
             assert_eq!((got.width, got.height), (tw, th), "{o:?}");
-            let worst = got.rgba.iter().zip(&want).map(|(a, b)| a.abs_diff(*b)).max();
+            let worst = got
+                .rgba
+                .iter()
+                .zip(&want)
+                .map(|(a, b)| a.abs_diff(*b))
+                .max();
             assert!(worst <= Some(2), "{o:?}: {worst:?}");
         }
     }
@@ -2075,7 +2139,10 @@ mod tests {
             w as f32,
             h as f32,
         );
-        assert_ne!(bake(w, h, &src, Orientation::Normal, &keyed).unwrap().rgba, before.rgba);
+        assert_ne!(
+            bake(w, h, &src, Orientation::Normal, &keyed).unwrap().rgba,
+            before.rgba
+        );
         keyed.set_geometry(crate::edit::Geometry::rotation(6.0), w as f32, h as f32);
         assert!(bake(w, h, &src, Orientation::Normal, &keyed).unwrap().rgba == before.rgba);
     }

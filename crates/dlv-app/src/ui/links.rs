@@ -125,7 +125,12 @@ pub fn draw(painter: &Painter, area: Rect, placed: &[Placed], hot: Option<usize>
     painter.rect_filled(
         p.rect,
         CornerRadius::same(2),
-        Color32::from_rgba_unmultiplied(ACCENT.r(), ACCENT.g(), ACCENT.b(), scale(WASH_ALPHA, alpha)),
+        Color32::from_rgba_unmultiplied(
+            ACCENT.r(),
+            ACCENT.g(),
+            ACCENT.b(),
+            scale(WASH_ALPHA, alpha),
+        ),
     );
     // The rule sits **on** the box's bottom edge rather than under it: a link
     // is a run of words, and an underline that floated below the annotation's
@@ -149,7 +154,11 @@ pub fn draw(painter: &Painter, area: Rect, placed: &[Placed], hot: Option<usize>
 /// a link and its destination still has to be readable.
 fn hint(painter: &Painter, area: Rect, anchor: Rect, text: &str, alpha: f32) {
     let text = elide(painter, text, HINT_MAX_W);
-    let rect = hint_rect(area, anchor, text_width(painter, &text, FONT) + HINT_PAD * 2.0);
+    let rect = hint_rect(
+        area,
+        anchor,
+        text_width(painter, &text, FONT) + HINT_PAD * 2.0,
+    );
     painter.rect_filled(
         rect,
         CornerRadius::same(5),
@@ -278,7 +287,12 @@ mod tests {
         assert_eq!(label(&link(0, Target::Page(0), 0.0, 1.0)), "Page 1");
         assert_eq!(label(&link(0, Target::Page(41), 0.0, 1.0)), "Page 42");
         assert_eq!(
-            label(&link(0, Target::Uri("https://example.com/a".into()), 0.0, 1.0)),
+            label(&link(
+                0,
+                Target::Uri("https://example.com/a".into()),
+                0.0,
+                1.0
+            )),
             "https://example.com/a"
         );
     }

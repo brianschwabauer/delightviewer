@@ -166,9 +166,11 @@ impl<K: Key> Hovers<K> {
     /// `tick`'s retain). A pointer parked on a button holds a 1.0 that will be
     /// exactly 1.0 next frame too — nothing to draw, so nothing to ask for.
     pub fn animating(&self) -> bool {
-        !self.ripples.is_empty() || self.items.iter().any(|(hit, hover, press)| {
-            (*hover > 0.0 && Some(*hit) != self.hot) || (*press > 0.0 && Some(*hit) != self.pressed)
-        })
+        !self.ripples.is_empty()
+            || self.items.iter().any(|(hit, hover, press)| {
+                (*hover > 0.0 && Some(*hit) != self.hot)
+                    || (*press > 0.0 && Some(*hit) != self.pressed)
+            })
     }
 }
 
@@ -274,8 +276,12 @@ fn reach(rect: egui::Rect, round: egui::CornerRadius, at: egui::Pos2, ray: egui:
         s if s < -1e-6 => (low - from) / s,
         _ => f32::INFINITY,
     };
-    let edge = along(at.x, ray.x, rect.left(), rect.right())
-        .min(along(at.y, ray.y, rect.top(), rect.bottom()));
+    let edge = along(at.x, ray.x, rect.left(), rect.right()).min(along(
+        at.y,
+        ray.y,
+        rect.top(),
+        rect.bottom(),
+    ));
     let end = at + ray * edge;
     let most = rect.width().min(rect.height()) / 2.0;
     let (right, below) = (end.x > rect.center().x, end.y > rect.center().y);
@@ -287,8 +293,16 @@ fn reach(rect: egui::Rect, round: egui::CornerRadius, at: egui::Pos2, ray: egui:
     })
     .min(most);
     let c = egui::pos2(
-        if right { rect.right() - r } else { rect.left() + r },
-        if below { rect.bottom() - r } else { rect.top() + r },
+        if right {
+            rect.right() - r
+        } else {
+            rect.left() + r
+        },
+        if below {
+            rect.bottom() - r
+        } else {
+            rect.top() + r
+        },
     );
     // Outside the square the corner's circle sits in, the edge is straight.
     let past = |end: f32, c: f32, far: bool| if far { end > c } else { end < c };

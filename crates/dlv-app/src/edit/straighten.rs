@@ -66,9 +66,14 @@
 //! when any of it is on screen.
 
 use egui::emath::easing;
-use egui::{Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Painter, Pos2, Rect, Stroke, StrokeKind, Vec2};
+use egui::{
+    Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Painter, Pos2, Rect, Stroke, StrokeKind,
+    Vec2,
+};
 
-use dlv_doc::edit::{level_correction, upright, Geometry, Point, Straighten, Upright, KEYSTONE_MAX, STRAIGHTEN_MAX};
+use dlv_doc::edit::{
+    level_correction, upright, Geometry, Point, Straighten, Upright, KEYSTONE_MAX, STRAIGHTEN_MAX,
+};
 
 use super::crop::{frame_in, Aspect};
 use super::{EditState, Mapping, Pointer};
@@ -296,7 +301,14 @@ pub fn layout(stage: Rect, straight: bool, menu: bool) -> RulerLayout {
                 (true, left.min(STRIP_W))
             } else {
                 let left = room - fixed - (BUTTON + INSET);
-                (false, if left >= STRIP_MIN { left.min(STRIP_W) } else { 0.0 })
+                (
+                    false,
+                    if left >= STRIP_MIN {
+                        left.min(STRIP_W)
+                    } else {
+                        0.0
+                    },
+                )
             }
         }
         false => (false, 0.0),
@@ -310,7 +322,8 @@ pub fn layout(stage: Rect, straight: bool, menu: bool) -> RulerLayout {
     let width = 2.0 * INSET + level_w + selector_w + strip_w + strip_gap + aspect_w;
     let centre = Pos2::new(stage.center().x, stage.max.y + BAND / 2.0);
     let card = Rect::from_center_size(centre, Vec2::new(width, CARD_H));
-    let square = |x: f32| Rect::from_min_size(Pos2::new(x, card.min.y + INSET), Vec2::splat(BUTTON));
+    let square =
+        |x: f32| Rect::from_min_size(Pos2::new(x, card.min.y + INSET), Vec2::splat(BUTTON));
     let mut x = card.min.x + INSET;
     let mut dividers = Vec::new();
     let mut axes = [Rect::NOTHING; 3];
@@ -333,7 +346,10 @@ pub fn layout(stage: Rect, straight: bool, menu: bool) -> RulerLayout {
             }
             let strip = match strip_w > 0.0 {
                 true => {
-                    let s = Rect::from_min_max(Pos2::new(x, card.min.y), Pos2::new(x + strip_w, card.max.y));
+                    let s = Rect::from_min_max(
+                        Pos2::new(x, card.min.y),
+                        Pos2::new(x + strip_w, card.max.y),
+                    );
                     x += strip_w + INSET;
                     s
                 }
@@ -375,10 +391,15 @@ pub fn layout(stage: Rect, straight: bool, menu: bool) -> RulerLayout {
 fn menu_layout(anchor: Rect, stage: Rect) -> MenuLayout {
     const ROWS: usize = 7;
     let height = ROWS as f32 * MENU_ROW + 2.0 * INSET;
-    let left = (anchor.center().x - MENU_W / 2.0)
-        .clamp(stage.min.x + MARGIN, (stage.max.x - MARGIN - MENU_W).max(stage.min.x + MARGIN));
+    let left = (anchor.center().x - MENU_W / 2.0).clamp(
+        stage.min.x + MARGIN,
+        (stage.max.x - MARGIN - MENU_W).max(stage.min.x + MARGIN),
+    );
     let bottom = anchor.min.y - INSET - MENU_LIFT;
-    let card = Rect::from_min_max(Pos2::new(left, bottom - height), Pos2::new(left + MENU_W, bottom));
+    let card = Rect::from_min_max(
+        Pos2::new(left, bottom - height),
+        Pos2::new(left + MENU_W, bottom),
+    );
     let row = |i: usize| card.min.y + INSET + i as f32 * MENU_ROW;
     let full = |i: usize| {
         Rect::from_min_size(
@@ -388,11 +409,17 @@ fn menu_layout(anchor: Rect, stage: Rect) -> MenuLayout {
     };
     let half = |i: usize, col: usize| {
         Rect::from_min_size(
-            Pos2::new(card.min.x + INSET + col as f32 * (MENU_COL + MENU_COL_GAP), row(i)),
+            Pos2::new(
+                card.min.x + INSET + col as f32 * (MENU_COL + MENU_COL_GAP),
+                row(i),
+            ),
             Vec2::new(MENU_COL, MENU_ROW),
         )
     };
-    let mut rows = vec![(MenuItem::Preset(0), full(0)), (MenuItem::Preset(1), full(1))];
+    let mut rows = vec![
+        (MenuItem::Preset(0), full(0)),
+        (MenuItem::Preset(1), full(1)),
+    ];
     for pair in 0..4 {
         rows.push((MenuItem::Preset(2 + 2 * pair), half(2 + pair, 0)));
         rows.push((MenuItem::Preset(3 + 2 * pair), half(2 + pair, 1)));
@@ -541,7 +568,8 @@ pub fn ruler_pointer(
             let range = drag.axis.range();
             let clamped = raw.clamp(-range, range);
             crop.set_axis_value(clamped, full);
-            drag.stretch = slider::rubber_band(((raw - clamped) * drag.axis.px_per_unit() as f64) as f32);
+            drag.stretch =
+                slider::rubber_band(((raw - clamped) * drag.axis.px_per_unit() as f64) as f32);
         }
         if pointer.released || !pointer.down {
             crop.ruler = None;
@@ -574,7 +602,12 @@ pub fn ruler_pointer(
         }
         match hot {
             Some(RulerHit::Strip) => {
-                crop.ruler = Some(RulerDrag::press(pos.x, crop.axis, crop.axis_value(), pointer.shift));
+                crop.ruler = Some(RulerDrag::press(
+                    pos.x,
+                    crop.axis,
+                    crop.axis_value(),
+                    pointer.shift,
+                ));
                 crop.spring = None;
                 // Two ways of turning at once is one too many.
                 crop.level = None;
@@ -657,7 +690,10 @@ pub fn draw_ruler(
     for &x in &layout.dividers {
         let x = painter.round_to_pixel_center(x);
         painter.line_segment(
-            [Pos2::new(x, card.min.y + 14.0), Pos2::new(x, card.max.y - 14.0)],
+            [
+                Pos2::new(x, card.min.y + 14.0),
+                Pos2::new(x, card.max.y - 14.0),
+            ],
             Stroke::new(1.0, CARD_EDGE),
         );
     }
@@ -665,7 +701,11 @@ pub fn draw_ruler(
     // The level button: the accent box while it is armed, a wash under the
     // pointer, nothing at rest — the editbar's plate.
     let armed = crop.level.is_some();
-    let lh = slider::hover_amount(&ctx, Id::new("dlv-ruler-level"), hot == Some(RulerHit::Level));
+    let lh = slider::hover_amount(
+        &ctx,
+        Id::new("dlv-ruler-level"),
+        hot == Some(RulerHit::Level),
+    );
     if layout.level.is_positive() {
         plate(painter, layout.level, armed, lh);
         let ink = if armed { ACCENT } else { TEXT };
@@ -686,7 +726,11 @@ pub fn draw_ruler(
             Color32::from_white_alpha(8),
         );
         for (r, axis) in layout.axes.iter().zip(Axis::ALL) {
-            let warm = slider::hover_amount(&ctx, Id::new(("dlv-ruler-axis", axis)), hot == Some(RulerHit::Axis(axis)));
+            let warm = slider::hover_amount(
+                &ctx,
+                Id::new(("dlv-ruler-axis", axis)),
+                hot == Some(RulerHit::Axis(axis)),
+            );
             let on = crop.axis == axis;
             plate(painter, *r, on, warm);
             axis_icon(
@@ -698,7 +742,11 @@ pub fn draw_ruler(
         }
     }
     if layout.cycle.is_positive() {
-        let warm = slider::hover_amount(&ctx, Id::new("dlv-ruler-cycle"), hot == Some(RulerHit::Cycle));
+        let warm = slider::hover_amount(
+            &ctx,
+            Id::new("dlv-ruler-cycle"),
+            hot == Some(RulerHit::Cycle),
+        );
         plate(painter, layout.cycle, false, warm);
         axis_icon(
             painter,
@@ -725,7 +773,11 @@ pub fn draw_ruler(
 
     // The ratio: what the lock holds, and a caret saying the menu is above;
     // a field instead while one is being typed.
-    let rh = slider::hover_amount(&ctx, Id::new("dlv-crop-ratio"), hot == Some(RulerHit::Ratio));
+    let rh = slider::hover_amount(
+        &ctx,
+        Id::new("dlv-crop-ratio"),
+        hot == Some(RulerHit::Ratio),
+    );
     match &crop.field {
         Some(text) => draw_field(painter, layout.ratio, text, time),
         None => {
@@ -756,10 +808,17 @@ pub fn draw_ruler(
     }
 
     // The ×.
-    let ch = slider::hover_amount(&ctx, Id::new("dlv-crop-close"), hot == Some(RulerHit::Close));
+    let ch = slider::hover_amount(
+        &ctx,
+        Id::new("dlv-crop-close"),
+        hot == Some(RulerHit::Close),
+    );
     plate(painter, layout.close, false, ch);
     let c = layout.close.center();
-    for (a, b) in [(Vec2::new(-5.5, -5.5), Vec2::new(5.5, 5.5)), (Vec2::new(5.5, -5.5), Vec2::new(-5.5, 5.5))] {
+    for (a, b) in [
+        (Vec2::new(-5.5, -5.5), Vec2::new(5.5, 5.5)),
+        (Vec2::new(5.5, -5.5), Vec2::new(-5.5, 5.5)),
+    ] {
         painter.line_segment([c + a, c + b], Stroke::new(1.6, TEXT));
     }
 
@@ -775,11 +834,23 @@ pub fn draw_ruler(
             (layout.level, "level along a line", Command::Level.into()),
             (
                 layout.lock,
-                if crop.locked { "unlock the aspect" } else { "lock the aspect" },
+                if crop.locked {
+                    "unlock the aspect"
+                } else {
+                    "lock the aspect"
+                },
                 Command::CropLock.into(),
             ),
-            (layout.ratio, "aspect ratio", Shortcut::Text("1–9 types one".into())),
-            (layout.close, "done — apply the crop", Command::Confirm.into()),
+            (
+                layout.ratio,
+                "aspect ratio",
+                Shortcut::Text("1–9 types one".into()),
+            ),
+            (
+                layout.close,
+                "done — apply the crop",
+                Command::Confirm.into(),
+            ),
         ];
         for (i, (rect, name, key)) in tips.into_iter().enumerate() {
             if rect.is_positive() && !(rect == layout.ratio && crop.field.is_some()) {
@@ -788,12 +859,24 @@ pub fn draw_ruler(
         }
         for (r, axis) in layout.axes.iter().zip(Axis::ALL) {
             if r.is_positive() {
-                tooltip::target(&ctx, ("crop-band-axis", axis), *r, axis.name(), Command::StraightenAxis);
+                tooltip::target(
+                    &ctx,
+                    ("crop-band-axis", axis),
+                    *r,
+                    axis.name(),
+                    Command::StraightenAxis,
+                );
             }
         }
         if layout.cycle.is_positive() {
             let name = format!("{} — next: {}", crop.axis.name(), crop.axis.next().name());
-            tooltip::target(&ctx, "crop-band-cycle", layout.cycle, name, Command::StraightenAxis);
+            tooltip::target(
+                &ctx,
+                "crop-band-cycle",
+                layout.cycle,
+                name,
+                Command::StraightenAxis,
+            );
         }
     }
 }
@@ -809,8 +892,14 @@ pub fn axis_icon(painter: &Painter, r: Rect, axis: Axis, ink: Color32) {
             n.line((0.0, 0.78), (1.0, 0.42));
             n.circle((0.68, 0.24), 0.11, true);
         }
-        Axis::Vertical => n.poly(&[(0.30, 0.10), (0.70, 0.10), (0.92, 0.90), (0.08, 0.90)], false),
-        Axis::Horizontal => n.poly(&[(0.10, 0.08), (0.90, 0.30), (0.90, 0.70), (0.10, 0.92)], false),
+        Axis::Vertical => n.poly(
+            &[(0.30, 0.10), (0.70, 0.10), (0.92, 0.90), (0.08, 0.90)],
+            false,
+        ),
+        Axis::Horizontal => n.poly(
+            &[(0.10, 0.08), (0.90, 0.30), (0.90, 0.70), (0.10, 0.92)],
+            false,
+        ),
     }
 }
 
@@ -819,14 +908,28 @@ pub fn axis_icon(painter: &Painter, r: Rect, axis: Axis, ink: Color32) {
 fn plate(painter: &Painter, r: Rect, on: bool, hover: f32) {
     let round = CornerRadius::same(BUTTON_RADIUS as u8);
     if on {
-        painter.rect_filled(r, round, Color32::from_rgba_unmultiplied(122, 162, 247, 46 + (26.0 * hover) as u8));
+        painter.rect_filled(
+            r,
+            round,
+            Color32::from_rgba_unmultiplied(122, 162, 247, 46 + (26.0 * hover) as u8),
+        );
     } else if hover > 0.0 {
-        painter.rect_filled(r, round, Color32::from_rgba_unmultiplied(255, 255, 255, (20.0 * hover) as u8));
+        painter.rect_filled(
+            r,
+            round,
+            Color32::from_rgba_unmultiplied(255, 255, 255, (20.0 * hover) as u8),
+        );
     }
 }
 
 /// The ticks under the fixed mark, and the angle above it.
-fn draw_strip(painter: &Painter, layout: &RulerLayout, crop: &super::crop::CropState, hot: Option<RulerHit>, time: f64) {
+fn draw_strip(
+    painter: &Painter,
+    layout: &RulerLayout,
+    crop: &super::crop::CropState,
+    hot: Option<RulerHit>,
+    time: f64,
+) {
     let ctx = painter.ctx();
     let card = layout.card;
     let strip = layout.strip;
@@ -872,7 +975,10 @@ fn draw_strip(painter: &Painter, layout: &RulerLayout, crop: &super::crop::CropS
     }
     // The mark the angle is read against, fixed, a little heavier held.
     painter.line_segment(
-        [Pos2::new(cx, base + 3.0), Pos2::new(cx, base - TICK_ZERO - 4.0)],
+        [
+            Pos2::new(cx, base + 3.0),
+            Pos2::new(cx, base - TICK_ZERO - 4.0),
+        ],
         Stroke::new(2.0 + sp, ACCENT),
     );
     painter.text(
@@ -900,15 +1006,26 @@ fn draw_field(painter: &Painter, r: Rect, text: &str, time: f64) {
     if (time * 2.0).floor() as i64 % 2 == 0 {
         let x = painter.round_to_pixel_center(end + 1.5);
         painter.line_segment(
-            [Pos2::new(x, r.center().y - 8.0), Pos2::new(x, r.center().y + 8.0)],
+            [
+                Pos2::new(x, r.center().y - 8.0),
+                Pos2::new(x, r.center().y + 8.0),
+            ],
             Stroke::new(1.0, TEXT),
         );
     }
-    painter.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+    painter
+        .ctx()
+        .request_repaint_after(std::time::Duration::from_millis(500));
 }
 
 /// The ratio menu: a card of rows, the ratio the lock holds lit.
-fn draw_menu(painter: &Painter, menu: &MenuLayout, aspect: Aspect, locked: bool, hot: Option<RulerHit>) {
+fn draw_menu(
+    painter: &Painter,
+    menu: &MenuLayout,
+    aspect: Aspect,
+    locked: bool,
+    hot: Option<RulerHit>,
+) {
     let ctx = painter.ctx().clone();
     let round = CornerRadius::same(CARD_RADIUS as u8);
     // A soft drop under the card, a few eased rings deep, so it reads as over
@@ -917,7 +1034,9 @@ fn draw_menu(painter: &Painter, menu: &MenuLayout, aspect: Aspect, locked: bool,
         let t = i as f32 / 6.0;
         let a = (36.0 * (1.0 - t).powi(2)) as u8;
         painter.rect_filled(
-            menu.card.expand(1.0 + 2.0 * i as f32).translate(Vec2::new(0.0, 2.0)),
+            menu.card
+                .expand(1.0 + 2.0 * i as f32)
+                .translate(Vec2::new(0.0, 2.0)),
             CornerRadius::same((CARD_RADIUS + 1.0 + 2.0 * i as f32) as u8),
             Color32::from_black_alpha(a / 6),
         );
@@ -925,9 +1044,18 @@ fn draw_menu(painter: &Painter, menu: &MenuLayout, aspect: Aspect, locked: bool,
     // Opaque, unlike the band: the menu stands over the crop's guides, and
     // a thirds line showing through between its rows reads as a divider.
     painter.rect_filled(menu.card, round, CARD_BG.to_opaque());
-    painter.rect_stroke(menu.card, round, Stroke::new(1.0, CARD_EDGE), StrokeKind::Inside);
+    painter.rect_stroke(
+        menu.card,
+        round,
+        Stroke::new(1.0, CARD_EDGE),
+        StrokeKind::Inside,
+    );
     for (item, r) in &menu.rows {
-        let warm = slider::hover_amount(&ctx, Id::new(("dlv-crop-menu", *item)), hot == Some(RulerHit::Menu(*item)));
+        let warm = slider::hover_amount(
+            &ctx,
+            Id::new(("dlv-crop-menu", *item)),
+            hot == Some(RulerHit::Menu(*item)),
+        );
         let (label, on) = match item {
             MenuItem::Preset(i) => {
                 let a = Aspect::PRESETS.get(*i).copied().unwrap_or(Aspect::Original);
@@ -959,9 +1087,14 @@ pub fn lock_icon(painter: &Painter, r: Rect, locked: bool, ink: Color32) {
     let top = if locked { 0.30 } else { 0.20 };
     let mut path = vec![(0.30, 0.46), (0.30, top)];
     path.extend(
-        n.arc((0.5, top), 0.20, std::f32::consts::PI, 2.0 * std::f32::consts::PI)
-            .into_iter()
-            .skip(1),
+        n.arc(
+            (0.5, top),
+            0.20,
+            std::f32::consts::PI,
+            2.0 * std::f32::consts::PI,
+        )
+        .into_iter()
+        .skip(1),
     );
     path.push((0.70, if locked { 0.46 } else { top + 0.08 }));
     n.path(&path);
@@ -1027,7 +1160,13 @@ fn to_grid(g: Geometry, full: dlv_doc::edit::Rect, (x, y): (f64, f64)) -> Point 
 /// kept, under the geometry `g` in hand: the guided upright's answer when
 /// both lines are of one kind, `None` otherwise (and then the second line is
 /// a level line of its own).
-pub fn guided(first: &Guide, from: Point, to: Point, g: Geometry, full: dlv_doc::edit::Rect) -> Option<Geometry> {
+pub fn guided(
+    first: &Guide,
+    from: Point,
+    to: Point,
+    g: Geometry,
+    full: dlv_doc::edit::Rect,
+) -> Option<Geometry> {
     let plumb = is_plumb(from, to);
     if plumb != first.plumb {
         return None;
@@ -1035,9 +1174,16 @@ pub fn guided(first: &Guide, from: Point, to: Point, g: Geometry, full: dlv_doc:
     let shift = |(x, y): (f64, f64)| (x - full.x0 as f64, y - full.y0 as f64);
     let lines = [
         (shift(first.from), shift(first.to)),
-        (shift(to_display(g, full, from)), shift(to_display(g, full, to))),
+        (
+            shift(to_display(g, full, from)),
+            shift(to_display(g, full, to)),
+        ),
     ];
-    let kind = if plumb { Upright::Plumb } else { Upright::Level };
+    let kind = if plumb {
+        Upright::Plumb
+    } else {
+        Upright::Level
+    };
     upright(lines, full.width() as f64, full.height() as f64, kind, g)
 }
 
@@ -1063,7 +1209,10 @@ pub fn expire_guide(state: &mut EditState, time: f64) -> bool {
 /// When the guided upright's window closes, for the repaint that closes it.
 pub fn guide_deadline(state: &EditState) -> Option<f64> {
     let level = state.crop.as_ref()?.level.as_ref()?;
-    level.first.filter(|_| level.line.is_none()).map(|f| f.at + GUIDE_WINDOW)
+    level
+        .first
+        .filter(|_| level.line.is_none())
+        .map(|f| f.at + GUIDE_WINDOW)
 }
 
 /// One frame of the armed level. True while it is armed, which is the whole
@@ -1106,7 +1255,10 @@ pub fn level_pointer(
             level.line = None;
             return true;
         }
-        let solved = level.first.as_ref().and_then(|first| guided(first, from, at, g, full));
+        let solved = level
+            .first
+            .as_ref()
+            .and_then(|first| guided(first, from, at, g, full));
         if let Some(next) = solved {
             // Two lines of a kind: the guided upright, which puts the level
             // down.
@@ -1143,13 +1295,20 @@ pub fn line_correction(from: Point, to: Point) -> f64 {
 /// Is the grid up: the ruler held, the level armed, or a key having just
 /// moved the geometry?
 pub fn grid_wanted(crop: &super::crop::CropState, time: f64) -> bool {
-    crop.ruler.is_some() || crop.level.is_some() || crop.nudged.is_some_and(|t| time - t < NUDGE_GRID)
+    crop.ruler.is_some()
+        || crop.level.is_some()
+        || crop.nudged.is_some_and(|t| time - t < NUDGE_GRID)
 }
 
 /// Over the picture, under the chrome: the grid while the geometry is being
 /// adjusted, the line being drawn with the level and, for the guided upright,
 /// the first line it keeps. `full` is the picture's whole grid.
-pub fn draw_overlay(painter: &Painter, state: &EditState, mapping: &Mapping, full: dlv_doc::edit::Rect) {
+pub fn draw_overlay(
+    painter: &Painter,
+    state: &EditState,
+    mapping: &Mapping,
+    full: dlv_doc::edit::Rect,
+) {
     let Some(crop) = &state.crop else { return };
     let ctx = painter.ctx().clone();
     let time = ctx.input(|i| i.time);
@@ -1184,17 +1343,33 @@ pub fn draw_overlay(painter: &Painter, state: &EditState, mapping: &Mapping, ful
         // The kept line fades over the last second of its window, and stays
         // on the picture: the turn it made can carry an end past the frame.
         let alpha = if fading { left.min(1.0) as f32 } else { 1.0 };
-        draw_line(&painter.with_clip_rect(mapping.screen.expand(6.0)), a, b, None, alpha);
+        draw_line(
+            &painter.with_clip_rect(mapping.screen.expand(6.0)),
+            a,
+            b,
+            None,
+            alpha,
+        );
         if fading {
             ctx.request_repaint_after(std::time::Duration::from_secs_f64(left.min(1.0 / 30.0)));
         }
     }
     if let Some((from, to)) = level.line {
-        let pill = match level.first.as_ref().and_then(|f| guided(f, from, to, g, full)) {
+        let pill = match level
+            .first
+            .as_ref()
+            .and_then(|f| guided(f, from, to, g, full))
+        {
             Some(next) => guided_label(next, level.first.is_some_and(|f| f.plumb)),
             None => label(line_correction(from, to)),
         };
-        draw_line(painter, mapping.to_screen(from), mapping.to_screen(to), Some(pill), 1.0);
+        draw_line(
+            painter,
+            mapping.to_screen(from),
+            mapping.to_screen(to),
+            Some(pill),
+            1.0,
+        );
     }
 }
 
@@ -1220,16 +1395,28 @@ fn draw_grid(painter: &Painter, r: Rect, t: f32) {
     let y = |f: f32| painter.round_to_pixel_center(r.min.y + r.height() * f);
     for i in 1..GRID_COLUMNS {
         let xi = x(i as f32 / GRID_COLUMNS as f32);
-        painter.line_segment([Pos2::new(xi, r.min.y), Pos2::new(xi, r.max.y)], line(GRID_ALPHA));
+        painter.line_segment(
+            [Pos2::new(xi, r.min.y), Pos2::new(xi, r.max.y)],
+            line(GRID_ALPHA),
+        );
     }
     for j in 1..rows {
         let yj = y(j as f32 / rows as f32);
-        painter.line_segment([Pos2::new(r.min.x, yj), Pos2::new(r.max.x, yj)], line(GRID_ALPHA));
+        painter.line_segment(
+            [Pos2::new(r.min.x, yj), Pos2::new(r.max.x, yj)],
+            line(GRID_ALPHA),
+        );
     }
     for third in [1.0 / 3.0, 2.0 / 3.0] {
         let (xt, yt) = (x(third), y(third));
-        painter.line_segment([Pos2::new(xt, r.min.y), Pos2::new(xt, r.max.y)], line(GRID_THIRDS_ALPHA));
-        painter.line_segment([Pos2::new(r.min.x, yt), Pos2::new(r.max.x, yt)], line(GRID_THIRDS_ALPHA));
+        painter.line_segment(
+            [Pos2::new(xt, r.min.y), Pos2::new(xt, r.max.y)],
+            line(GRID_THIRDS_ALPHA),
+        );
+        painter.line_segment(
+            [Pos2::new(r.min.x, yt), Pos2::new(r.max.x, yt)],
+            line(GRID_THIRDS_ALPHA),
+        );
     }
 }
 
@@ -1277,7 +1464,13 @@ fn draw_line(painter: &Painter, a: Pos2, b: Pos2, pill: Option<String>, alpha: f
 /// the crop tool is not in hand on something that straightens, which is
 /// what lets the keys keep their frame-step meanings. `time` starts the
 /// grid's moment.
-pub fn nudge(state: &mut EditState, sign: f64, coarse: bool, full: dlv_doc::edit::Rect, time: f64) -> bool {
+pub fn nudge(
+    state: &mut EditState,
+    sign: f64,
+    coarse: bool,
+    full: dlv_doc::edit::Rect,
+    time: f64,
+) -> bool {
     if !state.media.has_straighten() {
         return false;
     }
@@ -1386,7 +1579,11 @@ mod tests {
             assert_eq!(l.card.max.y - b.max.y, INSET);
         }
         assert!(l.ratio.height() >= 44.0 && l.ratio.width() >= 44.0);
-        assert_eq!(l.card.max.x - l.close.max.x, INSET, "the × is at the far right");
+        assert_eq!(
+            l.card.max.x - l.close.max.x,
+            INSET,
+            "the × is at the far right"
+        );
         assert_eq!(l.dividers.len(), 2);
         for (p, want) in [
             (l.lock.center(), RulerHit::Lock),
@@ -1406,9 +1603,19 @@ mod tests {
     /// buttons keep their size and stay on the window.
     #[test]
     fn the_band_gives_the_strip_up_first_on_a_narrow_window() {
-        let at = |w: f32| layout(stage(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, 600.0))), true, false);
+        let at = |w: f32| {
+            layout(
+                stage(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, 600.0))),
+                true,
+                false,
+            )
+        };
         let mid = at(480.0);
-        assert!(mid.strip.width() >= STRIP_MIN && mid.strip.width() < STRIP_W, "{:?}", mid.strip);
+        assert!(
+            mid.strip.width() >= STRIP_MIN && mid.strip.width() < STRIP_W,
+            "{:?}",
+            mid.strip
+        );
         let narrow = at(360.0);
         assert!(!narrow.strip.is_positive(), "{:?}", narrow.strip);
         for l in [&mid, &narrow] {
@@ -1427,10 +1634,17 @@ mod tests {
         let window = Rect::from_min_size(Pos2::ZERO, Vec2::new(875.0, 600.0));
         let l = layout(stage(window), true, true);
         let menu = l.menu.as_ref().expect("open");
-        assert!(menu.card.max.y < l.card.min.y && menu.card.min.y >= 0.0, "{:?}", menu.card);
+        assert!(
+            menu.card.max.y < l.card.min.y && menu.card.min.y >= 0.0,
+            "{:?}",
+            menu.card
+        );
         assert_eq!(menu.rows.len(), Aspect::PRESETS.len() + 1);
         for (item, r) in &menu.rows {
-            assert!(r.height() >= 36.0 && menu.card.contains_rect(*r), "{item:?}");
+            assert!(
+                r.height() >= 36.0 && menu.card.contains_rect(*r),
+                "{item:?}"
+            );
             assert_eq!(hit(&l, r.center()), Some(RulerHit::Menu(*item)));
         }
         assert!(covers(&l, menu.card.center()));
@@ -1438,22 +1652,58 @@ mod tests {
         let mut s = cropping();
         s.crop.as_mut().unwrap().menu = true;
         let row = menu.rows[3].1.center();
-        let a = ruler_pointer(&mut s, &l, &pointer(row.x, row.y, true, true, false), full(), 0.0);
+        let a = ruler_pointer(
+            &mut s,
+            &l,
+            &pointer(row.x, row.y, true, true, false),
+            full(),
+            0.0,
+        );
         assert_eq!(a.clicked, Some(RulerHit::Menu(MenuItem::Preset(3))));
         assert!(a.claimed);
         // The ratio button toggles it; a press on the strip puts it away.
         let r = l.ratio.center();
-        ruler_pointer(&mut s, &l, &pointer(r.x, r.y, true, true, false), full(), 0.0);
+        ruler_pointer(
+            &mut s,
+            &l,
+            &pointer(r.x, r.y, true, true, false),
+            full(),
+            0.0,
+        );
         assert!(!s.crop.as_ref().unwrap().menu);
-        ruler_pointer(&mut s, &l, &pointer(r.x, r.y, true, true, false), full(), 0.0);
+        ruler_pointer(
+            &mut s,
+            &l,
+            &pointer(r.x, r.y, true, true, false),
+            full(),
+            0.0,
+        );
         assert!(s.crop.as_ref().unwrap().menu);
         let st = l.strip.center();
-        ruler_pointer(&mut s, &l, &pointer(st.x, st.y, true, true, false), full(), 0.0);
+        ruler_pointer(
+            &mut s,
+            &l,
+            &pointer(st.x, st.y, true, true, false),
+            full(),
+            0.0,
+        );
         assert!(!s.crop.as_ref().unwrap().menu);
-        ruler_pointer(&mut s, &l, &pointer(st.x, st.y, false, false, true), full(), 0.0);
+        ruler_pointer(
+            &mut s,
+            &l,
+            &pointer(st.x, st.y, false, false, true),
+            full(),
+            0.0,
+        );
         // The lock and the × are the app's to answer.
         let k = l.lock.center();
-        let a = ruler_pointer(&mut s, &l, &pointer(k.x, k.y, true, true, false), full(), 1.0);
+        let a = ruler_pointer(
+            &mut s,
+            &l,
+            &pointer(k.x, k.y, true, true, false),
+            full(),
+            1.0,
+        );
         assert_eq!(a.clicked, Some(RulerHit::Lock));
     }
 
@@ -1468,7 +1718,13 @@ mod tests {
         let x0 = l.strip.center().x;
         let a = ruler_pointer(&mut s, &l, &pointer(x0, y, true, true, false), full(), 0.0);
         assert!(a.claimed && s.crop.as_ref().unwrap().ruler.is_some());
-        ruler_pointer(&mut s, &l, &pointer(x0 + 7.0 * 3.0, y, false, true, false), full(), 0.0);
+        ruler_pointer(
+            &mut s,
+            &l,
+            &pointer(x0 + 7.0 * 3.0, y, false, true, false),
+            full(),
+            0.0,
+        );
         assert_eq!(s.crop.as_ref().unwrap().angle, -3.0);
         // A fine drag: 35 pt of hand is 1° rather than 5°.
         let fine = Pointer {
@@ -1483,13 +1739,28 @@ mod tests {
         ruler_pointer(&mut s, &l, &fine, full(), 0.0);
         assert_eq!(s.crop.as_ref().unwrap().angle, -4.0);
         // Far past the end: clamped, and the band shows the pull.
-        ruler_pointer(&mut s, &l, &pointer(x0 + 2000.0, y, false, true, false), full(), 0.0);
+        ruler_pointer(
+            &mut s,
+            &l,
+            &pointer(x0 + 2000.0, y, false, true, false),
+            full(),
+            0.0,
+        );
         let c = s.crop.as_ref().unwrap();
         assert_eq!(c.angle, -45.0);
         assert!(c.ruler.unwrap().stretch < 0.0);
-        ruler_pointer(&mut s, &l, &pointer(x0 + 2000.0, y, false, false, true), full(), 1.0);
+        ruler_pointer(
+            &mut s,
+            &l,
+            &pointer(x0 + 2000.0, y, false, false, true),
+            full(),
+            1.0,
+        );
         let c = s.crop.as_ref().unwrap();
-        assert!(c.ruler.is_none() && c.spring.is_some(), "let go, it springs back");
+        assert!(
+            c.ruler.is_none() && c.spring.is_some(),
+            "let go, it springs back"
+        );
         // The rectangle stayed the frame all the way.
         assert_eq!(c.rect, frame(full(), -45.0));
         // A double-click puts it back.
@@ -1512,7 +1783,13 @@ mod tests {
     fn the_level_adds_what_it_measures() {
         let mut s = cropping();
         let l = layout(stage(area()), true, false);
-        ruler_pointer(&mut s, &l, &pointer(l.level.center().x, l.level.center().y, true, true, false), full(), 0.0);
+        ruler_pointer(
+            &mut s,
+            &l,
+            &pointer(l.level.center().x, l.level.center().y, true, true, false),
+            full(),
+            0.0,
+        );
         assert!(s.crop.as_ref().unwrap().level.is_some());
         s.crop.as_mut().unwrap().set_angle(3.0, full());
         let frame3 = frame(full(), 3.0);
@@ -1521,14 +1798,44 @@ mod tests {
             content: frame3,
         };
         // A click is not a line.
-        assert!(level_pointer(&mut s, &m, &pointer(100.0, 100.0, true, true, false), full(), 0.0));
-        assert!(level_pointer(&mut s, &m, &pointer(103.0, 100.0, false, false, true), full(), 0.0));
+        assert!(level_pointer(
+            &mut s,
+            &m,
+            &pointer(100.0, 100.0, true, true, false),
+            full(),
+            0.0
+        ));
+        assert!(level_pointer(
+            &mut s,
+            &m,
+            &pointer(103.0, 100.0, false, false, true),
+            full(),
+            0.0
+        ));
         assert!(s.crop.as_ref().unwrap().level.is_some());
         assert_eq!(s.crop.as_ref().unwrap().angle, 3.0);
         // A line falling 5 in 100: −2.9°, on top of the 3° already there.
-        level_pointer(&mut s, &m, &pointer(100.0, 100.0, true, true, false), full(), 0.0);
-        level_pointer(&mut s, &m, &pointer(150.0, 102.5, false, true, false), full(), 0.0);
-        level_pointer(&mut s, &m, &pointer(200.0, 105.0, false, false, true), full(), 1.0);
+        level_pointer(
+            &mut s,
+            &m,
+            &pointer(100.0, 100.0, true, true, false),
+            full(),
+            0.0,
+        );
+        level_pointer(
+            &mut s,
+            &m,
+            &pointer(150.0, 102.5, false, true, false),
+            full(),
+            0.0,
+        );
+        level_pointer(
+            &mut s,
+            &m,
+            &pointer(200.0, 105.0, false, false, true),
+            full(),
+            1.0,
+        );
         let c = s.crop.as_ref().unwrap();
         assert_eq!(c.angle, 0.1);
         // Armed a while longer for the guided upright's second line, which
@@ -1536,7 +1843,10 @@ mod tests {
         assert!(c.level.is_some_and(|l| l.first.is_some()));
         assert!(!expire_guide(&mut s, 1.0 + GUIDE_WINDOW - 0.1));
         assert!(expire_guide(&mut s, 1.0 + GUIDE_WINDOW + 0.1));
-        assert!(s.crop.as_ref().unwrap().level.is_none(), "one line, then it puts itself down");
+        assert!(
+            s.crop.as_ref().unwrap().level.is_none(),
+            "one line, then it puts itself down"
+        );
         // Armed again, then Esc: the level goes, the crop stays.
         s.crop.as_mut().unwrap().level = Some(Level::default());
         assert!(s.cancel());
@@ -1616,8 +1926,14 @@ mod tests {
         let r = c.rect;
         let b = crate::edit::crop::Bounds::of(full(), 25.0);
         assert!(b.holds(r), "{r:?}");
-        assert!((r.center().x - 450.0).abs() < 0.01 && (r.center().y - 300.0).abs() < 0.01, "{r:?}");
-        assert!((r.width() / r.height() - 1.5).abs() < 1e-3 && r.width() < 300.0, "{r:?}");
+        assert!(
+            (r.center().x - 450.0).abs() < 0.01 && (r.center().y - 300.0).abs() < 0.01,
+            "{r:?}"
+        );
+        assert!(
+            (r.width() / r.height() - 1.5).abs() < 1e-3 && r.width() < 300.0,
+            "{r:?}"
+        );
         let kept = r;
         c.set_angle(24.0, full());
         assert_eq!(c.rect, kept, "a gentler turn still covers it");
@@ -1641,9 +1957,14 @@ mod tests {
     fn the_ticks_fade_out_eased_toward_the_ends() {
         assert_eq!(fade(0.0), 0.0);
         assert!((fade(1.0) - 1.0).abs() < 1e-6);
-        let steps: Vec<f32> = (0..16).map(|i| fade((i + 1) as f32 / 16.0) - fade(i as f32 / 16.0)).collect();
+        let steps: Vec<f32> = (0..16)
+            .map(|i| fade((i + 1) as f32 / 16.0) - fade(i as f32 / 16.0))
+            .collect();
         assert!(steps.iter().all(|s| *s >= 0.0));
-        assert!(steps[0] < steps[7] / 4.0 && steps[15] < steps[7] / 4.0, "flat at both ends");
+        assert!(
+            steps[0] < steps[7] / 4.0 && steps[15] < steps[7] / 4.0,
+            "flat at both ends"
+        );
     }
 
     /// The selector sits between the level and the strip, three full-size
@@ -1652,11 +1973,24 @@ mod tests {
     /// its least, and the strip goes after it.
     #[test]
     fn the_selector_folds_before_the_ruler_goes() {
-        let at = |w: f32| layout(stage(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, 600.0))), true, false);
+        let at = |w: f32| {
+            layout(
+                stage(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, 600.0))),
+                true,
+                false,
+            )
+        };
         let wide = at(900.0);
         assert_eq!(wide.strip.width(), STRIP_W);
         assert!(!wide.cycle.is_positive());
-        let order = [wide.level, wide.axes[0], wide.axes[1], wide.axes[2], wide.strip, wide.lock];
+        let order = [
+            wide.level,
+            wide.axes[0],
+            wide.axes[1],
+            wide.axes[2],
+            wide.strip,
+            wide.lock,
+        ];
         for pair in order.windows(2) {
             assert!(pair[0].max.x <= pair[1].min.x, "{order:?}");
         }
@@ -1666,13 +2000,22 @@ mod tests {
             assert_eq!(hit(&wide, r.center()), Some(RulerHit::Axis(axis)));
         }
         let mid = at(600.0);
-        assert!(mid.axes[0].is_positive() && mid.strip.width() >= STRIP_MIN, "{mid:?}");
+        assert!(
+            mid.axes[0].is_positive() && mid.strip.width() >= STRIP_MIN,
+            "{mid:?}"
+        );
         let narrow = at(480.0);
-        assert!(!narrow.axes[0].is_positive() && narrow.cycle.is_positive(), "{narrow:?}");
+        assert!(
+            !narrow.axes[0].is_positive() && narrow.cycle.is_positive(),
+            "{narrow:?}"
+        );
         assert!(narrow.strip.width() >= STRIP_MIN, "{narrow:?}");
         assert_eq!(hit(&narrow, narrow.cycle.center()), Some(RulerHit::Cycle));
         let tight = at(360.0);
-        assert!(tight.cycle.is_positive() && !tight.strip.is_positive(), "{tight:?}");
+        assert!(
+            tight.cycle.is_positive() && !tight.strip.is_positive(),
+            "{tight:?}"
+        );
         assert!(tight.card.min.x >= MARGIN && tight.card.max.x <= 360.0 - MARGIN);
         for l in [&wide, &mid, &narrow, &tight] {
             assert!(l.card.min.x >= 0.0);
@@ -1694,22 +2037,52 @@ mod tests {
         let mut s = cropping();
         let l = layout(stage(area()), true, false);
         let v = l.axes[1].center();
-        ruler_pointer(&mut s, &l, &pointer(v.x, v.y, true, true, false), full(), 0.0);
-        ruler_pointer(&mut s, &l, &pointer(v.x, v.y, false, false, true), full(), 0.0);
+        ruler_pointer(
+            &mut s,
+            &l,
+            &pointer(v.x, v.y, true, true, false),
+            full(),
+            0.0,
+        );
+        ruler_pointer(
+            &mut s,
+            &l,
+            &pointer(v.x, v.y, false, false, true),
+            full(),
+            0.0,
+        );
         assert_eq!(s.crop.as_ref().unwrap().axis, Axis::Vertical);
         s.crop.as_mut().unwrap().set_angle(2.0, full());
         let (x0, y) = (l.strip.center().x, l.strip.center().y);
         ruler_pointer(&mut s, &l, &pointer(x0, y, true, true, false), full(), 0.0);
-        ruler_pointer(&mut s, &l, &pointer(x0 - 3.0 * 12.0, y, false, true, false), full(), 0.0);
+        ruler_pointer(
+            &mut s,
+            &l,
+            &pointer(x0 - 3.0 * 12.0, y, false, true, false),
+            full(),
+            0.0,
+        );
         let c = s.crop.as_ref().unwrap();
         assert_eq!((c.angle, c.vertical, c.horizontal), (2.0, 12.0, 0.0));
         // The rectangle is the frame all three leave.
         assert_eq!(c.rect, frame(full(), c.geometry()));
-        ruler_pointer(&mut s, &l, &pointer(x0 - 3000.0, y, false, true, false), full(), 0.0);
+        ruler_pointer(
+            &mut s,
+            &l,
+            &pointer(x0 - 3000.0, y, false, true, false),
+            full(),
+            0.0,
+        );
         let c = s.crop.as_ref().unwrap();
         assert_eq!(c.vertical, 100.0);
         assert!(c.ruler.unwrap().stretch > 0.0);
-        ruler_pointer(&mut s, &l, &pointer(x0 - 3000.0, y, false, false, true), full(), 1.0);
+        ruler_pointer(
+            &mut s,
+            &l,
+            &pointer(x0 - 3000.0, y, false, false, true),
+            full(),
+            1.0,
+        );
         ruler_pointer(&mut s, &l, &pointer(x0, y, true, true, false), full(), 2.0);
         let double = Pointer {
             double: true,
@@ -1717,13 +2090,27 @@ mod tests {
         };
         ruler_pointer(&mut s, &l, &double, full(), 2.0);
         let c = s.crop.as_ref().unwrap();
-        assert_eq!((c.angle, c.vertical), (2.0, 0.0), "only the keystone went back");
+        assert_eq!(
+            (c.angle, c.vertical),
+            (2.0, 0.0),
+            "only the keystone went back"
+        );
         assert_eq!(s.doc.keystone_v, 0.0, "nothing reached the document yet");
 
         // Folded, the one button moves on.
-        let narrow = layout(stage(Rect::from_min_size(Pos2::ZERO, Vec2::new(480.0, 600.0))), true, false);
+        let narrow = layout(
+            stage(Rect::from_min_size(Pos2::ZERO, Vec2::new(480.0, 600.0))),
+            true,
+            false,
+        );
         let b = narrow.cycle.center();
-        ruler_pointer(&mut s, &narrow, &pointer(b.x, b.y, true, true, false), full(), 3.0);
+        ruler_pointer(
+            &mut s,
+            &narrow,
+            &pointer(b.x, b.y, true, true, false),
+            full(),
+            3.0,
+        );
         assert_eq!(s.crop.as_ref().unwrap().axis, Axis::Horizontal);
         assert_eq!(keystone_label(12.0), "+12");
         assert_eq!(keystone_label(-7.0), "-7");
@@ -1747,7 +2134,10 @@ mod tests {
         let taken = Straighten::of(truth, 600.0, 400.0);
         // Two verticals of the scene, where they are in the photo.
         let photo = |x: f64, y: f64| taken.to_display_f64(x, y);
-        let lines = [(photo(150.0, 80.0), photo(150.0, 330.0)), (photo(470.0, 70.0), photo(470.0, 340.0))];
+        let lines = [
+            (photo(150.0, 80.0), photo(150.0, 330.0)),
+            (photo(470.0, 70.0), photo(470.0, 340.0)),
+        ];
         let draw = |s: &mut EditState, line: ((f64, f64), (f64, f64)), time: f64| {
             // On the picture as it is shown now: through the geometry in hand,
             // on a stage that is the frame at one point to the pixel.
@@ -1755,7 +2145,10 @@ mod tests {
             let shown = Straighten::of(g, 600.0, 400.0);
             let f = frame(full(), g);
             let m = Mapping {
-                screen: Rect::from_min_size(Pos2::new(-f.x0, -f.y0), Vec2::new(f.width(), f.height())),
+                screen: Rect::from_min_size(
+                    Pos2::new(-f.x0, -f.y0),
+                    Vec2::new(f.width(), f.height()),
+                ),
                 content: f,
             };
             let at = |(x, y): (f64, f64)| {
@@ -1769,8 +2162,15 @@ mod tests {
         };
         draw(&mut s, lines[0], 1.0);
         let c = s.crop.as_ref().unwrap();
-        assert!(c.angle != 0.0 && c.vertical == 0.0, "one line is a turn: {:?}", c.geometry());
-        assert!(c.level.is_some_and(|l| l.first.is_some()), "and it waits for a second");
+        assert!(
+            c.angle != 0.0 && c.vertical == 0.0,
+            "one line is a turn: {:?}",
+            c.geometry()
+        );
+        assert!(
+            c.level.is_some_and(|l| l.first.is_some()),
+            "and it waits for a second"
+        );
         draw(&mut s, lines[1], 3.0);
         let c = s.crop.as_ref().unwrap();
         assert_eq!(c.geometry(), truth);

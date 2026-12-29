@@ -258,12 +258,7 @@ fn tiff_preview(file: &mut File, head: &[u8], len: u64, path: &Path) -> Result<P
 
 /// The JPEG this directory points at, if it points at one, as
 /// `(offset, length)`. Two spellings, checked in the order they are trusted.
-fn jpeg_span(
-    file: &mut File,
-    entries: &[Entry],
-    le: bool,
-    len: u64,
-) -> Result<Option<(u64, u64)>> {
+fn jpeg_span(file: &mut File, entries: &[Entry], le: bool, len: u64) -> Result<Option<(u64, u64)>> {
     let get = |t: u16| entries.iter().find(|e| e.tag == t);
 
     // 1. `JPEGInterchangeFormat` — nominally the thumbnail pointer, and in
@@ -357,7 +352,9 @@ fn read_ifd(file: &mut File, offset: u64, le: bool, len: u64) -> Result<Option<V
     let bytes = read_at(file, offset + 2, span)?;
     Ok(Some(
         bytes
-            .as_chunks::<12>().0.iter()
+            .as_chunks::<12>()
+            .0
+            .iter()
             .map(|e| Entry {
                 tag: u16_at(&e[0..2], le),
                 kind: u16_at(&e[2..4], le),
@@ -369,7 +366,13 @@ fn read_ifd(file: &mut File, offset: u64, le: bool, len: u64) -> Result<Option<V
 }
 
 /// The `next IFD` pointer that follows a directory's entries.
-fn ifd_next(file: &mut File, offset: u64, entries: usize, le: bool, len: u64) -> Result<Option<u64>> {
+fn ifd_next(
+    file: &mut File,
+    offset: u64,
+    entries: usize,
+    le: bool,
+    len: u64,
+) -> Result<Option<u64>> {
     let Some(at) = offset.checked_add(2 + entries as u64 * 12) else {
         return Ok(None);
     };
@@ -673,9 +676,8 @@ pub(crate) mod tests {
     /// A real JPEG of `w × h`, so what comes out of the parser is a thing the
     /// decoder can actually open.
     pub(crate) fn jpeg(w: u32, h: u32) -> Vec<u8> {
-        let img = image::RgbImage::from_fn(w, h, |x, y| {
-            image::Rgb([(x * 3) as u8, (y * 5) as u8, 120])
-        });
+        let img =
+            image::RgbImage::from_fn(w, h, |x, y| image::Rgb([(x * 3) as u8, (y * 5) as u8, 120]));
         let mut out = std::io::Cursor::new(Vec::new());
         img.write_to(&mut out, image::ImageFormat::Jpeg)
             .expect("encode jpeg");
@@ -965,7 +967,10 @@ pub(crate) mod tests {
         // The other way round: both agree, and one rotation is applied.
         let big = jpeg_with_orientation(40, 30, 8);
         let (_dir, path) = written("turned2.arw", &tiff_raw(8, &big, &jpeg(8, 6)));
-        assert_eq!(preview(&path).expect("preview").orientation(), Orientation::Rotate270);
+        assert_eq!(
+            preview(&path).expect("preview").orientation(),
+            Orientation::Rotate270
+        );
     }
 
     #[test]

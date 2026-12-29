@@ -110,11 +110,7 @@ impl Mesh {
         }
         let mut edges: HashMap<(u32, u32), u32> = HashMap::new();
         for tri in self.indices.as_chunks::<3>().0 {
-            for (a, b) in [
-                (tri[0], tri[1]),
-                (tri[1], tri[2]),
-                (tri[2], tri[0]),
-            ] {
+            for (a, b) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
                 // Undirected: a manifold edge is walked once each way, and
                 // asking for that would be asking about winding rather than
                 // about closure.
@@ -288,8 +284,8 @@ fn has_3mf_part(head: &[u8]) -> bool {
 /// Parse `path` into a mesh in millimetres.
 pub fn load(path: &Path) -> Result<Mesh> {
     let bytes = std::fs::read(path)?;
-    let format = sniff(&bytes, path)
-        .ok_or_else(|| DocError::Unsupported(path.display().to_string()))?;
+    let format =
+        sniff(&bytes, path).ok_or_else(|| DocError::Unsupported(path.display().to_string()))?;
     let mesh = match format {
         ModelFormat::Stl => parse_stl(&bytes),
         ModelFormat::Obj => parse_obj(&bytes),
@@ -671,7 +667,14 @@ fn read_ply_ascii(body: &[u8], elements: &[PlyElement]) -> Result<PlyBody> {
                     at += 1;
                 }
             }
-            push_ply_row(element, &named, list, &mut positions, &mut normals, &mut faces);
+            push_ply_row(
+                element,
+                &named,
+                list,
+                &mut positions,
+                &mut normals,
+                &mut faces,
+            );
         }
     }
     Ok((positions, normals, faces))
@@ -713,7 +716,14 @@ fn read_ply_binary(body: &[u8], elements: &[PlyElement]) -> Result<PlyBody> {
                     }
                 }
             }
-            push_ply_row(element, &named, list, &mut positions, &mut normals, &mut faces);
+            push_ply_row(
+                element,
+                &named,
+                list,
+                &mut positions,
+                &mut normals,
+                &mut faces,
+            );
         }
     }
     Ok((positions, normals, faces))
@@ -1143,11 +1153,7 @@ impl Builder {
         let mut normals = vec![[0.0f32; 3]; self.positions.len()];
         for tri in self.indices.as_chunks::<3>().0 {
             let (ia, ib, ic) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
-            let (a, b, c) = (
-                self.positions[ia],
-                self.positions[ib],
-                self.positions[ic],
-            );
+            let (a, b, c) = (self.positions[ia], self.positions[ib], self.positions[ic]);
             let face = normalize(cross(sub(b, a), sub(c, a)));
             for (i, (u, v)) in [
                 (ia, (sub(b, a), sub(c, a))),
@@ -1204,7 +1210,9 @@ fn normalize(v: [f32; 3]) -> [f32; 3] {
 fn angle(u: [f32; 3], v: [f32; 3]) -> f32 {
     let u = normalize(u);
     let v = normalize(v);
-    (u[0] * v[0] + u[1] * v[1] + u[2] * v[2]).clamp(-1.0, 1.0).acos()
+    (u[0] * v[0] + u[1] * v[1] + u[2] * v[2])
+        .clamp(-1.0, 1.0)
+        .acos()
 }
 
 /// f32 triple to f64, for the volume sum — a 200 mm part in single precision
@@ -1233,9 +1241,7 @@ fn read3<'a>(words: &mut impl Iterator<Item = &'a str>) -> Option<[f32; 3]> {
 }
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
-        .windows(needle.len())
-        .position(|w| w == needle)
+    haystack.windows(needle.len()).position(|w| w == needle)
 }
 
 #[cfg(test)]
@@ -1341,7 +1347,13 @@ pub(crate) mod tests {
         for (i, f) in FACES.iter().enumerate() {
             if i % 2 == 0 {
                 // 1-based, positive.
-                out.push_str(&format!("f {} {} {} {}\n", f[0] + 1, f[1] + 1, f[2] + 1, f[3] + 1));
+                out.push_str(&format!(
+                    "f {} {} {} {}\n",
+                    f[0] + 1,
+                    f[1] + 1,
+                    f[2] + 1,
+                    f[3] + 1
+                ));
             } else {
                 // The same corners counted back from the end of the list.
                 out.push_str(&format!(
@@ -1429,7 +1441,12 @@ pub(crate) mod tests {
 
     /// A 3MF: the XML part, zipped. `stored` picks between the two methods a
     /// zip entry can use, both of which real writers emit.
-    pub(crate) fn three_mf(tris: &[[[f32; 3]; 3]], unit: &str, transform: Option<&str>, stored: bool) -> Vec<u8> {
+    pub(crate) fn three_mf(
+        tris: &[[[f32; 3]; 3]],
+        unit: &str,
+        transform: Option<&str>,
+        stored: bool,
+    ) -> Vec<u8> {
         let (verts, faces) = indexed(tris);
         let mut xml = format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
@@ -1455,7 +1472,13 @@ pub(crate) mod tests {
             None => xml.push_str("<item objectid=\"1\" />\n"),
         }
         xml.push_str("</build>\n</model>\n");
-        zip_of(&[("[Content_Types].xml", b"<Types/>".to_vec()), ("3D/3dmodel.model", xml.into_bytes())], stored)
+        zip_of(
+            &[
+                ("[Content_Types].xml", b"<Types/>".to_vec()),
+                ("3D/3dmodel.model", xml.into_bytes()),
+            ],
+            stored,
+        )
     }
 
     /// A minimal zip. Enough of the format for `zip_entry` to be exercised
@@ -1560,8 +1583,11 @@ pub(crate) mod tests {
     #[test]
     fn the_volume_does_not_depend_on_where_the_model_sits() {
         let near = parse_stl(&binary_stl(&cube_triangles([0.0; 3], [20.0; 3]))).expect("stl");
-        let far = parse_stl(&binary_stl(&cube_triangles([100.0, 60.0, 0.0], [120.0, 80.0, 20.0])))
-            .expect("stl");
+        let far = parse_stl(&binary_stl(&cube_triangles(
+            [100.0, 60.0, 0.0],
+            [120.0, 80.0, 20.0],
+        )))
+        .expect("stl");
         let (a, b) = (
             near.stats().volume_mm3.expect("near"),
             far.stats().volume_mm3.expect("far"),
@@ -1685,7 +1711,13 @@ pub(crate) mod tests {
         let mut tris = cube_triangles([0.0; 3], [10.0; 3]);
         // Nudge every corner sitting on the far face by the smallest step an
         // f32 has there — a tenth of a *micron* is still a thousand of these.
-        let nudge = |v: f32| if v == 10.0 { f32::from_bits(v.to_bits() + 1) } else { v };
+        let nudge = |v: f32| {
+            if v == 10.0 {
+                f32::from_bits(v.to_bits() + 1)
+            } else {
+                v
+            }
+        };
         for tri in tris.iter_mut().skip(6) {
             for p in tri.iter_mut() {
                 *p = [nudge(p[0]), nudge(p[1]), nudge(p[2])];
@@ -1759,7 +1791,10 @@ pub(crate) mod tests {
         // spec's default and the assumption every other format gets.
         let mm = parse_3mf(&three_mf(&tris, "millimeter", None, true)).expect("stored 3mf");
         assert_eq!(mm.stats().size_mm, [1.0, 1.0, 1.0]);
-        assert_eq!(parse_stl(&binary_stl(&tris)).expect("stl").units, Units::AssumedMm);
+        assert_eq!(
+            parse_stl(&binary_stl(&tris)).expect("stl").units,
+            Units::AssumedMm
+        );
     }
 
     /// A build item's transform places the object — a part authored at the
@@ -1841,9 +1876,7 @@ pub(crate) mod tests {
         // A fan around the origin in the z = 0 plane, tilted: one triangle
         // facing +z over a quarter turn, two facing +x over a sliver each.
         let apex = [0.0f32, 0.0, 0.0];
-        let wide = [
-            [apex, [10.0, 0.0, 0.0], [0.0, 10.0, 0.0]],
-        ];
+        let wide = [[apex, [10.0, 0.0, 0.0], [0.0, 10.0, 0.0]]];
         let mut tris = wide.to_vec();
         // Two thin triangles in the x = 0 plane (normal along +x).
         tris.push([apex, [0.0, 0.0, 10.0], [0.0, 0.2, 10.0]]);
@@ -1864,17 +1897,43 @@ pub(crate) mod tests {
     fn a_mesh_is_recognized_by_magic_where_it_has_any_and_by_name_where_it_has_none() {
         use std::path::Path;
         // PLY names itself, under any extension at all.
-        assert_eq!(sniff(b"ply\nformat ascii 1.0\n", Path::new("mystery.dat")), Some(ModelFormat::Ply));
+        assert_eq!(
+            sniff(b"ply\nformat ascii 1.0\n", Path::new("mystery.dat")),
+            Some(ModelFormat::Ply)
+        );
         // A 3MF is a zip whose head names the part.
-        let mf = three_mf(&cube_triangles([0.0; 3], [1.0; 3]), "millimeter", None, true);
-        assert_eq!(sniff(&mf, Path::new("part.zip")), Some(ModelFormat::ThreeMf));
-        assert_eq!(sniff(&mf, Path::new("part.3mf")), Some(ModelFormat::ThreeMf));
+        let mf = three_mf(
+            &cube_triangles([0.0; 3], [1.0; 3]),
+            "millimeter",
+            None,
+            true,
+        );
+        assert_eq!(
+            sniff(&mf, Path::new("part.zip")),
+            Some(ModelFormat::ThreeMf)
+        );
+        assert_eq!(
+            sniff(&mf, Path::new("part.3mf")),
+            Some(ModelFormat::ThreeMf)
+        );
         // STL and OBJ have nothing to sniff, so the name is the whole answer.
-        assert_eq!(sniff(b"\x00\x01\x02", Path::new("part.stl")), Some(ModelFormat::Stl));
-        assert_eq!(sniff(b"# blender\n", Path::new("part.obj")), Some(ModelFormat::Obj));
-        assert_eq!(sniff(b"# blender\n", Path::new("part.OBJ")), Some(ModelFormat::Obj));
+        assert_eq!(
+            sniff(b"\x00\x01\x02", Path::new("part.stl")),
+            Some(ModelFormat::Stl)
+        );
+        assert_eq!(
+            sniff(b"# blender\n", Path::new("part.obj")),
+            Some(ModelFormat::Obj)
+        );
+        assert_eq!(
+            sniff(b"# blender\n", Path::new("part.OBJ")),
+            Some(ModelFormat::Obj)
+        );
         // …and nothing else is a mesh.
-        assert_eq!(sniff(b"solid but a text file\n", Path::new("notes.txt")), None);
+        assert_eq!(
+            sniff(b"solid but a text file\n", Path::new("notes.txt")),
+            None
+        );
         assert_eq!(sniff(b"", Path::new("part.gcode")), None);
     }
 
@@ -1882,8 +1941,8 @@ pub(crate) mod tests {
     /// name rather than read as though it were the other one.
     #[test]
     fn a_big_endian_ply_is_refused_in_words() {
-        let err = parse_ply(b"ply\nformat binary_big_endian 1.0\nend_header\n")
-            .expect_err("refused");
+        let err =
+            parse_ply(b"ply\nformat binary_big_endian 1.0\nend_header\n").expect_err("refused");
         assert!(matches!(err, DocError::Refused(_)), "{err:?}");
         assert!(err.to_string().contains("binary_big_endian"), "{err}");
     }

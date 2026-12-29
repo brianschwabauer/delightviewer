@@ -105,10 +105,8 @@ impl Ink {
                 stroke
                     .iter()
                     .map(|p| {
-                        let placed = Point::new(
-                            rect.x0 + p.x * rect.width(),
-                            rect.y0 + p.y * rect.height(),
-                        );
+                        let placed =
+                            Point::new(rect.x0 + p.x * rect.width(), rect.y0 + p.y * rect.height());
                         crate::edit::rotate_about(placed, pivot, angle)
                     })
                     .collect()
@@ -570,7 +568,10 @@ mod tests {
                 for (a, b) in a.iter().zip(b) {
                     assert_eq!(a.len(), b.len(), "a point was lost");
                     for (a, b) in a.iter().zip(b) {
-                        assert!((a.x - b.x).abs() < 1e-4 && (a.y - b.y).abs() < 1e-4, "{a:?} {b:?}");
+                        assert!(
+                            (a.x - b.x).abs() < 1e-4 && (a.y - b.y).abs() < 1e-4,
+                            "{a:?} {b:?}"
+                        );
                     }
                 }
             }
@@ -592,16 +593,19 @@ mod tests {
         };
         let all: Vec<Point> = strokes.iter().flatten().copied().collect();
         let b = crate::edit::bounds_of(&all);
-        assert!((b.x0 - 0.0).abs() < 1e-4 && (b.x1 - 1.0).abs() < 1e-4, "{b:?}");
-        assert!((b.y0 - 0.0).abs() < 1e-4 && (b.y1 - 1.0).abs() < 1e-4, "{b:?}");
+        assert!(
+            (b.x0 - 0.0).abs() < 1e-4 && (b.x1 - 1.0).abs() < 1e-4,
+            "{b:?}"
+        );
+        assert!(
+            (b.y0 - 0.0).abs() < 1e-4 && (b.y1 - 1.0).abs() < 1e-4,
+            "{b:?}"
+        );
         // 200 wide by 100 tall.
         assert!((sig.aspect - 2.0).abs() < 1e-3, "{}", sig.aspect);
         // Drawing the same shape twice as large is the same signature.
-        let bigger = Signature::drawn(
-            "x",
-            &[stroke(&[(0.0, 0.0), (200.0, -200.0), (400.0, 0.0)])],
-        )
-        .expect("a signature");
+        let bigger = Signature::drawn("x", &[stroke(&[(0.0, 0.0), (200.0, -200.0), (400.0, 0.0)])])
+            .expect("a signature");
         assert!((bigger.aspect - sig.aspect).abs() < 1e-3);
     }
 
@@ -655,7 +659,10 @@ mod tests {
         }
 
         // …and through the directory, which is what a session actually does.
-        assert!(load_from(dir.path()).is_empty(), "a fresh directory is empty");
+        assert!(
+            load_from(dir.path()).is_empty(),
+            "a fresh directory is empty"
+        );
         let first = adopt_into(dir.path(), &drawn).expect("adopt");
         assert!(first.exists());
         let second = adopt_into(dir.path(), &typed).expect("adopt");
@@ -722,11 +729,21 @@ mod tests {
         assert!((r.width() / r.height() - 4.0).abs() < 1e-3);
 
         // A drag much wider than the signature is limited by the height…
-        let wide = sig.fit_into(Rect { x0: 0.0, y0: 0.0, x1: 800.0, y1: 100.0 });
+        let wide = sig.fit_into(Rect {
+            x0: 0.0,
+            y0: 0.0,
+            x1: 800.0,
+            y1: 100.0,
+        });
         assert!((wide.height() - 100.0).abs() < 1e-3);
         assert!((wide.width() - 400.0).abs() < 1e-3);
         // …and one much taller by the width.
-        let tall = sig.fit_into(Rect { x0: 0.0, y0: 0.0, x1: 200.0, y1: 900.0 });
+        let tall = sig.fit_into(Rect {
+            x0: 0.0,
+            y0: 0.0,
+            x1: 200.0,
+            y1: 900.0,
+        });
         assert!((tall.width() - 200.0).abs() < 1e-3);
         assert!((tall.height() - 50.0).abs() < 1e-3);
         // Both anchored where the drag started.
@@ -738,7 +755,12 @@ mod tests {
     #[test]
     fn strokes_land_inside_the_rectangle_they_are_placed_in() {
         let ink = Ink::Drawn(vec![stroke(&[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0)])]);
-        let rect = Rect { x0: 100.0, y0: 50.0, x1: 300.0, y1: 100.0 };
+        let rect = Rect {
+            x0: 100.0,
+            y0: 50.0,
+            x1: 300.0,
+            y1: 100.0,
+        };
         let placed = ink.strokes_in(rect, 0.0);
         assert_eq!(placed.len(), 1);
         assert_eq!(placed[0][0], Point::new(100.0, 50.0));
@@ -761,11 +783,28 @@ mod tests {
     /// The pen scales with the writing.
     #[test]
     fn the_nib_follows_the_box() {
-        let small = nib_width(Rect { x0: 0.0, y0: 0.0, x1: 100.0, y1: 25.0 });
-        let big = nib_width(Rect { x0: 0.0, y0: 0.0, x1: 400.0, y1: 100.0 });
+        let small = nib_width(Rect {
+            x0: 0.0,
+            y0: 0.0,
+            x1: 100.0,
+            y1: 25.0,
+        });
+        let big = nib_width(Rect {
+            x0: 0.0,
+            y0: 0.0,
+            x1: 400.0,
+            y1: 100.0,
+        });
         assert!((big / small - 4.0).abs() < 1e-3, "{small} vs {big}");
         // …and never disappears on a signature the size of a postage stamp.
-        assert!(nib_width(Rect { x0: 0.0, y0: 0.0, x1: 4.0, y1: 1.0 }) >= NIB_MIN);
+        assert!(
+            nib_width(Rect {
+                x0: 0.0,
+                y0: 0.0,
+                x1: 4.0,
+                y1: 1.0
+            }) >= NIB_MIN
+        );
     }
 
     /// The vendored face is really there, is really a font, and is really the
@@ -802,12 +841,16 @@ mod tests {
     fn a_typed_signature_puts_ink_where_it_is_told() {
         let mut pixmap = tiny_skia::Pixmap::new(400, 200).expect("pixmap");
         pixmap.fill(tiny_skia::Color::WHITE);
-        let rect = Rect { x0: 40.0, y0: 60.0, x1: 360.0, y1: 140.0 };
+        let rect = Rect {
+            x0: 40.0,
+            y0: 60.0,
+            x1: 360.0,
+            y1: 140.0,
+        };
         render_typed(&mut pixmap.as_mut(), "Brian", rect, 0.0, [0, 0, 0, 255]);
         let inked = |x: u32, y: u32| pixmap.pixel(x, y).map(|p| p.red() < 200) == Some(true);
-        let any = |x0: u32, y0: u32, x1: u32, y1: u32| {
-            (y0..y1).any(|y| (x0..x1).any(|x| inked(x, y)))
-        };
+        let any =
+            |x0: u32, y0: u32, x1: u32, y1: u32| (y0..y1).any(|y| (x0..x1).any(|x| inked(x, y)));
         assert!(any(40, 60, 360, 140), "no ink in the box at all");
         // Nothing outside it: the corners of the pixmap stay white.
         assert!(!any(0, 0, 400, 55), "ink above the box");

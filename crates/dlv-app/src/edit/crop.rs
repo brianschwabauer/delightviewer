@@ -41,7 +41,9 @@
 
 use std::time::{Duration, Instant};
 
-use dlv_doc::edit::{clip_half, half_planes, nearest_in, Geometry, Outline, Point, Rect, Straighten, FRAME_TOLERANCE};
+use dlv_doc::edit::{
+    clip_half, half_planes, nearest_in, Geometry, Outline, Point, Rect, Straighten, FRAME_TOLERANCE,
+};
 
 use super::straighten::{Axis, Level, RulerDrag};
 use super::{EditState, Mapping, Pointer};
@@ -162,9 +164,14 @@ impl Bounds {
         if self.outline.is_none() {
             return r.width() < self.rect.width() || r.height() < self.rect.height();
         }
-        let region = self.outline().centres(r.width() as f64 / 2.0, r.height() as f64 / 2.0);
+        let region = self
+            .outline()
+            .centres(r.width() as f64 / 2.0, r.height() as f64 / 2.0);
         let (lo, hi) = region.iter().fold(
-            ((f64::INFINITY, f64::INFINITY), (f64::NEG_INFINITY, f64::NEG_INFINITY)),
+            (
+                (f64::INFINITY, f64::INFINITY),
+                (f64::NEG_INFINITY, f64::NEG_INFINITY),
+            ),
             |(lo, hi), &(x, y)| ((lo.0.min(x), lo.1.min(y)), (hi.0.max(x), hi.1.max(y))),
         );
         (hi.0 - lo.0).max(hi.1 - lo.1) > 1.0
@@ -325,7 +332,13 @@ pub fn nudge(r: Rect, edge: Edge, delta: f32, bounds: impl Into<Bounds>) -> Rect
 /// Against the picture's edge: a grow that would cross it on one side slides
 /// the rectangle back toward the other, and once there is no more room across
 /// for the ratio the edge stops where it is.
-pub fn nudge_locked(r: Rect, edge: Edge, delta: f32, bounds: impl Into<Bounds>, ratio: f32) -> Rect {
+pub fn nudge_locked(
+    r: Rect,
+    edge: Edge,
+    delta: f32,
+    bounds: impl Into<Bounds>,
+    ratio: f32,
+) -> Rect {
     let b = bounds.into();
     let (cx, cy) = (r.center().x, r.center().y);
     match edge {
@@ -370,7 +383,11 @@ fn locked_side(
     };
     // How much of the other axis one unit along this one costs.
     let k = if horizontal { 1.0 / ratio } else { ratio };
-    let room = if dir > 0.0 { along_hi - fixed } else { fixed - along_lo };
+    let room = if dir > 0.0 {
+        along_hi - fixed
+    } else {
+        fixed - along_lo
+    };
     let most = room.min((across_hi - across_lo) / k).max(0.0);
     let least = match floor {
         true => MIN_SIDE.max(MIN_SIDE / k).min(most),
@@ -449,7 +466,14 @@ fn centred(centre: f32, len: f32, lo: f32, hi: f32) -> (f32, f32) {
 /// is pulled back along the diagonal to where it is on it: the rectangles
 /// from one anchor along one diagonal are nested, so the last one on the
 /// picture is a bisection away.
-fn locked_corner(anchor: Point, to: Point, toward: (f32, f32), ratio: f32, b: &Bounds, floor: bool) -> Rect {
+fn locked_corner(
+    anchor: Point,
+    to: Point,
+    toward: (f32, f32),
+    ratio: f32,
+    b: &Bounds,
+    floor: bool,
+) -> Rect {
     let r = locked_corner_in(anchor, to, toward, ratio, b.rect, floor);
     if b.outline.is_none() || b.holds(r) {
         return r;
@@ -458,7 +482,12 @@ fn locked_corner(anchor: Point, to: Point, toward: (f32, f32), ratio: f32, b: &B
         if r.x0 < anchor.x { -1.0 } else { 1.0 },
         if r.y0 < anchor.y { -1.0 } else { 1.0 },
     );
-    let at = |w: f32| Rect::from_corners(anchor, Point::new(anchor.x + sx * w, anchor.y + sy * w / ratio.max(1e-3)));
+    let at = |w: f32| {
+        Rect::from_corners(
+            anchor,
+            Point::new(anchor.x + sx * w, anchor.y + sy * w / ratio.max(1e-3)),
+        )
+    };
     let (mut ok, mut bad) = (0.0f32, r.width());
     for _ in 0..SEARCH {
         let mid = (ok + bad) / 2.0;
@@ -471,7 +500,14 @@ fn locked_corner(anchor: Point, to: Point, toward: (f32, f32), ratio: f32, b: &B
 }
 
 /// [`locked_corner`] against the box alone — all of it, level.
-fn locked_corner_in(anchor: Point, to: Point, toward: (f32, f32), ratio: f32, bounds: Rect, floor: bool) -> Rect {
+fn locked_corner_in(
+    anchor: Point,
+    to: Point,
+    toward: (f32, f32),
+    ratio: f32,
+    bounds: Rect,
+    floor: bool,
+) -> Rect {
     let ratio = ratio.max(1e-3);
     let (dx, dy) = (to.x - anchor.x, to.y - anchor.y);
     let side = |d: f32, default: f32| match d {
@@ -480,8 +516,16 @@ fn locked_corner_in(anchor: Point, to: Point, toward: (f32, f32), ratio: f32, bo
         _ => default,
     };
     let (sx, sy) = (side(dx, toward.0), side(dy, toward.1));
-    let room_x = if sx > 0.0 { bounds.x1 - anchor.x } else { anchor.x - bounds.x0 };
-    let room_y = if sy > 0.0 { bounds.y1 - anchor.y } else { anchor.y - bounds.y0 };
+    let room_x = if sx > 0.0 {
+        bounds.x1 - anchor.x
+    } else {
+        anchor.x - bounds.x0
+    };
+    let room_y = if sy > 0.0 {
+        bounds.y1 - anchor.y
+    } else {
+        anchor.y - bounds.y0
+    };
     let most = room_x.min(room_y * ratio).max(0.0);
     let least = match floor {
         true => MIN_SIDE.max(MIN_SIDE * ratio).min(most),
@@ -925,7 +969,12 @@ pub fn hit(rect: Rect, mapping: &Mapping, pos: egui::Pos2) -> Option<Handle> {
 }
 
 /// One frame of the crop tool. Returns true when the pointer belongs to it.
-pub fn update(state: &mut EditState, mapping: &Mapping, pointer: &Pointer, bounds: impl Into<Bounds>) -> bool {
+pub fn update(
+    state: &mut EditState,
+    mapping: &Mapping,
+    pointer: &Pointer,
+    bounds: impl Into<Bounds>,
+) -> bool {
     let b = bounds.into();
     let Some(crop) = &mut state.crop else {
         return false;
@@ -1019,9 +1068,17 @@ pub fn update(state: &mut EditState, mapping: &Mapping, pointer: &Pointer, bound
 ///
 /// `r` is the rectangle the drag started from (`CropState::origin`), so the
 /// whole drag is one function of where the pointer is now.
-fn moved_locked(r: Rect, handle: Handle, to: Point, bounds: &Bounds, ratio: f32, floor: bool) -> Rect {
+fn moved_locked(
+    r: Rect,
+    handle: Handle,
+    to: Point,
+    bounds: &Bounds,
+    ratio: f32,
+    floor: bool,
+) -> Rect {
     let c = r.center();
-    let corner = |anchor: Point, toward: (f32, f32)| locked_corner(anchor, to, toward, ratio, bounds, floor);
+    let corner =
+        |anchor: Point, toward: (f32, f32)| locked_corner(anchor, to, toward, ratio, bounds, floor);
     match handle {
         Handle::Inside => moved(r, handle, to, bounds),
         Handle::TopLeft => corner(Point::new(r.x1, r.y1), (-1.0, -1.0)),
@@ -1181,7 +1238,9 @@ fn moved(r: Rect, handle: Handle, to: Point, b: &Bounds) -> Rect {
             None => r,
         },
         Handle::Left | Handle::Right => {
-            let Some((lo, hi)) = b.x_range(y0, y1) else { return r };
+            let Some((lo, hi)) = b.x_range(y0, y1) else {
+                return r;
+            };
             let x = to.x.clamp(lo, hi);
             match handle {
                 Handle::Left => flip(Point::new(x, y0), Point::new(x1, y1)),
@@ -1189,7 +1248,9 @@ fn moved(r: Rect, handle: Handle, to: Point, b: &Bounds) -> Rect {
             }
         }
         Handle::Top | Handle::Bottom => {
-            let Some((lo, hi)) = b.y_range(x0, x1) else { return r };
+            let Some((lo, hi)) = b.y_range(x0, x1) else {
+                return r;
+            };
             let y = to.y.clamp(lo, hi);
             match handle {
                 Handle::Top => flip(Point::new(x0, y), Point::new(x1, y1)),
@@ -1203,11 +1264,19 @@ fn moved(r: Rect, handle: Handle, to: Point, b: &Bounds) -> Rect {
                 Handle::BottomRight => Point::new(x0, y0),
                 _ => Point::new(x1, y0),
             };
-            let (Some(xs), Some(ys)) = (outline.span_x(anchor.y as f64), outline.span_y(anchor.x as f64)) else {
+            let (Some(xs), Some(ys)) = (
+                outline.span_x(anchor.y as f64),
+                outline.span_y(anchor.x as f64),
+            ) else {
                 return r;
             };
             let mut room = outline.polygon();
-            for (n, k) in [((1.0, 0.0), xs.0), ((-1.0, 0.0), -xs.1), ((0.0, 1.0), ys.0), ((0.0, -1.0), -ys.1)] {
+            for (n, k) in [
+                ((1.0, 0.0), xs.0),
+                ((-1.0, 0.0), -xs.1),
+                ((0.0, 1.0), ys.0),
+                ((0.0, -1.0), -ys.1),
+            ] {
                 room = clip_half(&room, n, k);
             }
             match nearest_in(&room, (to.x as f64, to.y as f64)) {
@@ -1289,7 +1358,13 @@ const OUTLINE_EDGE: egui::Color32 = egui::Color32::from_rgba_premultiplied(70, 7
 /// part of it the picture does not reach is put back to the stage (`ground`)
 /// over the dimming, edged with a faint line — so what is blank reads as
 /// blank and what is dimmed reads as picture.
-pub fn draw(painter: &egui::Painter, state: &EditState, mapping: &Mapping, bounds: &Bounds, ground: egui::Color32) {
+pub fn draw(
+    painter: &egui::Painter,
+    state: &EditState,
+    mapping: &Mapping,
+    bounds: &Bounds,
+    ground: egui::Color32,
+) {
     let Some(crop) = &state.crop else {
         return;
     };
@@ -1325,7 +1400,11 @@ pub fn draw(painter: &egui::Painter, state: &EditState, mapping: &Mapping, bound
                 (p.x as f64, p.y as f64)
             })
             .collect();
-        let edge = |poly: &[(f64, f64)]| poly.iter().map(|&(x, y)| egui::pos2(x as f32, y as f32)).collect::<Vec<_>>();
+        let edge = |poly: &[(f64, f64)]| {
+            poly.iter()
+                .map(|&(x, y)| egui::pos2(x as f32, y as f32))
+                .collect::<Vec<_>>()
+        };
         // Beyond each edge, the part of the box past it — four convex pieces
         // that overlap at the box's corners, which an opaque fill does not
         // mind.
@@ -1338,10 +1417,17 @@ pub fn draw(painter: &egui::Painter, state: &EditState, mapping: &Mapping, bound
         for ((nx, ny), k) in half_planes(&quad) {
             let beyond = clip_half(&boxed, (-nx, -ny), -k);
             if beyond.len() >= 3 {
-                painter.add(egui::Shape::convex_polygon(edge(&beyond), ground, egui::Stroke::NONE));
+                painter.add(egui::Shape::convex_polygon(
+                    edge(&beyond),
+                    ground,
+                    egui::Stroke::NONE,
+                ));
             }
         }
-        painter.add(egui::Shape::closed_line(edge(&quad), egui::Stroke::new(1.0, OUTLINE_EDGE)));
+        painter.add(egui::Shape::closed_line(
+            edge(&quad),
+            egui::Stroke::new(1.0, OUTLINE_EDGE),
+        ));
     }
 
     // Rule of thirds, only once there is a rectangle worth guiding.
@@ -1815,7 +1901,10 @@ mod tests {
         // height runs out, and the square is the frame's height.
         let t = nudge_locked(r, Edge::Bottom, -1000.0, b, ratio);
         assert_eq!((t.y0, t.y1), (0.0, 300.0));
-        assert!(close(t.width(), 300.0) && t.x0 >= 0.0 && t.x1 <= 400.0, "{t:?}");
+        assert!(
+            close(t.width(), 300.0) && t.x0 >= 0.0 && t.x1 <= 400.0,
+            "{t:?}"
+        );
         // …and grown wider still, a 1:1 crop of a 4:3 frame cannot get
         // wider than the frame is tall: the nudge does nothing.
         let wide = Rect {
@@ -1842,7 +1931,10 @@ mod tests {
             for delta in [12.0, -12.0, -10_000.0] {
                 let t = nudge_locked(r, edge, delta, f, ratio);
                 assert!(
-                    t.x0 >= f.x0 - 1e-3 && t.y0 >= f.y0 - 1e-3 && t.x1 <= f.x1 + 1e-3 && t.y1 <= f.y1 + 1e-3,
+                    t.x0 >= f.x0 - 1e-3
+                        && t.y0 >= f.y0 - 1e-3
+                        && t.x1 <= f.x1 + 1e-3
+                        && t.y1 <= f.y1 + 1e-3,
                     "{edge:?} {delta}: {t:?} outside {f:?}"
                 );
                 assert!(close(ratio_of(t), ratio), "{edge:?} {delta}: {t:?}");
@@ -1857,7 +1949,10 @@ mod tests {
         let m = mapping();
         let mut s = locked(Aspect::Ratio(1.0, 1.0));
         // A real square crop first, through the menu's refit.
-        s.crop.as_mut().expect("crop").set_aspect(Aspect::Ratio(1.0, 1.0));
+        s.crop
+            .as_mut()
+            .expect("crop")
+            .set_aspect(Aspect::Ratio(1.0, 1.0));
         assert_eq!(
             s.crop.as_ref().expect("crop").rect,
             Rect {
@@ -1886,7 +1981,10 @@ mod tests {
         update(&mut s, &m, &release(320.0, 160.0), bounds());
         let r = s.crop.as_ref().expect("crop").rect;
         assert_eq!((r.x0, r.x1), (50.0, 320.0));
-        assert!(close(r.height(), 270.0) && close(r.center().y, 135.0), "{r:?}");
+        assert!(
+            close(r.height(), 270.0) && close(r.center().y, 135.0),
+            "{r:?}"
+        );
         // The middle: same size, moved.
         let c = r.center();
         update(&mut s, &m, &press(c.x, c.y), bounds());
@@ -1912,7 +2010,15 @@ mod tests {
         update(&mut s, &m, &release(9000.0, 9000.0), bounds());
         let r = s.crop.as_ref().expect("crop").rect;
         // 200 down to the frame's bottom; the square is 200 across.
-        assert_eq!(r, Rect { x0: 100.0, y0: 100.0, x1: 300.0, y1: 300.0 });
+        assert_eq!(
+            r,
+            Rect {
+                x0: 100.0,
+                y0: 100.0,
+                x1: 300.0,
+                y1: 300.0
+            }
+        );
     }
 
     /// A sweep from empty picture is held to the ratio from its first corner,
@@ -1927,8 +2033,15 @@ mod tests {
         update(&mut s, &m, &hold(140.0, 110.0), bounds());
         update(&mut s, &m, &release(140.0, 110.0), bounds());
         let r = s.crop.as_ref().expect("crop").rect;
-        assert_eq!((r.x1, r.y1), (300.0, 200.0), "the press stays a corner: {r:?}");
-        assert!(close(r.width(), 160.0) && close(ratio_of(r), 16.0 / 9.0), "{r:?}");
+        assert_eq!(
+            (r.x1, r.y1),
+            (300.0, 200.0),
+            "the press stays a corner: {r:?}"
+        );
+        assert!(
+            close(r.width(), 160.0) && close(ratio_of(r), 16.0 / 9.0),
+            "{r:?}"
+        );
     }
 
     /// Unlocked too, a sweep up and to the left keeps the corner it was
@@ -1963,15 +2076,31 @@ mod tests {
         assert!(!c.locked);
         c.set_aspect(Aspect::Ratio(4.0, 5.0));
         assert!(c.locked);
-        assert_eq!(c.rect, Rect { x0: 80.0, y0: 0.0, x1: 320.0, y1: 300.0 });
+        assert_eq!(
+            c.rect,
+            Rect {
+                x0: 80.0,
+                y0: 0.0,
+                x1: 320.0,
+                y1: 300.0
+            }
+        );
         c.set_aspect(Aspect::Ratio(16.0, 9.0));
         let r = c.rect;
-        assert!(close(r.width(), 240.0) && close(r.height(), 135.0) && close(r.center().y, 150.0), "{r:?}");
+        assert!(
+            close(r.width(), 240.0) && close(r.height(), 135.0) && close(r.center().y, 150.0),
+            "{r:?}"
+        );
         // The original is the frame's own, whatever the frame is.
         c.set_aspect(Aspect::Original);
         assert!(close(ratio_of(c.rect), 4.0 / 3.0));
         // The lock off and on again holds the rectangle to the ratio.
-        c.rect = Rect { x0: 0.0, y0: 0.0, x1: 100.0, y1: 300.0 };
+        c.rect = Rect {
+            x0: 0.0,
+            y0: 0.0,
+            x1: 100.0,
+            y1: 300.0,
+        };
         c.toggle_lock();
         assert!(!c.locked);
         c.toggle_lock();
@@ -2007,7 +2136,10 @@ mod tests {
         ] {
             assert_eq!(Aspect::parse(text), Some(want), "{text}");
         }
-        for text in ["", " ", "abc", "4:", ":5", "0:5", "4:0", "-1", "-4:5", "4:5:6", "1e9", "50:1", "1:50", "nan", "inf", "4::5"] {
+        for text in [
+            "", " ", "abc", "4:", ":5", "0:5", "4:0", "-1", "-4:5", "4:5:6", "1e9", "50:1", "1:50",
+            "nan", "inf", "4::5",
+        ] {
             assert_eq!(Aspect::parse(text), None, "{text}");
         }
         assert_eq!(Aspect::Original.label(), "Original");
@@ -2015,7 +2147,10 @@ mod tests {
         assert_eq!(Aspect::Ratio(1.25, 1.0).label(), "1.25:1");
         assert_eq!(Aspect::Ratio(2.39, 1.0).label(), "2.39:1");
         // And through the file's pair, the unusable as the original.
-        assert_eq!(Aspect::from_pair(Aspect::Ratio(9.0, 16.0).to_pair()), Aspect::Ratio(9.0, 16.0));
+        assert_eq!(
+            Aspect::from_pair(Aspect::Ratio(9.0, 16.0).to_pair()),
+            Aspect::Ratio(9.0, 16.0)
+        );
         assert_eq!(Aspect::from_pair(None), Aspect::Original);
         assert_eq!(Aspect::from_pair(Some([0.0, 1.0])), Aspect::Original);
         assert_eq!(Aspect::from_pair(Some([f32::NAN, 1.0])), Aspect::Original);
@@ -2028,29 +2163,54 @@ mod tests {
     fn a_locked_crop_lands_in_whole_pixels_at_its_ratio() {
         let b = bounds();
         // 4:5 from a float rectangle a drag left a hair off.
-        let r = round_to_ratio(Rect { x0: 10.3, y0: 20.6, x1: 210.1, y1: 270.4 }, 0.8, b);
+        let r = round_to_ratio(
+            Rect {
+                x0: 10.3,
+                y0: 20.6,
+                x1: 210.1,
+                y1: 270.4,
+            },
+            0.8,
+            b,
+        );
         assert_eq!((r.width(), r.height()), (200.0, 250.0));
-        assert!([r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.fract() == 0.0), "{r:?}");
+        assert!(
+            [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.fract() == 0.0),
+            "{r:?}"
+        );
         // A ratio no whole size meets exactly: the nearest one.
         let r = round_to_ratio(Rect::from_size(100.0, 100.0 / 1.7), 1.7, b);
         assert!(((r.width() / r.height()) - 1.7).abs() < 0.02, "{r:?}");
         // Inside a straightened frame, whose edges are fractional.
         let f = frame_in(Rect::from_size(600.0, 400.0), 7.0);
         let r = round_to_ratio(fit_ratio(f, 1.5), 1.5, f);
-        assert!(r.x0 >= f.x0 && r.y0 >= f.y0 && r.x1 <= f.x1 && r.y1 <= f.y1, "{r:?} {f:?}");
+        assert!(
+            r.x0 >= f.x0 && r.y0 >= f.y0 && r.x1 <= f.x1 && r.y1 <= f.y1,
+            "{r:?} {f:?}"
+        );
         assert!(((r.width() / r.height()) - 1.5).abs() < 0.01);
 
         // Through apply: the document gets the whole pixels.
         let mut s = locked(Aspect::Ratio(4.0, 5.0));
         let c = s.crop.as_mut().expect("crop");
-        c.rect = Rect { x0: 10.3, y0: 20.6, x1: 210.1, y1: 270.4 };
+        c.rect = Rect {
+            x0: 10.3,
+            y0: 20.6,
+            x1: 210.1,
+            y1: 270.4,
+        };
         assert!(apply(&mut s, bounds()));
         let got = s.doc.crop.expect("cropped");
         assert_eq!((got.width(), got.height()), (200.0, 250.0));
         // …but a crop picked up from before the lock, not at its ratio, is
         // not reshaped on the way out.
         let mut s = locked(Aspect::Ratio(1.0, 1.0));
-        let odd = Rect { x0: 10.0, y0: 10.0, x1: 110.5, y1: 60.0 };
+        let odd = Rect {
+            x0: 10.0,
+            y0: 10.0,
+            x1: 110.5,
+            y1: 60.0,
+        };
         s.crop.as_mut().expect("crop").rect = odd;
         assert!(apply(&mut s, bounds()));
         assert_eq!(s.doc.crop, Some(odd));
@@ -2074,7 +2234,10 @@ mod tests {
     /// tool shows a corrected picture.
     fn shown(b: &Bounds) -> Mapping {
         Mapping {
-            screen: egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(b.rect.width(), b.rect.height())),
+            screen: egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(b.rect.width(), b.rect.height()),
+            ),
             content: b.rect,
         }
     }
@@ -2107,9 +2270,15 @@ mod tests {
     fn a_level_picture_is_bounded_by_its_rectangle() {
         assert_eq!(Bounds::of(wide(), 0.0), Bounds::from(wide()));
         let b = Bounds::of(wide(), keyed(0.0, 60.0));
-        assert!(b.outline.is_some() && b.rect.y0 < 0.0 && b.rect.width() > 600.0, "{b:?}");
+        assert!(
+            b.outline.is_some() && b.rect.y0 < 0.0 && b.rect.width() > 600.0,
+            "{b:?}"
+        );
         assert!(b.holds(b.frame));
-        assert!(b.can_move(b.frame), "a keystone leaves room round its frame");
+        assert!(
+            b.can_move(b.frame),
+            "a keystone leaves room round its frame"
+        );
     }
 
     /// Shoved into the picture's edge and past it, a crop slides along the
@@ -2131,11 +2300,24 @@ mod tests {
         };
         let mut s = keyed_state(g, start);
         let c = start.center();
-        let r = drag(&mut s, &m, &b, at(&m, c.x, c.y), at(&m, c.x + 3000.0, c.y + 900.0));
+        let r = drag(
+            &mut s,
+            &m,
+            &b,
+            at(&m, c.x, c.y),
+            at(&m, c.x + 3000.0, c.y + 900.0),
+        );
         assert!(b.holds(r), "{r:?}");
-        assert_eq!((r.width(), r.height()), (100.0, 60.0), "a move keeps the size");
+        assert_eq!(
+            (r.width(), r.height()),
+            (100.0, 60.0),
+            "a move keeps the size"
+        );
         let right = o.span_x(r.y1 as f64).expect("a row").1;
-        assert!((r.x1 as f64 - right).abs() < 0.05, "on the slanted side: {r:?} vs {right}");
+        assert!(
+            (r.x1 as f64 - right).abs() < 0.05,
+            "on the slanted side: {r:?} vs {right}"
+        );
         // Where stopping dead would have left it: the furthest point along
         // the drag's own line.
         let along = |t: f32| Rect {
@@ -2153,12 +2335,19 @@ mod tests {
                 bad = mid;
             }
         }
-        assert!(r.y0 > along(ok).y0 + 20.0, "slid on past the first touch: {r:?} vs {:?}", along(ok));
+        assert!(
+            r.y0 > along(ok).y0 + 20.0,
+            "slid on past the first touch: {r:?} vs {:?}",
+            along(ok)
+        );
         // Straight up past the top: on the top edge, where the picture is
         // wider than the grid — a crop above the grid's own top.
         let c = r.center();
         let r = drag(&mut s, &m, &b, at(&m, c.x, c.y), at(&m, c.x, c.y - 5000.0));
-        assert!(b.holds(r) && (r.y0 - b.rect.y0).abs() < 0.05 && r.y0 < 0.0, "{r:?}");
+        assert!(
+            b.holds(r) && (r.y0 - b.rect.y0).abs() < 0.05 && r.y0 < 0.0,
+            "{r:?}"
+        );
     }
 
     /// A side drawn out past the picture stops on it; a corner stops where
@@ -2178,14 +2367,25 @@ mod tests {
         };
         let mut s = keyed_state(g, start);
         let r = drag(&mut s, &m, &b, at(&m, 350.0, 200.0), at(&m, 5000.0, 200.0));
-        let (a, c) = (o.span_x(170.0).expect("a row"), o.span_x(230.0).expect("a row"));
+        let (a, c) = (
+            o.span_x(170.0).expect("a row"),
+            o.span_x(230.0).expect("a row"),
+        );
         assert!((r.x1 as f64 - a.1.min(c.1)).abs() < 0.01, "{r:?}");
-        assert_eq!((r.x0, r.y0, r.y1), (250.0, 170.0, 230.0), "only the side moved");
+        assert_eq!(
+            (r.x0, r.y0, r.y1),
+            (250.0, 170.0, 230.0),
+            "only the side moved"
+        );
         assert!(b.holds(r));
         // The top-left corner pulled far up and out.
         let r = drag(&mut s, &m, &b, at(&m, r.x0, r.y0), at(&m, -5000.0, -5000.0));
         assert!(b.holds(r), "{r:?}");
-        assert_eq!((r.x1, r.y1), (s.crop.as_ref().expect("crop").origin.x1, 230.0), "the anchor stays");
+        assert_eq!(
+            (r.x1, r.y1),
+            (s.crop.as_ref().expect("crop").origin.x1, 230.0),
+            "the anchor stays"
+        );
         let grown = |dx: f32, dy: f32| Rect {
             x0: r.x0 - dx,
             y0: r.y0 - dy,
@@ -2194,7 +2394,15 @@ mod tests {
         assert!(!b.holds(grown(0.5, 0.5)), "as far as it goes: {r:?}");
         // The arrow keys stop on the picture too.
         let n = nudge(start, Edge::Bottom, -10_000.0, b);
-        assert!(b.holds(n) && n.y1 > start.y1 && !b.holds(Rect { y1: n.y1 + 0.5, ..n }), "{n:?}");
+        assert!(
+            b.holds(n)
+                && n.y1 > start.y1
+                && !b.holds(Rect {
+                    y1: n.y1 + 0.5,
+                    ..n
+                }),
+            "{n:?}"
+        );
         // A side whose corner is already on the edge has nowhere to go.
         assert_eq!(nudge(r, Edge::Bottom, -10.0, b).y1, r.y1);
     }
@@ -2227,7 +2435,13 @@ mod tests {
             ..r
         };
         assert!(!b.holds(bigger), "as big as it goes: {r:?}");
-        let r = drag(&mut s, &m, &b, at(&m, r.center().x, r.y0), at(&m, r.center().x, -9000.0));
+        let r = drag(
+            &mut s,
+            &m,
+            &b,
+            at(&m, r.center().x, r.y0),
+            at(&m, r.center().x, -9000.0),
+        );
         assert!(b.holds(r) && close(ratio_of(r), 1.0), "{r:?}");
         for edge in [Edge::Top, Edge::Bottom, Edge::Left, Edge::Right] {
             let n = nudge_locked(r, edge, -10_000.0, b, 1.0);
@@ -2247,10 +2461,19 @@ mod tests {
         // there is no picture there.
         let blank = Point::new(b.rect.x0 + 3.0, b.rect.y1 - 3.0);
         assert!(!b.outline().contains(blank.x as f64, blank.y as f64));
-        let r = drag(&mut s, &m, &b, at(&m, blank.x, blank.y), at(&m, 300.0, 200.0));
+        let r = drag(
+            &mut s,
+            &m,
+            &b,
+            at(&m, blank.x, blank.y),
+            at(&m, 300.0, 200.0),
+        );
         assert!(b.holds(r), "{r:?}");
         let (nx, ny) = b.outline().nearest(blank.x as f64, blank.y as f64);
-        assert!((r.x0 as f64 - nx).abs() < 0.01 && (r.y1 as f64 - ny).abs() < 0.01, "{r:?} from ({nx}, {ny})");
+        assert!(
+            (r.x0 as f64 - nx).abs() < 0.01 && (r.y1 as f64 - ny).abs() < 0.01,
+            "{r:?} from ({nx}, {ny})"
+        );
         assert!(apply(&mut s, b));
         assert_eq!(s.doc.crop, Some(r));
     }
@@ -2275,13 +2498,19 @@ mod tests {
         c.set_geometry(Geometry::default(), wide());
         let r = c.rect;
         assert_eq!((r.width(), r.height()), (200.0, 30.0), "{r:?}");
-        assert!(r.y0.abs() < 0.05 && (r.center().x - 300.0).abs() < 0.05, "onto the top edge: {r:?}");
+        assert!(
+            r.y0.abs() < 0.05 && (r.center().x - 300.0).abs() < 0.05,
+            "onto the top edge: {r:?}"
+        );
         // A smaller keystone that still reaches its centre: shrunk about it.
         let mut c = CropState::start(Some(strip), b.frame, g);
         c.set_geometry(keyed(0.0, 50.0), wide());
         let (r, now) = (c.rect, Bounds::of(wide(), keyed(0.0, 50.0)));
         assert!(now.holds(r) && r.width() < 200.0, "{r:?}");
-        assert!((r.center().y - strip.center().y).abs() < 0.01 && (ratio_of(r) - 200.0 / 30.0).abs() < 1e-2);
+        assert!(
+            (r.center().y - strip.center().y).abs() < 0.01
+                && (ratio_of(r) - 200.0 / 30.0).abs() < 1e-2
+        );
         // Inside every picture on the way: untouched.
         let inner = Rect {
             x0: 270.0,
@@ -2290,13 +2519,23 @@ mod tests {
             y1: 215.0,
         };
         let mut c = CropState::start(Some(inner), wide(), 0.0);
-        for g in [keyed(4.0, 0.0), keyed(4.0, 60.0), keyed(-20.0, -80.0), keyed(0.0, 0.0)] {
+        for g in [
+            keyed(4.0, 0.0),
+            keyed(4.0, 60.0),
+            keyed(-20.0, -80.0),
+            keyed(0.0, 0.0),
+        ] {
             c.set_geometry(g, wide());
             assert_eq!(c.rect, inner, "{g:?}");
         }
         // Untouched, it is the frame at every geometry.
         let mut c = CropState::start(None, wide(), 0.0);
-        for g in [keyed(4.0, 0.0), keyed(4.0, 60.0), keyed(-20.0, -80.0), keyed(0.0, 0.0)] {
+        for g in [
+            keyed(4.0, 0.0),
+            keyed(4.0, 60.0),
+            keyed(-20.0, -80.0),
+            keyed(0.0, 0.0),
+        ] {
             c.set_geometry(g, wide());
             assert_eq!(c.rect, frame_in(wide(), g), "{g:?}");
         }
@@ -2325,11 +2564,13 @@ mod tests {
             );
             s.doc.grade.exposure = 0.5;
             s.doc.orient = dlv_doc::still::Orientation::Rotate90;
-            s.doc.annots.push(dlv_doc::edit::Annot::always(dlv_doc::edit::AnnotOp::Arrow {
-                from: Point::new(1.0, 2.0),
-                to: Point::new(30.0, 40.0),
-                style: dlv_doc::edit::Style::default(),
-            }));
+            s.doc.annots.push(dlv_doc::edit::Annot::always(
+                dlv_doc::edit::AnnotOp::Arrow {
+                    from: Point::new(1.0, 2.0),
+                    to: Point::new(30.0, 40.0),
+                    style: dlv_doc::edit::Style::default(),
+                },
+            ));
             s
         };
         let t0 = Instant::now();
@@ -2338,14 +2579,20 @@ mod tests {
         assert!(!c.reset(wide(), t0), "the first is the crop's");
         assert_eq!(c.geometry(), g);
         assert_eq!(c.rect, frame_in(wide(), g));
-        assert!(c.reset(wide(), t0 + Duration::from_millis(400)), "the second, the straighten's");
+        assert!(
+            c.reset(wide(), t0 + Duration::from_millis(400)),
+            "the second, the straighten's"
+        );
         assert_eq!(c.geometry(), Geometry::default());
         assert_eq!(c.rect, wide());
         // A third straight after is a first again, and a late one too.
         assert!(!c.reset(wide(), t0 + Duration::from_millis(500)));
         assert!(!c.reset(wide(), t0 + Duration::from_secs(3)));
         let before = s.doc.clone();
-        assert!(!apply(&mut s, Bounds::of(wide(), Geometry::default())), "nothing cropped and level is no change");
+        assert!(
+            !apply(&mut s, Bounds::of(wide(), Geometry::default())),
+            "nothing cropped and level is no change"
+        );
         assert_eq!(s.doc, before);
 
         // Applied with the tool: the document's crop and geometry, nothing
@@ -2367,7 +2614,10 @@ mod tests {
         assert!(apply(&mut s, Bounds::of(wide(), Geometry::default())));
         assert_eq!(s.doc.crop, None);
         assert_eq!(s.doc.geometry(), Geometry::default());
-        assert_eq!((s.doc.grade, s.doc.orient, s.doc.annots.clone()), (grade, orient, annots));
+        assert_eq!(
+            (s.doc.grade, s.doc.orient, s.doc.annots.clone()),
+            (grade, orient, annots)
+        );
         // …and dropped with Esc.
         let mut s = marked();
         let before = s.doc.clone();

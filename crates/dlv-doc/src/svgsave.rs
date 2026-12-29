@@ -46,7 +46,7 @@
 use std::ops::Range;
 use std::path::Path;
 
-use crate::edit::{AnnotOp, Annot, Color, EditDoc, Point, Rect};
+use crate::edit::{Annot, AnnotOp, Color, EditDoc, Point, Rect};
 use crate::{DocError, Result};
 
 /// The id the annotation group wears — the whole of how a re-save finds its
@@ -179,7 +179,10 @@ fn parse_attrs(text: &str, at: usize) -> Result<(Vec<Attr>, usize)> {
             _ => {}
         }
         let name_start = i;
-        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' && bytes[i] != b'>'
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'>'
         {
             i += 1;
         }
@@ -244,7 +247,9 @@ fn parse_view_box(value: &str) -> Option<Rect> {
 fn parse_length(value: &str) -> Option<(f32, &str)> {
     let value = value.trim();
     let end = value
-        .find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-' || c == '+' || c == 'e' || c == 'E'))
+        .find(|c: char| {
+            !(c.is_ascii_digit() || c == '.' || c == '-' || c == '+' || c == 'e' || c == 'E')
+        })
         .unwrap_or(value.len());
     let (number, unit) = value.split_at(end);
     let n = number.parse::<f32>().ok()?;
@@ -307,7 +312,9 @@ pub fn splice(original: &str, edit: &EditDoc) -> Result<String> {
 /// this file might have them — the rule is "the group with our id, whatever is
 /// in it", not "everything up to the first `</g>`".
 fn find_group(text: &str) -> Option<Range<usize>> {
-    let id = text.find(&format!("\"{GROUP_ID}\"")).or_else(|| text.find(&format!("'{GROUP_ID}'")))?;
+    let id = text
+        .find(&format!("\"{GROUP_ID}\""))
+        .or_else(|| text.find(&format!("'{GROUP_ID}'")))?;
     // Back up to the `<g` that opens it. Anything else carrying the id is not
     // a group of ours and is left alone.
     let start = text[..id].rfind("<g")?;
@@ -411,7 +418,13 @@ fn element(out: &mut String, annot: &Annot) {
     match &annot.op {
         AnnotOp::Arrow { from, to, style } => {
             let geometry = crate::edit::arrow_geometry(*from, *to, style.width);
-            line(out, &[*from, geometry.shaft_end], false, style.color, style.width);
+            line(
+                out,
+                &[*from, geometry.shaft_end],
+                false,
+                style.color,
+                style.width,
+            );
             // The head is a filled triangle from the same geometry the preview
             // and every other save draw — an arrow that changed shape on the
             // way into a file would be the one thing nobody would forgive.
@@ -491,7 +504,8 @@ fn element(out: &mut String, annot: &Annot) {
             // `at` is the top-left of the text box, as the preview and every
             // bake place it; an SVG `<text>` sits on its baseline, so it drops
             // by the same ascent.
-            let family = crate::vector::svg::bold_sans_family().unwrap_or_else(|| "sans-serif".into());
+            let family =
+                crate::vector::svg::bold_sans_family().unwrap_or_else(|| "sans-serif".into());
             out.push_str(&format!(
                 "\n  <text x=\"{}\" y=\"{}\" font-family=\"{}\" font-size=\"{}\" font-weight=\"bold\" fill=\"{}\"{} xml:space=\"preserve\">{}</text>",
                 num(at.x),
@@ -582,7 +596,8 @@ fn typed_signature(out: &mut String, text: &str, rect: Rect, angle: f32, color: 
         return;
     };
     let mut png = std::io::Cursor::new(Vec::new());
-    if let Err(e) = image::DynamicImage::ImageRgba8(buffer).write_to(&mut png, image::ImageFormat::Png)
+    if let Err(e) =
+        image::DynamicImage::ImageRgba8(buffer).write_to(&mut png, image::ImageFormat::Png)
     {
         log::warn!("svg save: signature png: {e}");
         return;
@@ -744,7 +759,10 @@ pub fn export_image(
 
     let doc = crate::vector::svg::SvgDoc::open(source)?;
     let view_box = doc.view_box();
-    let region = edit.crop.map(|c| c.clamped_to(view_box)).unwrap_or(view_box);
+    let region = edit
+        .crop
+        .map(|c| c.clamped_to(view_box))
+        .unwrap_or(view_box);
     let k = scale.clamp(1, 16) as f32;
     let w = ((region.width() * k).round() as u32).max(1);
     let h = ((region.height() * k).round() as u32).max(1);
@@ -796,8 +814,8 @@ pub fn export_image(
 mod tests {
     use super::*;
     use crate::edit::{Annot, Style};
-    use std::path::PathBuf;
     use crate::vector::VectorDoc;
+    use std::path::PathBuf;
 
     const DOC: &str = r##"<?xml version="1.0"?>
 <svg xmlns="http://www.w3.org/2000/svg" width="200" height="100" viewBox="0 0 200 100">
@@ -864,7 +882,10 @@ mod tests {
         assert_eq!(splice(EMPTY, &EditDoc::default()).expect("splice"), EMPTY);
 
         let out = splice(EMPTY, &doc_with(vec![arrow().op])).expect("splice");
-        assert!(!out.contains("/>\n<g"), "the root is no longer self-closing");
+        assert!(
+            !out.contains("/>\n<g"),
+            "the root is no longer self-closing"
+        );
         assert!(out.contains(&format!("<g id=\"{GROUP_ID}\">")), "{out}");
         assert!(out.trim_end().ends_with("</svg>"), "{out}");
         // And what comes out is a document a renderer accepts.
@@ -872,7 +893,12 @@ mod tests {
 
         // The same with a crop, which rewrites the root tag on the way past.
         let edit = EditDoc {
-            crop: Some(Rect { x0: 0.0, y0: 0.0, x1: 100.0, y1: 50.0 }),
+            crop: Some(Rect {
+                x0: 0.0,
+                y0: 0.0,
+                x1: 100.0,
+                y1: 50.0,
+            }),
             ..doc_with(vec![arrow().op])
         };
         let out = splice(EMPTY, &edit).expect("splice");
@@ -888,7 +914,10 @@ mod tests {
         let out = splice(DOC, &doc_with(vec![arrow().op])).expect("splice");
         // Every line of the original is still in the file, in order.
         let original_body = DOC.trim_end().trim_end_matches("</svg>");
-        assert!(out.starts_with(original_body), "the original text was not kept:\n{out}");
+        assert!(
+            out.starts_with(original_body),
+            "the original text was not kept:\n{out}"
+        );
         assert!(out.trim_end().ends_with("</svg>"), "{out}");
         assert_eq!(out.matches(GROUP_ID).count(), 1);
         assert!(out.contains("<path"), "{out}");
@@ -899,7 +928,12 @@ mod tests {
         let cropped = splice(
             &out,
             &EditDoc {
-                crop: Some(Rect { x0: 0.0, y0: 0.0, x1: 100.0, y1: 50.0 }),
+                crop: Some(Rect {
+                    x0: 0.0,
+                    y0: 0.0,
+                    x1: 100.0,
+                    y1: 50.0,
+                }),
                 ..Default::default()
             },
         )
@@ -928,7 +962,10 @@ mod tests {
         // A save with nothing in it leaves the group alone: the session never
         // read those marks, so it is in no position to delete them.
         let empty = splice(&twice, &EditDoc::default()).expect("empty splice");
-        assert_eq!(empty, twice, "an empty save must not strip an existing group");
+        assert_eq!(
+            empty, twice,
+            "an empty save must not strip an existing group"
+        );
     }
 
     /// A crop is a viewBox, and the drawing keeps its scale — the width and
@@ -949,9 +986,20 @@ mod tests {
         assert!(out.contains("width=\"100\""), "{out}");
         assert!(out.contains("height=\"50\""), "{out}");
         // The body is untouched: a crop moves the window, never the art.
-        assert!(out.contains("<rect x=\"10\" y=\"10\" width=\"40\" height=\"20\""), "{out}");
+        assert!(
+            out.contains("<rect x=\"10\" y=\"10\" width=\"40\" height=\"20\""),
+            "{out}"
+        );
         let root = root(&out).expect("root");
-        assert_eq!(root.view_box, Rect { x0: 50.0, y0: 25.0, x1: 150.0, y1: 75.0 });
+        assert_eq!(
+            root.view_box,
+            Rect {
+                x0: 50.0,
+                y0: 25.0,
+                x1: 150.0,
+                y1: 75.0
+            }
+        );
     }
 
     /// A file with no `viewBox` is measured by its width and height, and a
@@ -964,7 +1012,12 @@ mod tests {
         let out = splice(
             text,
             &EditDoc {
-                crop: Some(Rect { x0: 0.0, y0: 0.0, x1: 40.0, y1: 20.0 }),
+                crop: Some(Rect {
+                    x0: 0.0,
+                    y0: 0.0,
+                    x1: 40.0,
+                    y1: 20.0,
+                }),
                 ..Default::default()
             },
         )
@@ -979,7 +1032,12 @@ mod tests {
     fn the_saved_marks_render_where_they_were_drawn() {
         let ops = vec![
             AnnotOp::Rect {
-                rect: Rect { x0: 100.0, y0: 20.0, x1: 180.0, y1: 80.0 },
+                rect: Rect {
+                    x0: 100.0,
+                    y0: 20.0,
+                    x1: 180.0,
+                    y1: 80.0,
+                },
                 style: style(),
                 angle: 0.0,
             },
@@ -989,7 +1047,10 @@ mod tests {
         let map = render(&out, 200, 100);
         // The box's own top edge, in the palette's red.
         let on_edge = pixel(&map, 140, 20);
-        assert!(on_edge[0] > 180 && on_edge[1] < 120, "no red on the box edge: {on_edge:?}");
+        assert!(
+            on_edge[0] > 180 && on_edge[1] < 120,
+            "no red on the box edge: {on_edge:?}"
+        );
         // And the white the box encloses is still white.
         assert_eq!(pixel(&map, 140, 50), [255, 255, 255, 255]);
     }
@@ -1002,7 +1063,12 @@ mod tests {
             DOC,
             &doc_with(vec![AnnotOp::Highlight {
                 // Over the black block at (10,10)-(50,30), and past it.
-                rect: Rect { x0: 5.0, y0: 5.0, x1: 90.0, y1: 40.0 },
+                rect: Rect {
+                    x0: 5.0,
+                    y0: 5.0,
+                    x1: 90.0,
+                    y1: 40.0,
+                },
                 color: [242, 207, 59, 255],
                 angle: 0.0,
             }]),
@@ -1048,13 +1114,22 @@ mod tests {
     fn a_typed_signature_travels_as_a_picture_and_a_drawn_one_as_paths() {
         let drawn = crate::signature::Signature::drawn(
             "hand",
-            &[vec![Point::new(0.0, 10.0), Point::new(30.0, 0.0), Point::new(60.0, 10.0)]],
+            &[vec![
+                Point::new(0.0, 10.0),
+                Point::new(30.0, 0.0),
+                Point::new(60.0, 10.0),
+            ]],
         )
         .expect("drawn");
         let out = splice(
             DOC,
             &doc_with(vec![AnnotOp::Signature {
-                rect: Rect { x0: 10.0, y0: 60.0, x1: 90.0, y1: 90.0 },
+                rect: Rect {
+                    x0: 10.0,
+                    y0: 60.0,
+                    x1: 90.0,
+                    y1: 90.0,
+                },
                 angle: 0.0,
                 ink: drawn.ink.clone(),
                 color: [22, 22, 22, 255],
@@ -1062,7 +1137,10 @@ mod tests {
         )
         .expect("splice");
         assert!(out.contains("<path"), "{out}");
-        assert!(!out.contains("data:image"), "a drawn signature is not a picture");
+        assert!(
+            !out.contains("data:image"),
+            "a drawn signature is not a picture"
+        );
 
         let Some(typed) = crate::signature::Signature::typed("Brian") else {
             eprintln!("skipping: the hand font did not load");
@@ -1071,7 +1149,12 @@ mod tests {
         let out = splice(
             DOC,
             &doc_with(vec![AnnotOp::Signature {
-                rect: Rect { x0: 10.0, y0: 60.0, x1: 90.0, y1: 90.0 },
+                rect: Rect {
+                    x0: 10.0,
+                    y0: 60.0,
+                    x1: 90.0,
+                    y1: 90.0,
+                },
                 angle: 0.0,
                 ink: typed.ink,
                 color: [22, 22, 22, 255],
@@ -1079,7 +1162,10 @@ mod tests {
         )
         .expect("splice");
         assert!(out.contains("<image"), "{out}");
-        assert!(out.contains("href=\"data:image/png;base64,iVBOR"), "not a png data uri");
+        assert!(
+            out.contains("href=\"data:image/png;base64,iVBOR"),
+            "not a png data uri"
+        );
         let map = render(&out, 200, 100);
         assert!(
             map.pixels().iter().any(|p| p.red() < 100 && p.alpha() > 0),
@@ -1150,7 +1236,10 @@ mod tests {
             let i = ((y * 640 + x) * 4) as usize;
             page.rgba[i] > 180 && page.rgba[i + 1] < 120
         };
-        assert!((398..=422).any(|y| red(300, y)), "the arrow is not on the page");
+        assert!(
+            (398..=422).any(|y| red(300, y)),
+            "the arrow is not on the page"
+        );
         assert!(!red(300, 200), "there is red where nothing was drawn");
     }
 
@@ -1164,14 +1253,27 @@ mod tests {
         let dest = dir.path().join("d.png");
         let edit = EditDoc {
             annots: vec![Annot::always(AnnotOp::Rect {
-                rect: Rect { x0: 100.0, y0: 20.0, x1: 180.0, y1: 80.0 },
+                rect: Rect {
+                    x0: 100.0,
+                    y0: 20.0,
+                    x1: 180.0,
+                    y1: 80.0,
+                },
                 style: style(),
                 angle: 0.0,
             })],
-            crop: Some(Rect { x0: 0.0, y0: 0.0, x1: 100.0, y1: 50.0 }),
+            crop: Some(Rect {
+                x0: 0.0,
+                y0: 0.0,
+                x1: 100.0,
+                y1: 50.0,
+            }),
             ..Default::default()
         };
-        export_image(&source, &edit, 2, crate::save::Format::Png, &dest, &|| false).expect("export");
+        export_image(&source, &edit, 2, crate::save::Format::Png, &dest, &|| {
+            false
+        })
+        .expect("export");
         let img = image::open(&dest).expect("open").to_rgba8();
         // The crop is 100×50 user units at 2× — and the annotation, which is
         // outside the crop, is clipped away with everything else outside it.
@@ -1181,14 +1283,17 @@ mod tests {
 
         // And uncropped at 1×, the mark is in the picture.
         let dest = dir.path().join("d-full.png");
-        let edit = EditDoc {
-            crop: None,
-            ..edit
-        };
-        export_image(&source, &edit, 1, crate::save::Format::Png, &dest, &|| false).expect("export");
+        let edit = EditDoc { crop: None, ..edit };
+        export_image(&source, &edit, 1, crate::save::Format::Png, &dest, &|| {
+            false
+        })
+        .expect("export");
         let img = image::open(&dest).expect("open").to_rgba8();
         assert_eq!(img.dimensions(), (200, 100));
         let p = img.get_pixel(140, 20).0;
-        assert!(p[0] > 180 && p[1] < 120, "the mark is not in the picture: {p:?}");
+        assert!(
+            p[0] > 180 && p[1] < 120,
+            "the mark is not in the picture: {p:?}"
+        );
     }
 }

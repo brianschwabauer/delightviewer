@@ -244,7 +244,9 @@ pub fn open(path: &Path, kind: DocKind) -> Result<Box<dyn VectorDoc>> {
         DocKind::Pdf => Ok(Box::new(pdf::PdfDoc::open(path)?)),
         DocKind::Svg => Ok(Box::new(svg::SvgDoc::open(path)?)),
         DocKind::Font => Ok(Box::new(font::FontDoc::open(path)?)),
-        other => Err(DocError::Unsupported(format!("{other:?} is not a vector document"))),
+        other => Err(DocError::Unsupported(format!(
+            "{other:?} is not a vector document"
+        ))),
     }
 }
 
@@ -263,7 +265,9 @@ mod tests {
     fn ink(img: &PageImage) -> f32 {
         let inked = img
             .rgba
-            .as_chunks::<4>().0.iter()
+            .as_chunks::<4>()
+            .0
+            .iter()
             .filter(|p| p[0] < 240 || p[1] < 240 || p[2] < 240)
             .count();
         inked as f32 / (img.width * img.height).max(1) as f32
@@ -292,7 +296,10 @@ mod tests {
         assert_eq!(doc.page_count(), 3);
 
         let page = doc.page_size(0).expect("page 0 size");
-        assert!(page.0 > 500.0 && page.1 > 700.0, "expected a letter page, got {page:?}");
+        assert!(
+            page.0 > 500.0 && page.1 > 700.0,
+            "expected a letter page, got {page:?}"
+        );
         assert_eq!(doc.page_size(0), doc.page_size(2), "the fixture is uniform");
         assert_eq!(doc.page_size(3), None, "there is no fourth page");
 
@@ -324,7 +331,10 @@ mod tests {
         assert_eq!(doc.page_count(), 1);
         assert_eq!(doc.page_size(1), None);
         let page = doc.page_size(0).expect("size");
-        assert!((page.0 - 640.0).abs() < 0.5 && (page.1 - 480.0).abs() < 0.5, "{page:?}");
+        assert!(
+            (page.0 - 640.0).abs() < 0.5 && (page.1 - 480.0).abs() < 0.5,
+            "{page:?}"
+        );
 
         let fit = (800.0, 600.0);
         let (w1, h1) = raster_size(page, fit, 1);

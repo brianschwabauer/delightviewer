@@ -95,7 +95,12 @@ pub fn kept_duration(duration_us: i64, trim: Option<Range>, cuts: &[Range]) -> i
 /// file it lands), or `None` when it falls in a cut or outside the trim. The
 /// timeline strip uses it, and so does anything that has to answer "where in
 /// the result am I?".
-pub fn source_to_output(duration_us: i64, trim: Option<Range>, cuts: &[Range], t: i64) -> Option<i64> {
+pub fn source_to_output(
+    duration_us: i64,
+    trim: Option<Range>,
+    cuts: &[Range],
+    t: i64,
+) -> Option<i64> {
     let mut acc = 0;
     for (a, b) in kept_segments(duration_us, trim, cuts) {
         if t < a {
@@ -271,9 +276,15 @@ mod tests {
 
     #[test]
     fn trim_narrows_and_clamps() {
-        assert_eq!(kept_segments(D, Some((500_000, 2_500_000)), &[]), vec![(500_000, 2_500_000)]);
+        assert_eq!(
+            kept_segments(D, Some((500_000, 2_500_000)), &[]),
+            vec![(500_000, 2_500_000)]
+        );
         // Out of order marks are the same trim.
-        assert_eq!(kept_segments(D, Some((2_500_000, 500_000)), &[]), vec![(500_000, 2_500_000)]);
+        assert_eq!(
+            kept_segments(D, Some((2_500_000, 500_000)), &[]),
+            vec![(500_000, 2_500_000)]
+        );
         // Past the ends, clamped rather than refused.
         assert_eq!(kept_segments(D, Some((-9, D + 9)), &[]), vec![(0, D)]);
         // Degenerate: in == out keeps nothing at all.
@@ -289,8 +300,14 @@ mod tests {
 
     #[test]
     fn a_cut_at_the_very_start_or_end_leaves_one_segment() {
-        assert_eq!(kept_segments(D, None, &[(0, 1_000_000)]), vec![(1_000_000, D)]);
-        assert_eq!(kept_segments(D, None, &[(2_000_000, D)]), vec![(0, 2_000_000)]);
+        assert_eq!(
+            kept_segments(D, None, &[(0, 1_000_000)]),
+            vec![(1_000_000, D)]
+        );
+        assert_eq!(
+            kept_segments(D, None, &[(2_000_000, D)]),
+            vec![(0, 2_000_000)]
+        );
         // And a cut covering everything leaves nothing.
         assert!(kept_segments(D, None, &[(0, D)]).is_empty());
     }
@@ -310,8 +327,14 @@ mod tests {
     #[test]
     fn a_cut_outside_the_trim_does_not_bite() {
         let trim = Some((1_000_000, 2_000_000));
-        assert_eq!(kept_segments(D, trim, &[(2_400_000, 2_800_000)]), vec![(1_000_000, 2_000_000)]);
-        assert_eq!(kept_segments(D, trim, &[(0, 500_000)]), vec![(1_000_000, 2_000_000)]);
+        assert_eq!(
+            kept_segments(D, trim, &[(2_400_000, 2_800_000)]),
+            vec![(1_000_000, 2_000_000)]
+        );
+        assert_eq!(
+            kept_segments(D, trim, &[(0, 500_000)]),
+            vec![(1_000_000, 2_000_000)]
+        );
     }
 
     #[test]
@@ -333,7 +356,11 @@ mod tests {
         let cuts = [(2_000_000, 2_200_000), (900_000, 1_000_000)];
         assert_eq!(
             kept_segments(D, trim, &cuts),
-            vec![(500_000, 900_000), (1_000_000, 2_000_000), (2_200_000, 2_500_000)]
+            vec![
+                (500_000, 900_000),
+                (1_000_000, 2_000_000),
+                (2_200_000, 2_500_000)
+            ]
         );
         assert_eq!(kept_duration(D, trim, &cuts), 400_000 + 1_000_000 + 300_000);
     }
@@ -348,7 +375,10 @@ mod tests {
         // After it: shifted back by the length of the hole.
         assert_eq!(source_to_output(D, None, &cuts, 2_500_000), Some(1_500_000));
         // Before the trim: nowhere.
-        assert_eq!(source_to_output(D, Some((1_000_000, 2_000_000)), &[], 0), None);
+        assert_eq!(
+            source_to_output(D, Some((1_000_000, 2_000_000)), &[], 0),
+            None
+        );
     }
 
     // ── Keyframe snapping ──────────────────────────────────────────────────

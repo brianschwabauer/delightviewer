@@ -168,12 +168,7 @@ impl ModelFacts {
     /// The bar's dimension field: three numbers and the unit, once.
     pub fn size_field(&self) -> String {
         let (x, y, z) = self.size_mm;
-        format!(
-            "{} × {} × {} mm",
-            round_mm(x),
-            round_mm(y),
-            round_mm(z)
-        )
+        format!("{} × {} × {} mm", round_mm(x), round_mm(y), round_mm(z))
     }
 
     /// "12 triangles" / "12 480 triangles" — a count with a thin space every
@@ -527,9 +522,7 @@ impl Meta {
             // instance. Both are true statements about what is on the page.
             match (f.weight_field(), f.variable) {
                 (Some(axis), _) => rows.push(("Variable".into(), axis)),
-                (None, true) => {
-                    rows.push(("Variable".into(), "default instance shown".into()))
-                }
+                (None, true) => rows.push(("Variable".into(), "default instance shown".into())),
                 (None, false) => {}
             }
         }
@@ -1058,9 +1051,13 @@ mod tests {
         assert_eq!(facts.volume_field().as_deref(), Some("8.0 cm³ · 9.9 g PLA"));
         assert!(facts.unit_assumed, "an STL does not say what unit it is in");
         let rows = meta.rows();
-        assert!(rows.iter().any(|(k, v)| k == "Dimensions (mm assumed)" && v.contains("20.0")));
+        assert!(rows
+            .iter()
+            .any(|(k, v)| k == "Dimensions (mm assumed)" && v.contains("20.0")));
         assert!(rows.iter().any(|(k, v)| k == "Triangles" && v == "12"));
-        assert!(rows.iter().any(|(k, v)| k == "Watertight" && v == "watertight"));
+        assert!(rows
+            .iter()
+            .any(|(k, v)| k == "Watertight" && v == "watertight"));
         assert!(rows.iter().any(|(k, v)| k == "Volume" && v == "8.00 cm³"));
         assert!(rows
             .iter()
@@ -1076,9 +1073,11 @@ mod tests {
 
         // An open shell has no inside, so there is no volume row and no
         // filament row — and nothing saying "unknown" either.
-        let quad = crate::model::parse_stl(&crate::model::tests::binary_stl(&[
-            [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0]],
-        ]))
+        let quad = crate::model::parse_stl(&crate::model::tests::binary_stl(&[[
+            [0.0, 0.0, 0.0],
+            [10.0, 0.0, 0.0],
+            [10.0, 10.0, 0.0],
+        ]]))
         .expect("stl");
         let mut meta = Meta::default();
         meta = meta.with_model(quad.stats());
@@ -1117,7 +1116,10 @@ mod tests {
             assert_eq!(sniff(head, Path::new(name)), Family::Gcode, "{name}");
         }
         assert_eq!(
-            sniff(b"Groceries: milk\nGo to the shop\n", Path::new("list.gcode")),
+            sniff(
+                b"Groceries: milk\nGo to the shop\n",
+                Path::new("list.gcode")
+            ),
             Family::Unknown
         );
     }

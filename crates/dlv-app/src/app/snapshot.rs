@@ -122,10 +122,9 @@ impl Driver {
     }
 
     fn max_side(&self) -> usize {
-        self.app
-            .headless
-            .as_ref()
-            .map_or(2048, |g| g.device.limits().max_texture_dimension_2d as usize)
+        self.app.headless.as_ref().map_or(2048, |g| {
+            g.device.limits().max_texture_dimension_2d as usize
+        })
     }
 
     /// One frame, as `App::redraw` runs it: the workers drained first.
@@ -565,8 +564,7 @@ fn env_path(name: &str) -> PathBuf {
 #[ignore = "a dev tool: writes screenshots; see the module's docs"]
 fn snapshot() {
     let out = env_path("DLV_SNAPSHOT_DIR");
-    let script =
-        std::fs::read_to_string(env_path("DLV_SNAPSHOT_SCRIPT")).expect("read the script");
+    let script = std::fs::read_to_string(env_path("DLV_SNAPSHOT_SCRIPT")).expect("read the script");
     let file = env_path("DLV_SNAPSHOT_FILE");
     std::fs::create_dir_all(&out).expect("make the shots folder");
     let file: &Path = &file;

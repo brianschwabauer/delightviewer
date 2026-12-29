@@ -366,7 +366,10 @@ fn chip_cells(r: Rect, wide: bool) -> [Rect; 8] {
     std::array::from_fn(|i| {
         let (col, line) = (i % per_row, i / per_row);
         Rect::from_min_size(
-            Pos2::new(r.min.x + col as f32 * w, r.min.y + CHIPS_PAD + line as f32 * CHIP_CELL),
+            Pos2::new(
+                r.min.x + col as f32 * w,
+                r.min.y + CHIPS_PAD + line as f32 * CHIP_CELL,
+            ),
             Vec2::new(w, CHIP_CELL),
         )
     })
@@ -740,8 +743,14 @@ enum Capture {
     /// A press on a button, which acts on a release over the same one.
     Button(Hot),
     Header(Lift),
-    Grip { press: Pos2, rect: Rect },
-    Edge { press_x: f32, width: f32 },
+    Grip {
+        press: Pos2,
+        rect: Rect,
+    },
+    Edge {
+        press_x: f32,
+        width: f32,
+    },
     /// Swallowed: an Alt-reset, a press on the panel's ground, a move
     /// cancelled with the button still down.
     Body,
@@ -1034,8 +1043,13 @@ impl Panel {
         };
         // Moved out of its dock by a narrow window, the header is not a
         // handle: there is nowhere in a window that narrow to move it to.
-        let hot = hit(&g, &list, &show, self.scroll, pos)
-            .map(|h| if moved && h == Hot::Header { Hot::Body } else { h });
+        let hot = hit(&g, &list, &show, self.scroll, pos).map(|h| {
+            if moved && h == Hot::Header {
+                Hot::Body
+            } else {
+                h
+            }
+        });
         self.hot = hot;
         let Some(hot) = hot else {
             if p.pressed {
@@ -1148,7 +1162,8 @@ impl Panel {
                 // Off the window the pointer has no position; the knob stays
                 // where the last one put it.
                 let s = self.slider(state.media, row);
-                if let (Some(pos), Some(rg), Some(s)) = (pos, row_geom(g, list, self.scroll, row), s)
+                if let (Some(pos), Some(rg), Some(s)) =
+                    (pos, row_geom(g, list, self.scroll, row), s)
                 {
                     let w = rg.track.width();
                     let f = map.at(pos.x, w, p.shift);
@@ -1221,7 +1236,8 @@ impl Panel {
                 if !up {
                     self.capture = Some(capture);
                 } else if over == Some(Hot::Compare) {
-                    self.compare.release(Holder::Button, p.time, Look::of(&state.doc));
+                    self.compare
+                        .release(Holder::Button, p.time, Look::of(&state.doc));
                 } else {
                     self.compare.drop_hold(Holder::Button);
                 }
@@ -1289,8 +1305,12 @@ impl Panel {
             Capture::Grip { press, rect } => {
                 if let Some(pos) = pos {
                     let want = rect.size() + (pos - press);
-                    let w = want.x.clamp(*layout::FLOAT_WIDTH.start(), *layout::FLOAT_WIDTH.end());
-                    let h = want.y.clamp(*layout::FLOAT_HEIGHT.start(), *layout::FLOAT_HEIGHT.end());
+                    let w = want
+                        .x
+                        .clamp(*layout::FLOAT_WIDTH.start(), *layout::FLOAT_WIDTH.end());
+                    let h = want
+                        .y
+                        .clamp(*layout::FLOAT_HEIGHT.start(), *layout::FLOAT_HEIGHT.end());
                     // Pulled past its content, the window goes back to
                     // fitting it — so a section unfolded later grows it.
                     let h = if h >= fit - 0.5 { layout::FLOAT_FIT } else { h };
@@ -1642,8 +1662,10 @@ impl Panel {
         if t.selected {
             return;
         }
-        let (Some(v), Some(s)) = (slider::parse_typed(&t.buffer), self.slider(state.media, t.row))
-        else {
+        let (Some(v), Some(s)) = (
+            slider::parse_typed(&t.buffer),
+            self.slider(state.media, t.row),
+        ) else {
             return;
         };
         let v = match &self.source.raw {
@@ -1668,7 +1690,13 @@ impl Panel {
     /// A still graded from a RAW's sensor data (`Source::raw`) is a develop
     /// rather than a grade over a finished picture — and the header says
     /// which one is in hand.
-    pub fn draw(&mut self, ctx: &egui::Context, painter: &Painter, window: Rect, state: &EditState) {
+    pub fn draw(
+        &mut self,
+        ctx: &egui::Context,
+        painter: &Painter,
+        window: Rect,
+        state: &EditState,
+    ) {
         let developed = self.source.raw.is_some();
         let Some((layout, moved)) = self.shown_layout(window) else {
             return;
@@ -1734,8 +1762,15 @@ impl Panel {
             );
         }
         if let Some(grip) = g.grip {
-            tooltip::target(ctx, "grade-grip", grip, "resize", Shortcut::Text("drag".into()));
-            let hot = self.hot == Some(Hot::Grip) || matches!(self.capture, Some(Capture::Grip { .. }));
+            tooltip::target(
+                ctx,
+                "grade-grip",
+                grip,
+                "resize",
+                Shortcut::Text("drag".into()),
+            );
+            let hot =
+                self.hot == Some(Hot::Grip) || matches!(self.capture, Some(Capture::Grip { .. }));
             let ink = if hot { TEXT_DIM } else { slider::TEXT_FAINT };
             let c = grip.max - Vec2::splat(4.0);
             for k in [4.0, 8.0] {
@@ -1746,7 +1781,8 @@ impl Panel {
             }
         }
         if let (Some(edge), Some(side)) = (g.edge, g.docked) {
-            let on = self.hot == Some(Hot::Edge) || matches!(self.capture, Some(Capture::Edge { .. }));
+            let on =
+                self.hot == Some(Hot::Edge) || matches!(self.capture, Some(Capture::Edge { .. }));
             let h = slider::hover_amount(ctx, Id::new("dlv-grade-edge"), on);
             if h > 0.0 {
                 let x = match side {
@@ -1921,7 +1957,9 @@ impl Panel {
                 continue;
             }
             match p.item {
-                Item::Custom(id) => self.paint_custom(ctx, id, &clip, histogram_rect(g, p, self.scroll)),
+                Item::Custom(id) => {
+                    self.paint_custom(ctx, id, &clip, histogram_rect(g, p, self.scroll))
+                }
                 Item::Chips => self.paint_chips(ctx, &clip, r, state),
                 Item::Head(si) => {
                     let section = &SECTIONS[si];
@@ -1972,14 +2010,17 @@ impl Panel {
                     };
                     let rg = slider::geometry(r);
                     let id = Id::new(("dlv-grade-row", row));
-                    let held = matches!(self.capture, Some(Capture::Slider { row: r, .. }) if r == row);
+                    let held =
+                        matches!(self.capture, Some(Capture::Slider { row: r, .. }) if r == row);
                     let typing = self
                         .typing
                         .as_ref()
                         .filter(|t| t.row == row)
                         .map(|t| t.buffer.as_str());
                     let stretch = match self.capture {
-                        Some(Capture::Slider { row: r, stretch, .. }) if r == row => stretch,
+                        Some(Capture::Slider {
+                            row: r, stretch, ..
+                        }) if r == row => stretch,
                         _ => self
                             .spring
                             .filter(|(r, _)| *r == row)
@@ -2042,8 +2083,17 @@ impl Panel {
                 true => "hide the clipping warnings",
                 false => "show the clipping warnings",
             };
-            tooltip::target(ctx, "histogram", rect.intersect(clip), label, Command::ToggleClipping);
-            for (high, r) in [false, true].into_iter().zip(super::histogram::corner_targets(rect)) {
+            tooltip::target(
+                ctx,
+                "histogram",
+                rect.intersect(clip),
+                label,
+                Command::ToggleClipping,
+            );
+            for (high, r) in [false, true]
+                .into_iter()
+                .zip(super::histogram::corner_targets(rect))
+            {
                 tooltip::target(
                     ctx,
                     ("histogram-corner", high),
@@ -2120,7 +2170,8 @@ impl Panel {
         painter.rect_filled(
             wash,
             BUTTON_RADIUS,
-            fill.lerp_to_gamma(HOVER, h * 0.6).lerp_to_gamma(PRESSED, pr),
+            fill.lerp_to_gamma(HOVER, h * 0.6)
+                .lerp_to_gamma(PRESSED, pr),
         );
         super::hover::ripple_in(ctx, painter, id, held, wash, BUTTON_RADIUS);
         let ink = if armed {
@@ -2173,8 +2224,12 @@ impl Panel {
             eased_strip(&painter, zone, side, ACCENT, if here { 0.5 } else { 0.18 });
             if here {
                 let edge = match side {
-                    Side::Left => Rect::from_min_max(zone.min, Pos2::new(zone.min.x + 3.0, zone.max.y)),
-                    Side::Right => Rect::from_min_max(Pos2::new(zone.max.x - 3.0, zone.min.y), zone.max),
+                    Side::Left => {
+                        Rect::from_min_max(zone.min, Pos2::new(zone.min.x + 3.0, zone.max.y))
+                    }
+                    Side::Right => {
+                        Rect::from_min_max(Pos2::new(zone.max.x - 3.0, zone.min.y), zone.max)
+                    }
                 };
                 painter.rect_filled(edge, 1.5, ACCENT);
             }
@@ -2241,7 +2296,12 @@ pub fn draw_compare_pill(painter: &Painter, stage: Rect, label: String) {
         size,
     );
     painter.rect_filled(pill, H / 2.0, CARD_BG);
-    painter.rect_stroke(pill, H / 2.0, Stroke::new(1.0, CARD_EDGE), StrokeKind::Inside);
+    painter.rect_stroke(
+        pill,
+        H / 2.0,
+        Stroke::new(1.0, CARD_EDGE),
+        StrokeKind::Inside,
+    );
     painter.galley(pill.center() - galley.size() / 2.0, galley, TEXT);
 }
 
@@ -2420,7 +2480,10 @@ fn compare_glyph(painter: &Painter, c: Pos2, ink: Color32) {
         ink,
     );
     painter.rect_stroke(square, 1.5, stroke, StrokeKind::Middle);
-    painter.line_segment([Pos2::new(c.x, square.min.y), Pos2::new(c.x, square.max.y)], stroke);
+    painter.line_segment(
+        [Pos2::new(c.x, square.min.y), Pos2::new(c.x, square.max.y)],
+        stroke,
+    );
 }
 
 /// Close's mark: an ×, at the reset mark's size and weight.
@@ -2624,7 +2687,10 @@ mod tests {
     }
 
     fn row_of(label: &str) -> usize {
-        SLIDERS.iter().position(|s| s.label == label).expect("a slider")
+        SLIDERS
+            .iter()
+            .position(|s| s.label == label)
+            .expect("a slider")
     }
 
     /// The sliders the keys walk, the chips left out.
@@ -2680,7 +2746,9 @@ mod tests {
             assert_eq!(heads(media), ["light", "colour"], "{media:?}");
             let list = items(&show(media), &d);
             assert!(
-                !list.iter().any(|p| matches!(p.item, Item::Custom(_) | Item::Chips)),
+                !list
+                    .iter()
+                    .any(|p| matches!(p.item, Item::Custom(_) | Item::Chips)),
                 "{media:?}: no histogram, no chips"
             );
         }
@@ -2692,8 +2760,20 @@ mod tests {
         assert_eq!(
             names,
             [
-                "exposure", "contrast", "highlights", "shadows", "temperature", "tint", "vibrance",
-                "saturation", "hue", "saturation", "luminance", "sharpen", "noise", "pop",
+                "exposure",
+                "contrast",
+                "highlights",
+                "shadows",
+                "temperature",
+                "tint",
+                "vibrance",
+                "saturation",
+                "hue",
+                "saturation",
+                "luminance",
+                "sharpen",
+                "noise",
+                "pop",
                 "vignette"
             ]
         );
@@ -2707,7 +2787,10 @@ mod tests {
         let list = items(&show(Media::Still), &Layout::default());
         assert_eq!(list[0].item, Item::Custom("histogram"));
         assert!((list[0].h - HISTOGRAM_BLOCK).abs() < 1e-3);
-        assert_eq!(heads(Media::Still), ["light", "colour", "colour mixer", "detail", "effects"]);
+        assert_eq!(
+            heads(Media::Still),
+            ["light", "colour", "colour mixer", "detail", "effects"]
+        );
         let mixer = list
             .iter()
             .position(|p| p.item == Item::Head(2))
@@ -2770,7 +2853,9 @@ mod tests {
         let (g, list) = laid_out(&p, &s, window());
         let chips = find(&list, Item::Chips);
         let cells = chip_cells(item_rect(&g, &chips, p.scroll), p.wide);
-        assert!(cells.iter().all(|c| c.width() >= CHIP_CELL - 1e-3 && c.height() >= CHIP_CELL));
+        assert!(cells
+            .iter()
+            .all(|c| c.width() >= CHIP_CELL - 1e-3 && c.height() >= CHIP_CELL));
         s.grade_row = grade::mix_row(0, 1);
         let blue = cells[5].center();
         p.pointer(window(), &mut s, &press(blue));
@@ -2807,7 +2892,9 @@ mod tests {
         let chips = find(&list, Item::Chips);
         assert!((chips.h - chips_height(false)).abs() < 1e-3);
         let cells = chip_cells(item_rect(&g, &chips, 0.0), false);
-        assert!(cells.iter().all(|c| c.width() >= CHIP_CELL && c.height() >= CHIP_CELL));
+        assert!(cells
+            .iter()
+            .all(|c| c.width() >= CHIP_CELL && c.height() >= CHIP_CELL));
         assert!(cells[4].min.y > cells[3].min.y, "a second row");
     }
 
@@ -2852,7 +2939,10 @@ mod tests {
         p.pointer(window(), &mut s, &press(pipette));
         p.pointer(window(), &mut s, &at(pipette));
         assert!(p.take_requests().pick);
-        assert!(!p.layout_ref().is_collapsed("colour"), "the pipette is not the fold");
+        assert!(
+            !p.layout_ref().is_collapsed("colour"),
+            "the pipette is not the fold"
+        );
     }
 
     /// A RAW's temperature reads in Kelvin to the nearest 50; typed, a number
@@ -2868,7 +2958,11 @@ mod tests {
         let to_slider = |k: f32| (k - 5000.0) / 1000.0;
         assert!((typed_temperature(6000.0, Some(&to_slider)) - 1.0).abs() < 1e-9);
         assert!((typed_temperature(1000.0, Some(&to_slider)) + 4.0).abs() < 1e-9);
-        assert_eq!(typed_temperature(0.5, Some(&to_slider)), 0.5, "a slider value");
+        assert_eq!(
+            typed_temperature(0.5, Some(&to_slider)),
+            0.5,
+            "a slider value"
+        );
         assert_eq!(typed_temperature(-2.0, Some(&to_slider)), -2.0);
         assert_eq!(typed_temperature(6000.0, None), 6000.0, "not a RAW");
         // Not a RAW: the plain number, and a big one clamps.
@@ -2909,7 +3003,10 @@ mod tests {
         let Some(Capture::Slider { stretch, .. }) = p.capture else {
             panic!("the drag let go");
         };
-        assert!(stretch > 0.0 && stretch <= 24.0, "the rubber band: {stretch}");
+        assert!(
+            stretch > 0.0 && stretch <= 24.0,
+            "the rubber band: {stretch}"
+        );
         // Let go out there: the spring takes over and the drag is over.
         assert!(p.pointer(window(), &mut s, &at(far)).is_some());
         assert!(p.capture.is_none() && p.spring.is_some());
@@ -2918,7 +3015,10 @@ mod tests {
         assert_eq!(s.doc.grade.exposure, 0.0);
         assert!(!s.undo());
         // Over the picture now, the panel does not want the pointer.
-        assert_eq!(p.pointer(window(), &mut s, &at(Pos2::new(100.0, 100.0))), None);
+        assert_eq!(
+            p.pointer(window(), &mut s, &at(Pos2::new(100.0, 100.0))),
+            None
+        );
     }
 
     /// A drag that begins on the picture is the picture's, even across
@@ -2928,10 +3028,16 @@ mod tests {
         let mut p = panel();
         let mut s = still();
         let t = track(&p, &s, 0).track;
-        assert_eq!(p.pointer(window(), &mut s, &press(Pos2::new(100.0, 100.0))), None);
+        assert_eq!(
+            p.pointer(window(), &mut s, &press(Pos2::new(100.0, 100.0))),
+            None
+        );
         assert_eq!(p.pointer(window(), &mut s, &drag(t.center())), None);
         assert_eq!(s.doc.grade.exposure, 0.0);
-        assert_eq!(p.pointer(window(), &mut s, &at(t.center())), Some(CursorIcon::Grab));
+        assert_eq!(
+            p.pointer(window(), &mut s, &at(t.center())),
+            Some(CursorIcon::Grab)
+        );
     }
 
     #[test]
@@ -2946,7 +3052,11 @@ mod tests {
         };
         p.pointer(window(), &mut s, &fine);
         // Half the track is 3 stops; fine, it is a fifth of that.
-        assert!((s.doc.grade.exposure - 0.6).abs() < 1e-9, "{}", s.doc.grade.exposure);
+        assert!(
+            (s.doc.grade.exposure - 0.6).abs() < 1e-9,
+            "{}",
+            s.doc.grade.exposure
+        );
     }
 
     #[test]
@@ -3016,7 +3126,11 @@ mod tests {
         };
         assert!(p.pointer(short, &mut s, &wheel).is_some());
         let max = content_height(&list) - g.body.height();
-        assert!(max > 0.0 && (p.scroll - max).abs() < 1e-3, "{} / {max}", p.scroll);
+        assert!(
+            max > 0.0 && (p.scroll - max).abs() < 1e-3,
+            "{} / {max}",
+            p.scroll
+        );
         p.scroll = 0.0;
         let head = list
             .iter()
@@ -3027,7 +3141,11 @@ mod tests {
         p.pointer(short, &mut s, &press(head));
         p.pointer(short, &mut s, &at(head));
         assert!(p.layout_ref().is_collapsed("light"));
-        assert_eq!(s.grade_row, row_of("temperature"), "the focus left the fold");
+        assert_eq!(
+            s.grade_row,
+            row_of("temperature"),
+            "the focus left the fold"
+        );
         assert!(p.dirty);
     }
 
@@ -3083,9 +3201,15 @@ mod tests {
         p.cancel_drag();
         assert_eq!(p.layout_ref().place, before);
         assert!(!p.dragging());
-        assert!(p.pointer(window(), &mut s, &drag(Pos2::new(860.0, 300.0))).is_some());
+        assert!(p
+            .pointer(window(), &mut s, &drag(Pos2::new(860.0, 300.0)))
+            .is_some());
         p.pointer(window(), &mut s, &at(Pos2::new(860.0, 300.0)));
-        assert_eq!(p.layout_ref().place, before, "the release after Esc drops nothing");
+        assert_eq!(
+            p.layout_ref().place,
+            before,
+            "the release after Esc drops nothing"
+        );
     }
 
     /// A docked panel's edge resizes it within its range, and a
@@ -3125,7 +3249,11 @@ mod tests {
         let mut s = still();
         let t = track(&p, &s, row_of("exposure")).track;
         p.pointer(window(), &mut s, &press(t.center()));
-        p.pointer(window(), &mut s, &drag(t.center() + Vec2::new(t.width() / 4.0, 0.0)));
+        p.pointer(
+            window(),
+            &mut s,
+            &drag(t.center() + Vec2::new(t.width() / 4.0, 0.0)),
+        );
         let held = s.doc.grade.exposure;
         assert!((held - 1.5).abs() < 1e-9, "{held}");
         // A menu goes up over the drag, the button still down.
@@ -3135,7 +3263,10 @@ mod tests {
         assert_eq!(p.pointer(window(), &mut s, &drag(t.right_center())), None);
         assert_eq!(s.doc.grade.exposure, held);
         // …and the release over the panel is no release of anything.
-        assert_eq!(p.pointer(window(), &mut s, &at(t.right_center())), Some(CursorIcon::Grab));
+        assert_eq!(
+            p.pointer(window(), &mut s, &at(t.right_center())),
+            Some(CursorIcon::Grab)
+        );
         assert_eq!(s.doc.grade.exposure, held);
         // A press that starts on the panel now is its own.
         p.pointer(window(), &mut s, &press(t.right_center()));
@@ -3211,7 +3342,10 @@ mod tests {
         let tiny = Rect::from_min_size(Pos2::ZERO, Vec2::new(200.0, 600.0));
         assert!(!p.shown(tiny));
         assert_eq!(p.stage(tiny), tiny);
-        assert_eq!(p.pointer(tiny, &mut s, &press(Pos2::new(100.0, 100.0))), None);
+        assert_eq!(
+            p.pointer(tiny, &mut s, &press(Pos2::new(100.0, 100.0))),
+            None
+        );
     }
 
     #[test]
@@ -3324,7 +3458,11 @@ mod tests {
         p.focus_section(&mut s, 1);
         assert_eq!(p.stop(&s), Stop::Row(row_of("sharpen")));
         p.focus_section(&mut s, 5);
-        assert_eq!(p.stop(&s), Stop::Row(row_of("pop")), "the last section, no further");
+        assert_eq!(
+            p.stop(&s),
+            Stop::Row(row_of("pop")),
+            "the last section, no further"
+        );
         p.focus_section(&mut s, -1);
         assert_eq!(p.stop(&s), Stop::Row(row_of("sharpen")));
         p.focus_end(&mut s, true);
@@ -3354,7 +3492,11 @@ mod tests {
         p.begin_typing(&s);
         p.type_text("1");
         p.type_text(".5");
-        assert_eq!(p.typing.as_ref().map(|t| t.buffer.as_str()), Some("1.5"), "replaced");
+        assert_eq!(
+            p.typing.as_ref().map(|t| t.buffer.as_str()),
+            Some("1.5"),
+            "replaced"
+        );
         p.commit_typing(&mut s);
         assert_eq!(s.doc.grade.tint, 1.5);
         // Backspace on the selection clears it; Esc leaves the value alone.
@@ -3364,7 +3506,11 @@ mod tests {
         p.type_text("2");
         p.cancel_typing();
         assert_eq!(s.doc.grade.tint, 1.5);
-        assert_eq!(p.stop(&s), Stop::Row(row_of("tint")), "the focus is the row's");
+        assert_eq!(
+            p.stop(&s),
+            Stop::Row(row_of("tint")),
+            "the focus is the row's"
+        );
         // The chips have no number.
         p.chips_focused = true;
         p.begin_typing(&s);
@@ -3431,7 +3577,11 @@ mod tests {
         p.layout().toggle_collapsed("light");
         s.grade_row = row_of("sharpen");
         p.focus_section(&mut s, 1);
-        assert_eq!(p.stop(&s), Stop::Row(row_of("pop")), "into the folded last section");
+        assert_eq!(
+            p.stop(&s),
+            Stop::Row(row_of("pop")),
+            "into the folded last section"
+        );
         assert!(!p.layout_ref().is_collapsed("effects"), "unfolded");
         p.focus_section(&mut s, 1);
         assert_eq!(p.stop(&s), Stop::Row(row_of("vignette")));
@@ -3439,7 +3589,11 @@ mod tests {
         assert_eq!(p.stop(&s), Stop::Row(row_of("vignette")));
         s.grade_row = row_of("saturation");
         p.focus_section(&mut s, -1);
-        assert_eq!(p.stop(&s), Stop::Row(row_of("exposure")), "into the folded first section");
+        assert_eq!(
+            p.stop(&s),
+            Stop::Row(row_of("exposure")),
+            "into the folded first section"
+        );
         assert!(!p.layout_ref().is_collapsed("light"), "unfolded");
         p.focus_section(&mut s, -1);
         assert_eq!(p.stop(&s), Stop::Row(row_of("exposure")));
@@ -3581,7 +3735,10 @@ mod tests {
     #[test]
     fn the_compare_pill_names_the_way_back() {
         assert_eq!(compare_label(Before::Held, Some("\\")), "before");
-        assert_eq!(compare_label(Before::Latched, Some("\\")), "before · \\ to return");
+        assert_eq!(
+            compare_label(Before::Latched, Some("\\")),
+            "before · \\ to return"
+        );
         assert_eq!(compare_label(Before::Latched, None), "before");
     }
 }

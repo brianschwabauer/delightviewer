@@ -915,7 +915,9 @@ mod tests {
             // one flat value would pass every check above.
             let distinct = still
                 .rgba
-                .as_chunks::<4>().0.iter()
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .map(|p| (p[0], p[1], p[2]))
                 .collect::<std::collections::HashSet<_>>();
             assert!(distinct.len() > 8, "{name}: {} colours", distinct.len());
@@ -944,14 +946,21 @@ mod tests {
         assert_eq!(still.rgba.len(), w * h * 4);
         assert_eq!(still.orientation, Orientation::Normal);
 
-        let row: Vec<u8> = still.rgba[..w * 4].as_chunks::<4>().0.iter().map(|p| p[0]).collect();
+        let row: Vec<u8> = still.rgba[..w * 4]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| p[0])
+            .collect();
         // A Radiance file has no alpha plane, so the picture is opaque.
         assert!(still.rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
         // Gray in, gray out: the map scales all three channels by one factor.
         assert!(
             still
                 .rgba
-                .as_chunks::<4>().0.iter()
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .all(|p| p[0] == p[1] && p[1] == p[2]),
             "the map skewed a hue that was never coloured"
         );

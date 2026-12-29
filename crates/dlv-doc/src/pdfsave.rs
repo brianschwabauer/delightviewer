@@ -51,12 +51,11 @@
 use std::path::Path;
 
 use pdfium_render::prelude::{
-    PdfColor, PdfDocument, PdfPage, PdfPageObjectBlendMode, PdfPageObjectCommon,
-    PdfPageObjectsCommon, PdfPageObjectType, PdfPagePathObject, PdfPoints, PdfRect,
-    PdfRenderConfig, PdfiumError,
+    PdfColor, PdfDocument, PdfPage, PdfPageObjectBlendMode, PdfPageObjectCommon, PdfPageObjectType,
+    PdfPageObjectsCommon, PdfPagePathObject, PdfPoints, PdfRect, PdfRenderConfig, PdfiumError,
 };
 
-use crate::edit::{AnnotOp, Annot, Color, EditDoc, Point, Rect};
+use crate::edit::{Annot, AnnotOp, Color, EditDoc, Point, Rect};
 use crate::{DocError, Result};
 
 /// How many pixels per point the redaction patch is rendered at. Four times
@@ -922,7 +921,9 @@ fn stroke_path<'a>(
     if close {
         path.close_path().map_err(pdf_error)?;
     }
-    page.objects_mut().add_path_object(path).map_err(pdf_error)?;
+    page.objects_mut()
+        .add_path_object(path)
+        .map_err(pdf_error)?;
     Ok(())
 }
 
@@ -957,7 +958,9 @@ fn fill_path<'a>(
     if let Some(blend) = blend {
         path.set_blend_mode(blend).map_err(pdf_error)?;
     }
-    page.objects_mut().add_path_object(path).map_err(pdf_error)?;
+    page.objects_mut()
+        .add_path_object(path)
+        .map_err(pdf_error)?;
     Ok(())
 }
 
@@ -1018,7 +1021,9 @@ fn typed_signature<'a>(
             PdfPoints::new(region.bottom().value),
         )
         .map_err(pdf_error)?;
-    page.objects_mut().add_image_object(object).map_err(pdf_error)?;
+    page.objects_mut()
+        .add_image_object(object)
+        .map_err(pdf_error)?;
     Ok(())
 }
 
@@ -1207,10 +1212,19 @@ pub(crate) mod tests {
                 // objects and stays vector in the file (§6 M9).
                 Annot::paged(
                     AnnotOp::Signature {
-                        rect: Rect { x0: 340.0, y0: 700.0, x1: 500.0, y1: 750.0 },
+                        rect: Rect {
+                            x0: 340.0,
+                            y0: 700.0,
+                            x1: 500.0,
+                            y1: 750.0,
+                        },
                         angle: 0.0,
                         ink: crate::signature::Ink::Drawn(vec![
-                            vec![Point::new(0.0, 1.0), Point::new(0.5, 0.0), Point::new(1.0, 1.0)],
+                            vec![
+                                Point::new(0.0, 1.0),
+                                Point::new(0.5, 0.0),
+                                Point::new(1.0, 1.0),
+                            ],
                             vec![Point::new(0.0, 0.6), Point::new(1.0, 0.6)],
                         ]),
                         color: crate::edit::PALETTE[6].1,
@@ -1220,7 +1234,12 @@ pub(crate) mod tests {
                 // …and a **typed** one, which is an image object with alpha.
                 Annot::paged(
                     AnnotOp::Signature {
-                        rect: Rect { x0: 90.0, y0: 700.0, x1: 300.0, y1: 750.0 },
+                        rect: Rect {
+                            x0: 90.0,
+                            y0: 700.0,
+                            x1: 300.0,
+                            y1: 750.0,
+                        },
                         angle: 0.0,
                         ink: crate::signature::Ink::Typed {
                             text: "Brian Schwabauer".into(),
@@ -1259,13 +1278,7 @@ pub(crate) mod tests {
 
         // Page 3 (index 2) carries four marks; page 2 carries none at all.
         let counts_after: Vec<usize> = (0..3)
-            .map(|i| {
-                saved
-                    .pages()
-                    .get(i)
-                    .map(|p| p.objects().len())
-                    .unwrap_or(0)
-            })
+            .map(|i| saved.pages().get(i).map(|p| p.objects().len()).unwrap_or(0))
             .collect();
         assert_eq!(
             counts_after[1], counts_before[1],
@@ -1383,15 +1396,24 @@ pub(crate) mod tests {
                 .iter()
                 .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
                 .collect::<Vec<_>>(),
-            ["n-doc-3p-p1-v1.png", "n-doc-3p-p2-v1.png", "n-doc-3p-p3-v1.png"]
+            [
+                "n-doc-3p-p1-v1.png",
+                "n-doc-3p-p2-v1.png",
+                "n-doc-3p-p3-v1.png"
+            ]
         );
-        assert!(seen.first() == Some(&0.0) && seen.last() == Some(&1.0), "{seen:?}");
+        assert!(
+            seen.first() == Some(&0.0) && seen.last() == Some(&1.0),
+            "{seen:?}"
+        );
         // The crop is 515 × 762 pt, so at 150 dpi that is 1073 × 1588 px — the
         // CropBox is what is rendered, without this function knowing that
         // crops exist.
         let (cw, ch) = page_pixels((crop.width(), crop.height()), 150);
         for path in &dests {
-            let image = image::open(path).expect("open the exported page").to_rgba8();
+            let image = image::open(path)
+                .expect("open the exported page")
+                .to_rgba8();
             assert_eq!(image.dimensions(), (cw, ch), "{}", path.display());
         }
         // The signatures are really on page 3's picture, and the typed one is
@@ -1409,8 +1431,14 @@ pub(crate) mod tests {
                 .filter(|(x, y)| page3.get_pixel(*x, *y).0[0] < 128)
                 .count()
         };
-        assert!(dark_in(90.0, 700.0, 300.0, 750.0) > 50, "the typed signature is missing");
-        assert!(dark_in(340.0, 700.0, 500.0, 750.0) > 50, "the drawn signature is missing");
+        assert!(
+            dark_in(90.0, 700.0, 300.0, 750.0) > 50,
+            "the typed signature is missing"
+        );
+        assert!(
+            dark_in(340.0, 700.0, 500.0, 750.0) > 50,
+            "the drawn signature is missing"
+        );
         assert_eq!(
             dark_in(90.0, 760.0, 500.0, 790.0),
             0,
@@ -1438,7 +1466,12 @@ pub(crate) mod tests {
         let doc = EditDoc {
             annots: vec![Annot::paged(
                 AnnotOp::Pixelate {
-                    rect: Rect { x0: 60.0, y0: 66.0, x1: 340.0, y1: 110.0 },
+                    rect: Rect {
+                        x0: 60.0,
+                        y0: 66.0,
+                        x1: 340.0,
+                        y1: 110.0,
+                    },
                     block: 10.0,
                     angle: 0.0,
                 },
@@ -1484,7 +1517,12 @@ pub(crate) mod tests {
         let doc = EditDoc {
             annots: vec![Annot::paged(
                 AnnotOp::Pixelate {
-                    rect: Rect { x0: 50.0, y0: 50.0, x1: 410.0, y1: 130.0 },
+                    rect: Rect {
+                        x0: 50.0,
+                        y0: 50.0,
+                        x1: 410.0,
+                        y1: 130.0,
+                    },
                     block: 12.0,
                     angle: 0.0,
                 },
@@ -1522,8 +1560,15 @@ pub(crate) mod tests {
                 (f.len() > 4 && f[2] == "image").then(|| format!("{}x{}", f[3], f[4]))
             })
             .collect();
-        assert_eq!(sizes.len(), 1, "poppler found more than the one picture: {list}");
-        assert_ne!(sizes[0], "300x424", "the original scan is still in the file");
+        assert_eq!(
+            sizes.len(),
+            1,
+            "poppler found more than the one picture: {list}"
+        );
+        assert_ne!(
+            sizes[0], "300x424",
+            "the original scan is still in the file"
+        );
     }
 
     /// What a one-page saved file is made of: the type of every object on the
@@ -1584,7 +1629,9 @@ pub(crate) mod tests {
             .args(after)
             .output();
         match out {
-            Ok(out) if out.status.success() => Some(String::from_utf8_lossy(&out.stdout).into_owned()),
+            Ok(out) if out.status.success() => {
+                Some(String::from_utf8_lossy(&out.stdout).into_owned())
+            }
             Ok(out) => {
                 eprintln!("{tool}: {}", String::from_utf8_lossy(&out.stderr));
                 None
@@ -1654,7 +1701,10 @@ pub(crate) mod tests {
         ] {
             let (x, y) = frame.to_pdf(p);
             let back = frame.to_viewer(x, y);
-            assert!((back.x - p.x).abs() < 1e-4 && (back.y - p.y).abs() < 1e-4, "{back:?}");
+            assert!(
+                (back.x - p.x).abs() < 1e-4 && (back.y - p.y).abs() < 1e-4,
+                "{back:?}"
+            );
         }
 
         // A rectangle keeps its corners: the *top* of a y-down rect is the one
@@ -1714,11 +1764,16 @@ pub(crate) mod tests {
         let points = ellipse(r, 0.0);
         assert_eq!(points.len(), ELLIPSE_SEGMENTS);
         let b = crate::edit::bounds_of(&points);
-        assert!((b.x0 - 0.0).abs() < 0.5 && (b.x1 - 200.0).abs() < 0.5, "{b:?}");
-        assert!((b.y0 - 0.0).abs() < 0.5 && (b.y1 - 100.0).abs() < 0.5, "{b:?}");
+        assert!(
+            (b.x0 - 0.0).abs() < 0.5 && (b.x1 - 200.0).abs() < 0.5,
+            "{b:?}"
+        );
+        assert!(
+            (b.y0 - 0.0).abs() < 0.5 && (b.y1 - 100.0).abs() < 0.5,
+            "{b:?}"
+        );
         let turned = crate::edit::bounds_of(&ellipse(r, std::f32::consts::FRAC_PI_2));
         assert!((turned.center().x - b.center().x).abs() < 0.5);
         assert!(turned.height() > turned.width(), "{turned:?}");
     }
 }
-

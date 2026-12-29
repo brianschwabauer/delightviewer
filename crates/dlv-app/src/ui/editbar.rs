@@ -173,7 +173,6 @@ const SIG_REMOVE_W: f32 = SIG_REMOVE + ROW_PAD * 2.0;
 /// and on a first run the only row there is.
 pub const ADOPT_ROW: &str = "Adopt a new signature…";
 
-
 /// The keys a document has that are not *tools* — they do something once
 /// rather than arming the pointer, except for the grade, which is a mode like
 /// any other and lives with the tools.
@@ -1581,7 +1580,6 @@ pub fn draw(painter: &Painter, layout: &Layout, state: &EditState, hovers: &Hove
             hovers.ripple(painter, Hit::SaveAction(*item), *r, PLATE_ROUND);
         }
     }
-
 }
 
 /// What a control's tooltip says: its name, and the key that reaches it.
@@ -2916,7 +2914,12 @@ mod tests {
             let area = Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(875.0, 600.0));
             let layout = super::layout(area, &state, ui.painter());
             let mut hovers = Hovers::new();
-            hovers.tick(Some(Hit::Tool(Tool::Crop)), None, None, std::time::Instant::now());
+            hovers.tick(
+                Some(Hit::Tool(Tool::Crop)),
+                None,
+                None,
+                std::time::Instant::now(),
+            );
             draw(ui.painter(), &layout, &state, &hovers);
         });
     }

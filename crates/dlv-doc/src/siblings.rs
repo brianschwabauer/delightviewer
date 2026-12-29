@@ -434,7 +434,12 @@ mod tests {
     fn names(paths: &[PathBuf]) -> Vec<String> {
         paths
             .iter()
-            .map(|p| p.file_name().unwrap_or_default().to_string_lossy().into_owned())
+            .map(|p| {
+                p.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
+            })
             .collect()
     }
 
@@ -457,9 +462,24 @@ mod tests {
     #[test]
     fn the_cached_sort_key_orders_exactly_as_compare_names_does() {
         let names = [
-            "A.png", "a.png", "B.png", "b.png", "Ärger.png", "ärger.png", "Zebra.png", "zebra.png",
-            "İstanbul.png", "istanbul.png", "STRASSE.png", "STRAẞE.png", "straße.png", "img10.png",
-            "img9.png", "", "_.png", "0.png",
+            "A.png",
+            "a.png",
+            "B.png",
+            "b.png",
+            "Ärger.png",
+            "ärger.png",
+            "Zebra.png",
+            "zebra.png",
+            "İstanbul.png",
+            "istanbul.png",
+            "STRASSE.png",
+            "STRAẞE.png",
+            "straße.png",
+            "img10.png",
+            "img9.png",
+            "",
+            "_.png",
+            "0.png",
         ];
         for a in names {
             for b in names {
@@ -820,6 +840,9 @@ mod tests {
     }
 
     fn file_name(p: &Path) -> String {
-        p.file_name().unwrap_or_default().to_string_lossy().into_owned()
+        p.file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
     }
 }

@@ -70,7 +70,10 @@ fn parse() -> Result<Args, String> {
             continue;
         }
         if name == "crop" || name == "box" {
-            let parts: Vec<f32> = value.split(',').filter_map(|p| p.trim().parse().ok()).collect();
+            let parts: Vec<f32> = value
+                .split(',')
+                .filter_map(|p| p.trim().parse().ok())
+                .collect();
             let rect = <[f32; 4]>::try_from(parts)
                 .map_err(|_| format!("--{name}: four fractions x0,y0,x1,y1: {value}"))?;
             match name {
@@ -195,7 +198,8 @@ fn run(args: Args) -> Result<(), String> {
                 rect: place(r),
                 style: dlv_doc::edit::Style {
                     color: dlv_doc::edit::PALETTE[0].1,
-                    width: dlv_doc::edit::StrokeSize::default().width_for(frame.width(), frame.height()),
+                    width: dlv_doc::edit::StrokeSize::default()
+                        .width_for(frame.width(), frame.height()),
                 },
                 angle: 0.0,
             }

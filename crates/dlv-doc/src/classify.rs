@@ -274,7 +274,9 @@ pub fn sniff(head: &[u8], path: &Path) -> Family {
 const JXL_CODESTREAM: &[u8] = &[0xff, 0x0a];
 /// The ISO-BMFF spelling: a 12-byte `JXL ` signature box, which is the whole
 /// of the file's first box and therefore a full-length magic number.
-const JXL_CONTAINER: &[u8] = &[0, 0, 0, 0x0c, b'J', b'X', b'L', b' ', 0x0d, 0x0a, 0x87, 0x0a];
+const JXL_CONTAINER: &[u8] = &[
+    0, 0, 0, 0x0c, b'J', b'X', b'L', b' ', 0x0d, 0x0a, 0x87, 0x0a,
+];
 /// OpenEXR: `v/1` and a version byte.
 const EXR_MAGIC: &[u8] = &[0x76, 0x2f, 0x31, 0x01];
 
@@ -390,8 +392,13 @@ fn bmff_brands(head: &[u8]) -> Option<impl Iterator<Item = &[u8]>> {
     let size = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
     let end = size.clamp(16, head.len());
     Some(
-        std::iter::once(&head[8..12])
-            .chain(head[16..end].as_chunks::<4>().0.iter().map(|b| b.as_slice())),
+        std::iter::once(&head[8..12]).chain(
+            head[16..end]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| b.as_slice()),
+        ),
     )
 }
 
@@ -637,8 +644,8 @@ mod tests {
     /// is deliberately not one of ours.
     #[test]
     fn a_font_is_decided_from_its_first_four_bytes() {
-        let caveat = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("assets/fonts/caveat/Caveat.ttf");
+        let caveat =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/fonts/caveat/Caveat.ttf");
         assert_eq!(classify(&caveat).expect("classify"), DocKind::Font);
         assert_eq!(crate::meta::sniff_path(&caveat), Family::Font);
 
@@ -659,7 +666,10 @@ mod tests {
         // Both spellings of jxl. Only the bare codestream is a real file here;
         // the container is twelve bytes of signature box and nothing else,
         // which is exactly what the sniffer is allowed to see.
-        assert_eq!(sniff(&[0xff, 0x0a, 0x00, 0x00], Path::new("a.jxl")), Family::Jxl);
+        assert_eq!(
+            sniff(&[0xff, 0x0a, 0x00, 0x00], Path::new("a.jxl")),
+            Family::Jxl
+        );
         assert_eq!(sniff(JXL_CONTAINER, Path::new("a.jxl")), Family::Jxl);
         assert_eq!(sniff(EXR_MAGIC, Path::new("a.exr")), Family::Exr);
         assert_eq!(sniff(b"#?RADIANCE\n", Path::new("a.hdr")), Family::Hdr);
@@ -689,8 +699,14 @@ mod tests {
         // Self-naming families, under a deliberately wrong extension.
         assert_eq!(named(b"FUJIFILMCCD-RAW0201", "shot.tif"), Family::Raw);
         assert_eq!(named(b"IIRO\x08\x00\x00\x00", "shot.tif"), Family::Raw);
-        assert_eq!(named(b"II\x55\x00\x18\x00\x00\x00", "shot.tif"), Family::Raw);
-        assert_eq!(named(b"II\x2a\x00\x10\x00\x00\x00CR\x02\x00", "shot.tif"), Family::Raw);
+        assert_eq!(
+            named(b"II\x55\x00\x18\x00\x00\x00", "shot.tif"),
+            Family::Raw
+        );
+        assert_eq!(
+            named(b"II\x2a\x00\x10\x00\x00\x00CR\x02\x00", "shot.tif"),
+            Family::Raw
+        );
         let mut cr3 = Vec::new();
         cr3.extend_from_slice(&24u32.to_be_bytes());
         cr3.extend_from_slice(b"ftypcrx ");
@@ -704,7 +720,10 @@ mod tests {
         assert_eq!(named(tiff, "scan.tif"), Family::Tiff);
         assert_eq!(named(tiff, "shot.nef"), Family::Raw);
         assert_eq!(named(tiff, "shot.ARW"), Family::Raw);
-        assert_eq!(named(b"MM\x00\x2a\x00\x00\x00\x08", "shot.pef"), Family::Raw);
+        assert_eq!(
+            named(b"MM\x00\x2a\x00\x00\x00\x08", "shot.pef"),
+            Family::Raw
+        );
 
         // And a RAW-named file whose bytes are something else stays what its
         // bytes say.
@@ -717,7 +736,10 @@ mod tests {
     fn a_test_written_raw_classifies_as_a_still() {
         use crate::raw::tests as raw;
         for (name, bytes) in [
-            ("shot.nef", raw::tiff_raw(1, &raw::jpeg(64, 48), &raw::jpeg(8, 6))),
+            (
+                "shot.nef",
+                raw::tiff_raw(1, &raw::jpeg(64, 48), &raw::jpeg(8, 6)),
+            ),
             ("shot.cr3", raw::cr3(&raw::jpeg(64, 48), &raw::jpeg(8, 6))),
             ("shot.raf", raw::raf(&raw::jpeg(64, 48))),
         ] {
@@ -752,7 +774,10 @@ mod tests {
         assert_eq!(sniff(b"v 0 0 0\n", Path::new("part.obj")), Family::Model);
         // And a text file that happens to begin with `solid` — the word an
         // ASCII STL opens with — is not one, because it is not called one.
-        assert_eq!(sniff(b"solid state physics\n", Path::new("notes.txt")), Family::Unknown);
+        assert_eq!(
+            sniff(b"solid state physics\n", Path::new("notes.txt")),
+            Family::Unknown
+        );
     }
 
     #[test]

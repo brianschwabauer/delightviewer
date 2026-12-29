@@ -84,10 +84,10 @@ use std::os::raw::{c_int, c_ulong, c_void};
 use std::path::Path;
 
 use pdfium_render::prelude::{
-    FPDF_ANNOTATION, FPDF_DOCUMENT, FPDF_FILEWRITE, FPDF_FORMFILLINFO, FPDF_FORMHANDLE, FPDF_PAGE,
-    FPDF_WIDESTRING, FS_RECTF, PdfDocument, PdfFormFieldCommon, PdfFormFieldOptions,
-    PdfFormFieldType, PdfFormType, PdfPageAnnotationCommon,
-    PdfiumLibraryBindings, PdfiumLibraryBindingsAccessor,
+    PdfDocument, PdfFormFieldCommon, PdfFormFieldOptions, PdfFormFieldType, PdfFormType,
+    PdfPageAnnotationCommon, PdfiumLibraryBindings, PdfiumLibraryBindingsAccessor, FPDF_ANNOTATION,
+    FPDF_DOCUMENT, FPDF_FILEWRITE, FPDF_FORMFILLINFO, FPDF_FORMHANDLE, FPDF_PAGE, FPDF_WIDESTRING,
+    FS_RECTF,
 };
 
 use crate::edit::{Fill, FillValue, Rect};
@@ -235,7 +235,9 @@ pub fn read(document: &PdfDocument) -> Vec<Field> {
                 FieldKind::Text => {
                     let text = field.as_text_field();
                     (
-                        text.and_then(|f| f.value()).map(one_line_ending).unwrap_or_default(),
+                        text.and_then(|f| f.value())
+                            .map(one_line_ending)
+                            .unwrap_or_default(),
                         false,
                         Vec::new(),
                         text.is_some_and(|f| f.is_multiline()),
@@ -362,7 +364,9 @@ pub fn apply_to_file(source: &Path, dest: &Path, fills: &[Fill]) -> Result<()> {
         .ok_or_else(|| DocError::Decode("pdf form: path is not utf-8".into()))?;
     let document = unsafe { bindings.FPDF_LoadDocument(path, None) };
     if document.is_null() {
-        return Err(DocError::Decode("pdf form: cannot open the document".into()));
+        return Err(DocError::Decode(
+            "pdf form: cannot open the document".into(),
+        ));
     }
     let result = fill_and_save(bindings, document, dest, fills);
     unsafe { bindings.FPDF_CloseDocument(document) };
@@ -629,7 +633,9 @@ pub fn flatten_file(path: &Path) -> Result<()> {
         .ok_or_else(|| DocError::Decode("pdf flatten: path is not utf-8".into()))?;
     let document = unsafe { bindings.FPDF_LoadDocument(name, None) };
     if document.is_null() {
-        return Err(DocError::Decode("pdf flatten: cannot open the document".into()));
+        return Err(DocError::Decode(
+            "pdf flatten: cannot open the document".into(),
+        ));
     }
     let result = flatten_and_save(bindings, document, path);
     unsafe { bindings.FPDF_CloseDocument(document) };
@@ -723,7 +729,11 @@ fn save_copy(
         out: Vec::new(),
     };
     let ok = bindings.is_true(unsafe {
-        bindings.FPDF_SaveAsCopy(document, &mut writer as *mut Writer as *mut FPDF_FILEWRITE, 0)
+        bindings.FPDF_SaveAsCopy(
+            document,
+            &mut writer as *mut Writer as *mut FPDF_FILEWRITE,
+            0,
+        )
     });
     if !ok {
         return Err(DocError::Decode("pdf form: save failed".into()));
@@ -754,7 +764,6 @@ fn bindings() -> Result<&'static dyn PdfiumLibraryBindings> {
     crate::vector::pdf::pdfium()?;
     Ok(Library.bindings())
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -829,7 +838,10 @@ mod tests {
         // apart. Neither has been answered, so neither has a row on.
         assert_eq!(before[6].options, ["Alpha", "Beta", "Gamma"]);
         assert_eq!(before[7].options, ["Small", "Large"]);
-        assert!(before[6].multiselect && !before[7].multiselect, "{before:#?}");
+        assert!(
+            before[6].multiselect && !before[7].multiselect,
+            "{before:#?}"
+        );
         assert!(
             before.iter().all(|f| f.selected.is_empty()),
             "a blank form came back with a row already chosen: {before:#?}"
@@ -844,8 +856,14 @@ mod tests {
         // from its top — the space the viewer draws in and the space the editor
         // opens in.
         let r = before[0].rect;
-        assert!((r.x0 - 180.0).abs() < 0.5 && (r.x1 - 500.0).abs() < 0.5, "{r:?}");
-        assert!((r.y0 - 118.0).abs() < 0.5 && (r.y1 - 144.0).abs() < 0.5, "{r:?}");
+        assert!(
+            (r.x0 - 180.0).abs() < 0.5 && (r.x1 - 500.0).abs() < 0.5,
+            "{r:?}"
+        );
+        assert!(
+            (r.y0 - 118.0).abs() < 0.5 && (r.y1 - 144.0).abs() < 0.5,
+            "{r:?}"
+        );
         // The two buttons of one group share a name and are told apart by
         // where they are — which is why a fill names an index and not a name.
         assert_ne!(before[3].rect.x0, before[4].rect.x0);
@@ -1062,7 +1080,9 @@ mod tests {
         // And a document that asks nothing has no questions — which is not an
         // error, it is most documents.
         assert!(
-            fields_of(&fixture("n-doc-3p.pdf")).expect("read a plain pdf").is_empty(),
+            fields_of(&fixture("n-doc-3p.pdf"))
+                .expect("read a plain pdf")
+                .is_empty(),
             "a document with no AcroForm reported fields"
         );
     }

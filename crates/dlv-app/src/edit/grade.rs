@@ -1479,7 +1479,10 @@ impl GradePreview {
 
     /// Is it holding anything on the GPU — a source upload, a target, a map?
     pub fn is_holding(&self) -> bool {
-        self.source.is_some() || self.target.is_some() || self.maps.is_some() || self.shaded.is_some()
+        self.source.is_some()
+            || self.target.is_some()
+            || self.maps.is_some()
+            || self.shaded.is_some()
     }
 
     /// Drop every texture and the egui registration — on leaving edit mode,
@@ -1832,7 +1835,11 @@ pub fn row(media: Media, i: usize, detail: (f64, f64)) -> Option<Slider> {
         return None;
     }
     let s = *slider(i)?;
-    Some(if is_detail(&s) { s.with_range(detail) } else { s })
+    Some(if is_detail(&s) {
+        s.with_range(detail)
+    } else {
+        s
+    })
 }
 
 impl Slider {
@@ -1973,7 +1980,10 @@ mod tests {
     #[test]
     fn the_detail_rows_take_the_sources_range() {
         for label in ["sharpen", "noise"] {
-            let i = SLIDERS.iter().position(|s| s.label == label).expect("a row");
+            let i = SLIDERS
+                .iter()
+                .position(|s| s.label == label)
+                .expect("a row");
             let raw = row(Media::Still, i, RAW).expect("a still has it");
             let srgb = row(Media::Still, i, SRGB).expect("a still has it");
             assert_eq!((raw.min, raw.max), (-1.0, 2.0), "{label}");
@@ -1987,7 +1997,10 @@ mod tests {
             assert!(row(Media::Video, i, RAW).is_none(), "a clip has no detail");
         }
         let exposure = row(Media::Still, 0, SRGB).expect("exposure");
-        assert_eq!((exposure.min, exposure.max), (SLIDERS[0].min, SLIDERS[0].max));
+        assert_eq!(
+            (exposure.min, exposure.max),
+            (SLIDERS[0].min, SLIDERS[0].max)
+        );
     }
 
     /// Each mixer row reads and writes its own band's own field, and a clip
