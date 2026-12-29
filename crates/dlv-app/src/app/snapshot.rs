@@ -34,7 +34,8 @@
 //!   picture is a still, a video's frame, a model's render or a page's
 //!   raster; for an audio file it is the waveform, and the sleeve when the
 //!   file has one. The background is a RAW's develop, the histogram, the
-//!   preview bake, a video frame asked for and a page raster asked for
+//!   preview bake, a video frame asked for, a page raster asked for and a
+//!   save still being written
 //! - `open PATH` — another file, as the chooser opens one
 //! - `move X Y` · `press X Y` · `release X Y` · `click X Y` · `dclick X Y` ·
 //!   `rclick X Y` · `drag X1 Y1 X2 Y2 [left|middle|right]` (a model orbits
@@ -209,6 +210,7 @@ impl Driver {
             || a.pending_develop.is_some()
             || a.histogram.busy()
             || a.pending_bake.is_some()
+            || a.saver.as_ref().is_some_and(Saver::is_busy)
     }
 
     fn settle(&mut self, ms: u64) {

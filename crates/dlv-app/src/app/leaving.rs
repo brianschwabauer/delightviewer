@@ -18,9 +18,22 @@ pub(super) enum Leaving {
     Quit,
 }
 
+/// What a navigation press does while a save of the session is running.
+enum Hold {
+    /// It waits for the save.
+    Held,
+    /// It goes now, without asking, and the save keeps running.
+    GoNow,
+    /// No save of the session is running: the ordinary leave guard decides.
+    Free,
+}
+
+/// The notice for a navigation waiting on a save.
+const HELD: &str = "Still saving — moves on when it's done · press again to go now";
+
 /// What of `doc` is lost when its session is left: all of it, or — when the
 /// edit store keeps the session (`kept`) — only what an entry does not hold.
-fn lost_on_leaving(doc: &dlv_doc::edit::EditDoc, kept: bool) -> dlv_doc::edit::EditDoc {
+pub(super) fn lost_on_leaving(doc: &dlv_doc::edit::EditDoc, kept: bool) -> dlv_doc::edit::EditDoc {
     let mut lost = doc.clone();
     if kept {
         dlv_doc::store::StoredEdit::default().apply_to(&mut lost);
@@ -47,8 +60,59 @@ impl App {
     /// Answering it throws those away and still keeps the rest
     /// (`discard_edits`). Everything the store does not keep — a clip, a
     /// page, a drawing, a model — is asked about whole, as it always was.
+    ///
+    /// **A save of the session that is still running holds the navigation**
+    /// rather than counting as saved: the save may yet fail, and the session
+    /// is the only copy of the edits until it lands. The first press waits
+    /// for it and goes when it lands (`App::settle_save`); a second press
+    /// goes now and leaves the save running.
     pub(super) fn guard_navigation(&mut self, offset: i32) -> bool {
-        self.guard_leaving(Leaving::Go(offset))
+        match self.hold_navigation(offset) {
+            Hold::Held => true,
+            Hold::GoNow => false,
+            Hold::Free => self.guard_leaving(Leaving::Go(offset)),
+        }
+    }
+
+    /// The save half of `guard_navigation`: hold a navigation behind a
+    /// running save of the session, when leaving now would lose something.
+    fn hold_navigation(&mut self, offset: i32) -> Hold {
+        if self.held_leave.take().is_some() {
+            // The second press: go, and let the save finish on its own.
+            self.saving_toast("Still saving".to_string());
+            return Hold::GoNow;
+        }
+        if !self.saving_session() || self.edits_lost_by_leaving().is_none() {
+            return Hold::Free;
+        }
+        self.hold(Leaving::Go(offset));
+        Hold::Held
+    }
+
+    /// Hold `leaving` until the session's save lands. Held, it does not
+    /// expire the way the unsaved-edits question does.
+    fn hold(&mut self, leaving: Leaving) {
+        self.nav_confirm = None;
+        self.held_leave = Some(leaving);
+        self.toasts.notify_sticky_with(
+            HELD,
+            false,
+            &[("Cancel", ui::toast::ToastAction::Cancel, true)],
+        );
+    }
+
+    /// A save of the session was just submitted. If it answers the
+    /// unsaved-edits question a navigation asked (`s s`), that navigation
+    /// is held until the save lands instead of expiring with the question.
+    /// `true` when it was.
+    pub(super) fn hold_asked_navigation(&mut self) -> bool {
+        match self.nav_confirm {
+            Some((leaving @ Leaving::Go(_), _)) => {
+                self.hold(leaving);
+                true
+            }
+            _ => false,
+        }
     }
 
     /// `guard_navigation` for any way of leaving the file, closing the window
@@ -84,11 +148,13 @@ impl App {
 
     /// What leaving the file now would throw away, when anything: the
     /// session's unsaved edits, less what the store keeps of a still's.
-    fn edits_lost_by_leaving(&self) -> Option<dlv_doc::edit::EditDoc> {
+    /// An entry or a screenshot's marks whose last write failed keep
+    /// nothing until a write succeeds.
+    pub(super) fn edits_lost_by_leaving(&self) -> Option<dlv_doc::edit::EditDoc> {
         let state = self.edit.as_ref().filter(|s| s.is_dirty())?;
-        let kept = self.stored.as_ref().is_some_and(|l| l.path == state.path);
+        let kept = self.stored.as_ref().is_some_and(|l| l.keeps(&state.path));
         let mut lost = lost_on_leaving(&state.doc, kept);
-        if self.is_kept(&state.path) {
+        if self.is_kept(&state.path) && self.marks_failed.is_none() {
             lost.annots.clear();
         }
         (!lost.is_clean()).then_some(lost)
@@ -148,6 +214,8 @@ impl App {
         let Some(saver) = self.saver.as_mut().filter(|s| s.is_busy()) else {
             return false;
         };
+        // Closing outranks a navigation that was waiting on the same save.
+        self.held_leave = None;
         if self.quit_after_save {
             saver.cancel_all();
         } else {

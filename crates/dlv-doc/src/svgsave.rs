@@ -263,7 +263,7 @@ fn parse_length(value: &str) -> Option<(f32, &str)> {
 ///
 /// Pure, so the whole of what a save *writes* is testable without a file.
 pub fn splice(original: &str, edit: &EditDoc) -> Result<String> {
-    let group = group_xml(edit);
+    let group = group_xml(edit)?;
 
     // The previous group first, so its bytes are gone before anything is
     // measured against the text's length — and only when there is a new one to
@@ -403,18 +403,19 @@ fn rebuild_tag(text: &str, root: &Root, crop: Rect) -> String {
 // ── The group ──────────────────────────────────────────────────────────────
 
 /// The annotation group, or an empty string when there is nothing to draw.
-fn group_xml(edit: &EditDoc) -> String {
+/// A mark that cannot be written fails the save rather than going missing.
+fn group_xml(edit: &EditDoc) -> Result<String> {
     let mut body = String::new();
     for annot in &edit.annots {
-        element(&mut body, annot);
+        element(&mut body, annot)?;
     }
     if body.is_empty() {
-        return String::new();
+        return Ok(String::new());
     }
-    format!("<g id=\"{GROUP_ID}\">{body}\n</g>\n")
+    Ok(format!("<g id=\"{GROUP_ID}\">{body}\n</g>\n"))
 }
 
-fn element(out: &mut String, annot: &Annot) {
+fn element(out: &mut String, annot: &Annot) -> Result<()> {
     match &annot.op {
         AnnotOp::Arrow { from, to, style } => {
             let geometry = crate::edit::arrow_geometry(*from, *to, style.width);
@@ -492,7 +493,7 @@ fn element(out: &mut String, annot: &Annot) {
                 line(out, &stroke, false, *color, width);
             }
             if let crate::signature::Ink::Typed { text, .. } = ink {
-                typed_signature(out, text, *rect, *angle, *color);
+                typed_signature(out, text, *rect, *angle, *color)?;
             }
         }
         AnnotOp::Text {
@@ -518,6 +519,7 @@ fn element(out: &mut String, annot: &Annot) {
             ));
         }
     }
+    Ok(())
 }
 
 /// A stroked polyline (or polygon, when `close` is set).
@@ -566,10 +568,17 @@ fn path_data(points: &[Point], close: bool) -> Option<String> {
 /// file. The rotation is baked into the raster rather than applied to the
 /// element, exactly as `pdfsave` does it: the picture covers the turned
 /// rectangle's bounding box and is transparent everywhere the ink is not.
-fn typed_signature(out: &mut String, text: &str, rect: Rect, angle: f32, color: Color) {
+fn typed_signature(
+    out: &mut String,
+    text: &str,
+    rect: Rect,
+    angle: f32,
+    color: Color,
+) -> Result<()> {
     let box_ = turned_bounds(rect, angle);
+    // A box with no area has nothing in it to draw.
     if box_.width() < 1e-3 || box_.height() < 1e-3 {
-        return;
+        return Ok(());
     }
     // Four times the user unit, which is the sharpest density the viewer ever
     // asks a page for — the same rule `pdfsave` rasterizes one at.
@@ -577,8 +586,9 @@ fn typed_signature(out: &mut String, text: &str, rect: Rect, angle: f32, color: 
     let w = ((box_.width() * scale).round() as u32).max(1);
     let h = ((box_.height() * scale).round() as u32).max(1);
     let Some(mut pixmap) = resvg::tiny_skia::Pixmap::new(w, h) else {
-        log::warn!("svg save: cannot allocate a {w}x{h} signature raster");
-        return;
+        return Err(DocError::Decode(format!(
+            "could not draw the typed signature: no room for a {w}x{h} raster"
+        )));
     };
     let local = Rect {
         x0: (rect.x0 - box_.x0) * scale,
@@ -593,15 +603,14 @@ fn typed_signature(out: &mut String, text: &str, rect: Rect, angle: f32, color: 
         rgba.extend_from_slice(&[c.red(), c.green(), c.blue(), c.alpha()]);
     }
     let Some(buffer) = image::RgbaImage::from_raw(w, h, rgba) else {
-        return;
+        return Err(DocError::Decode(format!(
+            "could not draw the typed signature: a {w}x{h} raster came out the wrong size"
+        )));
     };
     let mut png = std::io::Cursor::new(Vec::new());
-    if let Err(e) =
-        image::DynamicImage::ImageRgba8(buffer).write_to(&mut png, image::ImageFormat::Png)
-    {
-        log::warn!("svg save: signature png: {e}");
-        return;
-    }
+    image::DynamicImage::ImageRgba8(buffer)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .map_err(|e| DocError::Decode(format!("could not encode the typed signature: {e}")))?;
     out.push_str(&format!(
         "\n  <image x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" href=\"data:image/png;base64,{}\"/>",
         num(box_.x0),
@@ -610,6 +619,7 @@ fn typed_signature(out: &mut String, text: &str, rect: Rect, angle: f32, color: 
         num(box_.height()),
         base64(&png.into_inner()),
     ));
+    Ok(())
 }
 
 // ── Bits and pieces ────────────────────────────────────────────────────────

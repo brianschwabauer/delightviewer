@@ -232,10 +232,12 @@ pub fn apply(document: &mut PdfDocument, edit: &EditDoc) -> Result<()> {
     for page_index in edit.annotated_pages() {
         let index = i32::try_from(page_index).unwrap_or(i32::MAX);
         let Ok(mut page) = document.pages().get(index) else {
-            // A mark on a page that is no longer there is not worth failing a
-            // save over — it simply has nowhere to land.
-            log::warn!("pdf save: no page {page_index} to annotate");
-            continue;
+            // A mark with no page to land on fails the save: a copy that
+            // quietly left it out would be a save that lied.
+            return Err(DocError::Decode(format!(
+                "could not find page {} for its marks",
+                page_index + 1
+            )));
         };
         let frame = frame_of(&page);
         let ops: Vec<AnnotOp> = edit
@@ -1452,6 +1454,34 @@ pub(crate) mod tests {
         // and cargo runs tests on many threads.
         a_page_written_inside_a_form_xobject_is_redacted(dir.path());
         a_page_that_is_one_scan_is_redacted(dir.path());
+        a_mark_with_no_page_fails_the_save(dir.path());
+    }
+
+    /// A mark on a page the document does not have is not left out of a copy
+    /// that is then called saved: the save fails and writes nothing.
+    fn a_mark_with_no_page_fails_the_save(dir: &Path) {
+        let source = fixture("n-doc-3p.pdf");
+        let dest = dir.join("n-doc-3p-nopage.pdf");
+        let doc = EditDoc {
+            annots: vec![Annot::paged(
+                AnnotOp::Arrow {
+                    from: Point::new(100.0, 100.0),
+                    to: Point::new(200.0, 200.0),
+                    style: style(),
+                },
+                7,
+            )],
+            ..Default::default()
+        };
+        let err = save(&source, &dest, &doc).expect_err("a mark on page 8 of 3");
+        assert!(err.to_string().contains("page 8"), "{err}");
+        assert!(!dest.exists(), "a failed save wrote a file");
+        let leftovers: Vec<_> = std::fs::read_dir(dir)
+            .expect("list")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains("nopage"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
     }
 
     /// **Word's shape of page**, and the one the object-list redaction cannot

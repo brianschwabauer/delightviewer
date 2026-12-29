@@ -45,7 +45,7 @@ use debug_script::{DebugScript, Step, SynthDrag};
 use leaving::Leaving;
 use meta::{MetaAsk, MetaReader};
 use pdf::{FieldEntry, FieldPress, LinkPress, PageField, PageScrub};
-use save::{Dest, PendingOverwrite};
+use save::{Dest, PendingSave};
 use store::StoreLink;
 
 /// Fixed floating size, matched by the Hyprland windowrule (§1). Content
@@ -597,9 +597,19 @@ pub struct App {
     /// The window was asked to close while a save was running: it closes when
     /// the save has landed (`App::finish_save`).
     quit_after_save: bool,
-    /// The overwrites submitted and not yet answered, oldest first
-    /// (`App::note_overwrite`).
-    overwrites: Vec<PendingOverwrite>,
+    /// A navigation held until the session's save lands (`App::guard_navigation`).
+    /// It does not expire: it goes when the save lands, and is dropped when
+    /// the save fails or is called off.
+    held_leave: Option<Leaving>,
+    /// The saves submitted and not yet answered, oldest first
+    /// (`App::submit_save`).
+    pending_saves: Vec<PendingSave>,
+    /// When a kept screenshot's annotations last failed to be written, while
+    /// they are still not on disk (`App::write_marks`).
+    marks_failed: Option<Instant>,
+    /// The edit sessions of files being trashed, until the trash says the
+    /// file is gone. A trash that fails brings the file back with its edits.
+    trashing: Vec<crate::edit::EditState>,
     /// `D` asked once and is waiting for the second `D` (or the toast's
     /// button) that makes the delete real. Same clock, same rule: the toast
     /// and the armed state expire together, and expiry means "no".
@@ -929,7 +939,10 @@ impl App {
             signatures: None,
             nav_confirm: None,
             quit_after_save: false,
-            overwrites: Vec::new(),
+            held_leave: None,
+            pending_saves: Vec::new(),
+            marks_failed: None,
+            trashing: Vec::new(),
             delete_confirm: None,
             preview_bake: None,
             press_started: None,
@@ -1266,15 +1279,27 @@ impl App {
                 }
                 // The undo offer went up before `gio` ran; this is the URI it
                 // needs, or the news that there is nothing to undo.
-                Msg::Trashed(path, Ok(uri)) => self.toasts.bind_trash_uri(&path, uri),
+                Msg::Trashed(path, Ok(uri)) => {
+                    // The file is gone, and so are the edits set aside for it.
+                    self.trashing.retain(|s| s.path != path);
+                    self.toasts.bind_trash_uri(&path, uri);
+                }
                 Msg::Trashed(path, Err(e)) => {
                     // Also logged, not just toasted: `gio trash` refuses tmpfs
                     // and other "system internal" mounts, and a headless run
                     // has no toast to read.
                     log::warn!("trash {}: {e}", path.display());
                     self.toasts.drop_trash(&path);
-                    self.siblings.insert(&path);
-                    self.after_file_change(None, Instant::now());
+                    // Back on screen with its edits (`after_file_change`) —
+                    // unless going back would lose edits made since on the
+                    // file now on screen. Then it is only put back in the
+                    // list, and its edits wait for it there.
+                    if self.edits_lost_by_leaving().is_some() {
+                        self.siblings.add(&path);
+                    } else {
+                        self.siblings.insert(&path);
+                        self.after_file_change(None, Instant::now());
+                    }
                     self.toasts.notify(format!("Trash failed: {e}"), true);
                 }
                 Msg::Untrashed(path, Ok(())) => {
@@ -1858,6 +1883,13 @@ impl App {
         self.store_close();
         self.picking_white = false;
         self.edit = None;
+        // A navigation held for a save was about the file being left.
+        self.held_leave = None;
+        // A file a failed trash brought back gets its edits back with it.
+        let current = self.path();
+        if let Some(i) = self.trashing.iter().position(|s| s.path == current) {
+            self.edit = Some(self.trashing.remove(i));
+        }
         self.preview_bake = None;
         self.saveas = None;
         // A print card is about the file it was opened on, like Save-as.
@@ -7142,6 +7174,15 @@ impl App {
             .unwrap_or_default();
         self.library.forget(&path);
         self.forget_meta(&path);
+        // The file's edits are set aside, not dropped, until the trash says
+        // the file is gone: a trash that fails brings both back.
+        // Its store entry is written first, as on any departure.
+        if self.edit.as_ref().is_some_and(|s| s.path == path) {
+            self.store_close();
+            if let Some(state) = self.edit.take() {
+                self.trashing.push(state);
+            }
+        }
         self.siblings.remove_current();
         // Emptying the folder used to quit, which took the undo with
         // it: the one moment you most want "put that back" is the

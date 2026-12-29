@@ -754,7 +754,7 @@ fn rasterize(w: u32, h: u32, rgba: Vec<u8>, annots: &[&AnnotOp]) -> Result<Vec<u
         if op.is_degenerate() {
             continue;
         }
-        draw_op(&mut pixmap, op);
+        draw_op(&mut pixmap, op)?;
     }
     Ok(from_pixmap(&pixmap))
 }
@@ -855,7 +855,9 @@ fn stroke(width: f32) -> tiny_skia::Stroke {
     }
 }
 
-fn draw_op(pixmap: &mut tiny_skia::Pixmap, op: &AnnotOp) {
+/// One op onto the picture. An op that cannot be drawn fails the bake: a
+/// save that left out something the user drew would be a save that lied.
+fn draw_op(pixmap: &mut tiny_skia::Pixmap, op: &AnnotOp) -> Result<()> {
     use tiny_skia::{FillRule, PathBuilder, Transform};
     let id = Transform::identity();
     // A turned op is the same path drawn through a rotation about its own
@@ -953,8 +955,9 @@ fn draw_op(pixmap: &mut tiny_skia::Pixmap, op: &AnnotOp) {
             text,
             color,
             size,
-        } => draw_text(pixmap, *at, text, *color, *size),
+        } => draw_text(pixmap, *at, text, *color, *size)?,
     }
+    Ok(())
 }
 
 fn sk_rect(r: &Rect) -> Option<tiny_skia::Rect> {
@@ -1079,7 +1082,7 @@ fn draw_text(
     text: &str,
     color: crate::edit::Color,
     size: f32,
-) {
+) -> Result<()> {
     use resvg::usvg;
     // `at` is the top-left of the text box (egui's `LEFT_TOP` anchor); SVG
     // places a baseline, so drop by the ascent.
@@ -1104,14 +1107,14 @@ fn draw_text(
         fontdb: crate::vector::svg::fonts(),
         ..Default::default()
     };
-    match usvg::Tree::from_str(&svg, &options) {
-        Ok(tree) => resvg::render(
-            &tree,
-            tiny_skia::Transform::identity(),
-            &mut pixmap.as_mut(),
-        ),
-        Err(e) => log::warn!("bake: text annotation failed to render: {e}"),
-    }
+    let tree = usvg::Tree::from_str(&svg, &options)
+        .map_err(|e| DocError::Decode(format!("could not draw the text annotation: {e}")))?;
+    resvg::render(
+        &tree,
+        tiny_skia::Transform::identity(),
+        &mut pixmap.as_mut(),
+    );
+    Ok(())
 }
 
 /// Where a line's baseline sits below its top, as a fraction of the font size.
@@ -1385,6 +1388,57 @@ mod tests {
         assert_eq!(px(&baked, 32, 32)[0], 40);
         // …as is everything outside both. (Even columns are the dark stripe.)
         assert_eq!(px(&baked, 6, 6)[0], 40);
+    }
+
+    /// A text annotation that cannot be drawn fails the save, and nothing is
+    /// written: a file without the note would be a save that lied. A control
+    /// character is one that no XML parser takes. An empty note has nothing
+    /// to draw and is still skipped.
+    #[test]
+    fn a_note_that_cannot_be_drawn_fails_the_save() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dest = dir.path().join("shot-v1.png");
+        let src = vec![128u8; 40 * 40 * 4];
+        let note = |text: &str| EditDoc {
+            annots: vec![AnnotOp::Text {
+                at: Point::new(4.0, 4.0),
+                text: text.into(),
+                color: PALETTE[0].1,
+                size: 16.0,
+            }
+            .into()],
+            ..Default::default()
+        };
+        let err = save(
+            &dest,
+            Format::Png,
+            40,
+            40,
+            &src,
+            Orientation::Normal,
+            &note("bad \u{1} note"),
+        )
+        .expect_err("the note cannot be drawn");
+        assert!(
+            err.to_string()
+                .contains("could not draw the text annotation"),
+            "{err}"
+        );
+        assert_eq!(
+            std::fs::read_dir(dir.path()).expect("list").count(),
+            0,
+            "a failed save wrote something"
+        );
+        save(
+            &dest,
+            Format::Png,
+            40,
+            40,
+            &src,
+            Orientation::Normal,
+            &note("   "),
+        )
+        .expect("an empty note is nothing to draw");
     }
 
     /// The finish is step 1: the vignette frames the **crop** — found back in

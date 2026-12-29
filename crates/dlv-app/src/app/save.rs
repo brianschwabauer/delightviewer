@@ -21,19 +21,69 @@ use super::{export_names, is_export_format, App};
 /// it is what the screen already showed.
 const MODEL_SAVE_SCALE: u32 = 2;
 
-/// An overwrite on its way to disk: which save it is (`Saver::submit`'s
-/// number), the file it replaces, and what of the session it was made from
-/// — the document as it stood when the save was asked for, and the store
-/// entry the file's old bytes had. `finish_save` compares the session on
-/// screen against the document when the save lands, so that only the
-/// session the file now holds is reset, and only if nothing has been done to
-/// it since.
-pub(super) struct PendingOverwrite {
+/// A save on its way to disk: which save it is (`Saver::submit`'s number),
+/// the session it was made from, and for an overwrite the file it replaces.
+/// One per submitted save, removed however the save ends.
+///
+/// `settle_save` compares the session on screen against the document when
+/// the save lands: only the session the save was made from is cleaned, and
+/// only if nothing has been done to it since.
+pub(super) struct PendingSave {
     seq: u64,
-    dest: PathBuf,
-    /// `None` when there was no session on `dest` to save.
-    doc: Option<dlv_doc::edit::EditDoc>,
-    fingerprint: Option<dlv_doc::store::Fingerprint>,
+    /// The session's file and its document as they stood when the save was
+    /// asked for. `None` when there was no session.
+    session: Option<(PathBuf, dlv_doc::edit::EditDoc)>,
+    /// The save stands for the whole session, so landing it cleans the
+    /// session. A frame or a page exported out of one does not.
+    cleans: bool,
+    /// The file an overwrite replaces, and the store entry its old bytes had.
+    overwrite: Option<(PathBuf, Option<dlv_doc::store::Fingerprint>)>,
+}
+
+impl PendingSave {
+    /// The session document this save was made from, when it was made from
+    /// the session on `path`.
+    fn doc_for(&self, path: &Path) -> Option<&dlv_doc::edit::EditDoc> {
+        self.session
+            .as_ref()
+            .filter(|(p, _)| p == path)
+            .map(|(_, doc)| doc)
+    }
+}
+
+/// What a save that has ended means for the session on screen
+/// (`session_after_save`). An overwrite has its own answer ([`Landed`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Settled {
+    /// The save landed with the session exactly as it is now: it is saved.
+    Clean,
+    /// The save landed, but the session has moved since it was asked for.
+    /// It stays unsaved.
+    LaterEdits,
+    /// Not this save's business: it failed or was called off, or the
+    /// session is some other file's, or the save did not stand for it.
+    Untouched,
+}
+
+/// [`Settled`] for a session (`path`, `doc`) when a save ends that was made
+/// from `submitted` (`None` when it does not stand for a session). Only a
+/// save that `landed` changes anything, and only on the file it was made
+/// from: a failed save never touches a session, its own or another file's.
+fn session_after_save(
+    session: Option<(&Path, &dlv_doc::edit::EditDoc)>,
+    submitted: Option<(&Path, &dlv_doc::edit::EditDoc)>,
+    landed: bool,
+) -> Settled {
+    match (session, submitted) {
+        (Some((path, doc)), Some((from, saved))) if landed && path == from => {
+            if doc == saved {
+                Settled::Clean
+            } else {
+                Settled::LaterEdits
+            }
+        }
+        _ => Settled::Untouched,
+    }
 }
 
 /// What an overwrite that has landed means for the session on screen
@@ -865,7 +915,7 @@ impl App {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         let overwritten = overwrite.then(|| dest.clone());
-        let seq = saver.submit(crate::export::Job::Still(crate::export::StillJob {
+        let job = crate::export::Job::Still(crate::export::StillJob {
             dest,
             format,
             frame,
@@ -874,14 +924,10 @@ impl App {
             // A file save: a JPEG keeps the camera, the exposure, the time
             // and the place the source had.
             exif_from: Some(path),
-        }));
-        self.note_overwrite(seq, overwritten);
+        });
         // avif is seconds, not milliseconds — say something immediately, and
         // replace it when the file lands.
-        self.saving_toast(format!("Saving {name}…"));
-        if let Some(state) = &mut self.edit {
-            state.saved = true;
-        }
+        self.submit_save(job, overwritten, true, format!("Saving {name}…"));
     }
 
     /// `s` / `Ctrl`+`s` / the dialog, for a PDF (§6 M7).
@@ -909,18 +955,14 @@ impl App {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         let overwritten = overwrite.then(|| dest.clone());
-        let seq = saver.submit(crate::export::Job::Pdf(crate::export::PdfJob {
+        let job = crate::export::Job::Pdf(crate::export::PdfJob {
             dest,
             src: path,
             edit,
             overwrite,
             options: dlv_doc::pdfsave::Options { flatten },
-        }));
-        self.note_overwrite(seq, overwritten);
-        self.saving_toast(format!("Saving {name}…"));
-        if let Some(state) = &mut self.edit {
-            state.saved = true;
-        }
+        });
+        self.submit_save(job, overwritten, true, format!("Saving {name}…"));
     }
 
     /// `s` / `Ctrl`+`s` / the dialog, for an SVG (§6 M12).
@@ -942,17 +984,13 @@ impl App {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         let overwritten = overwrite.then(|| dest.clone());
-        let seq = saver.submit(crate::export::Job::Svg(crate::export::SvgJob {
+        let job = crate::export::Job::Svg(crate::export::SvgJob {
             dest,
             src: path,
             edit,
             overwrite,
-        }));
-        self.note_overwrite(seq, overwritten);
-        self.saving_toast(format!("Saving {name}…"));
-        if let Some(state) = &mut self.edit {
-            state.saved = true;
-        }
+        });
+        self.submit_save(job, overwritten, true, format!("Saving {name}…"));
     }
 
     /// A drawing as a picture (§6 M12's Image tab, and `Alt`+`s`): the document
@@ -972,16 +1010,14 @@ impl App {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        saver.submit(crate::export::Job::SvgImage(Box::new(
-            crate::export::SvgImageJob {
-                src: path,
-                dest,
-                format,
-                scale,
-                edit,
-            },
-        )));
-        self.saving_toast(format!("Saving {name} at {scale}×…"));
+        let job = crate::export::Job::SvgImage(Box::new(crate::export::SvgImageJob {
+            src: path,
+            dest,
+            format,
+            scale,
+            edit,
+        }));
+        self.submit_save(job, None, false, format!("Saving {name} at {scale}×…"));
     }
 
     /// A PDF's pages, as pictures (§6 M9's Image tab, and `Alt`+`s`).
@@ -1027,17 +1063,15 @@ impl App {
                 .unwrap_or_default(),
             n => format!("{n} pages"),
         };
-        saver.submit(crate::export::Job::PdfImages(Box::new(
-            crate::export::PdfImagesJob {
-                src: path,
-                pages,
-                dests,
-                format,
-                dpi,
-                edit,
-            },
-        )));
-        self.saving_toast(format!("Saving {what} at {dpi} dpi…"));
+        let job = crate::export::Job::PdfImages(Box::new(crate::export::PdfImagesJob {
+            src: path,
+            pages,
+            dests,
+            format,
+            dpi,
+            edit,
+        }));
+        self.submit_save(job, None, false, format!("Saving {what} at {dpi} dpi…"));
     }
 
     /// `s` / `S` / the export dialog, for an animated still (§6 M6). The
@@ -1070,24 +1104,18 @@ impl App {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         let overwritten = overwrite.then(|| dest.clone());
-        let seq = saver.submit(crate::export::Job::Animated(Box::new(
-            crate::export::AnimJob {
-                dest,
-                format,
-                anim,
-                // An animation carries no EXIF here — `animated.rs` decodes
-                // every format to upright RGBA and `AnimState` draws it with
-                // `Orientation::Normal`, so the bake must not rotate either.
-                orientation: dlv_doc::Orientation::Normal,
-                edit,
-                overwrite,
-            },
-        )));
-        self.note_overwrite(seq, overwritten);
-        self.saving_toast(format!("Saving {name}…"));
-        if let Some(state) = &mut self.edit {
-            state.saved = true;
-        }
+        let job = crate::export::Job::Animated(Box::new(crate::export::AnimJob {
+            dest,
+            format,
+            anim,
+            // An animation carries no EXIF here — `animated.rs` decodes
+            // every format to upright RGBA and `AnimState` draws it with
+            // `Orientation::Normal`, so the bake must not rotate either.
+            orientation: dlv_doc::Orientation::Normal,
+            edit,
+            overwrite,
+        }));
+        self.submit_save(job, overwritten, true, format!("Saving {name}…"));
     }
 
     /// The frame that is on screen right now, as a still (§6 M6's export
@@ -1127,16 +1155,20 @@ impl App {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         let overwritten = overwrite.then(|| dest.clone());
-        let seq = saver.submit(crate::export::Job::Still(crate::export::StillJob {
+        let job = crate::export::Job::Still(crate::export::StillJob {
             dest,
             format,
             frame: still,
             edit,
             overwrite,
             exif_from: Some(path),
-        }));
-        self.note_overwrite(seq, overwritten);
-        self.saving_toast(format!("Saving frame {} as {name}…", index + 1));
+        });
+        self.submit_save(
+            job,
+            overwritten,
+            false,
+            format!("Saving frame {} as {name}…", index + 1),
+        );
     }
 
     /// `Alt`+`s`: the frame on screen, as a picture, edits and all.
@@ -1215,7 +1247,7 @@ impl App {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         let overwritten = overwrite.then(|| dest.clone());
-        let seq = saver.submit(crate::export::Job::Still(crate::export::StillJob {
+        let job = crate::export::Job::Still(crate::export::StillJob {
             dest,
             format,
             frame: Arc::new(Frame {
@@ -1232,12 +1264,8 @@ impl App {
             overwrite,
             // A render has no camera behind it, and the mesh no EXIF.
             exif_from: None,
-        }));
-        self.note_overwrite(seq, overwritten);
-        self.saving_toast(format!("Saving {name}…"));
-        if let Some(state) = &mut self.edit {
-            state.saved = true;
-        }
+        });
+        self.submit_save(job, overwritten, true, format!("Saving {name}…"));
     }
 
     /// **The turntable** (§6 M14): one full turn of the model, rendered frame
@@ -1296,22 +1324,18 @@ impl App {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         let plan = crate::turntable::Plan { dest, ..plan };
-        saver.submit(crate::export::Job::Turntable(Box::new(
-            crate::export::TurntableJob {
-                plan,
-                device,
-                queue,
-            },
-        )));
+        let job = crate::export::Job::Turntable(Box::new(crate::export::TurntableJob {
+            plan,
+            device,
+            queue,
+        }));
         // A print is not a turn, and the word that goes past says which one is
         // running — the same word the transport's own toast uses.
-        self.saving_toast(match motion {
+        let toast = match motion {
             crate::turntable::Motion::Print => format!("Printing {name}…"),
             crate::turntable::Motion::Turntable => format!("Turning {name}…"),
-        });
-        if let Some(state) = &mut self.edit {
-            state.saved = true;
-        }
+        };
+        self.submit_save(job, None, true, toast);
     }
 
     /// The clip's current frame, queued as a decode-then-bake on the save
@@ -1346,21 +1370,17 @@ impl App {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        saver.submit(crate::export::Job::VideoFrame(Box::new(
-            crate::export::VideoFrameJob {
-                dest,
-                format,
-                src,
-                at_us: at,
-                edit,
-                device,
-                queue,
-            },
-        )));
-        self.saving_toast(format!(
-            "Saving frame at {} as {name}…",
-            ui::transport::timecode(at)
-        ));
+        let job = crate::export::Job::VideoFrame(Box::new(crate::export::VideoFrameJob {
+            dest,
+            format,
+            src,
+            at_us: at,
+            edit,
+            device,
+            queue,
+        }));
+        let toast = format!("Saving frame at {} as {name}…", ui::transport::timecode(at));
+        self.submit_save(job, None, false, toast);
     }
 
     /// Why the "trim only (no re-encode)" row is unavailable, or `None` when it
@@ -1477,42 +1497,66 @@ impl App {
             (true, Some(gfx)) => (Some(gfx.device.clone()), Some(gfx.queue.clone())),
             _ => (None, None),
         };
-        let seq = saver.submit(crate::export::Job::Video(Box::new(
-            crate::export::VideoJob {
-                plan,
-                overwrite,
-                device,
-                queue,
-            },
-        )));
-        self.note_overwrite(seq, overwritten);
-        self.saving_toast(format!("Saving {name}…"));
-        if let Some(state) = &mut self.edit {
-            state.saved = true;
-        }
+        let job = crate::export::Job::Video(Box::new(crate::export::VideoJob {
+            plan,
+            overwrite,
+            device,
+            queue,
+        }));
+        self.submit_save(job, overwritten, true, format!("Saving {name}…"));
     }
 
-    /// A save `seq` that replaces `dest` (`None`: one that replaces nothing)
-    /// has been submitted: remember what it was made from, for
-    /// `finish_save`.
-    fn note_overwrite(&mut self, seq: u64, dest: Option<PathBuf>) {
-        let Some(dest) = dest else { return };
-        let doc = self
-            .edit
-            .as_ref()
-            .filter(|s| s.path == dest)
-            .map(|s| s.doc.clone());
-        let fingerprint = self
-            .stored
-            .as_ref()
-            .filter(|l| l.path == dest)
-            .map(|l| l.fingerprint);
-        self.overwrites.push(PendingOverwrite {
-            seq,
-            dest,
-            doc,
-            fingerprint,
+    /// The end every save shares: hand `job` to the worker, remember what it
+    /// was made from (`PendingSave`), and say that it is running.
+    ///
+    /// `overwritten` is the file the job replaces, when it replaces one.
+    /// `cleans` is whether the job stands for the whole session: when it
+    /// lands with the session unchanged, the session is saved. Nothing is
+    /// marked saved here — a save that is still running, or that fails, has
+    /// put nothing on disk.
+    fn submit_save(
+        &mut self,
+        job: crate::export::Job,
+        overwritten: Option<PathBuf>,
+        cleans: bool,
+        toast: String,
+    ) {
+        let Some(saver) = &mut self.saver else { return };
+        let seq = saver.submit(job);
+        let session = self.edit.as_ref().map(|s| (s.path.clone(), s.doc.clone()));
+        let overwrite = overwritten.map(|dest| {
+            let fingerprint = self
+                .stored
+                .as_ref()
+                .filter(|l| l.path == dest)
+                .map(|l| l.fingerprint);
+            (dest, fingerprint)
         });
+        self.pending_saves.push(PendingSave {
+            seq,
+            session,
+            cleans,
+            overwrite,
+        });
+        // `s s` answering the unsaved-edits question: the navigation it held
+        // goes once this save lands.
+        if cleans && self.hold_asked_navigation() {
+            return;
+        }
+        self.saving_toast(toast);
+    }
+
+    /// Is a save of the session on screen still running? A navigation then
+    /// waits for it (`App::guard_navigation`).
+    pub(super) fn saving_session(&self) -> bool {
+        let Some(state) = &self.edit else {
+            return false;
+        };
+        self.saver.as_ref().is_some_and(Saver::is_busy)
+            && self
+                .pending_saves
+                .iter()
+                .any(|p| p.cleans && p.doc_for(&state.path).is_some())
     }
 
     /// The save worker, built on the first save of the session.
@@ -1560,6 +1604,7 @@ impl App {
         saver.cancel_all();
         // Calling the save off is also "never mind, stay here".
         self.quit_after_save = false;
+        self.held_leave = None;
         // The worker answers with `Canceled` (or `PrintCanceled`) and that
         // is what writes the toast; saying so here as well would be two
         // messages for one press.
@@ -1591,9 +1636,12 @@ impl App {
             // notice carries the button that does it — and says which key does
             // the same thing, because a minutes-long encode is exactly the
             // moment nobody wants to go looking for the mouse.
-            let then = match self.quit_after_save {
-                true => "closes when it's done",
-                false => "Esc to cancel",
+            let then = if self.quit_after_save {
+                "closes when it's done"
+            } else if self.held_leave.is_some() {
+                "moves on when it's done · press again to go now"
+            } else {
+                "Esc to cancel"
             };
             self.toasts.notify_sticky_with(
                 format!("{} · {then}", done.message()),
@@ -1605,10 +1653,20 @@ impl App {
         self.toasts.notify(done.message(), done.is_error());
         // However it ended, the job is over, and so is its record.
         let pending = self
-            .overwrites
+            .pending_saves
             .iter()
-            .position(|o| o.seq == seq)
-            .map(|i| self.overwrites.remove(i));
+            .position(|p| p.seq == seq)
+            .map(|i| self.pending_saves.remove(i));
+        // Was this the save a held navigation is waiting on: one that stands
+        // for the session on screen?
+        let held_on = self.held_leave.is_some()
+            && pending.as_ref().is_some_and(|p| {
+                p.cleans
+                    && self
+                        .edit
+                        .as_ref()
+                        .is_some_and(|s| p.doc_for(&s.path).is_some())
+            });
         // A print wrote nothing the app has to know about: no file to index,
         // no edits it has made permanent, no session it has cleaned. The toast
         // is the whole of it — and the same goes for one that failed or was
@@ -1622,17 +1680,6 @@ impl App {
         ) {
             return;
         }
-        // Canceled is neither a save nor a failure: nothing was written, so
-        // there is no file to re-read and no edit state to reconcile — but the
-        // session is still dirty, because the save that would have cleaned it
-        // never happened.
-        if matches!(done, crate::export::Done::Canceled { .. }) {
-            self.reveal_saved = false;
-            if let Some(state) = &mut self.edit {
-                state.saved = false;
-            }
-            return;
-        }
         let crate::export::Done::Ok {
             dest,
             dests,
@@ -1640,11 +1687,15 @@ impl App {
             ..
         } = done
         else {
-            // A save that did not happen has nothing to show anybody, and the
-            // request must not sit armed for the next one.
+            // Canceled or failed: nothing was written, so there is no file to
+            // re-read and no session to reconcile. The session was never
+            // marked saved for it, so it is as dirty as it was. A save that
+            // did not happen has nothing to show anybody, and the request
+            // must not sit armed for the next one. A navigation waiting on
+            // it stays where it is, with the edits.
             self.reveal_saved = false;
-            if let Some(state) = &mut self.edit {
-                state.saved = false;
+            if held_on {
+                self.held_leave = None;
             }
             return;
         };
@@ -1669,10 +1720,7 @@ impl App {
             if dest == self.path() {
                 self.close_grade();
             }
-            let submitted = pending
-                .as_ref()
-                .filter(|o| o.dest == dest)
-                .and_then(|o| o.doc.as_ref());
+            let submitted = pending.as_ref().and_then(|p| p.doc_for(&dest));
             let session = self.edit.as_ref().map(|s| (s.path.as_path(), &s.doc));
             match overwrite_landed(session, &dest, submitted) {
                 Landed::Reset => {
@@ -1693,7 +1741,12 @@ impl App {
                 }
                 Landed::Elsewhere => {}
             }
-            self.store_overwritten(&dest, pending.and_then(|o| o.fingerprint));
+            let was = pending
+                .as_ref()
+                .and_then(|p| p.overwrite.as_ref())
+                .filter(|(to, _)| *to == dest)
+                .and_then(|(_, fingerprint)| *fingerprint);
+            self.store_overwritten(&dest, was);
             if dest == self.path() {
                 // A document's pages are **textures**, and the reload is about
                 // to build a second set of them: the old ones go now, through
@@ -1721,10 +1774,42 @@ impl App {
                 self.image = None;
                 self.swapped_at = None;
             }
+        } else {
+            let submitted = pending
+                .as_ref()
+                .filter(|p| p.cleans)
+                .and_then(|p| p.session.as_ref())
+                .map(|(path, doc)| (path.as_path(), doc));
+            let session = self.edit.as_ref().map(|s| (s.path.as_path(), &s.doc));
+            match session_after_save(session, submitted, true) {
+                Settled::Clean => {
+                    if let Some(state) = &mut self.edit {
+                        state.saved = true;
+                    }
+                }
+                Settled::LaterEdits => {
+                    if let Some(state) = &mut self.edit {
+                        state.saved = false;
+                        if !state.doc.is_clean() {
+                            self.toasts
+                                .notify("Saved; later edits are still unsaved".to_string(), false);
+                        }
+                    }
+                }
+                Settled::Untouched => {}
+            }
         }
         // The pending navigation the save was standing in for.
         if let Some((leaving, _)) = self.nav_confirm.take() {
             self.proceed(leaving);
+        }
+        // A navigation held for this save goes now, once nothing else of the
+        // session is still being written. It goes through the leave guard
+        // again, which asks about anything edited since.
+        if held_on && !self.saving_session() {
+            if let Some(leaving) = self.held_leave.take() {
+                self.proceed(leaving);
+            }
         }
     }
 
@@ -2095,6 +2180,57 @@ mod tests {
         );
         // A save made with no session on the file proves nothing about one.
         assert_eq!(overwrite_landed(Some((a, &saved)), a, None), Landed::Kept);
+    }
+
+    /// A save cleans the session only when it has landed, only on the file
+    /// it was made from, and only as it was made: a failed or canceled save
+    /// touches no session, its own or another file's, and one edited since
+    /// the save was asked for stays unsaved.
+    #[test]
+    fn a_save_cleans_only_the_session_it_saved_once_it_lands() {
+        let a = Path::new("/pics/a.jpg");
+        let b = Path::new("/pics/b.jpg");
+        let mut saved = dlv_doc::edit::EditDoc::default();
+        saved.grade.exposure = 1.0;
+        let mut other = dlv_doc::edit::EditDoc::default();
+        other.grade.contrast = 1.2;
+
+        // Failed or canceled: nothing changes, on another file or its own.
+        assert_eq!(
+            session_after_save(Some((b, &other)), Some((a, &saved)), false),
+            Settled::Untouched
+        );
+        assert_eq!(
+            session_after_save(Some((a, &saved)), Some((a, &saved)), false),
+            Settled::Untouched
+        );
+        // Landed, untouched since: saved.
+        assert_eq!(
+            session_after_save(Some((a, &saved)), Some((a, &saved)), true),
+            Settled::Clean
+        );
+        // Landed, edited since: still unsaved.
+        let mut later = saved.clone();
+        later.grade.contrast = 1.3;
+        assert_eq!(
+            session_after_save(Some((a, &later)), Some((a, &saved)), true),
+            Settled::LaterEdits
+        );
+        // Landed while another file is on screen, or with no session, or
+        // from an export that does not stand for the session: not its
+        // business.
+        assert_eq!(
+            session_after_save(Some((b, &saved)), Some((a, &saved)), true),
+            Settled::Untouched
+        );
+        assert_eq!(
+            session_after_save(None, Some((a, &saved)), true),
+            Settled::Untouched
+        );
+        assert_eq!(
+            session_after_save(Some((a, &saved)), None, true),
+            Settled::Untouched
+        );
     }
 
     /// A stdin screenshot's default saves are redirected to the screenshots
