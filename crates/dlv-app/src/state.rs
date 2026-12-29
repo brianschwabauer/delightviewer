@@ -2375,6 +2375,21 @@ fn from_still(s: Still, kind: DocKind) -> Frame {
     }
 }
 
+/// Is there no libpdfium on this machine? That is a documented way to run
+/// (README), so a test that has to open a PDF says it is skipped and returns.
+#[cfg(test)]
+pub(crate) fn no_pdfium() -> bool {
+    let pdf = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/n-doc-3p.pdf");
+    let missing = matches!(
+        vector::open(&pdf, DocKind::Pdf, None),
+        Err(e) if e.to_string().contains("libpdfium")
+    );
+    if missing {
+        eprintln!("skipped: no pdfium");
+    }
+    missing
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

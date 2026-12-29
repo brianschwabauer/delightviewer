@@ -1500,6 +1500,9 @@ mod tests {
     /// where it is.
     #[test]
     fn find_steps_through_the_matches_of_every_page_and_wraps() {
+        if crate::state::no_pdfium() {
+            return;
+        }
         let path = fixture("n-doc-3p.pdf");
         let mut app = app_on(&path);
         until(&mut app, "the document", |app| app.pending_doc.is_some());
@@ -1577,6 +1580,9 @@ mod tests {
     /// message the app shows or keeps.
     #[test]
     fn a_protected_pdf_opens_with_its_password_and_is_never_edited() {
+        if crate::state::no_pdfium() {
+            return;
+        }
         let path = fixture("zs-locked-2p.pdf");
         let mut app = app_on(&path);
         until(&mut app, "the password card", |app| app.password.is_some());
@@ -1721,6 +1727,9 @@ mod tests {
     /// logs carries it.
     #[test]
     fn a_password_with_a_nul_never_reaches_the_worker() {
+        if crate::state::no_pdfium() {
+            return;
+        }
         let lines = logged();
         let path = fixture("zs-locked-2p.pdf");
         let mut app = app_on(&path);
@@ -1757,6 +1766,9 @@ mod tests {
     /// Enter on the password view always brings the card back.
     #[test]
     fn every_answer_ends_a_password_try() {
+        if crate::state::no_pdfium() {
+            return;
+        }
         let dir = tempfile::tempdir().expect("tempdir");
 
         // The file goes away while the card is up.
@@ -1825,6 +1837,9 @@ mod tests {
     /// password that is no longer needed is forgotten.
     #[test]
     fn protection_comes_from_the_open_not_from_a_remembered_password() {
+        if crate::state::no_pdfium() {
+            return;
+        }
         let dir = tempfile::tempdir().expect("tempdir");
         let path = copy_fixture(dir.path(), "zs-locked-2p.pdf", "doc.pdf");
         let mut app = app_on(&path);
@@ -1872,6 +1887,9 @@ mod tests {
     /// alone search nothing.
     #[test]
     fn find_runs_again_on_a_changed_document_and_always_ends() {
+        if crate::state::no_pdfium() {
+            return;
+        }
         let dir = tempfile::tempdir().expect("tempdir");
         let path = copy_fixture(dir.path(), "zc-links-2p.pdf", "doc.pdf");
         let mut app = app_on(&path);
@@ -1936,6 +1954,9 @@ mod tests {
     /// gets the release.
     #[test]
     fn a_selection_drag_keeps_the_pointer_until_release() {
+        if crate::state::no_pdfium() {
+            return;
+        }
         let path = fixture("n-doc-3p.pdf");
         let mut app = app_on(&path);
         until(&mut app, "the document", |app| app.pending_doc.is_some());

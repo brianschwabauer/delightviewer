@@ -864,6 +864,9 @@ mod tests {
 
     #[test]
     fn a_pdfs_marks_are_kept_across_a_restart() {
+        if crate::state::no_pdfium() {
+            return;
+        }
         kept_across_a_restart(
             "n-doc-3p.pdf",
             |doc| doc.annots.push(Annot::paged(arrow(), 1)),
@@ -893,6 +896,9 @@ mod tests {
     /// mark.
     #[test]
     fn a_typed_form_answer_still_asks_and_is_not_kept() {
+        if crate::state::no_pdfium() {
+            return;
+        }
         let (_tmp, dir) = folder();
         let path = fixture(&dir, "q-form.pdf");
         let store = Store::at(dir.join("data"));
@@ -965,6 +971,9 @@ mod tests {
     /// mark is added to the entry, not written over it.
     #[test]
     fn an_answer_given_first_still_gets_the_entry_back_as_the_floor() {
+        if crate::state::no_pdfium() {
+            return;
+        }
         let (_tmp, dir) = folder();
         let path = fixture(&dir, "q-form.pdf");
         let store = Store::at(dir.join("data"));
