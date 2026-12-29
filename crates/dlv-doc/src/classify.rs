@@ -1198,21 +1198,17 @@ mod tests {
                     ],
                 ),
             ),
+            // Written out: not every ffmpeg build has an AMR encoder. The magic
+            // and ten 12.2 kbit/s frames, each a header byte and 31 of speech.
             (
                 "amr",
                 Audio,
-                av(
-                    A,
-                    &[
-                        "-ar",
-                        "8000",
-                        "-ac",
-                        "1",
-                        "-c:a",
-                        "libopencore_amrnb",
-                        "-f",
-                        "amr",
-                    ],
+                Bytes(
+                    [
+                        b"#!AMR\n".to_vec(),
+                        [&[0x3c][..], &[0; 31]].concat().repeat(10),
+                    ]
+                    .concat(),
                 ),
             ),
             ("au", Audio, av(A, &["-f", "au"])),
