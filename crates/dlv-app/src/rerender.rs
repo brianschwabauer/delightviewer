@@ -425,6 +425,14 @@ impl VectorView {
         Some(wanted)
     }
 
+    /// Is a raster still to come: asked for, waiting out the debounce, or a
+    /// page turn waiting for its page? What the snapshot driver's `settle`
+    /// waits on.
+    #[cfg(test)]
+    pub fn rendering(&self) -> bool {
+        self.pending.is_some() || self.dirty_since.is_some() || self.switching.is_some()
+    }
+
     /// When the app must next be awake for the debounce to fire.
     pub fn deadline(&self) -> Option<Instant> {
         self.dirty_since.map(|at| at + DEBOUNCE)

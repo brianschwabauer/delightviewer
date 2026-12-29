@@ -247,6 +247,10 @@ pub struct Player {
     user_paused: bool,
     /// When the last wrap was asked for — see [`WRAP_DEBOUNCE`].
     wrapped_at: Option<Instant>,
+    /// Muted for good, whatever the mute key says: the snapshot driver's
+    /// player, which must never be heard.
+    #[cfg(test)]
+    silent: bool,
 }
 
 /// The playhead, interpolated between the controller's updates.
@@ -358,7 +362,17 @@ impl Player {
             was_playing: false,
             user_paused: false,
             wrapped_at: None,
+            #[cfg(test)]
+            silent: false,
         }
+    }
+
+    /// This player, muted for good (`silent`).
+    #[cfg(test)]
+    pub fn silenced(mut self) -> Player {
+        self.silent = true;
+        self.push_mute();
+        self
     }
 
     pub fn kind(&self) -> Option<DocKind> {
@@ -750,8 +764,17 @@ impl Player {
     pub fn toggle_mute(&mut self, now: Instant) -> bool {
         self.note_activity(now);
         self.muted = !self.muted;
-        self.pb.set_muted(self.muted);
+        self.push_mute();
         self.muted
+    }
+
+    /// The mute, as the mixer is to apply it.
+    fn push_mute(&self) {
+        #[cfg(test)]
+        let muted = self.muted || self.silent;
+        #[cfg(not(test))]
+        let muted = self.muted;
+        self.pb.set_muted(muted);
     }
 
     /// The edit's gain, as a linear multiplier. Applied to what you hear so a
@@ -783,7 +806,7 @@ impl Player {
         // hear because of a mute they forgot about is a bug report.
         if self.muted && delta > 0.0 {
             self.muted = false;
-            self.pb.set_muted(false);
+            self.push_mute();
         }
         self.volume
     }

@@ -198,8 +198,8 @@ impl App {
         let Some(mut view) = self.vector.take() else {
             return;
         };
-        if let Some(gfx) = &mut self.gfx {
-            view.clear(&mut gfx.renderer);
+        if let Some((_, _, renderer)) = self.gpu() {
+            view.clear(renderer);
         }
         self.pending_pages.clear();
         self.page_turned = None;
@@ -280,9 +280,8 @@ impl App {
             shift: input.shift,
         });
         let control = self
-            .gfx
-            .as_ref()
-            .map(|g| g.egui_ctx.layer_painter(egui::LayerId::background()))
+            .egui_ctx()
+            .map(|ctx| ctx.layer_painter(egui::LayerId::background()))
             .and_then(|painter| ui::pagejump::layout(&painter, area, page, count));
         if std::env::var_os("DLV_DEBUG_FIELDS").is_some() {
             // The page number is a target a script has to be able to aim at,
@@ -451,9 +450,8 @@ impl App {
         // ── The open list is on top of everything, including the page ───────
         if self.field_choices.is_some() {
             let Some(painter) = self
-                .gfx
-                .as_ref()
-                .map(|g| g.egui_ctx.layer_painter(egui::LayerId::background()))
+                .egui_ctx()
+                .map(|ctx| ctx.layer_painter(egui::LayerId::background()))
             else {
                 return false;
             };

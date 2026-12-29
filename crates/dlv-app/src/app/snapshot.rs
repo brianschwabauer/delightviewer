@@ -5,6 +5,11 @@
 //! delightfile's `snapshot.rs` (itself cut down from delightvideo's), with
 //! the grade preview's GPU pass running on the same headless device.
 //!
+//! Everything the app draws through the GPU reaches the headless device
+//! through `App::gpu` and `App::surface_size`: a video's frames, a PDF's
+//! pages, a model's render. A video or audio file plays muted (the player is
+//! `silenced`), and no MPRIS service is started, since there is no window.
+//!
 //! ```text
 //! T=~/.cache/scratch/dlv-snap
 //! mkdir -p $T/tmp && TMPDIR=$T/tmp XDG_STATE_HOME=$T/state XDG_DATA_HOME=$T/data \
@@ -25,17 +30,22 @@
 //!   pixels per point (default 2) · `frames N` · `wait MS` (frames while
 //!   waiting, so workers deliver and motion settles)
 //! - `settle [MS]` — frames until the picture is up and nothing is being
-//!   worked on in the background (a RAW's develop, the histogram, the
-//!   preview bake), at most `MS` (default 120 000)
+//!   worked on in the background, at most `MS` (default 120 000). The
+//!   picture is a still, a video's frame, a model's render or a page's
+//!   raster; for an audio file it is the waveform, and the sleeve when the
+//!   file has one. The background is a RAW's develop, the histogram, the
+//!   preview bake, a video frame asked for and a page raster asked for
 //! - `open PATH` — another file, as the chooser opens one
 //! - `move X Y` · `press X Y` · `release X Y` · `click X Y` · `dclick X Y` ·
-//!   `rclick X Y` · `drag X1 Y1 X2 Y2` · `wheel DY` · `leave` (the pointer
-//!   off the window)
+//!   `rclick X Y` · `drag X1 Y1 X2 Y2 [left|middle|right]` (a model orbits
+//!   on a middle drag; a left one swipes to the next file) · `wheel DY` ·
+//!   `leave` (the pointer off the window)
 //! - `key CHORD` — pressed and let go, in the keymap's own spelling
 //!   (`ctrl+shift+c`, `G`, `down`, `pagedown`, `space`) · `down CHORD` /
 //!   `up CHORD` — held, and let go of · `type TEXT` — typed, a character at
-//!   a time
-//! - `cmd NAME` — a command by its keymap name (`grade-panel`, `tool-crop`)
+//!   a time, spaces included
+//! - `cmd NAME` — a command by its keymap name (`grade-panel`, `tool-crop`,
+//!   `play-pause`, `page-down`)
 //! - `shot NAME` — write `NAME.png`
 //!
 //! A chord egui-winit would have read as the clipboard's (`Ctrl`+`c`, `v`,
@@ -61,6 +71,9 @@ pub struct Gpu {
     /// The driver's context, for what the app measures outside a frame
     /// (`App::egui_ctx`).
     pub ctx: egui::Context,
+    /// The frame's size in pixels, which a window's surface would have
+    /// (`App::surface_size`): what a model is rendered at.
+    pub size: [u32; 2],
 }
 
 impl Gpu {
@@ -83,6 +96,7 @@ impl Gpu {
             queue,
             renderer,
             ctx,
+            size: [1, 1],
         }
     }
 }
@@ -127,8 +141,20 @@ impl Driver {
         })
     }
 
+    /// The frame's size in pixels.
+    fn pixels(&self) -> [u32; 2] {
+        [
+            (self.size.x * self.ppp).round() as u32,
+            (self.size.y * self.ppp).round() as u32,
+        ]
+    }
+
     /// One frame, as `App::redraw` runs it: the workers drained first.
     fn frame(&mut self, save: Option<&str>) {
+        let pixels = self.pixels();
+        if let Some(gpu) = &mut self.app.headless {
+            gpu.size = pixels;
+        }
         self.app.poll_workers();
         let raw = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
@@ -163,11 +189,22 @@ impl Driver {
         }
     }
 
-    /// Is anything still on its way: the picture, a RAW's develop, a
-    /// histogram, a preview bake?
+    /// Is anything still on its way: the picture (a video's frame, a page's
+    /// raster, a model's render), an audio file's waveform and sleeve, a
+    /// RAW's develop, a histogram, a preview bake?
     fn busy(&self) -> bool {
         let a = &self.app;
-        (a.has_file() && a.image.is_none())
+        // An audio file has no picture: its view is the waveform, and the
+        // sleeve above it when the file has one.
+        let shown = match a.is_audio_view() {
+            true => {
+                a.library.waveform(&a.path()).is_some() && (!a.has_cover_art() || a.cover.is_some())
+            }
+            false => a.image.is_some(),
+        };
+        (a.has_file() && !shown)
+            || a.player.as_ref().is_some_and(Player::awaiting_frame)
+            || a.vector.as_ref().is_some_and(VectorView::rendering)
             || a.developing.is_some()
             || a.pending_develop.is_some()
             || a.histogram.busy()
@@ -214,10 +251,10 @@ impl Driver {
         self.frames(2);
     }
 
-    fn drag(&mut self, from: Pos2, to: Pos2) {
+    fn drag(&mut self, from: Pos2, to: Pos2, button: PointerButton) {
         self.pointer_to(from);
         self.frames(1);
-        self.button(PointerButton::Primary, true);
+        self.button(button, true);
         self.frames(1);
         const STEPS: usize = 12;
         for i in 1..=STEPS {
@@ -225,7 +262,7 @@ impl Driver {
             self.pointer_to(from + (to - from) * t);
             self.frames(1);
         }
-        self.button(PointerButton::Primary, false);
+        self.button(button, false);
         self.frames(2);
     }
 
@@ -464,7 +501,15 @@ impl Driver {
                 "click" => self.click(at(), PointerButton::Primary, 1),
                 "dclick" => self.click(at(), PointerButton::Primary, 2),
                 "rclick" => self.click(at(), PointerButton::Secondary, 1),
-                "drag" => self.drag(at(), Pos2::new(num(2), num(3))),
+                "drag" => {
+                    let button = match rest.split_whitespace().nth(4) {
+                        None | Some("left") => PointerButton::Primary,
+                        Some("middle") => PointerButton::Middle,
+                        Some("right") => PointerButton::Secondary,
+                        Some(other) => panic!("line {}: no button `{other}`", number + 1),
+                    };
+                    self.drag(at(), Pos2::new(num(2), num(3)), button);
+                }
                 "leave" => {
                     self.pointer = None;
                     self.events.push(Event::PointerGone);
@@ -498,7 +543,12 @@ impl Driver {
                 }
                 "type" => {
                     for ch in rest.chars() {
-                        let c = crate::keymap::parse_sequence(&ch.to_string())
+                        // The keymap spells the space bar out.
+                        let spelling = match ch {
+                            ' ' => "space".to_string(),
+                            _ => ch.to_string(),
+                        };
+                        let c = crate::keymap::parse_sequence(&spelling)
                             .ok()
                             .map(|s| s[0])
                             .unwrap_or_else(|| panic!("line {}: no key types {ch:?}", number + 1));
@@ -580,7 +630,17 @@ fn snapshot() {
     let mut driver = Driver::new(app, out);
     driver.frames(3);
     driver.run(&script);
-    // The renderer before the device it was made on, as `exiting` does.
-    driver.app.close_grade();
-    driver.app.grade_preview = None;
+    // The player's threads and every texture the renderer holds before the
+    // device they were made on, as `exiting` does.
+    let app = &mut driver.app;
+    if let Some(mut player) = app.player.take() {
+        if let Some((_, _, renderer)) = app.gpu() {
+            player.close(renderer);
+        }
+        player.shutdown();
+    }
+    app.close_vector();
+    app.close_model();
+    app.close_grade();
+    app.grade_preview = None;
 }

@@ -1037,6 +1037,17 @@ impl App {
         Some((&gfx.device, &gfx.queue, &mut gfx.renderer))
     }
 
+    /// The framebuffer's size in physical pixels: the window's surface, or
+    /// with no window the snapshot driver's frame.
+    fn surface_size(&self) -> Option<(u32, u32)> {
+        #[cfg(test)]
+        if self.gfx.is_none() {
+            return self.headless.as_ref().map(|g| (g.size[0], g.size[1]));
+        }
+        let gfx = self.gfx.as_ref()?;
+        Some((gfx.surface_config.width, gfx.surface_config.height))
+    }
+
     fn path(&self) -> PathBuf {
         self.siblings
             .current()
@@ -1471,16 +1482,21 @@ impl App {
                         meta.with_gcode(toolpath)
                     }
                 });
-                let Some(gfx) = &self.gfx else { return };
-                let aspect =
-                    gfx.surface_config.width as f32 / gfx.surface_config.height.max(1) as f32;
-                self.model = Some(crate::mesh::ModelView::new(
-                    &gfx.device,
+                let Some((width, height)) = self.surface_size() else {
+                    return;
+                };
+                let Some((device, _, _)) = self.gpu() else {
+                    return;
+                };
+                let aspect = width as f32 / height.max(1) as f32;
+                let view = crate::mesh::ModelView::new(
+                    device,
                     path.clone(),
                     scene,
                     aspect,
                     Instant::now(),
-                ));
+                );
+                self.model = Some(view);
                 // The pixels arrive from `tick_model` on this same frame; the
                 // crossfade starts when they do, not now.
                 self.apply_launch(false);
@@ -1612,20 +1628,27 @@ impl App {
             return;
         }
         let pending = std::mem::take(&mut self.pending_pages);
-        let (Some(view), Some(gfx)) = (&mut self.vector, &mut self.gfx) else {
+        // Out of `self` while the device is borrowed, and put back after.
+        let Some(mut view) = self.vector.take() else {
             return;
         };
         let mut first = false;
-        for (path, raster) in pending {
-            if path != view.path {
-                continue;
+        let mut turned = None;
+        if let Some((device, queue, renderer)) = self.gpu() {
+            for (path, raster) in pending {
+                if path != view.path {
+                    continue;
+                }
+                let had = view.first_page_drawn;
+                if let Some(direction) = view.accept(device, queue, renderer, &raster) {
+                    turned = Some(direction);
+                }
+                first |= !had && view.first_page_drawn;
             }
-            let had = view.first_page_drawn;
-            let turned = view.accept(&gfx.device, &gfx.queue, &mut gfx.renderer, &raster);
-            first |= !had && view.first_page_drawn;
-            if let Some(direction) = turned {
-                self.page_turned = Some((direction, self.page_turn_slides));
-            }
+        }
+        self.vector = Some(view);
+        if let Some(direction) = turned {
+            self.page_turned = Some((direction, self.page_turn_slides));
         }
         if first {
             self.swapped_at = Some(Instant::now());
@@ -1658,15 +1681,30 @@ impl App {
     /// (§4.1 — cpal is not initialized until something actually plays).
     fn open_temporal(&mut self, path: &Path, info: &crate::state::TemporalInfo) {
         let now = Instant::now();
-        let Some(gfx) = &self.gfx else { return };
-        let player = self
-            .player
-            .get_or_insert_with(|| Player::new(&gfx.device, &gfx.queue, now));
+        let Some((device, queue, _)) = self.gpu() else {
+            return;
+        };
+        let (device, queue) = (device.clone(), queue.clone());
+        if self.player.is_none() {
+            let player = Player::new(&device, &queue, now);
+            // The snapshot driver has no window and nobody listening: its
+            // runs are silent.
+            #[cfg(test)]
+            let player = match self.gfx.is_none() {
+                true => player.silenced(),
+                false => player,
+            };
+            self.player = Some(player);
+        }
+        let Some(player) = &mut self.player else {
+            return;
+        };
         player.open(path, info, now);
         // The desktop gets something to talk to on the same trigger and for the
         // same reason (§ MPRIS, `mpris.rs`): the first clip is the first moment
-        // a media key could mean anything.
-        if self.mpris.is_none() {
+        // a media key could mean anything. Only with a window: an offscreen
+        // run has no business on the session bus.
+        if self.mpris.is_none() && self.gfx.is_some() {
             self.mpris = Some(crate::mpris::Mpris::start(self.library.waker_handle()));
         }
         // A transport key pressed while this file was still opening.
@@ -1782,9 +1820,8 @@ impl App {
         // added to handoffs measured in points, and mixing the two made the
         // incoming item start from the wrong place on a scaled display.
         let viewport_width = self
-            .gfx
-            .as_ref()
-            .map(|g| g.surface_config.width as f32)
+            .surface_size()
+            .map(|(width, _)| width as f32)
             .unwrap_or(WINDOW_SIZE.0 as f32)
             / self.pixels_per_point.max(0.5);
         self.outgoing = self.image.take();
@@ -1840,13 +1877,17 @@ impl App {
         self.close_model();
         // Leaving a video must stop its audio, not merely stop drawing it. The
         // controller itself is kept — reopening one is a `set_source`.
-        if let (Some(player), Some(gfx)) = (&mut self.player, &mut self.gfx) {
-            player.close(&mut gfx.renderer);
-            // Closing frees the converted frame's texture, so a video cannot
-            // be the thing that slides away: its pixels are already gone.
-            if self.outgoing.as_ref().is_some_and(|t| t._handle.is_none()) {
-                self.outgoing = None;
+        if let Some(mut player) = self.player.take() {
+            if let Some((_, _, renderer)) = self.gpu() {
+                player.close(renderer);
+                // Closing frees the converted frame's texture, so a video
+                // cannot be the thing that slides away: its pixels are
+                // already gone.
+                if self.outgoing.as_ref().is_some_and(|t| t._handle.is_none()) {
+                    self.outgoing = None;
+                }
             }
+            self.player = Some(player);
         }
         self.navigated_at = Some(now);
         // The next file arrives at its own fit, which is a zoom nobody asked
@@ -2596,8 +2637,10 @@ impl App {
     /// §6 M14's section plane. A model only — on anything else the key says
     /// why, the same courtesy `b` pays an opaque picture.
     fn section_plane(&mut self, flip: bool) {
-        let Some(gfx) = &self.gfx else { return };
-        let device = gfx.device.clone();
+        let Some((device, _, _)) = self.gpu() else {
+            return;
+        };
+        let device = device.clone();
         let Some(view) = &mut self.model else {
             self.toasts
                 .notify("Only a 3D model can be cut open".to_string(), false);
@@ -2881,9 +2924,8 @@ impl App {
         }
         // Physical pixels, not points: what is being rendered is the real
         // framebuffer, and 1× of the export ladder is what the screen has.
-        let (width, height) = match &self.gfx {
-            Some(gfx) => (gfx.surface_config.width, gfx.surface_config.height),
-            None => return,
+        let Some((width, height)) = self.surface_size() else {
+            return;
         };
         let aspect = width as f32 / height.max(1) as f32;
         let resized = self
@@ -2896,11 +2938,15 @@ impl App {
             }
         }
         let first = self.swapped_at.is_none();
-        let (Some(view), Some(gfx)) = (&mut self.model, &mut self.gfx) else {
+        // Out of `self` while the device is borrowed, and put back after.
+        let Some(mut view) = self.model.take() else {
             return;
         };
-        let Some(tex) = view.render(&gfx.device, &gfx.queue, &mut gfx.renderer, width, height)
-        else {
+        let tex = self.gpu().and_then(|(device, queue, renderer)| {
+            view.render(device, queue, renderer, width, height)
+        });
+        self.model = Some(view);
+        let Some(tex) = tex else {
             return;
         };
         self.image = Some(Texture {
@@ -2971,7 +3017,7 @@ impl App {
         let viewport_height = area.height().max(1.0);
         // Cloned before the view is borrowed: sliding the section plane rebuilds
         // its outline, which is a buffer and therefore needs the device.
-        let device = self.gfx.as_ref().map(|g| g.device.clone());
+        let device = self.gpu().map(|(device, _, _)| device.clone());
         let Some(view) = &mut self.model else {
             return false;
         };
@@ -3074,8 +3120,8 @@ impl App {
         let Some(mut view) = self.model.take() else {
             return;
         };
-        if let Some(gfx) = &mut self.gfx {
-            view.close(&mut gfx.renderer);
+        if let Some((_, _, renderer)) = self.gpu() {
+            view.close(renderer);
         }
         if self.image.as_ref().is_some_and(|t| t._handle.is_none()) {
             self.image = None;
@@ -6340,8 +6386,8 @@ impl App {
             self.transport(Command::PlayPause, input.now, held);
             return;
         }
-        if let (Some(gfx), true) = (&self.gfx, self.model.is_some()) {
-            let device = gfx.device.clone();
+        let device = self.gpu().map(|(device, _, _)| device.clone());
+        if let (Some(device), true) = (device, self.model.is_some()) {
             if let Some(said) = self.model.as_mut().and_then(|v| v.cycle_wireframe(&device)) {
                 self.toasts.notify(said, false);
             }
@@ -8275,7 +8321,7 @@ impl App {
                 }
             }
             Some(Step::Section(t)) => {
-                let device = self.gfx.as_ref().map(|g| g.device.clone());
+                let device = self.gpu().map(|(device, _, _)| device.clone());
                 match (&mut self.model, device) {
                     (Some(view), Some(device)) if view.has_section() => {
                         // The plane's own units, straight in — this is the
@@ -8286,7 +8332,7 @@ impl App {
                 }
             }
             Some(Step::CutDrag(dx, dy)) => {
-                let device = self.gfx.as_ref().map(|g| g.device.clone());
+                let device = self.gpu().map(|(device, _, _)| device.clone());
                 let height = area.height().max(1.0);
                 match (&mut self.model, device) {
                     (Some(view), Some(device)) if view.has_section() => {
@@ -8874,17 +8920,22 @@ impl App {
             Some(Doc::Temporal(info)) => info.orientation,
             _ => Orientation::Normal,
         };
-        let Some(gfx) = &mut self.gfx else { return };
-        let Some(player) = &mut self.player else {
+        let looping = self.looping;
+        // Out of `self` while the device is borrowed, and put back after.
+        let Some(mut player) = self.player.take() else {
             return;
         };
-        player.set_gain(gain);
-        // `L`. Asked before the frame is taken, so the wrap is requested on the
-        // same frame the end is reached rather than one after it.
-        if self.looping {
-            player.wrap_if_ending(now);
-        }
-        if let Some(frame) = player.frame(&gfx.device, &gfx.queue, &mut gfx.renderer, &grade) {
+        let frame = self.gpu().and_then(|(device, queue, renderer)| {
+            player.set_gain(gain);
+            // `L`. Asked before the frame is taken, so the wrap is requested
+            // on the same frame the end is reached rather than one after it.
+            if looping {
+                player.wrap_if_ending(now);
+            }
+            player.frame(device, queue, renderer, &grade)
+        });
+        self.player = Some(player);
+        if let Some(frame) = frame {
             self.image = Some(Texture {
                 _handle: None,
                 id: frame.id,
