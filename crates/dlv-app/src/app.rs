@@ -1415,7 +1415,7 @@ impl App {
                     self.image = Some(upload(ctx, "image", &f, ready));
                 }
                 self.promoted = None;
-                self.request_meta(&path, Some(f.kind), Some(f.display_size()), None);
+                self.request_still_meta(&path, &f);
             }
             Doc::Animated(anim) => {
                 self.request_meta(
@@ -1492,6 +1492,7 @@ impl App {
                         kind: Some(DocKind::Model),
                         dimensions: None,
                         format: None,
+                        profile: None,
                     });
                 }
                 self.meta = Some(match scene.as_ref() {
@@ -6112,6 +6113,7 @@ impl App {
                         orientation: Orientation::Normal,
                         kind: DocKind::Still,
                         raw: None,
+                        profile: None,
                     }),
                     edit,
                 })

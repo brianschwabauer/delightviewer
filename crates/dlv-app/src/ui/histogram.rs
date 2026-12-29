@@ -483,6 +483,7 @@ mod tests {
                 orientation: Orientation::Normal,
                 kind: dlv_doc::DocKind::Still,
                 raw: raw.map(Arc::new),
+                profile: None,
             })
         };
         // A RAW that says it is 64 × 64 and holds one sample: the count

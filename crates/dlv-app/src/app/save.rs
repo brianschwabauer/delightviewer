@@ -1120,6 +1120,7 @@ impl App {
             orientation: dlv_doc::Orientation::Normal,
             kind: DocKind::Still,
             raw: None,
+            profile: None,
         });
         self.ensure_saver();
         let Some(saver) = &mut self.saver else { return };
@@ -1233,6 +1234,7 @@ impl App {
                 orientation: Orientation::Normal,
                 kind: DocKind::Still,
                 raw: None,
+                profile: None,
             }),
             edit,
             overwrite,

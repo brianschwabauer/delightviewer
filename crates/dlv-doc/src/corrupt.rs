@@ -812,6 +812,12 @@ fn still_and_raw_preview() {
         |_| {
             let mut seeds = image_fixtures();
             seeds.extend(synthetic_raws());
+            // Tagged stills, so mutations reach the profile through a decode.
+            seeds.push(seed("zo-p3-patches.png", fixture("zo-p3-patches.png")));
+            seeds.push(seed(
+                "zp-adobe-patches.jpg",
+                fixture("zp-adobe-patches.jpg"),
+            ));
             seeds
         },
         |c| {
@@ -822,6 +828,38 @@ fn still_and_raw_preview() {
             !family.decoded_by_ffmpeg()
                 && family != Family::Unknown
                 && crate::decode_still(c.path).is_ok()
+        },
+    );
+}
+
+/// The ICC profile parser, on its own and through a conversion, seeded with
+/// a synthetic v4 Display P3 profile and a v2 one with a curve table.
+#[test]
+fn icc_profiles() {
+    fuzz(
+        "icc_profiles",
+        300,
+        |_| {
+            use crate::icc::tests::{p3_profile, profile, TestCurve};
+            let adobe = [
+                [0.6097, 0.2053, 0.1492],
+                [0.3111, 0.6257, 0.0632],
+                [0.0195, 0.0609, 0.7446],
+            ];
+            vec![
+                seed("p3.icc", p3_profile()),
+                seed("table.icc", profile(adobe, TestCurve::SrgbTable, "Table")),
+                seed("gamma.icc", profile(adobe, TestCurve::Gamma(2.2), "Gamma")),
+            ]
+        },
+        |c| {
+            let Ok(profile) = crate::icc::parse(c.bytes) else {
+                return false;
+            };
+            let mut pixels: Vec<u8> = (0..=255u8).flat_map(|v| [v, 255 - v, v / 3, 200]).collect();
+            profile.to_srgb(&mut pixels);
+            let _ = profile.is_srgb();
+            true
         },
     );
 }

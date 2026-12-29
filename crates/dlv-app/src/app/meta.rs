@@ -67,6 +67,9 @@ pub(super) struct MetaAsk {
     /// off the probe that opened it. Present so `dlv-doc` never runs a second
     /// probe of a file ffmpeg has already been asked about (`Meta::with_doc`).
     pub(super) format: Option<String>,
+    /// The color profile the decode found, when it is not sRGB — only the
+    /// document's own ask knows it (`Meta::with_profile`).
+    pub(super) profile: Option<String>,
 }
 
 enum MetaJob {
@@ -247,10 +250,10 @@ impl MetaReader {
                             (cheap, None)
                         }
                     };
-                    let mut meta =
-                        cheap
-                            .clone()
-                            .with_doc(ask.kind, ask.dimensions, ask.format.as_deref());
+                    let mut meta = cheap
+                        .clone()
+                        .with_doc(ask.kind, ask.dimensions, ask.format.as_deref())
+                        .with_profile(ask.profile.as_deref());
                     // The cheap answer goes out on its own **unless the expensive
                     // half is already in hand** — an arrow key back onto a file
                     // read a moment ago has the whole story to tell, and telling it
@@ -309,7 +312,9 @@ impl MetaReader {
     /// here and the bar simply never changes state.
     fn cached(&self, ask: &MetaAsk) -> Option<Meta> {
         let (cheap, rich) = self.cache.lock().ok()?.any(&ask.path)?;
-        let mut meta = cheap.with_doc(ask.kind, ask.dimensions, ask.format.as_deref());
+        let mut meta = cheap
+            .with_doc(ask.kind, ask.dimensions, ask.format.as_deref())
+            .with_profile(ask.profile.as_deref());
         if let Some(rich) = rich {
             meta.merge(rich);
         }
@@ -344,6 +349,7 @@ impl MetaReader {
                 kind: None,
                 dimensions: None,
                 format: None,
+                profile: None,
             },
             rich,
             prefetch: true,
@@ -446,6 +452,22 @@ impl App {
                 kind,
                 dimensions,
                 format,
+                profile: None,
+            });
+        }
+    }
+
+    /// The document's own ask for a decoded still: its kind, its display
+    /// size, and the color profile its pixels were converted from.
+    pub(super) fn request_still_meta(&mut self, path: &Path, frame: &crate::state::Frame) {
+        self.ensure_meta_reader();
+        if let Some(reader) = &mut self.meta_reader {
+            reader.request(MetaAsk {
+                path: path.to_path_buf(),
+                kind: Some(frame.kind),
+                dimensions: Some(frame.display_size()),
+                format: None,
+                profile: frame.profile.clone(),
             });
         }
     }
@@ -491,6 +513,7 @@ impl App {
                 kind: None,
                 dimensions: None,
                 format: None,
+                profile: None,
             };
             self.meta = self.meta_reader.as_ref().and_then(|r| r.cached(&ask));
         }

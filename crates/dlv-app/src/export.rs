@@ -1323,6 +1323,7 @@ mod tests {
                 orientation: dlv_doc::Orientation::Normal,
                 kind: dlv_doc::DocKind::Still,
                 raw: None,
+                profile: None,
             }),
             edit: EditDoc::default(),
             overwrite: false,
@@ -1401,6 +1402,7 @@ mod tests {
                 orientation: dlv_doc::Orientation::Normal,
                 kind: dlv_doc::DocKind::Still,
                 raw: None,
+                profile: None,
             }),
             edit: EditDoc::default(),
             overwrite: false,
@@ -1457,6 +1459,7 @@ mod tests {
                 orientation: dlv_doc::Orientation::Normal,
                 kind: dlv_doc::DocKind::Still,
                 raw: None,
+                profile: None,
             })
         };
         saver.cancel_all(); // nothing in flight: a no-op, and it must stay one
@@ -1607,6 +1610,7 @@ mod tests {
                     orientation: dlv_doc::Orientation::Normal,
                     kind: dlv_doc::DocKind::Still,
                     raw: None,
+                    profile: None,
                 }),
                 edit: EditDoc::default(),
             },
@@ -1759,6 +1763,7 @@ mod tests {
                 orientation: dlv_doc::Orientation::Normal,
                 kind: dlv_doc::DocKind::Still,
                 raw: None,
+                profile: None,
             }),
             edit,
             overwrite: false,

@@ -65,6 +65,10 @@ pub struct Frame {
     /// and only the grade and the bake look here. `None` for every other
     /// still, a RAW shown by its camera preview included.
     pub raw: Option<Arc<RawImage>>,
+    /// The color profile the file declared, when it is not sRGB
+    /// (`dlv_doc::Still::profile`); `rgba` is already converted from it. For
+    /// the details table.
+    pub profile: Option<String>,
 }
 
 impl Frame {
@@ -956,6 +960,7 @@ fn spawn_developer(decode: Arc<Decode>, tx: Sender<Msg>, waker: Arc<OnceLock<Wak
                     orientation: raw.orientation,
                     kind: DocKind::Still,
                     raw: Some(Arc::new(raw)),
+                    profile: None,
                 };
                 let ready = prepare_texture(&frame, decode.max_side());
                 Some(Ok(Developed {
@@ -1057,6 +1062,7 @@ fn yazi_thumb(path: &Path) -> Option<Frame> {
         orientation: Orientation::Normal,
         kind: DocKind::Still,
         raw: None,
+        profile: None,
     })
 }
 
@@ -1149,6 +1155,7 @@ fn warm_first_page(path: &Path, kind: DocKind) -> Option<Frame> {
         orientation: Orientation::Normal,
         kind,
         raw: None,
+        profile: None,
     })
 }
 
@@ -1829,6 +1836,7 @@ fn from_still(s: Still, kind: DocKind) -> Frame {
         orientation: s.orientation,
         kind,
         raw: None,
+        profile: s.profile,
     }
 }
 
@@ -2006,6 +2014,7 @@ mod tests {
             orientation: Orientation::Normal,
             kind: DocKind::Still,
             raw: None,
+            profile: None,
         }
     }
 

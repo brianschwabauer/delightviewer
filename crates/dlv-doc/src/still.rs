@@ -10,6 +10,12 @@
 //! permutation on the quad it draws). Rotating a 60-megapixel buffer on the
 //! cold-start path to achieve exactly what the GPU does for free would be
 //! silly, and a later crop/save wants the source pixels in source order.
+//!
+//! **Color is converted to sRGB at decode.** A file that declares another
+//! color space — an embedded ICC profile, a JPEG whose EXIF says Adobe RGB,
+//! an ffmpeg frame's primaries — has its pixels converted (`icc`) before
+//! anything else sees them, so the grade, the histogram and the savers all
+//! work in the sRGB they assume. Untagged and sRGB files skip the pass.
 
 use std::path::Path;
 
@@ -24,6 +30,11 @@ pub struct Still {
     /// How the pixels must be transformed for display. Already-upright files
     /// report [`Orientation::Normal`].
     pub orientation: Orientation,
+    /// The name of the color profile the file declared, when it is not sRGB.
+    /// The pixels have been converted from it to sRGB already, unless it is a
+    /// kind of profile `icc` does not convert from. `None` for sRGB and for
+    /// files that declare nothing.
+    pub profile: Option<String>,
 }
 
 /// The eight EXIF orientations (EXIF 2.3 tag 0x0112), named for what the
@@ -235,9 +246,13 @@ pub fn decode_still(path: &Path) -> Result<Still> {
     // what a RAW is *viewed* as; edit mode puts a develop of the sensor data
     // in its place where `rawdev` can make one, and that happens above this
     // function, not in it.
-    let (width, height, rgba, orientation) = match family {
+    let (width, height, mut rgba, orientation, declared) = match family {
         Family::Png | Family::Jpeg | Family::Webp | Family::Gif => {
-            with(decode_with_image_crate(path)?, read_orientation(path))
+            let reader = image::ImageReader::open(path)?.with_guessed_format()?;
+            let (w, h, rgba, icc) = decode_with_image_crate(reader)?;
+            let exif = read_exif(path);
+            let declared = declared_profile(icc, family == Family::Jpeg, exif.as_ref());
+            (w, h, rgba, orientation_of(exif.as_ref()), declared)
         }
         // Everything ffmpeg decodes for us: avif/heif through dav1d, and
         // M10's three additions — jxl through libjxl, exr and hdr through
@@ -257,21 +272,33 @@ pub fn decode_still(path: &Path) -> Result<Still> {
         | Family::Pnm) => {
             // The corruption harness keeps out what this method names.
             debug_assert!(f.decoded_by_ffmpeg(), "{f:?}");
-            with(
-                decode_with_ffmpeg(path, f == Family::Ico)?,
-                read_orientation(path),
-            )
+            let (w, h, rgba, declared) = decode_with_ffmpeg(path, f == Family::Ico)?;
+            let orientation = read_orientation(path).unwrap_or_default();
+            (w, h, rgba, orientation, declared)
         }
         // No magic named it, but the probe found one picture (a TGA).
         Family::Unknown if crate::classify::probe_says_one_image(path) => {
-            with(decode_with_ffmpeg(path, false)?, None)
+            let (w, h, rgba, declared) = decode_with_ffmpeg(path, false)?;
+            (w, h, rgba, Orientation::Normal, declared)
         }
+        // The preview is a JPEG, so it is color managed as one: its own
+        // profile, or its own EXIF saying Adobe RGB. A CR2 developed from the
+        // sensor data never comes through here; `rawdev` makes sRGB itself.
         Family::Raw => {
             let preview = crate::raw::preview(path)?;
             let orientation = preview.orientation();
-            let img = image::load_from_memory(&preview.jpeg)?.to_rgba8();
-            let (w, h) = (img.width(), img.height());
-            (w, h, img.into_raw(), orientation)
+            let reader = image::ImageReader::new(std::io::Cursor::new(&preview.jpeg))
+                .with_guessed_format()?;
+            let (w, h, rgba, icc) = decode_with_image_crate(reader)?;
+            let exif = if icc.is_none() {
+                exif::Reader::new()
+                    .read_from_container(&mut std::io::Cursor::new(&preview.jpeg))
+                    .ok()
+            } else {
+                None
+            };
+            let declared = declared_profile(icc, true, exif.as_ref());
+            (w, h, rgba, orientation, declared)
         }
         Family::Pdf => return Err(DocError::NotYetImplemented("PDF")),
         Family::Svg => return Err(DocError::NotYetImplemented("SVG")),
@@ -287,41 +314,124 @@ pub fn decode_still(path: &Path) -> Result<Still> {
         }
     };
 
+    // Straight after the decode, before anything else sees the pixels: from
+    // here on everything works in the sRGB it assumes.
+    let profile = into_srgb(&mut rgba, declared, path);
+
     Ok(Still {
         width,
         height,
         rgba,
         orientation,
+        profile,
     })
 }
 
-/// Glue a decoder's `(w, h, rgba)` to the orientation the container declared.
-fn with(
-    decoded: (u32, u32, Vec<u8>),
-    orientation: Option<Orientation>,
-) -> (u32, u32, Vec<u8>, Orientation) {
-    let (w, h, rgba) = decoded;
-    (w, h, rgba, orientation.unwrap_or_default())
+/// Where a decoded still says its colors are.
+enum Declared {
+    /// An embedded ICC profile.
+    Icc(Vec<u8>),
+    /// A color space named by a tag rather than a profile.
+    Known(crate::icc::Known),
 }
 
-/// EXIF orientation, if the file carries one. Absence is the overwhelmingly
-/// common case and is not an error.
-pub fn read_orientation(path: &Path) -> Option<Orientation> {
+/// The color space a decoder's file declares: its ICC profile, or for a JPEG
+/// without one, EXIF saying Adobe RGB the way cameras set to it write it —
+/// `ColorSpace` uncalibrated and the interop index `R03`.
+fn declared_profile(
+    icc: Option<Vec<u8>>,
+    jpeg: bool,
+    exif: Option<&exif::Exif>,
+) -> Option<Declared> {
+    if let Some(icc) = icc {
+        return Some(Declared::Icc(icc));
+    }
+    let exif = exif.filter(|_| jpeg)?;
+    let uncalibrated = exif
+        .get_field(exif::Tag::ColorSpace, exif::In::PRIMARY)
+        .and_then(|f| f.value.get_uint(0))
+        == Some(0xFFFF);
+    let r03 = exif
+        .get_field(exif::Tag::InteroperabilityIndex, exif::In::PRIMARY)
+        .is_some_and(|f| match &f.value {
+            exif::Value::Ascii(v) => v.first().is_some_and(|s| s.starts_with(b"R03")),
+            _ => false,
+        });
+    (uncalibrated && r03).then_some(Declared::Known(crate::icc::Known::AdobeRgb))
+}
+
+/// Convert `rgba` to sRGB from what the file declared, and name the profile
+/// for the details table when it is not sRGB. sRGB, and a file that declares
+/// nothing, cost no pixel pass at all.
+fn into_srgb(rgba: &mut [u8], declared: Option<Declared>, path: &Path) -> Option<String> {
+    let profile = match declared? {
+        Declared::Known(known) => crate::icc::Profile::known(known),
+        Declared::Icc(bytes) => match crate::icc::parse(&bytes) {
+            Ok(profile) => profile,
+            Err(e) => {
+                log::debug!("{}: color profile ignored: {e}", path.display());
+                return None;
+            }
+        },
+    };
+    if let Some(why) = profile.unsupported() {
+        log::debug!(
+            "{}: color profile \"{}\" left as it is: {why}",
+            path.display(),
+            profile.name
+        );
+        return Some(profile.name);
+    }
+    // False only for sRGB, which is left alone and not named.
+    if !profile.to_srgb(rgba) {
+        return None;
+    }
+    Some(profile.name)
+}
+
+/// The file's EXIF, if it carries any. Absence is the overwhelmingly common
+/// case and is not an error.
+fn read_exif(path: &Path) -> Option<exif::Exif> {
     let file = std::fs::File::open(path).ok()?;
     let mut reader = std::io::BufReader::new(file);
-    let exif = exif::Reader::new().read_from_container(&mut reader).ok()?;
+    exif::Reader::new().read_from_container(&mut reader).ok()
+}
+
+fn orientation_of(exif: Option<&exif::Exif>) -> Orientation {
+    exif.and_then(|exif| {
+        let field = exif.get_field(exif::Tag::Orientation, exif::In::PRIMARY)?;
+        let value = field.value.get_uint(0)?;
+        Some(Orientation::from_exif(value as u16))
+    })
+    .unwrap_or_default()
+}
+
+/// EXIF orientation, if the file carries one.
+pub fn read_orientation(path: &Path) -> Option<Orientation> {
+    let exif = read_exif(path)?;
     let field = exif.get_field(exif::Tag::Orientation, exif::In::PRIMARY)?;
     let value = field.value.get_uint(0)?;
     Some(Orientation::from_exif(value as u16))
 }
 
-fn decode_with_image_crate(path: &Path) -> Result<(u32, u32, Vec<u8>)> {
-    let img = image::ImageReader::open(path)?
-        .with_guessed_format()?
-        .decode()?
-        .to_rgba8();
+/// Width, height, RGBA8, and the ICC profile the file embedded.
+type WithIcc = (u32, u32, Vec<u8>, Option<Vec<u8>>);
+
+/// Decode through the `image` crate to RGBA8, with the embedded ICC profile
+/// if there is one. The decoder is built by hand rather than by
+/// `ImageReader::decode` only so the profile can be asked for; the limits
+/// and the output are the same.
+fn decode_with_image_crate<R: std::io::BufRead + std::io::Seek>(
+    reader: image::ImageReader<R>,
+) -> Result<WithIcc> {
+    use image::ImageDecoder;
+    let mut decoder = reader.into_decoder()?;
+    // A profile chunk that will not read costs the profile, not the picture.
+    let icc = decoder.icc_profile().ok().flatten();
+    image::Limits::default().reserve(decoder.total_bytes())?;
+    let img = image::DynamicImage::from_decoder(decoder)?.to_rgba8();
     let (w, h) = (img.width(), img.height());
-    Ok((w, h, img.into_raw()))
+    Ok((w, h, img.into_raw(), icc))
 }
 
 /// AVIF/HEIF via ffmpeg: decode the first frame and swscale it to RGBA. Going
@@ -330,7 +440,7 @@ fn decode_with_image_crate(path: &Path) -> Result<(u32, u32, Vec<u8>)> {
 ///
 /// `largest` picks the stream with the most pixels instead of ffmpeg's best
 /// one. An icon is one stream per size, and ffmpeg's pick is the first.
-fn decode_with_ffmpeg(path: &Path, largest: bool) -> Result<(u32, u32, Vec<u8>)> {
+fn decode_with_ffmpeg(path: &Path, largest: bool) -> Result<(u32, u32, Vec<u8>, Option<Declared>)> {
     use dv_media::ffmpeg;
     use ffmpeg::software::scaling::{Context as Scaler, Flags as ScaleFlags};
     use ffmpeg::util::frame::video::Video as VideoFrame;
@@ -400,9 +510,13 @@ fn decode_with_ffmpeg(path: &Path, largest: bool) -> Result<(u32, u32, Vec<u8>)>
     // out of it). Read the planes and map the range ourselves. The test is the
     // *pixel format*, not the family, so an exr that decodes to integer takes
     // the ordinary path and a future float decoder takes this one for free.
+    //
+    // The float path is also left out of color management: the tone map
+    // already ends in an sRGB encode.
     if let Some(layout) = FloatLayout::of(decoded.format()) {
-        return Ok((w, h, tone_map_frame(&decoded, layout, w, h)));
+        return Ok((w, h, tone_map_frame(&decoded, layout, w, h), None));
     }
+    let declared = frame_color(&decoded, &decoder, path);
 
     let mut scaler = Scaler::get(
         decoded.format(),
@@ -437,7 +551,61 @@ fn decode_with_ffmpeg(path: &Path, largest: bool) -> Result<(u32, u32, Vec<u8>)>
             }
         }
     }
-    Ok((w, h, out))
+    Ok((w, h, out, declared))
+}
+
+/// What color space an ffmpeg frame says it is in: an ICC profile attached
+/// to it, or else its primaries and transfer, as the frame or the decoder
+/// report them. BT.709 and sRGB are the default and declare nothing. A PQ or
+/// HLG frame is HDR, which is out of scope here, so it is left as it is.
+fn frame_color(
+    frame: &dv_media::ffmpeg::util::frame::video::Video,
+    decoder: &dv_media::ffmpeg::decoder::Video,
+    path: &Path,
+) -> Option<Declared> {
+    use crate::icc::Known;
+    use dv_media::ffmpeg::color::{Primaries, TransferCharacteristic as Trc};
+    use dv_media::ffmpeg::util::frame::side_data::Type;
+
+    if let Some(icc) = frame.side_data(Type::IccProfile) {
+        return Some(Declared::Icc(icc.data().to_vec()));
+    }
+    let primaries = match frame.color_primaries() {
+        Primaries::Unspecified => decoder.color_primaries(),
+        p => p,
+    };
+    let trc = match frame.color_transfer_characteristic() {
+        Trc::Unspecified => decoder.color_transfer_characteristic(),
+        t => t,
+    };
+    if matches!(trc, Trc::SMPTE2084 | Trc::ARIB_STD_B67) {
+        log::debug!(
+            "{}: an HDR transfer ({trc:?}) is shown as it is",
+            path.display()
+        );
+        return None;
+    }
+    let sdr_709 = matches!(
+        trc,
+        Trc::BT709 | Trc::SMPTE170M | Trc::BT2020_10 | Trc::BT2020_12 | Trc::Unspecified
+    );
+    match primaries {
+        Primaries::SMPTE432 if matches!(trc, Trc::IEC61966_2_1 | Trc::Unspecified) => {
+            Some(Declared::Known(Known::DisplayP3))
+        }
+        Primaries::BT2020 if trc == Trc::IEC61966_2_1 => Some(Declared::Known(Known::Bt2020Srgb)),
+        Primaries::BT2020 if sdr_709 => Some(Declared::Known(Known::Bt2020Bt709)),
+        Primaries::BT709 | Primaries::Unspecified | Primaries::Reserved | Primaries::Reserved0 => {
+            None
+        }
+        other => {
+            log::debug!(
+                "{}: primaries {other:?} with transfer {trc:?} are shown as they are",
+                path.display()
+            );
+            None
+        }
+    }
 }
 
 /// The most pixels a still decoded through ffmpeg may have: 67.1 M, the
@@ -1449,5 +1617,280 @@ pub(crate) mod tests {
         assert_eq!(crate::meta::sniff_path(&path), Family::Tiff);
         let still = assert_still(&path, (6, 4), (5, 3), [255, 0, 0]);
         assert_eq!(still.orientation, Orientation::Rotate90);
+    }
+
+    /// The patch fixtures: a 6 × 4 grid of 16-pixel squares.
+    fn patch_centers() -> impl Iterator<Item = (u32, u32)> {
+        (0..4).flat_map(|r| (0..6).map(move |c| (c * 16 + 8, r * 16 + 8)))
+    }
+
+    fn rgb_at(rgba: &[u8], width: u32, (x, y): (u32, u32)) -> [u8; 3] {
+        let i = ((y * width + x) * 4) as usize;
+        [rgba[i], rgba[i + 1], rgba[i + 2]]
+    }
+
+    /// The decode of a tagged file against ImageMagick's own conversion of
+    /// it to sRGB (lcms, to Ghostscript's `srgb.icc`), checked in beside it
+    /// untagged. Patches ImageMagick had to clip are outside sRGB and left
+    /// out; the rest must agree within three levels.
+    #[test]
+    fn a_tagged_still_matches_imagemagicks_conversion() {
+        for (tagged, reference, name) in [
+            ("zo-p3-patches.png", "zo-p3-patches-srgb.png", "Display P3"),
+            (
+                "zp-adobe-patches.jpg",
+                "zp-adobe-patches-srgb.png",
+                "Artifex Software A98 ICC Profile",
+            ),
+        ] {
+            let source = image::open(fixture(tagged)).expect("source").to_rgba8();
+            let still = decode_still(&fixture(tagged)).expect("decode");
+            let want = decode_still(&fixture(reference)).expect("reference");
+            assert_eq!(still.profile.as_deref(), Some(name), "{tagged}");
+            assert_eq!(want.profile, None, "{reference}");
+            assert_eq!((still.width, still.height), (want.width, want.height));
+            let (mut worst, mut compared) = (0u8, 0);
+            for at in patch_centers() {
+                let src = rgb_at(source.as_raw(), still.width, at);
+                let ours = rgb_at(&still.rgba, still.width, at);
+                let theirs = rgb_at(&want.rgba, want.width, at);
+                let gray = src[0] == src[1] && src[1] == src[2];
+                if !gray && theirs.iter().any(|&c| c == 0 || c == 255) {
+                    continue;
+                }
+                compared += 1;
+                for c in 0..3 {
+                    let d = ours[c].abs_diff(theirs[c]);
+                    worst = worst.max(d);
+                    assert!(
+                        d <= 3,
+                        "{tagged} at {at:?}: source {src:?}, ours {ours:?}, ImageMagick {theirs:?}"
+                    );
+                }
+            }
+            assert!(compared >= 15, "{tagged}: only {compared} patches compared");
+            eprintln!("{tagged}: {compared} patches, worst difference {worst} levels");
+        }
+    }
+
+    /// sRGB tagged, and untagged, decode exactly as the plain `image` crate
+    /// decode always did: no pixel pass, no profile named.
+    #[test]
+    fn srgb_and_untagged_stills_decode_as_before() {
+        for name in [
+            "zq-srgb-patches.png",
+            "a-red-800x600.png",
+            "e-green-640x960.png",
+            "d-testsrc-4000x3000.jpg",
+        ] {
+            let path = fixture(name);
+            let still = decode_still(&path).expect("decode");
+            let plain = image::open(&path).expect("plain").to_rgba8();
+            assert_eq!(still.profile, None, "{name}");
+            assert!(still.rgba == plain.as_raw().as_slice(), "{name} changed");
+        }
+        // The sRGB fixture really is tagged, with a real-world sRGB profile.
+        let mut decoder = image::codecs::png::PngDecoder::new(std::io::BufReader::new(
+            std::fs::File::open(fixture("zq-srgb-patches.png")).expect("open"),
+        ))
+        .expect("png");
+        let icc = image::ImageDecoder::icc_profile(&mut decoder)
+            .expect("icc")
+            .expect("a profile");
+        assert!(crate::icc::parse(&icc).expect("parse").is_srgb());
+    }
+
+    /// A flat 24 × 16 JPEG of `rgb`, with an ICC profile and EXIF fields if
+    /// given.
+    pub(crate) fn tagged_jpeg(
+        rgb: [u8; 3],
+        icc: Option<Vec<u8>>,
+        exif: Option<&[exif::Field]>,
+    ) -> Vec<u8> {
+        use image::ImageEncoder;
+        let pixels: Vec<u8> = (0..24 * 16).flat_map(|_| rgb).collect();
+        let mut out = Vec::new();
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 100);
+        if let Some(icc) = icc {
+            enc.set_icc_profile(icc).expect("icc");
+        }
+        if let Some(fields) = exif {
+            enc.set_exif_metadata(crate::exifcarry::tests::tiff_of(fields, false, None))
+                .expect("exif");
+        }
+        enc.write_image(&pixels, 24, 16, image::ExtendedColorType::Rgb8)
+            .expect("encode");
+        out
+    }
+
+    /// A camera's EXIF with the color space and interop index given.
+    fn camera_exif(color_space: u16, interop: &str) -> Vec<exif::Field> {
+        let mut fields = crate::exifcarry::tests::camera_fields();
+        fields.retain(|f| {
+            f.tag != exif::Tag::ColorSpace && f.tag != exif::Tag::InteroperabilityIndex
+        });
+        for (tag, value) in [
+            (exif::Tag::ColorSpace, exif::Value::Short(vec![color_space])),
+            (
+                exif::Tag::InteroperabilityIndex,
+                exif::Value::Ascii(vec![interop.as_bytes().to_vec()]),
+            ),
+        ] {
+            fields.push(exif::Field {
+                tag,
+                ifd_num: exif::In::PRIMARY,
+                value,
+            });
+        }
+        fields
+    }
+
+    /// A camera set to Adobe RGB writes no profile, only `ColorSpace`
+    /// uncalibrated and interop index `R03`. That is Adobe RGB. `R98` is the
+    /// sRGB index, and stays as it is.
+    #[test]
+    fn an_adobe_rgb_camera_jpeg_is_converted_by_its_exif() {
+        let src = [200, 60, 40];
+        let (_dir, path) = written(
+            "adobe.jpg",
+            &tagged_jpeg(src, None, Some(&camera_exif(0xFFFF, "R03"))),
+        );
+        let still = decode_still(&path).expect("decode");
+        assert_eq!(still.profile.as_deref(), Some("Adobe RGB (1998)"));
+        assert_eq!(
+            still.orientation,
+            Orientation::Rotate90,
+            "orientation still read"
+        );
+        // ImageMagick, a98.icc to srgb.icc.
+        let got = rgb_at(&still.rgba, still.width, (12, 8));
+        let want = [231, 57, 34];
+        assert!((0..3).all(|c| got[c].abs_diff(want[c]) <= 3), "{got:?}");
+
+        let (_dir, path) = written(
+            "srgb.jpg",
+            &tagged_jpeg(src, None, Some(&camera_exif(0xFFFF, "R98"))),
+        );
+        let still = decode_still(&path).expect("decode");
+        assert_eq!(still.profile, None);
+        let got = rgb_at(&still.rgba, still.width, (12, 8));
+        assert!((0..3).all(|c| got[c].abs_diff(src[c]) <= 2), "{got:?}");
+    }
+
+    /// The ffmpeg path: a profile attached to the frame, and P3 named by the
+    /// primaries and transfer alone. Both lossless, flat (200, 60, 40).
+    #[test]
+    fn an_ffmpeg_still_is_converted_by_its_profile_or_its_primaries() {
+        for name in ["zr-p3-icc.avif", "zr-p3-nclx.avif"] {
+            let still = decode_still(&fixture(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(still.profile.as_deref(), Some("Display P3"), "{name}");
+            let got = rgb_at(&still.rgba, still.width, (32, 24));
+            let want = [217, 42, 23];
+            assert!(
+                (0..3).all(|c| got[c].abs_diff(want[c]) <= 3),
+                "{name}: {got:?}"
+            );
+        }
+    }
+
+    /// After the conversion the pixels are sRGB, and a saved file says so: no
+    /// profile carried over, `ColorSpace` sRGB, and no interop index left to
+    /// claim Adobe RGB.
+    #[test]
+    fn a_converted_still_saves_as_srgb() {
+        use crate::save::{save_cancellable_with_exif, Format, Source};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sources = [
+            (
+                "p3.jpg",
+                tagged_jpeg(
+                    [200, 60, 40],
+                    Some(crate::icc::tests::p3_profile()),
+                    Some(&camera_exif(0xFFFF, "R98")),
+                ),
+            ),
+            (
+                "adobe.jpg",
+                tagged_jpeg([200, 60, 40], None, Some(&camera_exif(0xFFFF, "R03"))),
+            ),
+        ];
+        for (name, bytes) in sources {
+            let source = dir.path().join(name);
+            std::fs::write(&source, bytes).expect("write");
+            let still = decode_still(&source).expect("decode");
+            assert!(still.profile.is_some(), "{name} was not converted");
+            for format in [Format::Jpeg(90), Format::Png] {
+                let dest = dir.path().join(format!("out-{name}.{}", format.ext()));
+                save_cancellable_with_exif(
+                    &dest,
+                    format,
+                    still.width,
+                    still.height,
+                    Source::Srgb(&still.rgba),
+                    still.orientation,
+                    &crate::EditDoc::default(),
+                    &source,
+                    &|| false,
+                )
+                .expect("save");
+                let mut decoder = image::ImageReader::open(&dest)
+                    .expect("open")
+                    .with_guessed_format()
+                    .expect("guess")
+                    .into_decoder()
+                    .expect("decoder");
+                let icc = image::ImageDecoder::icc_profile(&mut decoder).expect("icc");
+                assert_eq!(icc, None, "{name} as {format:?} carried a profile");
+                // The saved file decodes as plain sRGB.
+                assert_eq!(decode_still(&dest).expect("reopen").profile, None);
+                if !matches!(format, Format::Jpeg(_)) {
+                    continue;
+                }
+                let exif = read_exif(&dest).expect("exif carried");
+                let uint = |tag| {
+                    exif.get_field(tag, exif::In::PRIMARY)
+                        .and_then(|f| f.value.get_uint(0))
+                };
+                assert_eq!(uint(exif::Tag::ColorSpace), Some(1), "{name}");
+                assert!(
+                    exif.get_field(exif::Tag::InteroperabilityIndex, exif::In::PRIMARY)
+                        .is_none(),
+                    "{name} kept its interop index"
+                );
+            }
+        }
+    }
+
+    /// The cost of the pixel pass on a large photo, in release mode:
+    /// `DLV_ICC_TIMING=<a P3-tagged jpeg> cargo test --release -p dlv-doc
+    /// conversion_time -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn conversion_time_on_a_large_photo() {
+        let path = std::env::var_os("DLV_ICC_TIMING").expect("DLV_ICC_TIMING");
+        let path = Path::new(&path);
+        let img = image::open(path).expect("open").to_rgba8();
+        let (w, h) = (img.width(), img.height());
+        let p3 = crate::icc::Profile::known(crate::icc::Known::DisplayP3);
+        let srgb = crate::icc::Profile::known(crate::icc::Known::Srgb);
+        let mut rgba = img.into_raw();
+        let mut best = f64::MAX;
+        for _ in 0..5 {
+            let mut copy = rgba.clone();
+            let t = std::time::Instant::now();
+            assert!(p3.to_srgb(&mut copy));
+            best = best.min(t.elapsed().as_secs_f64() * 1e3);
+        }
+        let t = std::time::Instant::now();
+        assert!(!srgb.to_srgb(&mut rgba));
+        let skipped = t.elapsed().as_secs_f64() * 1e3;
+        eprintln!("{w}x{h}: P3 to sRGB {best:.1} ms (best of 5); sRGB skipped in {skipped:.3} ms");
+        let t = std::time::Instant::now();
+        let still = decode_still(path).expect("decode");
+        eprintln!(
+            "decode_still: {:.1} ms, profile {:?}",
+            t.elapsed().as_secs_f64() * 1e3,
+            still.profile
+        );
     }
 }

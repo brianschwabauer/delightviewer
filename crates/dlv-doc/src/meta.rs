@@ -101,6 +101,9 @@ pub struct Meta {
     /// knowledge exactly as its size and dates are: nothing has to be decoded,
     /// drawn or opened first, so the panel should not have to be handed them.
     pub font: Option<crate::vector::font::FontFacts>,
+    /// The color profile the decoded picture declared, when it is not sRGB
+    /// (`Still::profile`). Filled in by the app, which has the decode.
+    pub profile: Option<String>,
 }
 
 /// The mesh facts the `i` bar reports (§6 M11), in the units it prints them in.
@@ -344,6 +347,7 @@ impl Meta {
             model: None,
             gcode: None,
             font: None,
+            profile: None,
         }
     }
 
@@ -376,6 +380,16 @@ impl Meta {
             && !self.format.ends_with("(animated)")
         {
             self.format = format!("{} (animated)", self.format);
+        }
+        self
+    }
+
+    /// Put back the color profile the decode found (`Still::profile`), for
+    /// the details table. Like the dimensions, it is the open document's to
+    /// say.
+    pub fn with_profile(mut self, profile: Option<&str>) -> Meta {
+        if let Some(name) = profile {
+            self.profile = Some(name.to_string());
         }
         self
     }
@@ -456,6 +470,9 @@ impl Meta {
                 "Dimensions"
             };
             rows.push((label.into(), format!("{w} × {h}")));
+        }
+        if let Some(profile) = &self.profile {
+            rows.push(("Profile".into(), profile.clone()));
         }
         if let Some(m) = &self.model {
             let label = if m.unit_assumed {
@@ -1215,6 +1232,29 @@ mod tests {
         assert_eq!(once.format, full.format);
         assert_eq!(once.exif, full.exif);
         assert!(once.rich);
+    }
+
+    /// The details table names a profile the decode converted from, and
+    /// says nothing for sRGB or an untagged file.
+    #[test]
+    fn a_non_srgb_profile_gets_a_row() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
+        for (name, want) in [
+            ("zo-p3-patches.png", Some("Display P3")),
+            ("zq-srgb-patches.png", None),
+            ("a-red-800x600.png", None),
+        ] {
+            let path = dir.join(name);
+            let still = crate::decode_still(&path).expect("decode");
+            let meta = Meta::read(
+                &path,
+                Some(DocKind::Still),
+                Some((still.width, still.height)),
+            )
+            .with_profile(still.profile.as_deref());
+            let row = meta.rows().into_iter().find(|(k, _)| k == "Profile");
+            assert_eq!(row.as_ref().map(|(_, v)| v.as_str()), want, "{name}");
+        }
     }
 
     /// **The free half says only the one thing it knows** (2026-08-10). Even the
