@@ -2283,6 +2283,17 @@ impl History {
         self.past.clear();
         self.future.clear();
     }
+
+    /// Every document undo or redo can go back to.
+    pub fn snapshots(&self) -> impl Iterator<Item = &EditDoc> {
+        self.past.iter().chain(&self.future)
+    }
+
+    /// The same, to change: what goes into all of them becomes a floor that
+    /// no undo or redo takes away.
+    pub fn snapshots_mut(&mut self) -> impl Iterator<Item = &mut EditDoc> {
+        self.past.iter_mut().chain(&mut self.future)
+    }
 }
 
 #[cfg(test)]

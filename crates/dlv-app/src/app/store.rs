@@ -49,6 +49,10 @@ pub(super) struct StoreLink {
     /// a write succeeds, leaving the session loses what the entry would
     /// have kept, and asks (`App::edits_lost_by_leaving`).
     unwritten: bool,
+    /// The file changed on disk under the session (`App::check_file` saw
+    /// it). The entry is of bytes no file holds any more, so it keeps
+    /// nothing, and leaving asks.
+    pub(super) stale: bool,
 }
 
 /// What an entry for `doc` holds, with or without its annotations.
@@ -64,7 +68,7 @@ impl StoreLink {
     /// Does the entry hold the session on `path`? Not while its last write
     /// failed.
     pub(super) fn keeps(&self, path: &Path) -> bool {
-        self.path == path && !self.unwritten
+        self.path == path && !self.unwritten && !self.stale
     }
 
     /// Record how a write of `want` went. A failure that starts a run of
@@ -178,6 +182,16 @@ impl App {
         let Some(store) = self.edit_store() else {
             return;
         };
+        // The file has changed since the picture on screen was read: its
+        // fingerprint is of bytes the session is not of. The reload goes
+        // first, and the session after it is tied to the new bytes.
+        if self
+            .library
+            .baseline(&path)
+            .is_some_and(|b| b != crate::state::file_stamp(&path))
+        {
+            return;
+        }
         let Ok(fingerprint) = Fingerprint::of(&path) else {
             return;
         };
@@ -191,34 +205,52 @@ impl App {
         let mut withheld = Withheld::default();
         let mut held = None;
         if let (Some(entry), Some(state)) = (&entry, &mut self.edit) {
-            let fresh = !state.history.can_undo() && !state.history.can_redo();
-            if fresh && state.doc == EditDoc::default() {
-                withheld = match still {
-                    Some((source, size)) => entry.apply_for(&mut state.doc, source, size),
+            // Nothing an entry holds has been touched yet, at any step undo
+            // or redo can reach: a session that only answered a form.
+            let neutral = StoredEdit::default();
+            let untouched = neutral.holds(&state.doc, !shot)
+                && state.history.snapshots().all(|d| neutral.holds(d, !shot));
+            if untouched {
+                // The entry goes into every step too, so it is the floor of
+                // the history: undo takes back the answers, never the entry.
+                let put = |doc: &mut EditDoc| match still {
+                    Some((source, size)) => {
+                        // A screenshot's marks come from beside it, below.
+                        let marks = shot.then(|| std::mem::take(&mut doc.annots));
+                        let withheld = entry.apply_for(doc, source, size);
+                        if let Some(marks) = marks {
+                            doc.annots = marks;
+                        }
+                        withheld
+                    }
                     None => {
-                        entry.apply_to(&mut state.doc);
+                        entry.apply_to(doc);
                         Withheld::default()
                     }
                 };
-                // A screenshot's marks come from beside it, below.
-                if shot {
-                    state.doc.annots.clear();
+                withheld = put(&mut state.doc);
+                for doc in state.history.snapshots_mut() {
+                    put(doc);
                 }
-                restored = state.doc != EditDoc::default();
+                restored = !neutral.holds(&state.doc, !shot);
                 if withheld.any() {
                     held = Some(entry_of(&state.doc, !shot));
                 }
             } else {
-                // Edits made before the link (a form answered in preview
-                // mode) stay, and the entry stays as it is until the session
-                // changes what an entry holds.
+                // Edits made before the link (a crop made for a save in
+                // preview mode) stay, and the entry stays as it is until the
+                // session changes what an entry holds.
                 held = Some(entry_of(&state.doc, !shot));
             }
         }
         if let Some(state) = self.edit.as_mut().filter(|_| !marks.is_empty()) {
-            let fresh = !state.history.can_undo() && !state.history.can_redo();
-            if fresh && state.doc.annots.is_empty() {
-                state.doc.annots = marks.clone();
+            let untouched = state.doc.annots.is_empty()
+                && state.history.snapshots().all(|d| d.annots.is_empty());
+            if untouched {
+                state.doc.annots.clone_from(&marks);
+                for doc in state.history.snapshots_mut() {
+                    doc.annots.clone_from(&marks);
+                }
                 self.marks_on_disk = marks;
                 restored = true;
             }
@@ -235,6 +267,7 @@ impl App {
             annots: !shot,
             held,
             unwritten: false,
+            stale: false,
         });
         if restored {
             // The preview bake and the graded texture were of the file.
@@ -292,6 +325,11 @@ impl App {
                 return;
             }
             if link.source.is_some() && link.size.is_none() && now.is_some() {
+                return;
+            }
+            // What a save over the file baked in is not written again
+            // (`EditState::baked`).
+            if state.baked {
                 return;
             }
             if !link.behind(&state.doc) {
@@ -382,12 +420,26 @@ impl App {
 
     /// A save wrote over the file itself: its edits are in the file now, and
     /// an entry that put them on again would be the grade, the marks or the
-    /// cut twice. The
-    /// entry its old bytes had goes — `was`, taken when the save was asked
-    /// for, which is still known when the session has since moved on to
-    /// another file — and a session still on it is tied to the new file's
-    /// content. A link to any other file is not touched.
-    pub(super) fn store_overwritten(&mut self, dest: &Path, was: Option<Fingerprint>) {
+    /// cut twice. The entry its old bytes had goes — `was`, taken when the
+    /// save was asked for, which is still known when the session has since
+    /// moved on to another file — and a session still on it is tied to the
+    /// new file's content. A link to any other file is not touched.
+    ///
+    /// `carried`: the save came from a session with no link, which never
+    /// put the entry on, and this is the document it baked. The entry is not
+    /// in the file then, and moves to the new bytes, as much of it as still
+    /// means the same thing on them (`StoredEdit::through_save`).
+    pub(super) fn store_overwritten(
+        &mut self,
+        dest: &Path,
+        was: Option<Fingerprint>,
+        carried: Option<&EditDoc>,
+    ) {
+        let unlinked = !self.stored.as_ref().is_some_and(|l| l.path == dest);
+        if let (Some(baked), true, Some(old)) = (carried, unlinked, was) {
+            self.store_carry(dest, old, baked);
+            return;
+        }
         let linked = self.stored.as_ref().filter(|l| l.path == dest);
         let old: Vec<Fingerprint> = linked
             .map(|l| l.fingerprint)
@@ -417,8 +469,36 @@ impl App {
                 // it has been decoded again (`store_write`).
                 link.size = None;
                 link.written_at = None;
+                // The picture on screen and the file agree again.
+                link.stale = false;
             }
             Err(_) => self.stored = None,
+        }
+    }
+
+    /// The entry of `dest`'s old bytes (`old`), put under its new bytes,
+    /// which a save wrote from `baked`.
+    fn store_carry(&mut self, dest: &Path, old: Fingerprint, baked: &EditDoc) {
+        let Some(store) = self.edit_store() else {
+            return;
+        };
+        let Some(entry) = store.load_fp(old) else {
+            return;
+        };
+        let Ok(new) = Fingerprint::of(dest) else {
+            return;
+        };
+        if new == old {
+            return;
+        }
+        let entry = entry.through_save(baked);
+        let moved = match entry.is_neutral() {
+            true => Ok(()),
+            false => store.save_fp(new, dest, &entry),
+        }
+        .and_then(|()| store.remove_fp(old));
+        if let Err(e) = moved {
+            log::warn!("edit store: {e}");
         }
     }
 }
@@ -441,6 +521,7 @@ mod tests {
             annots: true,
             held: None,
             unwritten: false,
+            stale: false,
         }
     }
 
@@ -877,5 +958,321 @@ mod tests {
         assert!(!app.quit, "asked");
         assert!(app.nav_confirm.is_some());
         assert!(app.stored.as_ref().is_some_and(|l| l.unwritten));
+    }
+
+    /// A form answered in preview mode, then edit mode: the entry comes
+    /// back under the answer and is the floor of the undo history. The next
+    /// mark is added to the entry, not written over it.
+    #[test]
+    fn an_answer_given_first_still_gets_the_entry_back_as_the_floor() {
+        let (_tmp, dir) = folder();
+        let path = fixture(&dir, "q-form.pdf");
+        let store = Store::at(dir.join("data"));
+        let first = Annot::paged(arrow(), 0);
+        let mut app = opened(&path, &store);
+        enter(&mut app);
+        edit(&mut app, |doc| doc.annots.push(first.clone()));
+        app.request_quit();
+        assert!(app.quit);
+        drop(app);
+
+        let mut app = opened(&path, &store);
+        let answer = FillValue::Text("an answer".to_string());
+        app.answer(0, 0, answer.clone());
+        assert!(app.stored.is_none(), "preview mode: no link");
+        enter(&mut app);
+        assert!(app.stored.is_some());
+        let doc = &app.edit.as_ref().unwrap().doc;
+        assert_eq!(doc.annots, vec![first.clone()], "the entry is back");
+        assert_eq!(doc.fill_for(0, 0), Some(&answer), "and the answer kept");
+        assert_eq!(app.toasts.message(), Some("Edits restored"));
+
+        let second = Annot::paged(arrow(), 1);
+        edit(&mut app, |doc| doc.annots.push(second.clone()));
+        app.store_write(None);
+        assert_eq!(
+            store.load(&path).unwrap().annots,
+            vec![first.clone(), second],
+            "added to, not written over"
+        );
+
+        let state = app.edit.as_mut().unwrap();
+        assert!(state.undo() && state.undo(), "the mark, then the answer");
+        assert!(!state.history.can_undo());
+        assert_eq!(state.doc.annots, vec![first], "the floor");
+        assert!(state.doc.fills.is_empty());
+    }
+
+    /// Wait for every save to land.
+    fn landed(app: &mut App) {
+        until(app, "the save", |a| {
+            a.pending_saves.is_empty() && !a.saver.as_ref().is_some_and(|s| s.is_busy())
+        });
+    }
+
+    /// Edited while a save over the file ran: what the save baked in is not
+    /// written to the new bytes' entry, and leaving asks, even after undo
+    /// to clean and redo. A save over the file with nothing done since is
+    /// back to normal.
+    #[test]
+    fn edits_made_during_an_overwrite_are_not_stored_twice() {
+        let (_tmp, dir) = folder();
+        let path = fixture(&dir, "a-red-800x600.png");
+        let store = Store::at(dir.join("data"));
+        let mut app = opened(&path, &store);
+        enter(&mut app);
+        edit(&mut app, |doc| doc.grade.exposure = 0.5);
+        app.store_write(None);
+        let before = Fingerprint::of(&path).unwrap();
+        assert!(store.load_fp(before).is_some());
+
+        app.save_edits(Dest::Overwrite, None);
+        // Before the save lands.
+        edit(&mut app, |doc| doc.grade.contrast = 1.3);
+        landed(&mut app);
+        assert_ne!(Fingerprint::of(&path).unwrap(), before, "written over");
+        assert_eq!(store.load_fp(before), None, "the old entry is gone");
+        app.store_write(None);
+        assert_eq!(store.load(&path), None, "the baked grade is not kept again");
+        assert!(app.edits_lost_by_leaving().is_some(), "leaving asks");
+
+        // Undone to clean, a frame, and redone: still not kept.
+        let state = app.edit.as_mut().unwrap();
+        assert!(state.undo() && state.undo());
+        assert!(state.doc.is_clean());
+        app.store_write(None);
+        let state = app.edit.as_mut().unwrap();
+        assert!(state.redo() && state.redo());
+        assert_eq!(state.doc.grade.exposure, 0.5);
+        app.store_write(None);
+        assert_eq!(store.load(&path), None, "redone: still not kept");
+        assert!(app.edits_lost_by_leaving().is_some(), "and leaving asks");
+
+        // Saved over again with nothing done since: back to normal.
+        until(&mut app, "the new file", |a| {
+            a.library.get(&path).is_some() && !a.library.in_flight(&path)
+        });
+        save(&mut app, Dest::Overwrite);
+        assert!(app.edit.as_ref().unwrap().doc.is_clean(), "saved");
+        edit(&mut app, |doc| doc.grade.contrast = 1.1);
+        app.store_write(None);
+        assert_eq!(store.load(&path).map(|e| e.grade.contrast), Some(1.1));
+        assert!(app.edits_lost_by_leaving().is_none());
+    }
+
+    /// The same from preview mode: the entry is carried to the new bytes,
+    /// and the session, edited during the save and then taken into edit
+    /// mode, still writes nothing of what the save baked.
+    #[test]
+    fn edits_made_during_a_preview_mode_overwrite_are_not_stored_twice() {
+        let (_tmp, dir) = folder();
+        let path = fixture(&dir, "a-red-800x600.png");
+        let store = Store::at(dir.join("data"));
+        let mut kept = StoredEdit::default();
+        kept.grade.exposure = 0.5;
+        store
+            .save(&path, &kept.on(SourceKind::Srgb, Some((800, 600))))
+            .unwrap();
+
+        let mut app = opened(&path, &store);
+        app.ensure_save_session();
+        edit(&mut app, |doc| doc.orient = Orientation::Rotate180);
+        app.save_edits(Dest::Overwrite, None);
+        edit(&mut app, |doc| doc.grade.contrast = 1.2);
+        landed(&mut app);
+        let carried = store.load(&path).expect("carried");
+        assert_eq!(carried.grade.exposure, 0.5);
+
+        until(&mut app, "the new file", |a| {
+            a.library.get(&path).is_some() && !a.library.in_flight(&path)
+        });
+        enter(&mut app);
+        assert!(app.stored.is_some(), "linked");
+        edit(&mut app, |doc| doc.grade.contrast = 1.4);
+        app.store_write(None);
+        assert_eq!(store.load(&path), Some(carried), "nothing of the session");
+        assert!(app.edits_lost_by_leaving().is_some(), "leaving asks");
+    }
+
+    /// A picture with a pattern on it, so a crop or a mark out of place
+    /// shows.
+    fn pattern(path: &Path, w: u32, h: u32) {
+        image::RgbaImage::from_fn(w, h, |x, y| {
+            let check = ((x / 8 + y / 8) % 2) as u8 * 200;
+            image::Rgba([(x * 255 / w) as u8, (y * 255 / h) as u8, check, 255])
+        })
+        .save(path)
+        .unwrap();
+    }
+
+    /// `path` baked with `doc`.
+    fn bake(path: &Path, doc: &EditDoc) -> image::RgbaImage {
+        let img = image::open(path).unwrap().to_rgba8();
+        let out = dlv_doc::save::bake(
+            img.width(),
+            img.height(),
+            img.as_raw(),
+            Orientation::Normal,
+            doc,
+        )
+        .unwrap();
+        image::RgbaImage::from_raw(out.width, out.height, out.rgba).unwrap()
+    }
+
+    /// A picture with a turned, straightened, cropped and marked entry,
+    /// turned by `turn` and saved over in preview mode: the carried entry
+    /// on the new file makes the picture the old entry made, turned. The
+    /// largest difference of any channel.
+    fn carried_through(turn: Orientation) -> u8 {
+        let (_tmp, dir) = folder();
+        let path = dir.join("p.png");
+        pattern(&path, 160, 100);
+        let store = Store::at(dir.join("data"));
+        // In the grid the entry's quarter turn makes: 100 × 160.
+        let entry = StoredEdit {
+            annots: vec![Annot::always(AnnotOp::Arrow {
+                from: Point::new(15.0, 30.0),
+                to: Point::new(70.0, 120.0),
+                style: Style::default(),
+            })],
+            crop: Some(dlv_doc::edit::Rect {
+                x0: 12.0,
+                y0: 22.0,
+                x1: 82.0,
+                y1: 132.0,
+            }),
+            orient: Orientation::Rotate90,
+            straighten: 2.0,
+            ..StoredEdit::default()
+        };
+        let mut entry = entry.on(SourceKind::Srgb, Some((160, 100)));
+        entry.grade.exposure = 0.4;
+        store.save(&path, &entry).unwrap();
+        let mut made = EditDoc::default();
+        entry.apply_to(&mut made);
+        let made = bake(&path, &made);
+        let expected = match turn {
+            Orientation::Rotate90 => image::imageops::rotate90(&made),
+            Orientation::Rotate180 => image::imageops::rotate180(&made),
+            Orientation::FlipH => image::imageops::flip_horizontal(&made),
+            _ => unreachable!(),
+        };
+
+        let mut app = opened(&path, &store);
+        app.ensure_save_session();
+        edit(&mut app, |doc| doc.orient = turn);
+        save(&mut app, Dest::Overwrite);
+        let carried = store.load(&path).expect("carried");
+        let size = image::image_dimensions(&path).unwrap();
+        let mut doc = EditDoc::default();
+        let withheld = carried.apply_for(&mut doc, SourceKind::Srgb, size);
+        assert!(!withheld.any(), "{turn:?}: all of it goes back");
+        let got = bake(&path, &doc);
+
+        assert_eq!(got.dimensions(), expected.dimensions(), "{turn:?}");
+        // Resampling the straighten on a turned grid rounds a few edge
+        // pixels the other way; anything out of place would be many.
+        let off = got
+            .as_raw()
+            .chunks(4)
+            .zip(expected.as_raw().chunks(4))
+            .filter(|(a, b)| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > 2))
+            .count();
+        assert!(
+            off * 100 < got.as_raw().len() / 4,
+            "{turn:?}: {off} pixels off"
+        );
+        got.as_raw()
+            .iter()
+            .zip(expected.as_raw())
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap()
+    }
+
+    #[test]
+    fn an_entry_carried_through_a_preview_mode_turn_stays_on_the_same_pixels() {
+        for turn in [
+            Orientation::Rotate90,
+            Orientation::Rotate180,
+            Orientation::FlipH,
+        ] {
+            let worst = carried_through(turn);
+            eprintln!("{turn:?}: worst channel difference {worst}");
+            assert!(worst <= 16, "{turn:?}: {worst}");
+        }
+    }
+
+    /// A save that baked a crop leaves the entry's frame behind and carries
+    /// its look.
+    #[test]
+    fn a_preview_mode_crop_carries_only_the_look() {
+        let (_tmp, dir) = folder();
+        let path = dir.join("p.png");
+        pattern(&path, 160, 100);
+        let store = Store::at(dir.join("data"));
+        let mut entry = StoredEdit {
+            crop: Some(dlv_doc::edit::Rect::from_size(50.0, 50.0)),
+            annots: vec![Annot::always(arrow())],
+            ..StoredEdit::default()
+        }
+        .on(SourceKind::Srgb, Some((160, 100)));
+        entry.grade.exposure = 0.4;
+        store.save(&path, &entry).unwrap();
+
+        let mut app = opened(&path, &store);
+        app.ensure_save_session();
+        edit(&mut app, |doc| {
+            doc.crop = Some(dlv_doc::edit::Rect::from_size(120.0, 80.0))
+        });
+        save(&mut app, Dest::Overwrite);
+        let carried = store.load(&path).expect("carried");
+        assert_eq!(carried.grade.exposure, 0.4);
+        assert_eq!(carried.crop, None);
+        assert!(carried.annots.is_empty());
+    }
+
+    /// While edits are made the entry is written once the pointer is up and
+    /// at most once a second.
+    #[test]
+    fn the_entry_is_written_with_the_pointer_up_and_once_a_second() {
+        let (_tmp, dir) = folder();
+        let path = fixture(&dir, "a-red-800x600.png");
+        let store = Store::at(dir.join("data"));
+        let ctx = egui::Context::default();
+        let mut app = opened(&path, &store);
+        enter(&mut app);
+        let exposure = |store: &Store| store.load(&path).map(|e| e.grade.exposure);
+
+        edit(&mut app, |doc| doc.grade.exposure = 0.2);
+        app.store_write(Some((Instant::now(), true, &ctx)));
+        assert_eq!(exposure(&store), None, "not with the pointer down");
+        app.store_write(Some((Instant::now(), false, &ctx)));
+        assert_eq!(exposure(&store), Some(0.2), "written once it is up");
+
+        edit(&mut app, |doc| doc.grade.exposure = 0.4);
+        app.store_write(Some((Instant::now(), false, &ctx)));
+        assert_eq!(exposure(&store), Some(0.2), "not within a second");
+        let later = Instant::now() + STORE_EVERY + Duration::from_millis(50);
+        app.store_write(Some((later, false, &ctx)));
+        assert_eq!(exposure(&store), Some(0.4), "written a second on");
+    }
+
+    /// Moving to the next file writes the entry at once, whatever the
+    /// throttle says, and asks nothing.
+    #[test]
+    fn moving_to_the_next_file_writes_the_entry() {
+        let (_tmp, dir) = folder();
+        let a = fixture(&dir, "a-red-800x600.png");
+        let b = fixture(&dir, "b-blue-1200x900.png");
+        let store = Store::at(dir.join("data"));
+        let mut app = opened(&a, &store);
+        until(&mut app, "the folder", |a| a.siblings.len() == 2);
+        enter(&mut app);
+        edit(&mut app, |doc| doc.grade.exposure = 0.6);
+        app.navigate(1, Instant::now(), false);
+        assert!(app.nav_confirm.is_none(), "asked nothing");
+        assert_eq!(app.path(), b);
+        assert_eq!(store.load(&a).map(|e| e.grade.exposure), Some(0.6));
     }
 }

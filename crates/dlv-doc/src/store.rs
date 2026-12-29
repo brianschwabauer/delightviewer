@@ -379,6 +379,54 @@ impl StoredEdit {
             && self.cuts.is_empty()
             && self.gain_db == 0.0
     }
+
+    /// This entry for the file a save wrote over itself from `baked`, a
+    /// session that never had the entry on.
+    ///
+    /// The look always carries. When the save baked only a turn or a flip,
+    /// the crop, the straighten, the keystones and the annotations carry
+    /// through it, as a session's do when it is turned, and the entry's own
+    /// turn becomes the one that shows the new pixels as it showed the old.
+    /// A save that baked a crop, a straighten or a keystone left no frame
+    /// the entry's could go back on, so none of it carries.
+    pub fn through_save(&self, baked: &EditDoc) -> StoredEdit {
+        let look = StoredEdit {
+            grade: self.grade,
+            finish: self.finish,
+            trim: self.trim,
+            cuts: self.cuts.clone(),
+            gain_db: self.gain_db,
+            source: self.source,
+            ..StoredEdit::default()
+        };
+        let reframed = baked.crop.is_some()
+            || baked.straighten != 0.0
+            || baked.keystone_v != 0.0
+            || baked.keystone_h != 0.0;
+        if reframed {
+            return look;
+        }
+        let turn = baked.orient;
+        if turn == Orientation::Normal {
+            return self.clone();
+        }
+        // Carried through a turn only on a grid of known size.
+        let Some((w, h)) = self.size else {
+            return look;
+        };
+        let mut doc = EditDoc::default();
+        self.apply_to(&mut doc);
+        let (gw, gh) = self.orient.apply_to_size(w, h);
+        doc.reorient(turn, gw as f32, gh as f32);
+        // The new pixels are the old ones turned by `turn`, so the entry's
+        // turn undoes that first: the same grid as `doc` shows on the old.
+        doc.orient = turn.inverse().then(self.orient).then(turn);
+        StoredEdit {
+            source: self.source,
+            size: Some(turn.apply_to_size(w, h)),
+            ..StoredEdit::from_doc(&doc)
+        }
+    }
 }
 
 /// A whole entry, as it is on disk.

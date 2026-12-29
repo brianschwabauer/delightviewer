@@ -12,7 +12,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use crate::state::{file_stamp, modified, Doc, Stamp};
+use crate::state::{file_stamp, Doc, Stamp};
 
 use super::App;
 
@@ -150,13 +150,18 @@ impl App {
             return;
         }
         let path = self.path();
-        let Some(dir) = path.parent() else {
+        if path.parent().is_none() {
             return;
-        };
-        let stamp = modified(dir);
-        if self.library.scanned() != Some((dir, stamp)) {
-            log::info!("listing {} again — it changed on disk", dir.display());
-            self.library.scan(&path);
+        }
+        // One listing at a time, and the next only from a poll after it:
+        // a folder that changes faster than it lists is listed once a poll.
+        if self.library.scanning() {
+            return;
+        }
+        let mark = self.siblings.changes();
+        if !self.library.listing_current(&path, mark) {
+            log::info!("listing the folder of {} again", path.display());
+            self.library.scan(&path, mark);
         }
     }
 
@@ -193,6 +198,11 @@ impl App {
             .as_ref()
             .is_some_and(|s| s.path == path && s.is_dirty());
         if dirty {
+            // The entry is of the old bytes, which no file holds now: it
+            // keeps nothing of the session, and leaving asks.
+            if let Some(link) = self.stored.as_mut().filter(|l| l.path == path) {
+                link.stale = true;
+            }
             if file.warned == Some(stamp) {
                 return false;
             }
@@ -511,32 +521,51 @@ mod tests {
         until(&mut app, "the reload", |app| width(app, &a) == Some(20));
     }
 
+    /// The old bytes `a` (8 px wide) with an entry of exposure 0.3, the new
+    /// bytes (16 px wide, at `next`) with one of 0.7, and the store, for the
+    /// reload tests.
+    fn two_kept_versions(
+        dir: &Path,
+    ) -> (
+        PathBuf,
+        PathBuf,
+        dlv_doc::store::Store,
+        dlv_doc::store::Fingerprint,
+        dlv_doc::store::Fingerprint,
+    ) {
+        use dlv_doc::store::{Fingerprint, Store, StoredEdit};
+        let a = dir.join("a.png");
+        png(&a, 8, 8, 10);
+        let next = dir.join("next.bin");
+        png(&dir.join("next.png"), 16, 8, 200);
+        std::fs::rename(dir.join("next.png"), &next).expect("rename");
+        let store = Store::at(dir.join("data"));
+        let mut ours = StoredEdit::default();
+        ours.grade.exposure = 0.3;
+        store.save(&a, &ours).expect("save");
+        let mut theirs = StoredEdit::default();
+        theirs.grade.exposure = 0.7;
+        store.save(&next, &theirs).expect("save");
+        let old = Fingerprint::of(&a).expect("fp");
+        let new = Fingerprint::of(&next).expect("fp");
+        (a, next, store, old, new)
+    }
+
     /// A reload lets go of the session and its link to the old bytes' entry.
     /// The next session is tied to the new bytes: it restores their own
     /// entry, and what it writes goes under their fingerprint, never under
     /// the old one.
     #[test]
     fn a_reload_ties_the_next_session_to_the_new_bytes() {
-        use dlv_doc::store::{Fingerprint, Store, StoredEdit};
         let (_tmp, dir) = folder();
-        let a = dir.join("a.png");
-        png(&a, 8, 8, 10);
-        let old = Fingerprint::of(&a).expect("fp");
-        // The new bytes, and the entry they already have.
-        let next = dir.join("next.bin");
-        png(&dir.join("next.png"), 16, 8, 200);
-        std::fs::rename(dir.join("next.png"), &next).expect("rename");
-        let store = Store::at(dir.join("data"));
-        let mut theirs = StoredEdit::default();
-        theirs.grade.exposure = 0.7;
-        store.save(&next, &theirs).expect("save");
-        let new = Fingerprint::of(&next).expect("fp");
-
+        let (a, next, store, old, new) = two_kept_versions(&dir);
         let mut app = app_on(&a, None);
         app.store_at = Some(store.clone());
         until(&mut app, "the decode", |app| width(app, &a) == Some(8));
         app.toggle_edit();
         assert!(app.stored.as_ref().is_some_and(|l| l.fingerprint == old));
+        let doc = &app.edit.as_ref().expect("a session").doc;
+        assert_eq!(doc.grade.exposure, 0.3, "the old bytes' entry");
         let mut clock = Instant::now();
         polls(&mut app, &mut clock, 2);
 
@@ -557,9 +586,111 @@ mod tests {
             state.doc.grade.contrast = 1.3;
         }
         app.store_write(None);
-        assert_eq!(store.load_fp(old), None, "nothing under the old bytes");
+        let left = store.load_fp(old).expect("the old bytes' entry");
+        assert_eq!(
+            (left.grade.exposure, left.grade.contrast),
+            (0.3, 1.0),
+            "nothing new under the old bytes"
+        );
         let written = store.load_fp(new).expect("the new bytes' entry");
         assert_eq!((written.grade.exposure, written.grade.contrast), (0.7, 1.3));
+    }
+
+    /// Edit mode turned on after the file changed but before a poll saw it:
+    /// the session is on the old picture, so it is tied to no entry. The
+    /// reload goes first, and the session that follows it, with the mode
+    /// still on, is tied to the new bytes and gets their entry.
+    #[test]
+    fn a_session_on_the_old_picture_waits_for_the_reload_to_link() {
+        let (_tmp, dir) = folder();
+        let (a, next, store, _old, new) = two_kept_versions(&dir);
+        let mut app = app_on(&a, None);
+        app.store_at = Some(store.clone());
+        until(&mut app, "the decode", |app| width(app, &a) == Some(8));
+        let mut clock = Instant::now();
+        polls(&mut app, &mut clock, 2);
+
+        std::fs::copy(&next, &a).expect("replace");
+        app.toggle_edit();
+        assert!(app.edit.is_some(), "a session on the old picture");
+        assert!(app.stored.is_none(), "tied to nothing");
+        let doc = &app.edit.as_ref().expect("a session").doc;
+        assert_eq!(doc.grade.exposure, 0.0, "and nothing restored");
+
+        assert_eq!(polls(&mut app, &mut clock, 6), 1, "one reload");
+        assert!(app.edit.is_none());
+        until(&mut app, "the reload", |app| width(app, &a) == Some(16));
+        assert!(app.edit_mode, "the mode stays on");
+        // What every frame does.
+        app.ensure_edit_session();
+        let link = app.stored.as_ref().expect("linked");
+        assert_eq!(link.fingerprint, new);
+        let doc = &app.edit.as_ref().expect("a session").doc;
+        assert_eq!(doc.grade.exposure, 0.7, "the new bytes' own entry");
+    }
+
+    /// Edits kept in the store, then the file changes on disk under them:
+    /// the entry is of bytes no file holds now, so leaving asks.
+    #[test]
+    fn a_file_changed_under_kept_edits_asks_on_leaving() {
+        let (_tmp, dir) = folder();
+        let (a, next, store, _old, _new) = two_kept_versions(&dir);
+        let mut app = app_on(&a, None);
+        app.store_at = Some(store.clone());
+        until(&mut app, "the decode", |app| width(app, &a) == Some(8));
+        app.toggle_edit();
+        if let Some(state) = &mut app.edit {
+            state.checkpoint();
+            state.doc.grade.contrast = 1.3;
+        }
+        app.store_write(None);
+        assert!(app.edits_lost_by_leaving().is_none(), "kept");
+        let mut clock = Instant::now();
+        polls(&mut app, &mut clock, 2);
+
+        std::fs::copy(&next, &a).expect("replace");
+        polls(&mut app, &mut clock, 6);
+        assert!(app.edit.is_some(), "not reloaded under unsaved edits");
+        let lost = app.edits_lost_by_leaving().expect("leaving asks");
+        assert_eq!(lost.grade.contrast, 1.3);
+    }
+
+    /// Saved over, the file and the session agree again: the entry under the
+    /// new bytes keeps the session, and leaving asks nothing.
+    #[test]
+    fn a_save_over_a_changed_file_keeps_edits_again() {
+        let (_tmp, dir) = folder();
+        let (a, next, store, _old, _new) = two_kept_versions(&dir);
+        let mut app = app_on(&a, None);
+        app.store_at = Some(store.clone());
+        until(&mut app, "the decode", |app| width(app, &a) == Some(8));
+        app.toggle_edit();
+        if let Some(state) = &mut app.edit {
+            state.checkpoint();
+            state.doc.grade.contrast = 1.3;
+        }
+        let mut clock = Instant::now();
+        polls(&mut app, &mut clock, 2);
+        std::fs::copy(&next, &a).expect("replace");
+        polls(&mut app, &mut clock, 6);
+        assert!(app.stored.as_ref().is_some_and(|l| l.stale));
+
+        app.save_edits(super::super::save::Dest::Overwrite, None);
+        until(&mut app, "the save", |a| {
+            a.pending_saves.is_empty() && !a.saver.as_ref().is_some_and(|s| s.is_busy())
+        });
+        assert!(
+            app.stored.as_ref().is_some_and(|l| !l.stale),
+            "agreed again"
+        );
+        if let Some(state) = &mut app.edit {
+            state.checkpoint();
+            state.doc.grade.contrast = 1.1;
+        }
+        app.store_write(None);
+        assert!(app.edits_lost_by_leaving().is_none(), "kept");
+        let kept = store.load(&a).expect("the new bytes' entry");
+        assert_eq!(kept.grade.contrast, 1.1);
     }
 
     /// The app's own writes are not changes from outside: a save over the
@@ -691,5 +822,205 @@ mod tests {
         app.navigate(1, Instant::now(), false);
         assert_eq!(app.siblings.current(), Some(d.as_path()));
         assert_eq!(app.siblings.files(), &[a, d][..]);
+    }
+
+    // ── The folder scan, answered by hand ──────────────────────────────────
+
+    /// An app whose scans the test answers. The launch scan is already
+    /// asked for and waiting on `scans`.
+    fn app_unscanned(path: &Path) -> (App, std::sync::mpsc::Receiver<crate::state::Scan>) {
+        let launch = super::super::LaunchOptions {
+            edit: false,
+            info: false,
+            autoplay: false,
+            screenshot: None,
+        };
+        let (library, scans) = crate::state::Library::start_unscanned(path);
+        (App::new(Some(path.to_path_buf()), library, launch), scans)
+    }
+
+    /// Answer a scan for `path` with `files`, as the worker would.
+    fn answer(app: &mut App, path: &Path, files: &[&PathBuf], mark: u64) {
+        let files = files.iter().map(|p| p.to_path_buf()).collect();
+        app.library
+            .sender()
+            .send(crate::state::Msg::Siblings {
+                path: path.to_path_buf(),
+                files,
+                given: false,
+                mark,
+            })
+            .expect("send");
+        app.poll_workers();
+    }
+
+    /// A new file in the folder, a moment after the last look at it, so the
+    /// folder's modified time moves even on a coarse clock.
+    fn add_file(path: &Path) {
+        std::thread::sleep(Duration::from_millis(20));
+        png(path, 8, 8, 70);
+    }
+
+    /// The scans asked for so far and not yet read: (path, mark) each.
+    fn asked(scans: &std::sync::mpsc::Receiver<crate::state::Scan>) -> Vec<(PathBuf, u64)> {
+        scans
+            .try_iter()
+            .map(|(path, _, mark)| (path, mark))
+            .collect()
+    }
+
+    /// A folder that changed again while it was being listed still gets the
+    /// listing. The next poll, not the answer, asks for exactly one more
+    /// scan, whose answer settles it.
+    #[test]
+    fn an_answer_after_a_newer_folder_change_is_adopted_and_scanned_once_more() {
+        let (_tmp, dir) = folder();
+        let (a, b, c) = (dir.join("a.png"), dir.join("b.png"), dir.join("c.png"));
+        png(&a, 8, 8, 10);
+        png(&b, 8, 8, 20);
+        let (mut app, scans) = app_unscanned(&a);
+        assert_eq!(asked(&scans), vec![(a.clone(), 0)], "the launch scan");
+
+        add_file(&c);
+        answer(&mut app, &a, &[&a, &b], 0);
+        assert_eq!(app.siblings.files(), &[a.clone(), b.clone()][..], "adopted");
+        assert!(asked(&scans).is_empty(), "nothing until the next poll");
+        assert!(!app.library.scanning());
+        app.check_folder();
+        assert_eq!(asked(&scans), vec![(a.clone(), 0)], "one more scan");
+
+        answer(&mut app, &a, &[&a, &b, &c], 0);
+        assert_eq!(app.siblings.files(), &[a.clone(), b, c][..]);
+        assert_eq!(app.siblings.current(), Some(a.as_path()));
+        app.check_folder();
+        assert!(asked(&scans).is_empty(), "and no more");
+    }
+
+    /// Changes seen while a scan runs are answered by one scan after it,
+    /// however many there were, asked by the first poll after its answer.
+    #[test]
+    fn scans_do_not_pile_up_while_one_is_running() {
+        let (_tmp, dir) = folder();
+        let a = dir.join("a.png");
+        png(&a, 8, 8, 10);
+        let (mut app, scans) = app_unscanned(&a);
+        assert_eq!(asked(&scans).len(), 1, "the launch scan");
+
+        let mut added = Vec::new();
+        for i in 0..5 {
+            let p = dir.join(format!("n{i}.png"));
+            add_file(&p);
+            app.check_folder();
+            added.push(p);
+        }
+        assert!(asked(&scans).is_empty(), "nothing while the first runs");
+
+        answer(&mut app, &a, &[&a], 0);
+        assert_eq!(app.siblings.files(), &[a.clone()][..], "adopted");
+        assert!(asked(&scans).is_empty(), "nothing until the next poll");
+        assert!(!app.library.scanning());
+        app.check_folder();
+        assert_eq!(asked(&scans), vec![(a.clone(), 0)], "exactly one after it");
+        app.check_folder();
+        assert!(asked(&scans).is_empty(), "the folder is being listed");
+
+        let mut all: Vec<&PathBuf> = vec![&a];
+        all.extend(&added);
+        answer(&mut app, &a, &all, 0);
+        assert_eq!(app.siblings.len(), 6);
+        app.check_folder();
+        assert!(asked(&scans).is_empty(), "settled");
+    }
+
+    /// A listing asked for before the app renamed the file is dropped: it
+    /// still names the old file. One more scan is asked, and its answer is
+    /// adopted.
+    #[test]
+    fn an_answer_from_before_the_apps_own_rename_is_dropped() {
+        let (_tmp, dir) = folder();
+        let (a, b) = (dir.join("a.png"), dir.join("b.png"));
+        png(&a, 8, 8, 10);
+        png(&b, 8, 8, 20);
+        let (mut app, scans) = app_unscanned(&a);
+        assert_eq!(asked(&scans), vec![(a.clone(), 0)]);
+        until(&mut app, "the decode", |app| width(app, &a) == Some(8));
+
+        app.rename = Some(crate::ui::rename::Rename::start(&a));
+        app.commit_rename("renamed.png".to_string());
+        let renamed = dir.join("renamed.png");
+        assert_eq!(app.siblings.files(), &[renamed.clone()][..]);
+
+        answer(&mut app, &a, &[&a, &b], 0);
+        assert_eq!(app.siblings.files(), &[renamed.clone()][..], "dropped");
+        assert_eq!(app.siblings.current(), Some(renamed.as_path()));
+        let mark = app.siblings.changes();
+        assert_ne!(mark, 0);
+        assert_eq!(
+            asked(&scans),
+            vec![(renamed.clone(), mark)],
+            "one more scan"
+        );
+
+        answer(&mut app, &renamed, &[&b, &renamed], mark);
+        assert_eq!(app.siblings.files(), &[b, renamed.clone()][..], "adopted");
+        assert_eq!(app.siblings.current(), Some(renamed.as_path()));
+        assert!(asked(&scans).is_empty());
+    }
+
+    /// A rename in a listing that came with its order keeps the file where
+    /// it was.
+    #[test]
+    fn a_rename_in_a_given_listing_keeps_its_position() {
+        let (_tmp, dir) = folder();
+        let (a, b, c) = (dir.join("a.png"), dir.join("b.png"), dir.join("c.png"));
+        for (p, shade) in [(&a, 10), (&b, 20), (&c, 30)] {
+            png(p, 8, 8, shade);
+        }
+        let mut app = app_on(&b, Some(vec![c.clone(), b.clone(), a.clone()]));
+        until(&mut app, "the listing", |app| app.siblings.is_given());
+        until(&mut app, "the decode", |app| width(app, &b) == Some(8));
+
+        app.rename = Some(crate::ui::rename::Rename::start(&b));
+        app.commit_rename("z.png".to_string());
+        let z = dir.join("z.png");
+        let mut clock = Instant::now();
+        polls(&mut app, &mut clock, 4);
+        app.poll_workers();
+        assert_eq!(app.siblings.files(), &[c, z.clone(), a][..]);
+        assert_eq!(app.siblings.current(), Some(z.as_path()));
+    }
+
+    /// Undoing a trash in a listing that came with its order puts the file
+    /// back where it was taken out, not beside the file on screen.
+    #[test]
+    fn undoing_a_trash_in_a_given_listing_puts_the_file_back_in_place() {
+        use crate::state::Msg;
+        let (_tmp, dir) = folder();
+        let (a, b, c) = (dir.join("a.png"), dir.join("b.png"), dir.join("c.png"));
+        for (p, shade) in [(&a, 10), (&b, 20), (&c, 30)] {
+            png(p, 8, 8, shade);
+        }
+        let mut app = app_on(&a, Some(vec![a.clone(), b.clone(), c.clone()]));
+        until(&mut app, "the listing", |app| app.siblings.is_given());
+        app.navigate(2, Instant::now(), false);
+        assert_eq!(app.siblings.current(), Some(c.as_path()));
+
+        // `gio`'s part played by a move.
+        let gone = dir.join("trash");
+        std::fs::create_dir(&gone).expect("trash folder");
+        assert_eq!(app.trash_in_view(Instant::now()), Some(c.clone()));
+        std::fs::rename(&c, gone.join("c.png")).expect("trash");
+        let tx = app.library.sender();
+        tx.send(Msg::Trashed(c.clone(), Ok(Some("trash:///c.png".into()))))
+            .expect("send");
+        app.poll_workers();
+        assert_eq!(app.siblings.files(), &[a.clone(), b.clone()][..]);
+        assert_eq!(app.siblings.current(), Some(b.as_path()));
+
+        std::fs::rename(gone.join("c.png"), &c).expect("untrash");
+        tx.send(Msg::Untrashed(c.clone(), Ok(()))).expect("send");
+        app.poll_workers();
+        assert_eq!(app.siblings.files(), &[a, b, c.clone()][..]);
+        assert_eq!(app.siblings.current(), Some(c.as_path()));
     }
 }

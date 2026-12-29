@@ -271,7 +271,8 @@ impl App {
     /// succeeds.
     pub(super) fn edits_lost_by_leaving(&self) -> Option<dlv_doc::edit::EditDoc> {
         let state = self.edit.as_ref().filter(|s| s.is_dirty())?;
-        let kept = self.stored.as_ref().is_some_and(|l| l.keeps(&state.path));
+        // Nothing is kept of a session holding what a save baked in.
+        let kept = !state.baked && self.stored.as_ref().is_some_and(|l| l.keeps(&state.path));
         // A kept screenshot's marks are in its `marks.json`, not its entry.
         let marks_kept = match self.is_kept(&state.path) {
             true => self.marks_failed.is_none(),

@@ -53,6 +53,9 @@ use store::StoreLink;
 
 /// The window size for content whose dimensions are not known up front (see
 /// `first_size`). A compositor rule can still override any requested size.
+/// How many trash positions [`App::trashed_at`] keeps.
+const TRASHED_AT_KEPT: usize = 16;
+
 const WINDOW_SIZE: (f64, f64) = (875.0, 600.0);
 
 /// Wayland app_id — also the class the `+floating-window` tag rule matches.
@@ -631,6 +634,9 @@ pub struct App {
     /// The edit sessions of files being trashed, until the trash says the
     /// file is gone. A trash that fails brings the file back with its edits.
     trashing: Vec<crate::edit::EditState>,
+    /// Where each trashed file sat in the list, so an undo in a list whose
+    /// order came with it puts the file back there. The newest few only.
+    trashed_at: Vec<(PathBuf, usize)>,
     /// `D` asked once and is waiting for the second `D` (or the toast's
     /// button) that makes the delete real. Same clock, same rule: the toast
     /// and the armed state expire together, and expiry means "no".
@@ -982,6 +988,7 @@ impl App {
             pending_saves: Vec::new(),
             marks_failed: None,
             trashing: Vec::new(),
+            trashed_at: Vec::new(),
             delete_confirm: None,
             preview_bake: None,
             press_started: None,
@@ -1309,6 +1316,8 @@ impl App {
                 // `take_ready` will find them. Named rather than wildcarded so
                 // a variant added later cannot be swallowed by accident.
                 Msg::Ready(_, _) => {}
+                // Swallowed by `Library::poll` too: it only ends a scan.
+                Msg::Unlisted => {}
                 // The folder, listed off the event loop. Only adopted for the
                 // file it was asked about: a scan that answers about somewhere
                 // the viewer has since left would move the picture. A rescan
@@ -1316,20 +1325,23 @@ impl App {
                 // whichever of its files is current by then, and never
                 // replaces a list that came with its own order.
                 Msg::Siblings {
-                    path, files, given, ..
+                    path,
+                    files,
+                    given,
+                    mark,
                 } => {
                     let here = self.siblings.current().map(Path::to_path_buf);
                     let asked = here.as_deref() == Some(path.as_path());
                     let same_folder = !given
                         && !self.siblings.is_given()
                         && here.as_deref().and_then(Path::parent) == path.parent();
-                    // A folder that changed again since the scan was asked for
-                    // may have lost a file the listing still names (a trash,
-                    // a rename). It is listed again on the next poll instead.
-                    let fresh = given
-                        || self.library.scanned().is_some_and(|(dir, at)| {
-                            path.parent() == Some(dir) && crate::state::modified(dir) == at
-                        });
+                    // A list the app changed in hand since the scan was asked
+                    // for (a rename, a trash, its undo, a save) may hold a
+                    // file the answer does not, or the other way round. That
+                    // answer is dropped and the folder listed again below. A
+                    // folder that only changed on disk is adopted anyway, so
+                    // a busy folder still gets a listing.
+                    let fresh = given || mark == self.siblings.changes();
                     if (asked || same_folder) && fresh {
                         if given {
                             self.siblings.adopt_given(files);
@@ -1345,6 +1357,20 @@ impl App {
                         self.preload_neighbors();
                         if let Some(gfx) = &self.gfx {
                             gfx.window.set_title(&self.title());
+                        }
+                    }
+                    // A dropped answer is asked again now. A folder that only
+                    // changed on disk while it was listed waits for the next
+                    // poll (`check_folder`), so one that fills faster than it
+                    // lists is not listed back to back.
+                    if (asked || same_folder) && !fresh && !self.siblings.is_given() {
+                        if let Some(current) = self.siblings.current().map(Path::to_path_buf) {
+                            if !self
+                                .library
+                                .listing_current(&current, self.siblings.changes())
+                            {
+                                self.library.scan(&current, self.siblings.changes());
+                            }
                         }
                     }
                 }
@@ -1384,13 +1410,13 @@ impl App {
                     if self.edits_lost_by_leaving().is_some() {
                         self.siblings.add(&path);
                     } else {
-                        self.siblings.insert(&path);
+                        self.put_back(&path);
                         self.after_file_change(None, Instant::now());
                     }
                     self.toasts.notify(format!("Trash failed: {e}"), true);
                 }
                 Msg::Untrashed(path, Ok(())) => {
-                    self.siblings.insert(&path);
+                    self.put_back(&path);
                     self.after_file_change(None, Instant::now());
                     self.toasts.notify("Restored", false);
                 }
@@ -7302,6 +7328,11 @@ impl App {
                 self.trashing.push(state);
             }
         }
+        self.trashed_at.retain(|(p, _)| p != &path);
+        if self.trashed_at.len() >= TRASHED_AT_KEPT {
+            self.trashed_at.remove(0);
+        }
+        self.trashed_at.push((path.clone(), self.siblings.index()));
         self.siblings.remove_current();
         // Emptying the folder used to quit, which took the undo with
         // it: the one moment you most want "put that back" is the
@@ -7393,8 +7424,18 @@ impl App {
         // large one: same treatment as launch, one file now and the listing when
         // the worker has it.
         self.siblings = Siblings::single(&path);
-        self.library.scan(&path);
+        self.library.scan(&path, self.siblings.changes());
         self.after_file_change(None, now);
+    }
+
+    /// Select a trashed file again, back where it was taken out of a list
+    /// whose order came with it, or where its name sorts in a folder listing.
+    fn put_back(&mut self, path: &Path) {
+        let at = self.trashed_at.iter().position(|(p, _)| p == path);
+        match at.map(|i| self.trashed_at.remove(i)) {
+            Some((_, at)) => self.siblings.restore(path, at),
+            None => self.siblings.insert(path),
+        }
     }
 
     fn undo(&mut self) {

@@ -39,6 +39,10 @@ pub(super) struct PendingSave {
     cleans: bool,
     /// The file an overwrite replaces, and the store entry its old bytes had.
     overwrite: Option<(PathBuf, Option<dlv_doc::store::Fingerprint>)>,
+    /// That fingerprint was taken from the file, by a session with no link
+    /// to the store: the save did not put the entry on, so on landing the
+    /// entry moves to the new bytes rather than going.
+    carry: bool,
     /// `s o`: show the file in the file manager once it has landed.
     reveal: bool,
 }
@@ -53,6 +57,7 @@ impl PendingSave {
             session: None,
             cleans: false,
             overwrite: Some((path.to_path_buf(), None)),
+            carry: false,
             reveal: false,
         }
     }
@@ -71,6 +76,7 @@ impl PendingSave {
             session: Some((path.to_path_buf(), doc)),
             cleans: true,
             overwrite: overwrite.map(|fp| (path.to_path_buf(), fp)),
+            carry: false,
             reveal: false,
         }
     }
@@ -1542,22 +1548,35 @@ impl App {
         cleans: bool,
         toast: String,
     ) {
+        if self.saver.is_none() {
+            return;
+        }
+        // Taken before the job goes, so the worker cannot have written yet. A
+        // session with no link never put the entry on, and the fingerprint
+        // comes from the file itself.
+        let linked = overwritten.as_ref().and_then(|dest| {
+            self.stored
+                .as_ref()
+                .filter(|l| &l.path == dest)
+                .map(|l| l.fingerprint)
+        });
+        let carry = overwritten.is_some() && linked.is_none();
+        let overwrite = overwritten.map(|dest| {
+            let fingerprint = match linked {
+                Some(fp) => Some(fp),
+                None => dlv_doc::store::Fingerprint::of(&dest).ok(),
+            };
+            (dest, fingerprint)
+        });
         let Some(saver) = &mut self.saver else { return };
         let seq = saver.submit(job);
         let session = self.edit.as_ref().map(|s| (s.path.clone(), s.doc.clone()));
-        let overwrite = overwritten.map(|dest| {
-            let fingerprint = self
-                .stored
-                .as_ref()
-                .filter(|l| l.path == dest)
-                .map(|l| l.fingerprint);
-            (dest, fingerprint)
-        });
         self.pending_saves.push(PendingSave {
             seq,
             session,
             cleans,
             overwrite,
+            carry,
             reveal: false,
         });
         // `s s` answering the unsaved-edits question: what it asked about
@@ -1834,12 +1853,15 @@ impl App {
             .map(|(path, doc)| (path.as_path(), doc));
         let session = self.edit.as_ref().map(|s| (s.path.as_path(), &s.doc));
         let mut later_edits = false;
-        match session_after_save(session, submitted, overwrite.then_some(dest.as_path())) {
+        let settled = session_after_save(session, submitted, overwrite.then_some(dest.as_path()));
+        match settled {
             Settled::Saved => {
                 if let Some(state) = &mut self.edit {
                     if overwrite {
                         state.doc = Default::default();
                         state.history.clear();
+                        // Nothing the file holds is in the session now.
+                        state.baked = false;
                     }
                     state.saved = true;
                 }
@@ -1848,16 +1870,26 @@ impl App {
                 if let Some(state) = &mut self.edit {
                     state.saved = false;
                     later_edits = !state.doc.is_clean();
+                    // What the save baked is in the file now and still in
+                    // the session, in its document or its undo history.
+                    if overwrite && state.path == dest {
+                        state.baked = true;
+                    }
                 }
             }
             Settled::Untouched => {}
         }
         if overwrite {
-            let was = pending
+            let ours = pending.filter(|p| p.overwrite.as_ref().is_some_and(|(to, _)| *to == dest));
+            let was = ours
                 .and_then(|p| p.overwrite.as_ref())
-                .filter(|(to, _)| *to == dest)
                 .and_then(|(_, fingerprint)| *fingerprint);
-            self.store_overwritten(&dest, was);
+            // A save that never put the entry on, and what it baked.
+            let carried = ours.filter(|p| p.carry).map(|p| match p.doc_for(&dest) {
+                Some(doc) => doc.clone(),
+                None => dlv_doc::edit::EditDoc::default(),
+            });
+            self.store_overwritten(&dest, was, carried.as_ref());
             if dest == self.path() {
                 // A document's pages are **textures**, and the reload is about
                 // to build a second set of them: the old ones go now, through
@@ -2302,6 +2334,7 @@ mod tests {
             session: Some((path.to_path_buf(), doc.clone())),
             cleans,
             overwrite: None,
+            carry: false,
             reveal: false,
         };
         let ok = || Done::Ok {

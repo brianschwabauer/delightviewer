@@ -586,6 +586,13 @@ pub struct EditState {
     /// True once the current document has been written to a file, so leaving
     /// does not nag about edits that are already on disk.
     pub saved: bool,
+    /// A save over the file landed after this session was edited further,
+    /// so the session still holds, in its document or its undo history, what
+    /// that save baked into the file. The store does not get it (it would go
+    /// on the new bytes twice) and leaving asks. Cleared only by a save over
+    /// the file that lands with nothing done since; the session ending ends
+    /// it too.
+    pub baked: bool,
 }
 
 /// The duration control, being typed into.
@@ -643,6 +650,7 @@ impl EditState {
             annot_duration_us: ANNOT_DURATION_DEFAULT_US,
             duration_field: None,
             saved: true,
+            baked: false,
         }
     }
 

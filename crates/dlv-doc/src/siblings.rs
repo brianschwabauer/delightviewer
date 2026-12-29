@@ -176,6 +176,10 @@ pub struct Siblings {
     /// The order came with the list ([`given_rows`]) and is nothing this
     /// module could sort by: what joins it goes beside the current file.
     given: bool,
+    /// How many times the list has been changed in hand (a save joining it,
+    /// a rename, a trash and its undo), as opposed to adopted from a scan. A
+    /// scan asked for before such a change may not know about it.
+    changes: u64,
 }
 
 impl Siblings {
@@ -203,6 +207,7 @@ impl Siblings {
             files,
             index,
             given: false,
+            changes: 0,
         }
     }
 
@@ -215,6 +220,7 @@ impl Siblings {
             files: Vec::new(),
             index: 0,
             given: false,
+            changes: 0,
         }
     }
 
@@ -227,6 +233,7 @@ impl Siblings {
             files: vec![path.to_path_buf()],
             index: 0,
             given: false,
+            changes: 0,
         }
     }
 
@@ -268,6 +275,7 @@ impl Siblings {
     /// Put a path that is not a member in the list: where its name sorts, or
     /// at `beside` in a list whose order is not ours. Its index.
     fn place(&mut self, path: PathBuf, beside: usize) -> usize {
+        self.changes += 1;
         if self.given {
             let at = beside.min(self.files.len());
             self.files.insert(at, path);
@@ -284,6 +292,12 @@ impl Siblings {
         self.given
     }
 
+    /// How many times the list has been changed in hand rather than adopted
+    /// from a scan.
+    pub fn changes(&self) -> u64 {
+        self.changes
+    }
+
     /// Take `path` out of the list, keeping the current file selected. Not
     /// the current file itself: that is [`Self::remove_current`]'s job.
     /// `true` when it was a member.
@@ -295,6 +309,7 @@ impl Siblings {
             return false;
         }
         self.files.remove(at);
+        self.changes += 1;
         if at < self.index {
             self.index -= 1;
         }
@@ -392,6 +407,7 @@ impl Siblings {
     pub fn replace_current(&mut self, path: &Path) {
         if self.index < self.files.len() {
             self.files.remove(self.index);
+            self.changes += 1;
         }
         self.rebind(path);
     }
@@ -403,6 +419,7 @@ impl Siblings {
             return None;
         }
         self.files.remove(self.index);
+        self.changes += 1;
         if self.index >= self.files.len() {
             self.index = self.files.len().saturating_sub(1);
         }
@@ -412,6 +429,25 @@ impl Siblings {
     /// Re-insert `path` at its sorted position and select it (trash undo).
     pub fn insert(&mut self, path: &Path) {
         self.rebind(path);
+    }
+
+    /// Put back a file that was taken out at `at` (a trash undone) and select
+    /// it: at `at` again in a list whose order is not ours, clamped to its
+    /// length, and where its name sorts in a folder listing.
+    pub fn restore(&mut self, path: &Path, at: usize) {
+        if !self.given {
+            self.rebind(path);
+            return;
+        }
+        let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        if let Some(i) = self.files.iter().position(|p| p == &path) {
+            self.index = i;
+            return;
+        }
+        let at = at.min(self.files.len());
+        self.files.insert(at, path);
+        self.changes += 1;
+        self.index = at;
     }
 
     /// Fold a file that has just appeared in the folder into the list, at its
@@ -928,6 +964,38 @@ mod tests {
         assert_eq!(names(s.files()), vec!["a.png", "z.png"]);
         assert_eq!(s.current().map(file_name), Some("z.png".to_string()));
         assert!(!s.remove(&opened), "already gone");
+    }
+
+    /// A trashed file put back in a given list goes where it was taken out,
+    /// clamped to the list; in a folder listing it goes where its name sorts.
+    /// Each is a change made in hand.
+    #[test]
+    fn a_restored_file_goes_back_where_it_was_taken_out() {
+        let dir = dir_with(&["a.png", "b.png", "c.png"]);
+        let [a, b, c] = ["a.png", "b.png", "c.png"].map(|n| dir.path().join(n));
+        let mut s = Siblings::single(&a);
+        s.adopt_given(vec![c.clone(), a.clone(), b.clone()]);
+        assert_eq!(s.changes(), 0, "a listing is not a change in hand");
+        s.last();
+        s.remove_current();
+        s.restore(&b, 2);
+        assert_eq!(names(s.files()), vec!["c.png", "a.png", "b.png"]);
+        assert_eq!(s.current().map(file_name), Some("b.png".to_string()));
+        assert_eq!(s.changes(), 2);
+
+        s.restore(&a, 0);
+        assert_eq!(s.files().len(), 3, "a member is only selected");
+        assert_eq!(s.current().map(file_name), Some("a.png".to_string()));
+        s.remove_current();
+        s.restore(&a, 7);
+        assert_eq!(names(s.files()), vec!["c.png", "b.png", "a.png"], "clamped");
+
+        let mut s = Siblings::single(&b);
+        s.adopt(list(dir.path()));
+        s.remove_current();
+        s.restore(&b, 0);
+        assert_eq!(names(s.files()), vec!["a.png", "b.png", "c.png"], "sorted");
+        assert_eq!(s.current().map(file_name), Some("b.png".to_string()));
     }
 
     fn file_name(p: &Path) -> String {

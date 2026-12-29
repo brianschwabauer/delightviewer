@@ -254,14 +254,18 @@ pub enum Msg {
     /// The folder this file lives in, listed and sorted off the event loop.
     /// `path` is the file the scan was *asked about*, so the app can tell a
     /// listing for what is on screen from one for a folder it has since left.
-    /// `given` is whether the order came with the list. `seq` numbers the
-    /// scan it answers ([`Library::scan`]).
+    /// `given` is whether the order came with the list. `mark` is the count
+    /// of the app's own changes to the list when the scan was asked for
+    /// ([`Library::scan`]).
     Siblings {
         path: PathBuf,
         files: Vec<PathBuf>,
         given: bool,
-        seq: u64,
+        mark: u64,
     },
+    /// A scan whose reader failed: nothing to adopt, and the scan is over.
+    /// Swallowed by [`Library::poll`].
+    Unlisted,
     /// A clipboard copy finished (`fileops::copy_async`). `quit` is the
     /// screenshot session's Enter: copy, then close the window.
     Clipboard {
@@ -575,11 +579,13 @@ pub struct Library {
     /// compared against this, so a neighbor that was rewritten after it was
     /// preloaded still counts as changed once it is on screen.
     stamps: HashMap<PathBuf, Option<Stamp>>,
-    /// The folder last listed for a folder listing, and its modified time
-    /// when the scan was asked for.
-    scanned: Option<(PathBuf, Option<SystemTime>)>,
-    /// Scans asked for so far: the number of the newest one.
-    scan_seq: u64,
+    /// The newest scan sent: its folder, the folder's modified time and the
+    /// app's change count when it was asked for.
+    scanned: Option<(PathBuf, Option<SystemTime>, u64)>,
+    /// A scan is on the worker. One at a time: an ask made meanwhile waits in
+    /// `scan_next`, and a later ask replaces it.
+    scanning: bool,
+    scan_next: Option<(PathBuf, u64)>,
     /// The develop worker ([`Library::develop`]), started by the first
     /// develop.
     develops: OnceLock<Develops>,
@@ -602,6 +608,22 @@ impl Library {
     /// `named` is the listing the command line gave, when it named several
     /// paths: the order the arrows walk, ahead of delightfile's.
     pub fn start(first: Option<&Path>, named: Option<Vec<PathBuf>>) -> Library {
+        Library::launch(first, named, true).0
+    }
+
+    /// A library whose scans are not answered: the test reads them off the
+    /// channel and answers by hand.
+    #[cfg(test)]
+    pub fn start_unscanned(first: &Path) -> (Library, Receiver<Scan>) {
+        let (lib, scans) = Library::launch(Some(first), None, false);
+        (lib, scans.expect("the scan channel"))
+    }
+
+    fn launch(
+        first: Option<&Path>,
+        named: Option<Vec<PathBuf>>,
+        scanner: bool,
+    ) -> (Library, Option<Receiver<Scan>>) {
         let (msg_tx, rx) = mpsc::channel();
         let (vectors, vec_rx) = mpsc::channel::<VecRequest>();
         let (scans, scan_rx) = mpsc::channel::<Scan>();
@@ -613,7 +635,13 @@ impl Library {
             spawn_placeholder(first.to_path_buf(), msg_tx.clone(), waker.clone());
         }
         spawn_vector_worker(vec_rx, msg_tx.clone(), waker.clone(), passwords.clone());
-        spawn_scan_worker(scan_rx, msg_tx.clone(), waker.clone());
+        let scan_rx = match scanner {
+            true => {
+                spawn_scan_worker(scan_rx, msg_tx.clone(), waker.clone());
+                None
+            }
+            false => Some(scan_rx),
+        };
         for _ in 0..DECODE_WORKERS {
             spawn_worker(
                 decode.clone(),
@@ -642,7 +670,8 @@ impl Library {
             failed: HashMap::new(),
             stamps: HashMap::new(),
             scanned: None,
-            scan_seq: 0,
+            scanning: false,
+            scan_next: None,
             develops: OnceLock::new(),
             passwords,
             locked: HashSet::new(),
@@ -650,26 +679,44 @@ impl Library {
         if let Some(first) = first {
             lib.request(first);
             let rows = launch_rows(named, std::env::var_os(dlv_doc::siblings::ROWS_ENV));
-            let seq = lib.note_scan(first);
-            let _ = lib.scans.send((first.to_path_buf(), rows, seq));
+            // The app starts on a one-file list nobody has changed yet.
+            lib.send_scan(first, rows, 0);
         }
-        lib
+        (lib, scan_rx)
     }
 
-    /// Remember the folder being listed and its modified time now, before the
-    /// listing is read, so a change made during the scan is still seen. The
-    /// scan's number.
-    fn note_scan(&mut self, path: &Path) -> u64 {
+    /// Send a scan, remembering the folder's modified time now, before the
+    /// listing is read, so a change made during the scan is still seen.
+    fn send_scan(&mut self, path: &Path, rows: Option<Rows>, mark: u64) {
         let dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
         let stamp = modified(&dir);
-        self.scanned = Some((dir, stamp));
-        self.scan_seq += 1;
-        self.scan_seq
+        self.scanned = Some((dir, stamp, mark));
+        self.scanning = true;
+        let _ = self.scans.send((path.to_path_buf(), rows, mark));
     }
 
-    /// The folder last listed and its modified time when it was asked for.
+    /// Does the newest scan asked for cover `path`'s folder as it is now,
+    /// and the list as the app has changed it (`mark`)? A scan waiting for
+    /// the running one does: it reads the folder when it goes.
+    pub fn listing_current(&self, path: &Path, mark: u64) -> bool {
+        let dir = path.parent().unwrap_or(Path::new("."));
+        let waiting = self
+            .scan_next
+            .as_ref()
+            .is_some_and(|(p, m)| p.parent() == Some(dir) && *m == mark);
+        waiting
+            || self
+                .scanned
+                .as_ref()
+                .is_some_and(|(d, at, m)| d == dir && *at == modified(dir) && *m == mark)
+    }
+
+    /// The newest scan sent: its folder and that folder's modified time then.
+    #[cfg(test)]
     pub fn scanned(&self) -> Option<(&Path, Option<SystemTime>)> {
-        self.scanned.as_ref().map(|(dir, at)| (dir.as_path(), *at))
+        self.scanned
+            .as_ref()
+            .map(|(dir, at, _)| (dir.as_path(), *at))
     }
 
     /// The stamp `path` had when its decode was asked for. `None` when it was
@@ -715,10 +762,28 @@ impl Library {
     }
 
     /// List `path`'s folder on the scan worker. The answer is
-    /// [`Msg::Siblings`], tagged with this same path.
-    pub fn scan(&mut self, path: &Path) {
-        let seq = self.note_scan(path);
-        let _ = self.scans.send((path.to_path_buf(), None, seq));
+    /// [`Msg::Siblings`], tagged with this same path and `mark`, the app's
+    /// count of its own changes to the list. With a scan already running this
+    /// one waits for it, replacing any ask that was already waiting.
+    pub fn scan(&mut self, path: &Path, mark: u64) {
+        if self.scanning {
+            self.scan_next = Some((path.to_path_buf(), mark));
+            return;
+        }
+        self.send_scan(path, None, mark);
+    }
+
+    /// Is a scan on the worker?
+    pub fn scanning(&self) -> bool {
+        self.scanning
+    }
+
+    /// A scan has ended: the ask that waited for it goes now.
+    fn scan_landed(&mut self) {
+        self.scanning = false;
+        if let Some((path, mark)) = self.scan_next.take() {
+            self.send_scan(&path, None, mark);
+        }
     }
 
     /// The upload-ready pixels for `path`, if a worker made some. Taken, not
@@ -972,13 +1037,13 @@ impl Library {
                     self.covers.insert(path.clone(), c.clone());
                     out.push(Msg::Cover(path, c));
                 }
-                // A folder listing with a newer scan of it already asked for
-                // may be from before the change that scan is for: the newer
-                // answer is the one to adopt. A listing that came with its
-                // own order always goes through.
-                Msg::Siblings {
-                    given: false, seq, ..
-                } if seq != self.scan_seq => {}
+                // The scan is over, so the ask that waited for it goes. The
+                // answer is the app's to adopt or drop (`Msg::Siblings`).
+                Msg::Siblings { .. } => {
+                    self.scan_landed();
+                    out.push(msg);
+                }
+                Msg::Unlisted => self.scan_landed(),
                 // Rasters are GPU-bound and large; they go straight through to
                 // the app, which owns the page-texture cache (§4.4).
                 Msg::Page(path, raster) => out.push(Msg::Page(path, raster)),
@@ -1609,12 +1674,12 @@ fn spawn_cover(path: PathBuf, tx: Sender<Msg>, waker: Arc<OnceLock<Waker>>) {
 }
 
 /// A file whose folder is to be listed, the listing it was opened from, and
-/// the scan's number.
-type Scan = (PathBuf, Option<Rows>, u64);
+/// the app's change count when it was asked for.
+pub(crate) type Scan = (PathBuf, Option<Rows>, u64);
 
 /// A listing that comes with its own order, which the arrows walk as it is.
 #[derive(Debug, PartialEq, Eq)]
-enum Rows {
+pub(crate) enum Rows {
     /// delightfile's file of rows (`dlv_doc::siblings::ROWS_ENV`), read on
     /// the scan worker.
     File(PathBuf),
@@ -1662,12 +1727,16 @@ fn listing(path: &Path, rows: Option<Rows>) -> (Vec<PathBuf>, bool) {
 /// which is then the answer.
 fn spawn_scan_worker(requests: Receiver<Scan>, tx: Sender<Msg>, waker: Arc<OnceLock<Waker>>) {
     std::thread::spawn(move || {
-        for (path, rows, seq) in requests {
+        for (path, rows, mark) in requests {
             let t = Instant::now();
             let dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
-            // A listing that crashes its reader leaves the app on the
-            // one-file list it started with.
+            // A listing that crashes its reader leaves the app on the list it
+            // has, and still ends the scan.
             let Ok((files, given)) = contain(&path, || listing(&path, rows)) else {
+                if tx.send(Msg::Unlisted).is_err() {
+                    return;
+                }
+                wake(&waker);
                 continue;
             };
             log::info!(
@@ -1681,7 +1750,7 @@ fn spawn_scan_worker(requests: Receiver<Scan>, tx: Sender<Msg>, waker: Arc<OnceL
                 path,
                 files,
                 given,
-                seq,
+                mark,
             };
             if tx.send(msg).is_err() {
                 return;
