@@ -12,7 +12,7 @@
 //! nine numbers, and the whole reason to open this rather than glance at the bar
 //! is that you want to know which is which.
 //!
-//! **On the right, vertically centred.** The bar owns the top strip, the
+//! **On the right, vertically centered.** The bar owns the top strip, the
 //! transport owns the bottom one, the zoom readout sits under the bar on the
 //! right and the position number under it on the left — so the two things this
 //! could fight with are chrome at the top and chrome at the bottom, and the
@@ -204,9 +204,9 @@ mod tests {
     }
 
     /// **The EXIF is the reason it exists.** Every field the summary found gets
-    /// a labelled row — which is what the bar has never been able to say.
+    /// a labeled row — which is what the bar has never been able to say.
     #[test]
-    fn every_exif_field_gets_a_labelled_row() {
+    fn every_exif_field_gets_a_labeled_row() {
         let meta = photograph();
         let rows = meta.rows();
         for label in [

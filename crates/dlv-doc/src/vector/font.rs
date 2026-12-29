@@ -68,7 +68,7 @@ const WATERFALL: &[f32] = &[12.0, 18.0, 24.0, 36.0, 48.0, 72.0];
 /// enough that the whole pangram still fits on a line at the light end.
 const WEIGHT_SIZE: f32 = 36.0;
 
-/// The weights a person names, which is what the rows are labelled with. The
+/// The weights a person names, which is what the rows are labeled with. The
 /// axis's own ends are always rows too, whatever it declares them to be — a
 /// face that runs 250–850 gets a 250 row and an 850 row, because those are the
 /// two instances the file is actually *about*.
@@ -169,7 +169,7 @@ impl FontFacts {
 /// Named from the **magic**, not the extension, for `classify.rs`'s reason: a
 /// `.otf` that is really TrueType-outlined is a thing that exists, and the
 /// file's own first four bytes are the one place that cannot be renamed.
-pub fn flavour(head: &[u8]) -> &'static str {
+pub fn flavor(head: &[u8]) -> &'static str {
     if head.starts_with(OTTO) {
         "OpenType"
     } else if head.starts_with(TTCF) {
@@ -304,7 +304,7 @@ pub fn weight_waterfall(data: &[u8], room: f32) -> Option<Vec<WeightRow>> {
 ///
 /// A row per rung rather than an even sampling of the range, because 100 → 900
 /// are the numbers on the outside of every font a person has ever bought, and a
-/// waterfall labelled 250 / 370 / 490 would be a specimen of the arithmetic.
+/// waterfall labeled 250 / 370 / 490 would be a specimen of the arithmetic.
 /// The ends are added because they are the file's own claim about itself.
 fn weight_rungs(min: f32, max: f32) -> Vec<f32> {
     let (min, max) = (min.min(max), max.max(min));
@@ -323,7 +323,7 @@ fn weight_rungs(min: f32, max: f32) -> Vec<f32> {
     // a real thing) would ask for eleven rows on a page with room for nine. The
     // two ends stay, whatever else goes: they are the file's own claim.
     while out.len() > MAX_WEIGHT_ROWS {
-        // Drop the interior rung with the closest neighbour — the one saying
+        // Drop the interior rung with the closest neighbor — the one saying
         // the least, which is what a waterfall thins first.
         let victim = (1..out.len() - 1)
             .min_by(|a, b| {
@@ -760,9 +760,9 @@ mod tests {
     #[test]
     fn the_three_magics_and_nothing_else() {
         assert!(is_font(TRUETYPE) && is_font(OTTO) && is_font(TTCF));
-        assert_eq!(flavour(TRUETYPE), "TrueType");
-        assert_eq!(flavour(OTTO), "OpenType");
-        assert_eq!(flavour(TTCF), "TrueType collection");
+        assert_eq!(flavor(TRUETYPE), "TrueType");
+        assert_eq!(flavor(OTTO), "OpenType");
+        assert_eq!(flavor(TTCF), "TrueType collection");
         // woff/woff2 are §6 M13's Future idea, and they are refused by simply
         // not being recognized.
         assert!(!is_font(b"wOFF"));
@@ -891,7 +891,7 @@ mod tests {
         // waterfall's numbers for the weights'.
         let sheet = specimen(&facts, "Noto Sans", Some(&rows));
         assert!(sheet.contains("variable  wght 400–700"), "{sheet:.400}");
-        assert!(sheet.contains(">700<"), "the heaviest row is labelled");
+        assert!(sheet.contains(">700<"), "the heaviest row is labeled");
         assert!(!sheet.contains(">72<"), "the size waterfall is gone");
         assert!(sheet.matches("<path transform=\"translate(").count() == 4);
         let db = Arc::new(usvg::fontdb::Database::new());

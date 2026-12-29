@@ -1,5 +1,5 @@
 //! One slider row, delightvideo's (`ui/clip_panel.rs` there, `draw_slider`)
-//! copied onto this app's colours — Brian's duplication rule: there is no
+//! copied onto this app's colors — Brian's duplication rule: there is no
 //! shared crate, so the look and the feel are copied rather than imported.
 //!
 //! The sizes, radii and motion are delightvideo's: a 36 pt row, a 6 pt track

@@ -25,7 +25,7 @@
 //!    with its source's EXIF ([`save_cancellable_with_exif`]) says
 //!    Orientation 1, for the same reason.
 //!    A **straighten** (`EditDoc::straighten`) comes right after it: the
-//!    picture turned about its centre and resampled — Catmull-Rom, straight
+//!    picture turned about its center and resampled — Catmull-Rom, straight
 //!    alpha weighted — directly into the rectangle step 4 keeps, the crop or
 //!    the straightened frame, in one pass. Steps 3 and 4 then happen as one:
 //!    the annotations are drawn into that rectangle with its origin taken
@@ -271,7 +271,7 @@ pub fn save(
 ///
 /// A still is one bake and one encode with no loop to interrupt, so there is
 /// nowhere to poll *inside* it — but an avif still is seconds of libaom, and a
-/// queue of them is longer than that. `cancelled` is therefore asked at the
+/// queue of them is longer than that. `canceled` is therefore asked at the
 /// two moments that exist: before the expensive part starts, and again before
 /// the rename that makes the file real. A cancel that arrives in between costs
 /// one wasted encode and changes nothing on disk, which is the honest trade
@@ -285,13 +285,13 @@ pub fn save_cancellable(
     source: Source<'_>,
     orientation: Orientation,
     edit: &EditDoc,
-    cancelled: &dyn Fn() -> bool,
+    canceled: &dyn Fn() -> bool,
 ) -> Result<u64> {
-    if cancelled() {
-        return Err(DocError::Cancelled);
+    if canceled() {
+        return Err(DocError::Canceled);
     }
     let baked = bake_source(width, height, source, orientation, edit)?;
-    write_cancellable(dest, &baked, format, cancelled)
+    write_cancellable(dest, &baked, format, canceled)
 }
 
 /// [`save_cancellable`] for a file the user saves from a file: a JPEG takes
@@ -314,13 +314,13 @@ pub fn save_cancellable_with_exif(
     orientation: Orientation,
     edit: &EditDoc,
     exif_from: &Path,
-    cancelled: &dyn Fn() -> bool,
+    canceled: &dyn Fn() -> bool,
 ) -> Result<u64> {
-    if cancelled() {
-        return Err(DocError::Cancelled);
+    if canceled() {
+        return Err(DocError::Canceled);
     }
     let baked = bake_source(width, height, source, orientation, edit)?;
-    write_cancellable_with_exif(dest, &baked, format, exif_from, cancelled)
+    write_cancellable_with_exif(dest, &baked, format, exif_from, canceled)
 }
 
 /// Encode `baked` and put it at `dest`. Returns the file size in bytes.
@@ -334,9 +334,9 @@ pub fn write_cancellable(
     dest: &Path,
     baked: &Baked,
     format: Format,
-    cancelled: &dyn Fn() -> bool,
+    canceled: &dyn Fn() -> bool,
 ) -> Result<u64> {
-    write_inner(dest, baked, format, None, cancelled)
+    write_inner(dest, baked, format, None, canceled)
 }
 
 /// [`write_cancellable`], carrying `exif_from`'s EXIF into a JPEG — see
@@ -346,9 +346,9 @@ pub fn write_cancellable_with_exif(
     baked: &Baked,
     format: Format,
     exif_from: &Path,
-    cancelled: &dyn Fn() -> bool,
+    canceled: &dyn Fn() -> bool,
 ) -> Result<u64> {
-    write_inner(dest, baked, format, Some(exif_from), cancelled)
+    write_inner(dest, baked, format, Some(exif_from), canceled)
 }
 
 fn write_inner(
@@ -356,7 +356,7 @@ fn write_inner(
     baked: &Baked,
     format: Format,
     exif_from: Option<&Path>,
-    cancelled: &dyn Fn() -> bool,
+    canceled: &dyn Fn() -> bool,
 ) -> Result<u64> {
     let temp = temp_sibling(dest);
     let result = match format {
@@ -379,9 +379,9 @@ fn write_inner(
         let _ = std::fs::remove_file(&temp);
         return Err(e);
     }
-    if cancelled() {
+    if canceled() {
         let _ = std::fs::remove_file(&temp);
-        return Err(DocError::Cancelled);
+        return Err(DocError::Canceled);
     }
     if let Err(e) = std::fs::rename(&temp, dest) {
         let _ = std::fs::remove_file(&temp);
@@ -612,16 +612,16 @@ pub fn orient(w: u32, h: u32, rgba: &[u8], orientation: Orientation) -> (u32, u3
 /// out of the display-oriented `w × h` picture.
 ///
 /// Walked from the destination side, like [`orient`]: every output pixel
-/// centre is taken back through the turn to the point of the picture it
+/// center is taken back through the turn to the point of the picture it
 /// shows, and that point is read with a **Catmull-Rom** bicubic — sixteen
 /// taps, edge-clamped, sharper than bilinear without ringing the way a
 /// windowed sinc does on a hard edge. Rows are independent, so the bands are
 /// free.
 ///
 /// **Alpha is straight in the buffer and premultiplied in the filter.** A
-/// transparent pixel's colour is whatever the encoder left there, and
-/// averaging it in at full weight bleeds that colour into the edge of every
-/// opaque neighbour; weighted by its own alpha it contributes nothing, which
+/// transparent pixel's color is whatever the encoder left there, and
+/// averaging it in at full weight bleeds that color into the edge of every
+/// opaque neighbor; weighted by its own alpha it contributes nothing, which
 /// is what transparent means. The sum is divided back out at the end. On an
 /// opaque picture the alpha is 255 at every tap and the weights sum to one,
 /// so the division takes back exactly what the multiplication put in.
@@ -645,7 +645,7 @@ fn straighten_into(
     crate::par::for_bands(&mut out, cwu * 4, cwu * chu, |start, band| {
         for (row, line) in band.chunks_mut(cwu * 4).enumerate() {
             let oy = start + row;
-            // The row's first pixel centre, in the display grid, less the
+            // The row's first pixel center, in the display grid, less the
             // half pixel that turns a position into a sample coordinate; the
             // rest of the row is steps along the turned x axis.
             let (dx, dy) = turn.to_display_f64(x as f64 + 0.5, (y + oy as i64) as f64 + 0.5);
@@ -661,7 +661,7 @@ fn straighten_into(
 }
 
 /// [`straighten_into`] through a keystone: the same walk, the same
-/// Catmull-Rom, but a homography rather than a turn, so every pixel centre
+/// Catmull-Rom, but a homography rather than a turn, so every pixel center
 /// gets its own perspective divide. The row is still walked by steps — of the
 /// homogeneous point, `(X, Y, W)` moving by the matrix's first column per
 /// pixel — and divided out per pixel, which is the exact map and costs one
@@ -707,7 +707,7 @@ fn catmull_rom_weights(t: f32) -> [f32; 4] {
 }
 
 /// One sample of the straight-alpha `w × h` buffer at `(fx, fy)`, in pixel
-/// coordinates whose integers are pixel centres.
+/// coordinates whose integers are pixel centers.
 fn catmull_rom(rgba: &[u8], w: usize, h: usize, fx: f64, fy: f64) -> [u8; 4] {
     let (ix, iy) = (fx.floor(), fy.floor());
     let wx = catmull_rom_weights((fx - ix) as f32);
@@ -1021,7 +1021,7 @@ fn pixelate_turned(pixmap: &mut tiny_skia::Pixmap, rect: Rect, block: f32, angle
     let mut sums = vec![[0u64; 5]; cols * rows];
 
     let cell_of = |x: u32, y: u32| -> Option<usize> {
-        // The pixel's centre, put back in the region's own upright frame.
+        // The pixel's center, put back in the region's own upright frame.
         let p = rotate_about(Point::new(x as f32 + 0.5, y as f32 + 0.5), pivot, -angle);
         if !rect.contains(p) {
             return None;
@@ -1071,7 +1071,7 @@ fn pixelate_turned(pixmap: &mut tiny_skia::Pixmap, rect: Rect, block: f32, angle
 /// it for the cost of building a forty-character SVG string.
 ///
 /// The preview draws the same string with egui's font, so the shapes are not
-/// pixel-identical between preview and file — the position, size and colour
+/// pixel-identical between preview and file — the position, size and color
 /// are, which is what a note on a screenshot is about.
 fn draw_text(
     pixmap: &mut tiny_skia::Pixmap,
@@ -1172,11 +1172,11 @@ mod tests {
         ]
     }
 
-    /// A cancelled save leaves the destination exactly as it found it — which
+    /// A canceled save leaves the destination exactly as it found it — which
     /// for an overwrite means the file that is already there is untouched, and
     /// that is the whole reason the cancel is asked *before* the rename.
     #[test]
-    fn a_cancelled_save_never_touches_the_destination() {
+    fn a_canceled_save_never_touches_the_destination() {
         let dir = tempfile::tempdir().unwrap();
         let fresh = dir.path().join("new.png");
         let err = save_cancellable(
@@ -1190,8 +1190,8 @@ mod tests {
             &|| true,
         )
         .expect_err("a cancel is an Err");
-        assert!(matches!(err, DocError::Cancelled), "{err}");
-        assert!(!fresh.exists(), "a cancelled save created a file");
+        assert!(matches!(err, DocError::Canceled), "{err}");
+        assert!(!fresh.exists(), "a canceled save created a file");
 
         // The same, over a file that already exists.
         let existing = dir.path().join("old.png");
@@ -1217,7 +1217,7 @@ mod tests {
             &|| true,
         )
         .expect_err("a cancel is an Err");
-        assert!(matches!(err, DocError::Cancelled), "{err}");
+        assert!(matches!(err, DocError::Canceled), "{err}");
         assert_eq!(std::fs::read(&existing).unwrap(), before);
         // …and no sibling temp file was left lying beside it.
         let strays: Vec<_> = std::fs::read_dir(dir.path())
@@ -1316,7 +1316,7 @@ mod tests {
     fn a_turned_box_bakes_turned() {
         use std::f32::consts::FRAC_PI_2;
         // A wide, short box in the middle of a square canvas. Turned a quarter
-        // turn it becomes a tall, narrow one about the same centre, so the two
+        // turn it becomes a tall, narrow one about the same center, so the two
         // orientations swap which pixels they cover.
         let rect = Rect {
             x0: 20.0,
@@ -1434,7 +1434,7 @@ mod tests {
         let dark = bake(w, h, &src, Orientation::Rotate90, &doc(-1.0)).unwrap();
         assert_eq!((dark.width, dark.height), (60, 120));
 
-        // The crop's centre is the vignette's centre.
+        // The crop's center is the vignette's center.
         assert_eq!(px(&dark, 30, 60), px(&plain, 30, 60));
         // Its four corners are the frame's corners: alike, and darker.
         let corners = [(0, 0), (59, 0), (0, 119), (59, 119)].map(|(x, y)| px(&dark, x, y));
@@ -1578,7 +1578,7 @@ mod tests {
         for tilt in [4.0f64, -6.5, 17.2] {
             for file in [Orientation::Normal, Orientation::Rotate270] {
                 let (dw, dh) = file.apply_to_size(w, h);
-                // The line, on screen: through the centre, falling `tilt`
+                // The line, on screen: through the center, falling `tilt`
                 // degrees to the right.
                 let (s, c) = tilt.to_radians().sin_cos();
                 let mut shown = vec![0u8; (dw * dh * 4) as usize];
@@ -1652,10 +1652,10 @@ mod tests {
         }
     }
 
-    /// A transparent pixel's colour is not the picture's: it must not bleed
+    /// A transparent pixel's color is not the picture's: it must not bleed
     /// into the opaque edge next to it when the two are resampled together.
     #[test]
-    fn a_straighten_does_not_bleed_the_colour_of_transparent_pixels() {
+    fn a_straighten_does_not_bleed_the_color_of_transparent_pixels() {
         let (w, h) = (120u32, 80u32);
         let mut src = Vec::new();
         for _ in 0..h {
@@ -1967,15 +1967,15 @@ mod tests {
         }
     }
 
-    /// A crop pushed off the centre of a strongly keystoned picture — into
+    /// A crop pushed off the center of a strongly keystoned picture — into
     /// a corner of the outline, and along its top past the grid's own edge —
     /// bakes the part of the source the outline says it covers: every output
-    /// pixel centre goes back to a point on the source, and reads what is
+    /// pixel center goes back to a point on the source, and reads what is
     /// there. The source is a ramp whose red is its column and whose green is
     /// its row, which Catmull-Rom reproduces exactly, so each pixel names
     /// where it was read from.
     #[test]
-    fn an_off_centre_crop_of_a_keystoned_picture_bakes_what_it_covers() {
+    fn an_off_center_crop_of_a_keystoned_picture_bakes_what_it_covers() {
         let (w, h) = (256u32, 192u32);
         let mut ramp = Vec::with_capacity((w * h * 4) as usize);
         for y in 0..h {
@@ -1999,9 +1999,9 @@ mod tests {
             // Pushed as far as it goes toward the top left, and a wide strip
             // along the top.
             let (hw, hh) = (40.0, 22.0);
-            let corner = crate::edit::nearest_in(&o.centres(hw, hh), (-1e4, -1e4)).unwrap();
+            let corner = crate::edit::nearest_in(&o.centers(hw, hh), (-1e4, -1e4)).unwrap();
             let top = o.bounds().y0 as f64;
-            let strip = crate::edit::nearest_in(&o.centres(110.0, 12.0), (128.0, top)).unwrap();
+            let strip = crate::edit::nearest_in(&o.centers(110.0, 12.0), (128.0, top)).unwrap();
             for ((cx, cy), (ex, ey)) in [(corner, (hw, hh)), (strip, (110.0, 12.0))] {
                 let crop = Rect {
                     x0: (cx - ex) as f32,
@@ -2208,7 +2208,7 @@ mod tests {
     }
 
     /// The headline annotation test (§6 M4): an arrow has to *be there*, at
-    /// the coordinates it was given, in the colour it was given.
+    /// the coordinates it was given, in the color it was given.
     #[test]
     fn an_arrow_renders_non_blank_at_its_coordinates() {
         let mut edit = EditDoc::default();

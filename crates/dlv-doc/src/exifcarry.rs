@@ -16,7 +16,7 @@
 //! pointers, serial numbers and the user comment. Four fields are *written*
 //! rather than carried, because the old values would now be wrong:
 //! Orientation is 1 (the bake turned the pixels), `Software` is the viewer,
-//! the pixel dimensions are the saved size, and the colour space is sRGB,
+//! the pixel dimensions are the saved size, and the color space is sRGB,
 //! because sRGB is what the encoder was handed.
 //!
 //! A source that cannot be read, or has nothing worth carrying, carries
@@ -76,7 +76,7 @@ const IFD0: &[(Tag, Kind)] = &[
     (Tag::Copyright, Kind::Ascii),
 ];
 
-/// The Exif IFD, beyond its version, the colour space and the pixel size.
+/// The Exif IFD, beyond its version, the color space and the pixel size.
 /// `BodySerialNumber` and `LensSerialNumber` are deliberately absent: a
 /// picture posted somewhere should not say which camera it came out of.
 const EXIF_IFD: &[(Tag, Kind)] = &[
@@ -273,7 +273,7 @@ impl Entry {
 
     /// Any value `kamadak-exif` read, in its own type, re-encoded
     /// little-endian. `None` for an empty one and for a type the reader did
-    /// not recognise, which has no bytes it could hand back.
+    /// not recognize, which has no bytes it could hand back.
     fn of(tag: Tag, value: &Value) -> Option<Entry> {
         fn le<T: Copy, const N: usize>(v: &[T], f: fn(T) -> [u8; N]) -> Vec<u8> {
             v.iter().flat_map(|x| f(*x)).collect()

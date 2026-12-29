@@ -115,7 +115,7 @@ impl Snapshot {
 
     /// What the folder either side looks like, which is a separate question
     /// from what is on screen.
-    pub fn with_neighbours(mut self, prev: bool, next: bool) -> Self {
+    pub fn with_neighbors(mut self, prev: bool, next: bool) -> Self {
         self.has_prev = prev;
         self.has_next = next;
         self
@@ -552,7 +552,7 @@ mod tests {
             3_000_000,
             1.0,
         )
-        .with_neighbours(true, true)
+        .with_neighbors(true, true)
     }
 
     #[test]
@@ -571,7 +571,7 @@ mod tests {
     /// work, which is what keeps the media keys usable afterwards.
     #[test]
     fn a_non_temporal_file_stops_the_player_but_still_navigates() {
-        let still = Snapshot::default().with_neighbours(true, true);
+        let still = Snapshot::default().with_neighbors(true, true);
         let get = |name: &str| property(PLAYER, name, &still).expect(name);
         assert!(!properties(PLAYER, &still).is_empty());
         assert_eq!(get("PlaybackStatus"), Val::Str("Stopped".into()));
@@ -590,7 +590,7 @@ mod tests {
     /// it happens to be.
     #[test]
     fn a_lone_file_cannot_be_navigated_away_from() {
-        let alone = clip().with_neighbours(false, false);
+        let alone = clip().with_neighbors(false, false);
         assert_eq!(
             property(PLAYER, "CanGoNext", &alone),
             Some(Val::Bool(false))

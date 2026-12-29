@@ -533,7 +533,7 @@ pub fn frame_of(ctx: Option<&egui::Context>, op: &AnnotOp) -> (Rect, f32, Point)
         AnnotOp::Rect { rect, style, angle } | AnnotOp::Ellipse { rect, style, angle } => {
             let r = expand(*rect, style.width / 2.0);
             // The frame grows with the stroke, and so must the pivot's rect —
-            // but the *op's* pivot is the unpadded centre, which is the same
+            // but the *op's* pivot is the unpadded center, which is the same
             // point, since padding is symmetric.
             (r, *angle, rect.center())
         }
@@ -801,7 +801,7 @@ impl Grab {
                     (v.x.abs() / 2.0).max(MIN_SIZE),
                     (v.y.abs() / 2.0).max(MIN_SIZE),
                 );
-                // The dragged corner ends up under the pointer, so the centre
+                // The dragged corner ends up under the pointer, so the center
                 // is half a diagonal back from the anchor.
                 let o = rotate_vec(Point::new(v.x.signum() * hw, v.y.signum() * hh), angle);
                 let c = Point::new(self.anchor.x + o.x, self.anchor.y + o.y);
@@ -901,7 +901,7 @@ fn signed_extent(corner: usize, size: f32, horizontal: bool) -> f32 {
 /// Open the text field on an annotation that already exists (a double-click
 /// with the hand). The op stays in the list while it is being typed — `draw`
 /// skips it, `commit_text` writes over it and `Esc` leaves it exactly as it
-/// was, which is the only reading under which cancelling cancels.
+/// was, which is the only reading under which canceling cancels.
 pub fn edit_text(state: &mut EditState, index: usize) {
     // Whatever was already being typed lands first — and only then is the
     // index read, since committing can remove an op and shift the list.
@@ -1596,9 +1596,9 @@ pub fn handle_cursor(handle: Handle, h: &Handles) -> egui::CursorIcon {
 }
 
 /// The middle of the selection in screen points: the average of the handles
-/// that sit *on* it, which is the quad's centre for a frame and the shaft's
+/// that sit *on* it, which is the quad's center for a frame and the shaft's
 /// midpoint for an arrow. The knob is left out — it floats off the shape, and
-/// counting it would tug the centre upwards.
+/// counting it would tug the center upwards.
 fn middle_of(h: &Handles) -> egui::Pos2 {
     let on_shape = h.points.iter().filter(|(k, _)| *k != Handle::Rotate);
     let (sum, n) = on_shape.fold((egui::Vec2::ZERO, 0.0f32), |(s, n), (_, p)| {
@@ -1962,7 +1962,7 @@ mod tests {
             "{rect:?}"
         );
 
-        // A click — a press that never travelled — places one at the default
+        // A click — a press that never traveled — places one at the default
         // height rather than nothing at all.
         let mut s = state(Tool::Signature);
         s.set_signatures(vec![sig]);
@@ -2716,7 +2716,7 @@ mod tests {
     /// A **signature** keeps its proportions with no Shift and against one:
     /// it is a name, and a squashed name is not a signature. Shift changes
     /// nothing, which is the point — there is no way to ask for the other
-    /// behaviour because there is no other behaviour to ask for.
+    /// behavior because there is no other behavior to ask for.
     #[test]
     fn a_signature_always_resizes_in_proportion() {
         let sig = dlv_doc::Signature {

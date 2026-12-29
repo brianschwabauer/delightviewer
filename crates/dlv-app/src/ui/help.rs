@@ -154,13 +154,13 @@ fn sections(keymap: &Keymap, query: &str) -> Vec<(Category, Vec<Row>)> {
             continue;
         };
         // The nine palette keys are one fact, not nine: listing them
-        // separately buries the rest of edit mode under a column of colours.
+        // separately buries the rest of edit mode under a column of colors.
         let (key, title) = if cmd.name().starts_with("color-") {
             if palette_shown {
                 continue;
             }
             palette_shown = true;
-            ("1 – 9".to_string(), "Colour palette, or a crop ratio")
+            ("1 – 9".to_string(), "Color palette, or a crop ratio")
         } else {
             (binding, cmd.title())
         };
@@ -667,7 +667,7 @@ mod tests {
             // Nothing is on the sheet until it has drawn itself once.
             assert!(!help.on_sheet(area.center()));
             draw(ui.painter(), area, &km, &mut help);
-            assert!(help.on_sheet(area.center()), "the centre is the sheet");
+            assert!(help.on_sheet(area.center()), "the center is the sheet");
             for corner in [area.left_top(), area.right_top(), area.left_bottom()] {
                 assert!(
                     !help.on_sheet(corner + Vec2::new(2.0, 2.0)),

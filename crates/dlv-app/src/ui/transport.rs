@@ -58,14 +58,14 @@ pub fn rate_label(rate: f64) -> String {
 ///
 /// `k` scales the glyph, which is how the press reads: the delightstack
 /// Video's `.btn:active { scale: 0.88 }`, painted.
-fn draw_state_glyph(painter: &Painter, centre: egui::Pos2, playing: bool, color: Color32, k: f32) {
+fn draw_state_glyph(painter: &Painter, center: egui::Pos2, playing: bool, color: Color32, k: f32) {
     let r = 5.0 * k;
     if playing {
         // Pause: two bars — "press to stop".
         for dx in [-r * 0.65, r * 0.15] {
             painter.rect_filled(
                 Rect::from_min_size(
-                    egui::pos2(centre.x + dx, centre.y - r),
+                    egui::pos2(center.x + dx, center.y - r),
                     egui::vec2(r * 0.5, r * 2.0),
                 ),
                 0,
@@ -76,9 +76,9 @@ fn draw_state_glyph(painter: &Painter, centre: egui::Pos2, playing: bool, color:
         // Play: the triangle — "press to go".
         painter.add(Shape::convex_polygon(
             vec![
-                egui::pos2(centre.x - r * 0.7, centre.y - r),
-                egui::pos2(centre.x + r * 0.8, centre.y),
-                egui::pos2(centre.x - r * 0.7, centre.y + r),
+                egui::pos2(center.x - r * 0.7, center.y - r),
+                egui::pos2(center.x + r * 0.8, center.y),
+                egui::pos2(center.x - r * 0.7, center.y + r),
             ],
             color,
             egui::Stroke::NONE,
@@ -94,7 +94,7 @@ fn draw_state_glyph(painter: &Painter, centre: egui::Pos2, playing: bool, color:
 /// match, not the geometric one — outlines read smaller than letters do.
 const BADGE: f32 = 13.0;
 
-/// A badge's box, right-aligned at `right` and centred on the strip's line —
+/// A badge's box, right-aligned at `right` and centered on the strip's line —
 /// the glyph's answer to `Align2::RIGHT_CENTER`.
 fn badge_box(right: f32, mid: f32) -> Rect {
     Rect::from_center_size(
@@ -112,7 +112,7 @@ fn badge_box(right: f32, mid: f32) -> Rect {
 /// A cross **beside** the cone rather than a slash **through** it, which is the
 /// version this had first: the cone is filled, and a stroke of the same ink laid
 /// over a filled shape is a stroke you cannot see. Struck-through mute glyphs
-/// draw their slash in the background's colour, and the background here is an
+/// draw their slash in the background's color, and the background here is an
 /// arbitrary frame of video under a scrim.
 fn mute_glyph(painter: &Painter, box_: Rect, ink: Color32) {
     let n = crate::ui::editbar::Nib::new(painter, box_, 0.92, ink);
@@ -140,7 +140,7 @@ fn loop_glyph(painter: &Painter, box_: Rect, ink: Color32) {
     const END: f32 = 4.5;
     let arc = n.arc((0.5, 0.5), R, -1.0, END);
     n.path(&arc);
-    // The head points *along* the travel, not at the centre: the barbs come back
+    // The head points *along* the travel, not at the center: the barbs come back
     // from the tip against the tangent, which at the top of the circle is
     // rightwards. A head aimed anywhere else turns the arrow into a tick.
     if let Some(&(hx, hy)) = arc.last() {
@@ -241,7 +241,7 @@ const LAYER_TICK_MIN: f32 = 3.0;
 /// how they are told apart from everything else on the bar.
 ///
 /// **Its own lane, below the band.** Every existing mark straddles the track's
-/// own centre line — the trim dims it, a cut strikes through it, the brackets
+/// own center line — the trim dims it, a cut strikes through it, the brackets
 /// stand across it — because all three are statements about *which frames get
 /// written*. An annotation is not: the frames are all still there, something is
 /// merely drawn on some of them. So it gets a lane of its own under the band,
@@ -315,8 +315,8 @@ pub fn draw(
     let mid = strip.center().y;
     // The play glyph is a button-sized target: a soft backdrop appears under
     // the pointer, exactly like the Video's `.btn:hover`.
-    let glyph_centre = egui::pos2(strip.left() + 8.0, mid);
-    let glyph_rect = Rect::from_center_size(glyph_centre, egui::vec2(26.0, 26.0));
+    let glyph_center = egui::pos2(strip.left() + 8.0, mid);
+    let glyph_rect = Rect::from_center_size(glyph_center, egui::vec2(26.0, 26.0));
     let glyph_hover = pointer.is_some_and(|p| glyph_rect.contains(p));
     // `.btn:active` — the whole button, backdrop and glyph together, shrinks
     // under the finger. Held, not toggled: it springs back on release because
@@ -324,7 +324,7 @@ pub fn draw(
     let press = if glyph_hover && grab.down { 0.88 } else { 1.0 };
     if glyph_hover {
         painter.rect_filled(
-            Rect::from_center_size(glyph_centre, glyph_rect.size() * press),
+            Rect::from_center_size(glyph_center, glyph_rect.size() * press),
             CornerRadius::same(6),
             a(
                 Color32::from_rgb(255, 255, 255),
@@ -333,7 +333,7 @@ pub fn draw(
         );
     }
     // Painted, not typed: egui's default font has no ▶ or ❙❙ and draws tofu.
-    draw_state_glyph(painter, glyph_centre, state.playing, a(TEXT, 1.0), press);
+    draw_state_glyph(painter, glyph_center, state.playing, a(TEXT, 1.0), press);
     let label = if state.playing { "pause" } else { "play" };
     crate::ui::tooltip::target(
         painter.ctx(),
@@ -369,7 +369,7 @@ pub fn draw(
     // A level above 100% is as much "not the boring answer" as one below it,
     // and it is the one the eye should be able to find: a boost is the app
     // adding something that is not in the file, so it says so in the accent
-    // colour rather than in the dim one a quiet level gets.
+    // color rather than in the dim one a quiet level gets.
     // The loop is a *state* of the transport and not an event, so a toast is
     // only half of saying so: the toast answers "did the key work" and this
     // answers "is it still on", which is the question you have four minutes
@@ -524,7 +524,7 @@ pub fn draw(
     // nothing here has to move for them.
     //
     // **Thinned to one tick every `LAYER_TICK_MIN` pixels.** A 300-layer print
-    // on a 600 px track would otherwise be a solid grey bar, which says nothing
+    // on a 600 px track would otherwise be a solid gray bar, which says nothing
     // at all; at three pixels apart they read as a scale, and past that the
     // honest picture is fewer of them rather than a fill pretending to be many.
     if !layers.is_empty() {
@@ -551,7 +551,7 @@ pub fn draw(
     // chapter is not an edit. Each notch takes the ink its side of the playhead
     // needs — dark over the near-white played segment, bright over the dim
     // rest — and they are thinned by the same rule so a podcast with ninety
-    // chapters does not become a grey bar.
+    // chapters does not become a gray bar.
     {
         let (top, bottom) = (mid - 5.0, mid + 5.0);
         let mut last = f32::NEG_INFINITY;
@@ -737,7 +737,7 @@ pub fn draw(
 /// It sits above the bar rather than in it, in the slot the hover timecode
 /// uses, because the strip's own two label positions are the print's minutes
 /// and there is nowhere on that line for a third number that is not a time. It
-/// is centred over the track, so the eye finds it in the same place whatever
+/// is centered over the track, so the eye finds it in the same place whatever
 /// the window is doing.
 pub fn layer_caption(painter: &Painter, area: Rect, alpha: f32, layer: usize, count: usize) {
     if count == 0 {
@@ -808,7 +808,7 @@ mod tests {
     }
 
     #[test]
-    fn rates_are_labelled_with_a_sign_and_a_multiplication_glyph() {
+    fn rates_are_labeled_with_a_sign_and_a_multiplication_glyph() {
         assert_eq!(rate_label(2.0), "2×");
         assert_eq!(rate_label(128.0), "128×");
         assert_eq!(rate_label(-4.0), "−4×");
@@ -983,7 +983,7 @@ mod tests {
     /// **A print's strip** (the review's third item): the same instrument with
     /// the layer boundaries in the lane a clip keeps for its trim, and the
     /// layer number over it. The thinning is what makes a 300-layer print a
-    /// scale rather than a grey bar.
+    /// scale rather than a gray bar.
     #[test]
     fn a_prints_strip_draws_its_layers_and_thins_them_when_there_are_too_many() {
         let state = TransportState {

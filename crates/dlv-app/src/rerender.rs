@@ -47,7 +47,7 @@ use crate::state::PageRaster;
 /// enough that letting go and reading feels immediate.
 pub const DEBOUNCE: Duration = Duration::from_millis(220);
 
-/// §4.4's page-texture LRU. Four is the page on screen plus its neighbours in
+/// §4.4's page-texture LRU. Four is the page on screen plus its neighbors in
 /// both directions and one to spare, which is exactly what ↑/↓ walking a
 /// document touches.
 pub const PAGE_CACHE_CAPACITY: usize = 4;
@@ -291,7 +291,7 @@ impl VectorView {
     /// is carrying, so the two move as one strip.
     ///
     /// It does not touch the LRU: a page nobody has turned to is not a page
-    /// that has been used, and letting a neighbour outrank the page you are
+    /// that has been used, and letting a neighbor outrank the page you are
     /// reading is how a cache of four starts evicting the wrong thing.
     pub fn peek(&self, page: usize) -> Option<PageTexture> {
         let entry = self.cache.entries.iter().find(|e| e.key.page == page)?;
@@ -304,7 +304,7 @@ impl VectorView {
 
     /// The page **before** and the page **after** the one on screen, as far as
     /// the document goes.
-    pub fn neighbours(&self) -> (Option<usize>, Option<usize>) {
+    pub fn neighbors(&self) -> (Option<usize>, Option<usize>) {
         let count = self.page_count();
         (
             self.page.checked_sub(1),
@@ -312,17 +312,17 @@ impl VectorView {
         )
     }
 
-    /// A neighbouring page worth rendering while nothing else is, or `None`.
+    /// A neighboring page worth rendering while nothing else is, or `None`.
     ///
     /// **The swipe is why this exists.** A vertical drag shows two pages
     /// sliding together, and a page with no texture cannot slide; asking for
     /// it at the moment the finger goes down is asking for a rasterize inside
     /// a gesture, which is exactly the stall the whole pipeline is arranged to
-    /// avoid. So the neighbours are drawn *before* they are wanted, on the
+    /// avoid. So the neighbors are drawn *before* they are wanted, on the
     /// condition that costs nothing: only once the page on screen is showing
     /// the raster it wants, with the debounce quiet and no render in flight.
     /// A zoom therefore always wins the worker, and a document being read at
-    /// rest quietly acquires its two neighbours.
+    /// rest quietly acquires its two neighbors.
     ///
     /// Forward first: reading is forward, and the next page is the one the
     /// hand is about to ask for.
@@ -335,9 +335,9 @@ impl VectorView {
         if self.current != Some(self.wanted(viewport, scale, self.page)) {
             return None;
         }
-        let want = next_neighbour(self.page, self.page_count(), |p| self.cache.has(p))?;
+        let want = next_neighbor(self.page, self.page_count(), |p| self.cache.has(p))?;
         let key = self.wanted(viewport, scale, want);
-        // A neighbour that failed is not worth asking for every frame; it will
+        // A neighbor that failed is not worth asking for every frame; it will
         // be asked for again the moment it is actually turned to.
         (Some(key) != self.failed).then_some(key)
     }
@@ -362,7 +362,7 @@ impl VectorView {
     }
 
     /// Note a render this view asked for outside [`VectorView::tick`] — the
-    /// neighbour prerender, whose answer has to be waited for like any other
+    /// neighbor prerender, whose answer has to be waited for like any other
     /// so that two frames do not queue the same page twice.
     pub fn requested(&mut self, key: RenderKey) {
         self.pending = Some(key);
@@ -525,15 +525,15 @@ impl VectorView {
     }
 }
 
-/// Which neighbouring page to draw next, given which ones are already drawn.
+/// Which neighboring page to draw next, given which ones are already drawn.
 ///
 /// Pulled out of [`VectorView::prerender`] so the *choice* can be tested
 /// without a GPU: the rest of that method is the conditions under which the
 /// worker is free, and this is the one decision it makes.
 ///
-/// Forward first, and `None` once both neighbours exist — a page that has been
+/// Forward first, and `None` once both neighbors exist — a page that has been
 /// rendered at any size is a page the swipe has something to draw.
-fn next_neighbour(page: usize, count: usize, cached: impl Fn(usize) -> bool) -> Option<usize> {
+fn next_neighbor(page: usize, count: usize, cached: impl Fn(usize) -> bool) -> Option<usize> {
     let after = (page + 1 < count).then_some(page + 1);
     let before = page.checked_sub(1);
     [after, before].into_iter().flatten().find(|p| !cached(*p))
@@ -710,14 +710,14 @@ mod tests {
             .is_some());
     }
 
-    /// The neighbours are drawn **before** they are wanted, and only out of an
+    /// The neighbors are drawn **before** they are wanted, and only out of an
     /// idle worker: a swipe carries two pages, and a page with no texture
     /// cannot slide.
     #[test]
     fn the_pages_either_side_are_rendered_while_nothing_else_is() {
         let mut v = letter(5);
         v.page = 2;
-        assert_eq!(v.neighbours(), (Some(1), Some(3)));
+        assert_eq!(v.neighbors(), (Some(1), Some(3)));
 
         // Nothing until the page on screen is showing what it wants: a zoom
         // always gets the worker first.
@@ -742,25 +742,25 @@ mod tests {
 
         // With one drawn the other is next, and with both there is nothing
         // left to do — the choice itself, without a GPU to hold a texture.
-        assert_eq!(next_neighbour(2, 5, |_| false), Some(3));
-        assert_eq!(next_neighbour(2, 5, |p| p == 3), Some(1));
-        assert_eq!(next_neighbour(2, 5, |p| p == 1 || p == 3), None);
-        // The ends of the document have one neighbour, not two.
-        assert_eq!(next_neighbour(0, 5, |_| false), Some(1));
-        assert_eq!(next_neighbour(0, 5, |p| p == 1), None);
-        assert_eq!(next_neighbour(4, 5, |_| false), Some(3));
-        assert_eq!(next_neighbour(0, 1, |_| false), None);
+        assert_eq!(next_neighbor(2, 5, |_| false), Some(3));
+        assert_eq!(next_neighbor(2, 5, |p| p == 3), Some(1));
+        assert_eq!(next_neighbor(2, 5, |p| p == 1 || p == 3), None);
+        // The ends of the document have one neighbor, not two.
+        assert_eq!(next_neighbor(0, 5, |_| false), Some(1));
+        assert_eq!(next_neighbor(0, 5, |p| p == 1), None);
+        assert_eq!(next_neighbor(4, 5, |_| false), Some(3));
+        assert_eq!(next_neighbor(0, 1, |_| false), None);
 
         // A page that has never been rendered has no texture to peek at, and
-        // peeking does not count as a use — a neighbour must never outrank the
+        // peeking does not count as a use — a neighbor must never outrank the
         // page being read.
         let clock = v.cache.clock;
         assert!(v.peek(3).is_none());
         assert_eq!(v.cache.clock, clock, "a peek counted as a use");
         v.page = 0;
-        assert_eq!(v.neighbours(), (None, Some(1)));
+        assert_eq!(v.neighbors(), (None, Some(1)));
         v.page = 4;
-        assert_eq!(v.neighbours(), (Some(3), None));
+        assert_eq!(v.neighbors(), (Some(3), None));
     }
 
     /// The nominal size is what the view transform sees, and it is the same at

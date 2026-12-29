@@ -1,4 +1,4 @@
-//! Toasts (§6 M1): the bottom-centre notice a file operation leaves behind,
+//! Toasts (§6 M1): the bottom-center notice a file operation leaves behind,
 //! and the undo affordance the trash needs.
 //!
 //! One toast at a time. A viewer that shows two stacked notices is a viewer
@@ -57,7 +57,7 @@ pub enum ToastAction {
 struct Button {
     label: &'static str,
     action: ToastAction,
-    /// Drawn in the danger colour — the button whose click cannot be undone.
+    /// Drawn in the danger color — the button whose click cannot be undone.
     danger: bool,
     /// Where it was last drawn, for hit-testing a click.
     rect: Option<Rect>,
@@ -302,7 +302,7 @@ impl Toasts {
     /// `lift` is how far up to move the toast so it does not land on top of
     /// something else — the transport strip, whose position bar is now also
     /// the trim timeline, and covering a timeline with a message *about* the
-    /// timeline is the one place a bottom-centre toast cannot go.
+    /// timeline is the one place a bottom-center toast cannot go.
     pub fn draw(&mut self, painter: &Painter, area: Rect, now: Instant, lift: f32) {
         let Some(toast) = &mut self.current else {
             return;

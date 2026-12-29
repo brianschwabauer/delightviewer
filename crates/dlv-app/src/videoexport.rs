@@ -230,7 +230,7 @@ impl Container {
     /// while `preset` only trades encode time for file size. `slow` is the
     /// right call for a finished cut and the wrong one for a quick look, where
     /// the save is something you are waiting on — `medium` is ~2.5× faster for
-    /// a few per cent of size at identical quality.
+    /// a few percent of size at identical quality.
     fn video_codec_args(self, crf: u8) -> Vec<String> {
         // Clamped into *this* container's own scale: 18 means "very good" in
         // H.264 and "better than anything worth asking VP9 for" in VP9, so a
@@ -632,18 +632,18 @@ pub fn concat_args(list: &Path, dest: &Path, muxer: &str) -> Vec<String> {
 /// The argument is 0..=1; the **return** is "keep going". A clip export is
 /// minutes of work, so it needs a way out — and the one thing it already does
 /// at a fine grain is report progress, so that is where the question is asked.
-/// Returning `false` unwinds with [`CANCELLED`]: the ffmpeg child is killed,
+/// Returning `false` unwinds with [`CANCELED`]: the ffmpeg child is killed,
 /// the scratch files go with it (`Scratch`'s `Drop`), and the destination is
 /// never renamed into place.
 pub type Progress<'a> = &'a mut dyn FnMut(f32) -> bool;
 
-/// The error a cancelled export unwinds with. A sentinel rather than a variant
+/// The error a canceled export unwinds with. A sentinel rather than a variant
 /// because every failure on this path is already a `String` from ffmpeg;
-/// [`is_cancelled`] is the only thing that ever looks at it.
-pub const CANCELLED: &str = "\0cancelled";
+/// [`is_canceled`] is the only thing that ever looks at it.
+pub const CANCELED: &str = "\0canceled";
 
-pub fn is_cancelled(e: &str) -> bool {
-    e == CANCELLED
+pub fn is_canceled(e: &str) -> bool {
+    e == CANCELED
 }
 
 #[derive(Debug)]
@@ -898,7 +898,7 @@ fn walk(
             // number handed over is still the last one that moved, so nothing
             // about what the bar shows changes.
             if !progress(last_reported) {
-                return Err(CANCELLED.into());
+                return Err(CANCELED.into());
             }
         }
     }
@@ -1037,7 +1037,7 @@ fn wait_with_progress(mut child: Reaped, total_us: i64, progress: Progress) -> R
         }
         lines.join("\n")
     });
-    let mut cancelled = false;
+    let mut canceled = false;
     if let Some(out) = child.get().stdout.take() {
         for line in BufReader::new(out).lines().map_while(Result::ok) {
             if let Some(us) = line
@@ -1049,7 +1049,7 @@ fn wait_with_progress(mut child: Reaped, total_us: i64, progress: Progress) -> R
                     // abandoned ffmpeg would go on writing the `.part` file
                     // that `Scratch` is about to delete out from under it.
                     let _ = child.get().kill();
-                    cancelled = true;
+                    canceled = true;
                     break;
                 }
             }
@@ -1060,8 +1060,8 @@ fn wait_with_progress(mut child: Reaped, total_us: i64, progress: Progress) -> R
         .wait()
         .map_err(|e| format!("waiting for ffmpeg: {e}"))?;
     let tail = tail.join().unwrap_or_default();
-    if cancelled {
-        return Err(CANCELLED.into());
+    if canceled {
+        return Err(CANCELED.into());
     }
     if !status.success() {
         return Err(if tail.is_empty() {
@@ -1903,7 +1903,7 @@ mod tests {
         };
         let dir = tempfile::tempdir().expect("tempdir");
         let src = fixture(dir.path());
-        let dest = dir.path().join("clip-cancelled.mp4");
+        let dest = dir.path().join("clip-canceled.mp4");
         let mut plan = base_plan(&src, dest.clone(), vec![(0, 3_000_000)]);
         plan.fps = (1, 1); // 75 frames to walk, an estimate of 3
 
@@ -1913,14 +1913,14 @@ mod tests {
             calls < 10
         })
         .expect_err("the cancel should unwind");
-        assert!(is_cancelled(&err), "{err}");
+        assert!(is_canceled(&err), "{err}");
         // Asked once a frame: the tenth call is the tenth frame, long before
         // the seventy-fifth.
         assert_eq!(calls, 10);
-        // A cancelled save leaves nothing behind — not the output, not the
+        // A canceled save leaves nothing behind — not the output, not the
         // `.part` (`Scratch`'s `Drop`).
         assert!(!dest.exists());
-        let part = dir.path().join("clip-cancelled.mp4.part");
+        let part = dir.path().join("clip-canceled.mp4.part");
         assert!(!part.exists());
     }
 }

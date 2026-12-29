@@ -8,7 +8,7 @@
 //!
 //! **A picture on the button, its name and key in a tooltip.** Every slot wore
 //! its shortcut letter next to its icon, which taught the keyboard at the cost
-//! of a strip of thirty small grey glyphs — legible one at a time and clutter
+//! of a strip of thirty small gray glyphs — legible one at a time and clutter
 //! all together. The letter moved into a tooltip that appears the instant the
 //! pointer lands on a button and fades with it, so the strip is pictures and
 //! the answer is still one hover away. The icons are painted, not typed: egui's
@@ -32,7 +32,7 @@
 //! highlighter, pen, text, pixelate — Photoshop-style: it wears whichever was
 //! last used, a click picks that one up again, and pressing and holding, or
 //! clicking the caret, opens the list. The **stroke** button beside it is the
-//! colour, the width and (on a clip) how long a mark lasts, drawn as a sample
+//! color, the width and (on a clip) how long a mark lasts, drawn as a sample
 //! of the line it would make; the three of them were three controls spread
 //! across a third of the strip to say what one stroke of ink says at a glance.
 //! The two stand together, because "what shape" and "in what ink" are the two
@@ -64,8 +64,8 @@ const ICON: f32 = 16.0;
 const SWATCH: f32 = 18.0;
 const CARET_W: f32 = 8.0;
 /// The stroke button's picture: a sample of the line it would draw, in the
-/// colour and at the width that are in hand. One control, one glance — a
-/// swatch said the colour, three dots said the width and a number said the
+/// color and at the width that are in hand. One control, one glance — a
+/// swatch said the color, three dots said the width and a number said the
 /// duration, and between them they spent a third of the strip restating what
 /// a single stroke of ink shows.
 const SAMPLE_W: f32 = 20.0;
@@ -137,7 +137,7 @@ const PLATE_ROUND: u8 = 6;
 /// divider.
 const GAP: f32 = 4.0;
 const GROUP_GAP: f32 = 9.0;
-/// The stroke dropdown's colour grid: three columns of three, under its button.
+/// The stroke dropdown's color grid: three columns of three, under its button.
 /// Each cell is a swatch with the number key that reaches it printed *under*
 /// it — over it, the digit would be invisible on white and on yellow.
 const MENU_COLS: usize = 3;
@@ -145,10 +145,10 @@ const MENU_CELL: f32 = 26.0;
 const MENU_CELL_H: f32 = 34.0;
 const MENU_PAD: f32 = 6.0;
 /// The stroke dropdown's other sections: the three widths, and — on a clip —
-/// how long a mark lasts. Two hairlines divide the plate into *colour*,
+/// how long a mark lasts. Two hairlines divide the plate into *color*,
 /// *width* and *time*, which is the whole of what a stroke is; they are one
 /// dropdown rather than three because nobody sets a width without having just
-/// looked at the colour it will be.
+/// looked at the color it will be.
 const SECTION_H: f32 = 30.0;
 const SECTION_GAP: f32 = 7.0;
 /// A list-shaped dropdown (the shape picker, the save menu): icon, name, and
@@ -428,10 +428,10 @@ pub enum Hit {
     /// The close button at the head of the strip — the way back to preview
     /// mode with the pointer.
     Chip,
-    /// Pick a colour, by palette index — a swatch in the stroke dropdown.
+    /// Pick a color, by palette index — a swatch in the stroke dropdown.
     Color(usize),
     /// The combined stroke button: open or close the dropdown that holds the
-    /// colour, the width and (on a clip) the duration.
+    /// color, the width and (on a clip) the duration.
     Stroke,
     /// The stroke dropdown's own plate, between its cells. A press here does
     /// **nothing** — it is swallowed so a click that misses a swatch by two
@@ -523,7 +523,7 @@ fn mode_actions(media: Media) -> &'static [Action] {
     match media {
         // No picture to grade — an audio edit is its in and out and nothing
         // else — and nothing anybody wants graded on a page of type. The
-        // button is *absent* rather than greyed: a control that cannot do
+        // button is *absent* rather than grayed: a control that cannot do
         // anything here is a control this document does not have.
         _ if !media.has_grade() => &[],
         _ => &[Action::Grade],
@@ -538,7 +538,7 @@ fn clip_actions(media: Media) -> &'static [Action] {
     }
 }
 
-/// The duration a scrub that started at `from_us` and has travelled `dx`
+/// The duration a scrub that started at `from_us` and has traveled `dx`
 /// screen points reaches — snapped to whole seconds and held to the range.
 ///
 /// Snapped, because a duration nobody can hit twice is a duration you cannot
@@ -774,7 +774,7 @@ pub fn layout(area: Rect, state: &EditState, painter: &Painter) -> Layout {
     let save_caret = slot(x + SLOT_W + SPLIT_GAP, CARET_SLOT_W);
     let save = Some((save_button, save_caret));
 
-    // ── The stroke dropdown: colour, then width, then time ──────────────────
+    // ── The stroke dropdown: color, then width, then time ──────────────────
     let mut swatches = Vec::new();
     let mut stroke_menu_rect = None;
     let mut sizes = Vec::new();
@@ -783,8 +783,8 @@ pub fn layout(area: Rect, state: &EditState, painter: &Painter) -> Layout {
     if let (true, Some(button)) = (state.stroke_menu_open, stroke) {
         let grid_w = MENU_CELL * MENU_COLS as f32;
         let rows = PALETTE.len().div_ceil(MENU_COLS);
-        // Wide enough for the colours, and for the duration row's label and
-        // number when there is one — the grid then centres in whatever that
+        // Wide enough for the colors, and for the duration row's label and
+        // number when there is one — the grid then centers in whatever that
         // came to.
         let label_w = text_width(painter, DURATION_LABEL, ROW_FONT);
         let width = match timed {
@@ -825,7 +825,7 @@ pub fn layout(area: Rect, state: &EditState, painter: &Painter) -> Layout {
             ));
         }
         // The widths, as one row of three across the same grid — samples of
-        // the line, in the colour just chosen, rather than three dots that
+        // the line, in the color just chosen, rather than three dots that
         // stand for it.
         //
         // They take the **whole** row rather than the swatches' three columns:
@@ -1212,7 +1212,7 @@ pub fn draw(painter: &Painter, layout: &Layout, state: &EditState, hovers: &Hove
     }
 
     // The stroke in hand, as one button: a sample of the line it would draw,
-    // in its colour and at its width. A caret says there is more behind it —
+    // in its color and at its width. A caret says there is more behind it —
     // *beside* it, not on top of it.
     if let Some(button) = layout.stroke {
         let button = pressed_rect(button, hovers.press(Hit::Stroke));
@@ -1313,7 +1313,7 @@ pub fn draw(painter: &Painter, layout: &Layout, state: &EditState, hovers: &Hove
     // The dropdowns, over whatever they hang across.
     if let Some(plate_rect) = layout.stroke_menu_rect {
         card(painter, plate_rect);
-        // The hairlines between colour, width and time. They are drawn from
+        // The hairlines between color, width and time. They are drawn from
         // the sections themselves rather than from a stored list, because the
         // gap either side of one is the only thing that decides where it goes.
         let mut rules: Vec<f32> = Vec::with_capacity(2);
@@ -1353,7 +1353,7 @@ pub fn draw(painter: &Painter, layout: &Layout, state: &EditState, hovers: &Hove
                 Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]),
             );
             // Every swatch gets an edge, not just the selected one: without it
-            // the black swatch is a hole in the plate rather than a colour.
+            // the black swatch is a hole in the plate rather than a color.
             painter.rect_stroke(
                 sw,
                 CornerRadius::same(4),
@@ -1380,8 +1380,8 @@ pub fn draw(painter: &Painter, layout: &Layout, state: &EditState, hovers: &Hove
         }
 
         // Small · Medium · Large, drawn as what they are — a sample of the
-        // line at each width, **in the colour that was just picked one section
-        // up**. Three grey dots stood for the widths; a stroke of the actual
+        // line at each width, **in the color that was just picked one section
+        // up**. Three gray dots stood for the widths; a stroke of the actual
         // ink is the thing itself, and putting the two sections in one plate is
         // what lets the second one answer in terms of the first.
         for (size, r) in &layout.sizes {
@@ -1674,7 +1674,7 @@ fn anchor_of(layout: &Layout, hit: Hit) -> Option<Rect> {
             .map(|(_, r)| *r),
         // A split slot's tip points at the *whole* control: the name it gives
         // is the tool's, and hanging it off the 18 px caret alone would leave
-        // it visibly off-centre from the thing it names.
+        // it visibly off-center from the thing it names.
         Hit::ShapeMenu => layout
             .shape
             .map(|(i, caret)| layout.tools[i].1.union(caret)),
@@ -1884,12 +1884,12 @@ fn split_slot(
 }
 
 /// A sample of the stroke in hand: a line of `size`'s thickness in `color`,
-/// centred in `r`.
+/// centered in `r`.
 ///
-/// The line is laid over a slightly wider one in a neutral light grey, which
+/// The line is laid over a slightly wider one in a neutral light gray, which
 /// is the same trick the swatches use a white border for and for the same
 /// reason — the black stroke is otherwise a gap in a dark toolbar rather than
-/// a colour, and the white one needs an edge to sit on a plate at all.
+/// a color, and the white one needs an edge to sit on a plate at all.
 fn stroke_sample(painter: &Painter, r: Rect, color: usize, size: StrokeSize) {
     let c = PALETTE[color.min(PALETTE.len() - 1)].1;
     let width = match size {
@@ -1917,12 +1917,12 @@ fn stroke_sample(painter: &Painter, r: Rect, color: usize, size: StrokeSize) {
     );
 }
 
-/// One button on the strip: its box and its picture, centred in whatever the
+/// One button on the strip: its box and its picture, centered in whatever the
 /// caret has left it. Returns the rect it was actually drawn at, which a press
 /// has moved.
 ///
 /// The shortcut letter that used to sit beside the icon is in the tooltip now
-/// ([`tooltip`]). Thirty small grey glyphs across one strip is the difference
+/// ([`tooltip`]). Thirty small gray glyphs across one strip is the difference
 /// between a toolbar you read and a toolbar you recognize.
 fn button_face(
     painter: &Painter,
@@ -2040,7 +2040,7 @@ pub(crate) struct Nib<'a> {
 
 impl<'a> Nib<'a> {
     /// `weight` is the optical correction — 1.0 fills the box, less shrinks it
-    /// about its centre.
+    /// about its center.
     pub(crate) fn new(p: &'a Painter, box_: Rect, weight: f32, ink: Color32) -> Nib<'a> {
         let r = Rect::from_center_size(box_.center(), box_.size() * weight);
         Nib {
@@ -2164,7 +2164,7 @@ pub fn icon(painter: &Painter, tool: Tool, r: Rect, ink: Color32) {
         // rectangle with a line under it and reads as one.
         Tool::Highlight => {
             let n = Nib::new(painter, r, 1.0, ink);
-            // The band it has just laid down, in the tool's own colour at a
+            // The band it has just laid down, in the tool's own color at a
             // marker's opacity — the half of the picture that says *highlight*
             // rather than *pen*.
             painter.rect_filled(
@@ -2436,11 +2436,11 @@ mod tests {
     /// may overlap — the layout is shared by the painter and the hit test, so
     /// this is really a check that the layout is self-consistent.
     #[test]
-    fn every_slot_is_hit_at_its_own_centre() {
+    fn every_slot_is_hit_at_its_own_center() {
         let state = EditState::new(Path::new("/tmp/x.png"), Media::Still);
         let layout = laid_out(&state);
         for (i, (tool, r)) in layout.tools.iter().enumerate() {
-            // The shape slot's centre is the shape, not its caret.
+            // The shape slot's center is the shape, not its caret.
             assert_eq!(hit(&layout, r.center()), Some(Hit::Tool(*tool)), "{tool:?}");
             if layout.shape.map(|(s, _)| s) == Some(i) {
                 let caret = layout.shape.expect("shape").1;
@@ -2497,7 +2497,7 @@ mod tests {
                 }
             }
             // The close button is inset by the strip's own padding and sits on
-            // the same centre line as every other slot — it is a button now,
+            // the same center line as every other slot — it is a button now,
             // not a label, and it has to sit in the row like one.
             assert!((layout.chip.left() - layout.rect.left() - PAD).abs() < 0.01);
             assert!((layout.chip.center().y - layout.rect.center().y).abs() < 0.01);
@@ -2508,10 +2508,10 @@ mod tests {
     }
 
     /// The stroke button is one sample of the line in hand until it is asked
-    /// for, and then it is the nine colours, the three widths and — on a clip
+    /// for, and then it is the nine colors, the three widths and — on a clip
     /// — the duration, in one plate below the strip.
     #[test]
-    fn the_stroke_button_opens_colour_width_and_time_in_one_plate() {
+    fn the_stroke_button_opens_color_width_and_time_in_one_plate() {
         let mut state = EditState::new(Path::new("/tmp/x.png"), Media::Still);
         let shut = laid_out(&state);
         assert!(shut.stroke.is_some());
@@ -2533,13 +2533,13 @@ mod tests {
             assert!(plate.contains_rect(*r), "swatch {i} escapes the plate");
             assert!(covers(&open, r.center()));
         }
-        // The widths sit *below* the colours, so picking one is picking it in
+        // The widths sit *below* the colors, so picking one is picking it in
         // the ink you have just been looking at.
         for (size, r) in &open.sizes {
             assert_eq!(hit(&open, r.center()), Some(Hit::Size(*size)), "{size:?}");
             assert!(plate.contains_rect(*r), "{size:?} escapes the plate");
             for (_, sw) in &open.swatches {
-                assert!(r.top() >= sw.bottom(), "{size:?} is not under the colours");
+                assert!(r.top() >= sw.bottom(), "{size:?} is not under the colors");
             }
         }
         // The strip does not grow when the menu opens — the menu hangs off it.
@@ -2844,7 +2844,7 @@ mod tests {
             for (tool, r) in &layout.tools {
                 assert_eq!(hit(&layout, r.center()), Some(Hit::Tool(*tool)), "{tool:?}");
             }
-            // The strip still fits inside the window it is centred in — and,
+            // The strip still fits inside the window it is centered in — and,
             // more to the point, inside the real 875 px one.
             assert!(layout.rect.width() <= 875.0 - MARGIN * 2.0, "{media:?}");
         }

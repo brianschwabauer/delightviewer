@@ -2,7 +2,7 @@
 //!
 //! A 60 MP photograph is 240 MB of RGBA, and every stage of `save::bake`
 //! walks all of it. Those walks are *pure per-pixel*: each output byte depends
-//! on its own input byte and on nothing its neighbours did, so splitting the
+//! on its own input byte and on nothing its neighbors did, so splitting the
 //! buffer into bands and handing each to a thread cannot change a single
 //! result — which is the only reason it is allowed here at all (§2.6: a save
 //! is deterministic, and its tests are the proof). A pass that carries state

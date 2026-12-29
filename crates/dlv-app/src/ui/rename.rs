@@ -38,7 +38,7 @@ pub struct Rename {
 pub enum RenameOutcome {
     /// Still editing.
     Pending,
-    Cancelled,
+    Canceled,
     Commit(String),
 }
 
@@ -112,7 +112,7 @@ impl Rename {
                 .font(egui::FontId::proportional(13.0))
                 // `ui::put` justifies the widget into the rect it is given, so
                 // without this the text sits against the top of a box that is
-                // taller than one line. Centring it is what makes the field
+                // taller than one line. Centering it is what makes the field
                 // read as a field rather than as a slab with a label in it.
                 .vertical_align(egui::Align::Center)
                 .margin(egui::Margin::symmetric(6, 0))
@@ -164,7 +164,7 @@ impl Rename {
             return RenameOutcome::Commit(self.text.clone());
         }
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-            return RenameOutcome::Cancelled;
+            return RenameOutcome::Canceled;
         }
         // Focus lost to a click elsewhere: keep editing rather than silently
         // discarding what was typed, but take the focus back so keys still land.

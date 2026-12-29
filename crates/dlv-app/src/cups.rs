@@ -80,10 +80,10 @@ pub struct LpRequest {
     pub orientation: Orientation,
     pub fit_to_page: bool,
     pub color_model: Option<String>,
-    /// Draw a PDF's pages in grey (`dlv_doc::printpdf`): the printer has no
-    /// colour, or greyscale was chosen. Not an `lp` option — it is how the
+    /// Draw a PDF's pages in gray (`dlv_doc::printpdf`): the printer has no
+    /// color, or grayscale was chosen. Not an `lp` option — it is how the
     /// pictures `lp` is handed are made.
-    pub grey: bool,
+    pub gray: bool,
     pub duplex: Option<String>,
     pub quality: Option<String>,
     /// The source file's name — what the queue shows, rather than the temp
@@ -520,10 +520,10 @@ OutputBin/OutputBin: *FaceDown\n";
         let quality = &options[3];
         assert_eq!(quality.values, vec!["Draft", "Normal", "High"]);
         assert_eq!(quality.default, 1);
-        let colour = &options[4];
-        assert_eq!(colour.label, "Output Mode");
-        assert_eq!(colour.values, vec!["Gray"]);
-        assert_eq!(colour.default, 0);
+        let color = &options[4];
+        assert_eq!(color.label, "Output Mode");
+        assert_eq!(color.values, vec!["Gray"]);
+        assert_eq!(color.default, 0);
         let duplex = &options[5];
         assert_eq!(
             duplex.values,
@@ -548,7 +548,7 @@ OutputBin/OutputBin: *FaceDown\n";
             orientation: Orientation::Auto,
             fit_to_page: false,
             color_model: None,
-            grey: false,
+            gray: false,
             duplex: None,
             quality: None,
             title: "photo.jpg".into(),

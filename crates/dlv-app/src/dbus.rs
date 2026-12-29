@@ -3,7 +3,7 @@
 //! `o` opens the **system's own** file chooser, which on the freedesktop stack
 //! means `org.freedesktop.portal.Desktop`'s `FileChooser.OpenFile`. Going
 //! through the portal rather than drawing a picker is the whole point: it is
-//! the dialog the rest of the desktop uses, it honours whatever the user
+//! the dialog the rest of the desktop uses, it honors whatever the user
 //! configured as their chooser — on this machine that is
 //! `xdg-desktop-portal-termfilechooser`, i.e. **yazi** — and it needs no
 //! toolkit linked into a viewer that has deliberately never had one.
@@ -81,7 +81,7 @@ const DIALOG_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
 /// Open the desktop's file chooser and block until it is answered.
 ///
-/// `Ok(None)` is the user cancelling, which is not an error and must not be
+/// `Ok(None)` is the user canceling, which is not an error and must not be
 /// toasted as one. `Err` is the portal being unreachable or answering
 /// something this parser does not understand.
 pub fn pick_file(title: &str, filter: &[&str]) -> Result<Option<PathBuf>, String> {
@@ -315,7 +315,7 @@ impl Bus {
 
     /// Block until `Request.Response` arrives for `handle`.
     ///
-    /// Response codes are the portal's own: 0 chose something, 1 cancelled,
+    /// Response codes are the portal's own: 0 chose something, 1 canceled,
     /// 2 ended some other way. Only 0 carries a `uris` array.
     fn await_response(&mut self, handle: &str) -> Result<Option<PathBuf>, String> {
         let deadline = Instant::now() + DIALOG_TIMEOUT;
@@ -333,7 +333,7 @@ impl Bus {
             let mut r = Reader::new(&msg.body);
             let code = r.u32()?;
             if code != 0 {
-                log::debug!("portal: response {code} (cancelled)");
+                log::debug!("portal: response {code} (canceled)");
                 return Ok(None);
             }
             let uris = r.results_uris()?;
@@ -357,7 +357,7 @@ impl Bus {
         self.serial += 1;
         let serial = self.serial;
 
-        // The header's field array, itself a marshalled `a(yv)`.
+        // The header's field array, itself a marshaled `a(yv)`.
         let mut fields = Vec::new();
         push_field(&mut fields, F_PATH, 'o', path);
         push_field(&mut fields, F_DESTINATION, 's', destination);
@@ -635,7 +635,7 @@ impl Server {
     }
 }
 
-// ── Marshalling ────────────────────────────────────────────────────────────
+// ── Marshaling ────────────────────────────────────────────────────────────
 
 /// The fixed 16-byte header, the field array, and the body on its own 8-byte
 /// boundary. Every message this file sends is built here.
@@ -735,7 +735,7 @@ impl Val {
     /// The value on its own, at whatever offset `out` has reached.
     pub fn marshal(&self, out: &mut Vec<u8>) {
         match self {
-            // An object path is marshalled exactly as a string is.
+            // An object path is marshaled exactly as a string is.
             Val::Str(s) | Val::Path(s) => marshal_string(out, s),
             Val::Bool(v) => {
                 pad_to(out, 4);
@@ -912,7 +912,7 @@ fn token() -> String {
     )
 }
 
-// ── Unmarshalling ──────────────────────────────────────────────────────────
+// ── Unmarshaling ──────────────────────────────────────────────────────────
 
 pub struct Reader<'a> {
     bytes: &'a [u8],
@@ -1185,7 +1185,7 @@ mod tests {
     /// The message reader has to survive its own writer: a call this client
     /// built must parse back to the header fields it put in.
     #[test]
-    fn a_marshalled_call_round_trips_through_the_reader() {
+    fn a_marshaled_call_round_trips_through_the_reader() {
         let mut fields = Vec::new();
         push_field(&mut fields, F_PATH, 'o', "/org/freedesktop/portal/desktop");
         push_field(&mut fields, F_MEMBER, 's', "OpenFile");
@@ -1206,7 +1206,7 @@ mod tests {
     /// the whole feature depends on reading correctly.
     #[test]
     fn a_response_body_yields_its_uris() {
-        // Hand-marshalled `0, {'uris': <['file:///tmp/a.png']>}`.
+        // Hand-marshaled `0, {'uris': <['file:///tmp/a.png']>}`.
         let mut body = Vec::new();
         body.extend_from_slice(&0u32.to_le_bytes()); // response code
 
@@ -1248,7 +1248,7 @@ mod tests {
         assert_eq!(out, vec![1, b's', 0, 0, 2, 0, 0, 0, b'h', b'i', 0]);
 
         // A double is 8-aligned, so its three signature bytes are followed by
-        // five of padding — the case a naive marshaller gets wrong.
+        // five of padding — the case a naive marshaler gets wrong.
         let mut out = Vec::new();
         Val::F64(1.0).marshal_variant(&mut out);
         assert_eq!(out.len(), 16);

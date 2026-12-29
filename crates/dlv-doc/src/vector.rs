@@ -318,7 +318,7 @@ mod tests {
         assert!(ink(&one) > 0.005, "page 1 came out blank ({})", ink(&one));
 
         // Every page draws, and they are not the same picture — the fixture's
-        // three pages differ in colour and in the word across the top.
+        // three pages differ in color and in the word across the top.
         let two = doc.render(1, w1, h1).expect("render page 2");
         assert!(ink(&two) > 0.005, "page 2 came out blank");
         assert_ne!(one.rgba, two.rgba, "the pages are indistinguishable");

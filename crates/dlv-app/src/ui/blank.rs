@@ -55,25 +55,25 @@ const SUB_SIZE: f32 = 13.0;
 const BUTTON_H: f32 = 34.0;
 const KEY_SIZE: f32 = 11.0;
 
-/// Draw the whole panel, centred in `area`, and hand back where its buttons
+/// Draw the whole panel, centered in `area`, and hand back where its buttons
 /// went.
 pub fn draw(painter: &Painter, area: Rect, hovers: &Hovers<BlankHit>) -> Hits {
-    // The block is laid out around its own centre, lifted a little above the
-    // window's: an optically centred column sits above the geometric middle,
+    // The block is laid out around its own center, lifted a little above the
+    // window's: an optically centered column sits above the geometric middle,
     // and the secondary row hangs below without dragging the eye down.
-    let centre = egui::pos2(area.center().x, area.center().y - 26.0);
+    let center = egui::pos2(area.center().x, area.center().y - 26.0);
 
-    mark(painter, egui::pos2(centre.x, centre.y - 74.0));
+    mark(painter, egui::pos2(center.x, center.y - 74.0));
 
     painter.text(
-        egui::pos2(centre.x, centre.y + 14.0),
+        egui::pos2(center.x, center.y + 14.0),
         Align2::CENTER_CENTER,
         "delightviewer",
         FontId::proportional(TITLE_SIZE),
         TEXT,
     );
     painter.text(
-        egui::pos2(centre.x, centre.y + 40.0),
+        egui::pos2(center.x, center.y + 40.0),
         Align2::CENTER_CENTER,
         "Nothing open — pick something to look at",
         FontId::proportional(SUB_SIZE),
@@ -82,7 +82,7 @@ pub fn draw(painter: &Painter, area: Rect, hovers: &Hovers<BlankHit>) -> Hits {
 
     // The primary action, on its own, wide enough to be the obvious thing.
     let open = Rect::from_center_size(
-        egui::pos2(centre.x, centre.y + 82.0),
+        egui::pos2(center.x, center.y + 82.0),
         Vec2::new(200.0, BUTTON_H),
     );
     button(
@@ -106,11 +106,11 @@ pub fn draw(painter: &Painter, area: Rect, hovers: &Hovers<BlankHit>) -> Hits {
         .collect();
     let gap = 10.0;
     let total: f32 = widths.iter().sum::<f32>() + gap * (secondary.len() - 1) as f32;
-    let mut x = centre.x - total / 2.0;
+    let mut x = center.x - total / 2.0;
     let mut rects = Vec::with_capacity(secondary.len());
     for ((hit, label, key), w) in secondary.iter().zip(&widths) {
         let r = Rect::from_min_size(
-            egui::pos2(x, centre.y + 82.0 + BUTTON_H / 2.0 + 12.0),
+            egui::pos2(x, center.y + 82.0 + BUTTON_H / 2.0 + 12.0),
             Vec2::new(*w, 28.0),
         );
         button(painter, r, label, key, false, hovers, *hit);
@@ -122,9 +122,9 @@ pub fn draw(painter: &Painter, area: Rect, hovers: &Hovers<BlankHit>) -> Hits {
     // the block rather than to the window, so a tall window does not leave it
     // stranded on its own at the bottom — but it will not ride up over the
     // buttons in a short one either.
-    let hint_y = (centre.y + 172.0).min(area.bottom() - 22.0);
+    let hint_y = (center.y + 172.0).min(area.bottom() - 22.0);
     painter.text(
-        egui::pos2(centre.x, hint_y),
+        egui::pos2(center.x, hint_y),
         Align2::CENTER_CENTER,
         "delightviewer <file>",
         key_font(10.5),
@@ -143,7 +143,7 @@ pub fn draw(painter: &Painter, area: Rect, hovers: &Hovers<BlankHit>) -> Hits {
 ///
 /// Geometry rather than an icon, for the reason the rest of the chrome is
 /// geometry — there is no asset pipeline here, and a shape built from the same
-/// rounding and the same two greys as every card in the app belongs to it in a
+/// rounding and the same two grays as every card in the app belongs to it in a
 /// way a bitmap never would.
 fn mark(painter: &Painter, at: egui::Pos2) {
     let card = Vec2::new(88.0, 62.0);
@@ -170,7 +170,7 @@ fn mark(painter: &Painter, at: egui::Pos2) {
             );
         } else {
             let (s, c) = rot.sin_cos();
-            let centre = rect.center();
+            let center = rect.center();
             let corners: Vec<egui::Pos2> = [
                 (-card.x / 2.0, -card.y / 2.0),
                 (card.x / 2.0, -card.y / 2.0),
@@ -178,7 +178,7 @@ fn mark(painter: &Painter, at: egui::Pos2) {
                 (-card.x / 2.0, card.y / 2.0),
             ]
             .into_iter()
-            .map(|(x, y)| centre + Vec2::new(x * c - y * s, x * s + y * c))
+            .map(|(x, y)| center + Vec2::new(x * c - y * s, x * s + y * c))
             .collect();
             painter.add(egui::Shape::convex_polygon(
                 corners,
@@ -252,14 +252,14 @@ fn button(
     hovers.ripple(painter, hit, rect, rounding);
     painter.rect_stroke(rect, rounding, Stroke::new(1.0, edge), StrokeKind::Inside);
 
-    // Label and key sit as one group, centred together, so the pair reads as
+    // Label and key sit as one group, centered together, so the pair reads as
     // "this button, and this is its key" rather than as two things.
     let size = if primary { SUB_SIZE + 1.0 } else { SUB_SIZE };
     let label_w = text_width(painter, label, size);
     let kw = key_width(painter, key);
     let group = label_w + 10.0 + kw;
     let left = rect.center().x - group / 2.0;
-    let colour = if primary {
+    let color = if primary {
         mix(TEXT, Color32::WHITE, hover)
     } else {
         mix(TEXT_DIM, TEXT, hover)
@@ -269,7 +269,7 @@ fn button(
         Align2::LEFT_CENTER,
         label,
         FontId::proportional(size),
-        colour,
+        color,
     );
     let cap = Rect::from_center_size(
         egui::pos2(left + label_w + 10.0 + kw / 2.0, rect.center().y),
@@ -287,11 +287,11 @@ fn button(
         Align2::CENTER_CENTER,
         key,
         key_font(KEY_SIZE),
-        colour,
+        color,
     );
 }
 
-/// `ui::mix` keeps the first colour's alpha, which is exactly wrong for the
+/// `ui::mix` keeps the first color's alpha, which is exactly wrong for the
 /// button fills — the whole difference between resting and hot is the alpha.
 fn lerp_rgba(a: Color32, b: Color32, t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
@@ -304,7 +304,7 @@ fn lerp_rgba(a: Color32, b: Color32, t: f32) -> Color32 {
     )
 }
 
-/// A grey of the window's own blue, `v` being its red and green.
+/// A gray of the window's own blue, `v` being its red and green.
 fn dusk(v: u8) -> Color32 {
     Color32::from_rgb(v, v, (v as f32 * 1.4) as u8)
 }
@@ -334,7 +334,7 @@ mod tests {
         assert_eq!(hits.at(hits.help.center()), Some(BlankHit::Help));
         assert_eq!(hits.at(hits.quit.center()), Some(BlankHit::Quit));
         assert_eq!(hits.at(egui::pos2(4.0, 4.0)), None);
-        // The pair is centred under the primary button, not shoved to one side.
+        // The pair is centered under the primary button, not shoved to one side.
         let pair = (hits.help.left() + hits.quit.right()) / 2.0;
         assert!((pair - hits.open.center().x).abs() < 1.0, "{pair}");
     }

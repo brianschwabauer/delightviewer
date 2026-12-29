@@ -338,7 +338,7 @@ pub enum What {
 /// reached, so flicking between formats — each one adding or removing the
 /// quality slider — is a sequence of short eases from the current height
 /// rather than a stack of fights over the same number. That is the whole
-/// answer to "what about a cancelled transition": there is no cancellation,
+/// answer to "what about a canceled transition": there is no cancellation,
 /// only a new `from`.
 #[derive(Debug, Clone, Copy)]
 pub struct Tween {
@@ -392,7 +392,7 @@ pub struct Knob {
     /// The raw setting, for anyone who does know what a crf is: "crf 18".
     pub value: String,
     /// Where the default sits on the same scale, so the slider can mark it.
-    /// Nobody has crf numbers memorised; "this is the one we picked for you"
+    /// Nobody has crf numbers memorized; "this is the one we picked for you"
     /// is the fact the slider actually has to convey.
     pub default_t: f32,
     /// The words under the track, worst to best. Usually a slice of
@@ -1494,7 +1494,7 @@ impl SaveAs {
             Media::Document | Media::Drawing => None,
             Media::Animated => match self.kinds().get(self.row()).copied() {
                 Some("avif") => Some("smallest · no alpha".to_string()),
-                Some("gif") => Some("256 colours".to_string()),
+                Some("gif") => Some("256 colors".to_string()),
                 Some("apng") => Some("lossless".to_string()),
                 Some("webp") => Some("keeps alpha".to_string()),
                 _ => None,
@@ -1771,7 +1771,7 @@ impl SaveAs {
 
     /// What the button says. It never says "you cannot" — an overwrite is a
     /// thing you are allowed to do on purpose, so the button changes its word
-    /// and its colour rather than going grey.
+    /// and its color rather than going gray.
     pub fn button_label(&self) -> &'static str {
         if self.exists && self.checked_name().is_ok() {
             "Overwrite"
@@ -1941,7 +1941,7 @@ impl Seg {
 pub struct Layout {
     pub panel: Rect,
     pub close: Rect,
-    /// The centre line the title and the close button share.
+    /// The center line the title and the close button share.
     pub header_y: f32,
     pub tabs: Option<Seg>,
     /// The motion picker (2026-08-08): turntable or print.
@@ -2171,7 +2171,7 @@ pub fn hit(area: Rect, d: &SaveAs, pos: egui::Pos2, now: Instant) -> Option<Targ
 }
 
 /// Where along the slider `x` falls, 0 at the left end and 1 at the right. The
-/// ends are the knob's own centres, so dragging to the very edge reaches the
+/// ends are the knob's own centers, so dragging to the very edge reaches the
 /// extreme rather than stopping a knob's radius short of it.
 pub fn track_t(track: Rect, x: f32) -> f32 {
     let (a, b) = (track.left() + KNOB_R, track.right() - KNOB_R);
@@ -2450,7 +2450,7 @@ fn draw_label(
 
 /// A segmented picker: one outline round the group — which is what says the
 /// segments are alternatives rather than four separate buttons — a filled
-/// selection, and a hairline between neighbours.
+/// selection, and a hairline between neighbors.
 #[allow(clippy::too_many_arguments)]
 fn draw_seg(
     painter: &Painter,
@@ -2490,7 +2490,7 @@ fn draw_seg(
             );
         }
         hovers.ripple(painter, key, r, 5);
-        // A hairline between neighbours — but never beside the filled one,
+        // A hairline between neighbors — but never beside the filled one,
         // where a divider touching a selection reads as part of it.
         if i > 0 && !on && i != selected + 1 {
             painter.line_segment(
@@ -2655,7 +2655,7 @@ fn draw_close(painter: &Painter, r: Rect, hovers: &Hovers) {
     }
 }
 
-/// Enter's job, as a thing you can click. It never greys out: an overwrite is
+/// Enter's job, as a thing you can click. It never grays out: an overwrite is
 /// allowed on purpose, so it turns red and changes its word instead.
 fn draw_button(painter: &Painter, rect: Rect, d: &SaveAs, hovers: &Hovers) {
     let key = crate::ui::editbar::Hit::ExportRow(SAVE_ID);
@@ -2679,7 +2679,7 @@ fn draw_button(painter: &Painter, rect: Rect, d: &SaveAs, hovers: &Hovers) {
     hovers.ripple(painter, key, r, BTN_ROUNDING);
     if d.focus == Stop::Save {
         // A ring *outside* the fill: a focus line drawn inside a solid block of
-        // colour is a focus line nobody can see.
+        // color is a focus line nobody can see.
         painter.rect_stroke(
             r.expand(2.5),
             CornerRadius::same(BTN_ROUNDING + 2),
@@ -3010,7 +3010,7 @@ mod tests {
         assert_eq!(d.crf, 55);
     }
 
-    /// The track's ends are the knob's own centres, so a drag to the very edge
+    /// The track's ends are the knob's own centers, so a drag to the very edge
     /// reaches the extreme rather than stopping a radius short of it.
     #[test]
     fn the_track_reaches_its_own_ends() {
@@ -3533,7 +3533,7 @@ mod tests {
         assert_eq!(d.tab, Tab::Primary);
         assert!(!d.flatten && d.pages_all && d.dpi() == 300);
 
-        // Every control on both tabs is hit at its own centre, and the card
+        // Every control on both tabs is hit at its own center, and the card
         // fits inside the real window.
         let mut d = SaveAs::document(3, 1, true);
         for tab in [Tab::Primary, Tab::Image] {

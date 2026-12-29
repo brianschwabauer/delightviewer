@@ -492,7 +492,7 @@ const LUMA: [f32; 3] = [0.2126, 0.7152, 0.0722];
 const KEY: f32 = 0.18;
 
 /// How many stops over the white point a highlight has to be before it has
-/// given up all of its colour.
+/// given up all of its color.
 const BLEACH_STOPS: f32 = 3.0;
 
 /// A float frame, tone-mapped to tightly packed RGBA8.
@@ -626,14 +626,14 @@ fn analyze(planes: &FloatPlanes, w: usize, h: usize) -> (f32, f32) {
 /// themselves, no lifted shadows — and reaches exactly 1.0 at `white`, so
 /// nothing below the image's own peak clips. Driving it with the max component
 /// and scaling all three by the same factor is what keeps hue and channel
-/// ratios exact; per-channel Reinhard would instead pull every bright colour
+/// ratios exact; per-channel Reinhard would instead pull every bright color
 /// toward yellow as its strongest channel saturated first.
 ///
 /// The cost of that fidelity is that a light a hundred times over white stays
 /// as *saturated* as it was, which reads as neon rather than as bright. So the
 /// last step bleaches toward neutral — but keyed on how far the pixel is over
 /// the white point, not on how bright it came out, because a picture the curve
-/// did not have to compress must keep every colour it arrived with.
+/// did not have to compress must keep every color it arrived with.
 fn tone_map(rgb: [f32; 3], exposure: f32, white: f32) -> [f32; 3] {
     let c = [
         sane(rgb[0]) * exposure,
@@ -655,7 +655,7 @@ fn tone_map(rgb: [f32; 3], exposure: f32, white: f32) -> [f32; 3] {
     out
 }
 
-/// EXR is a format people write NaN and −inf into. Neither is a colour.
+/// EXR is a format people write NaN and −inf into. Neither is a color.
 fn sane(v: f32) -> f32 {
     if v.is_finite() {
         v.max(0.0)
@@ -700,7 +700,7 @@ mod tests {
     }
 
     /// A grid of points, for comparing two transforms as *maps* rather than as
-    /// enum variants. Four corners and an off-centre point: enough to catch a
+    /// enum variants. Four corners and an off-center point: enough to catch a
     /// mirror that looks like a rotation on the diagonal.
     fn probes() -> [(f32, f32); 5] {
         [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0), (0.25, 0.75)]
@@ -901,7 +901,7 @@ mod tests {
     /// fixtures happen to be display-ranged — `testsrc2` never exceeds 1.0 —
     /// which is its own assertion: the curve is the identity there, so what is
     /// checked is that the picture arrives, is the right size, and is not one
-    /// flat colour. The range that needs a curve is
+    /// flat color. The range that needs a curve is
     /// `a_high_range_still_rolls_off_instead_of_clipping`.
     #[test]
     fn the_m10_still_fixtures_decode_through_ffmpeg() {
@@ -911,7 +911,7 @@ mod tests {
             assert_eq!((still.width, still.height), (160, 120), "{name}");
             assert_eq!(still.rgba.len(), 160 * 120 * 4, "{name}");
             assert_eq!(still.orientation, Orientation::Normal, "{name}");
-            // `testsrc2` is a colour bar pattern; a decode that came back as
+            // `testsrc2` is a color bar pattern; a decode that came back as
             // one flat value would pass every check above.
             let distinct = still
                 .rgba
@@ -920,7 +920,7 @@ mod tests {
                 .iter()
                 .map(|p| (p[0], p[1], p[2]))
                 .collect::<std::collections::HashSet<_>>();
-            assert!(distinct.len() > 8, "{name}: {} colours", distinct.len());
+            assert!(distinct.len() > 8, "{name}: {} colors", distinct.len());
         }
     }
 
@@ -962,7 +962,7 @@ mod tests {
                 .0
                 .iter()
                 .all(|p| p[0] == p[1] && p[1] == p[2]),
-            "the map skewed a hue that was never coloured"
+            "the map skewed a hue that was never colored"
         );
 
         // Black is black, and the bottom of the ramp is near it.
@@ -1017,7 +1017,7 @@ mod tests {
         );
 
         // A white point of 1.0 is the identity, which is what a display-ranged
-        // float file gets — including its colours. Keying the bleach on output
+        // float file gets — including its colors. Keying the bleach on output
         // brightness instead of on distance over white bleached those, and the
         // exr fixture is bright and saturated enough to have shown it.
         for v in [0.0f32, 0.05, 0.3, 0.77, 1.0] {
@@ -1043,7 +1043,7 @@ mod tests {
     /// become a bright pixel, and neither may poison the exposure the rest of
     /// the picture is graded with.
     #[test]
-    fn nonfinite_floats_are_not_colours() {
+    fn nonfinite_floats_are_not_colors() {
         let out = tone_map([f32::NAN, f32::INFINITY, f32::NEG_INFINITY], 1.0, 4.0);
         assert_eq!(out, [0.0, 0.0, 0.0]);
 

@@ -15,9 +15,9 @@
 //!    whose boxes were outlined all the time would be a form with a second
 //!    author, and the boxes are already drawn by whoever made the file.
 //!
-//! **The plate is white.** A widget's own background colour lives in its `/MK`
+//! **The plate is white.** A widget's own background color lives in its `/MK`
 //! dictionary, which pdfium does not offer, and the fields of every form ever
-//! printed sit on paper. Over a coloured panel the plate is visible until the
+//! printed sit on paper. Over a colored panel the plate is visible until the
 //! save — and after the save it is gone, because the saved page is drawn by
 //! pdfium with the field's real background. Recorded in §10.
 
@@ -31,12 +31,12 @@ use crate::edit::Mapping;
 use super::{card, mix, text_width, ACCENT, TEXT};
 
 /// The paper a plate is painted with — see the module docs on why it is not the
-/// widget's own colour.
+/// widget's own color.
 const PAPER: Color32 = Color32::from_rgb(255, 255, 255);
 /// What a filled-in answer is written in. A form is filled in black ink.
 const INK: Color32 = Color32::from_rgb(16, 16, 16);
 /// The plate a chosen row of a list box sits on — pdfium's own selection
-/// colour, so the preview and the saved page pick the row out the same way.
+/// color, so the preview and the saved page pick the row out the same way.
 const HIGHLIGHT: Color32 = Color32::from_rgb(0, 51, 113);
 
 /// How much of a field's height the type in it takes. The same fraction pdfium
@@ -202,7 +202,7 @@ pub fn text_origin(rect: Rect, size: f32, multiline: bool, scale: f32) -> Pos2 {
     let x = rect.left() + INSET_PT * scale;
     match multiline {
         // A multi-line field fills from its top, which is where its first row
-        // is; a single-line one is centred on its own middle.
+        // is; a single-line one is centered on its own middle.
         true => egui::pos2(x, rect.top() + INSET_PT * scale),
         false => egui::pos2(x, rect.center().y - size * 0.5),
     }

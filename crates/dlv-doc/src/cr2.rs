@@ -4,7 +4,7 @@
 //! [`crate::raw`] shows a RAW's embedded JPEG and nothing else. This module is
 //! the other half for one family — Canon's CR2, the format EOS bodies wrote
 //! from 2004 until CR3 replaced it in 2018 — and it stops at the sensor: the
-//! demosaic and the colour live in [`crate::rawdev`], which is the only caller.
+//! demosaic and the color live in [`crate::rawdev`], which is the only caller.
 //!
 //! **Hand-written, no libraw**, for the same reason `raw.rs` is: what a CR2
 //! needs is one TIFF walk, one maker-note walk and one lossless JPEG decoder,
@@ -62,7 +62,7 @@ const MAX_SAMPLES: usize = 1 << 26;
 /// reshaped into sensor rows. The 5DS's is 8896 × 5920.
 const MAX_SIDE: usize = 16384;
 
-/// The colour of each photosite in a 2 × 2 block, indexed
+/// The color of each photosite in a 2 × 2 block, indexed
 /// `(row & 1) * 2 + (col & 1)` **in full-sensor coordinates** — from the
 /// first photosite of the raw IFD's frame, masked border and all: 0 red, 1
 /// green, 2 blue.
@@ -83,7 +83,7 @@ pub const RGGB: [u8; 4] = [0, 1, 1, 2];
 pub const GBRG: [u8; 4] = [1, 2, 0, 1];
 
 /// One Canon body this module will develop: the number its maker note gives
-/// it, the colour matrix that number selects, and the white level to fall
+/// it, the color matrix that number selects, and the white level to fall
 /// back on when its `ColorData` block does not state one.
 ///
 /// The matrices are Adobe's `ColorMatrix2` (D65), XYZ → camera, × 10000, as
@@ -101,7 +101,7 @@ pub struct Body {
     /// astrophotography 20Da and 60Da — and are told apart by this name
     /// appearing in the file's own model string.
     pub name: &'static str,
-    /// The colour filter pattern from the sensor's first photosite, [`RGGB`]
+    /// The color filter pattern from the sensor's first photosite, [`RGGB`]
     /// or [`GBRG`].
     pub cfa: [u8; 4],
     /// The table's white level, or 0 for none.
@@ -225,7 +225,7 @@ pub struct Cr2 {
     /// Where the picture is inside the frame (`SensorInfo`). The camera's own
     /// JPEG is exactly this size.
     pub active: Area,
-    /// The colour at each 2 × 2 position, full-sensor coordinates — see
+    /// The color at each 2 × 2 position, full-sensor coordinates — see
     /// [`RGGB`].
     pub cfa: [u8; 4],
     /// The black level of each 2 × 2 position, same indexing as `cfa`: the
@@ -269,11 +269,11 @@ pub fn read(path: &Path) -> Result<Cr2> {
     read_cancellable(path, &|| false)
 }
 
-/// [`read`], asking `cancelled` once the file is in memory and again once
-/// its sensor data is decoded, and stopping with [`DocError::Cancelled`] at
+/// [`read`], asking `canceled` once the file is in memory and again once
+/// its sensor data is decoded, and stopping with [`DocError::Canceled`] at
 /// the first that says yes — the two points past which the rest is seconds
 /// of work for a develop nobody may want any more.
-pub fn read_cancellable(path: &Path, cancelled: &dyn Fn() -> bool) -> Result<Cr2> {
+pub fn read_cancellable(path: &Path, canceled: &dyn Fn() -> bool) -> Result<Cr2> {
     // A FIFO or a device named `.CR2` would block, or read without end; and
     // a file still growing can be longer by the time it is read than when it
     // was measured, so the read itself stops one byte past the limit.
@@ -291,10 +291,10 @@ pub fn read_cancellable(path: &Path, cancelled: &dyn Fn() -> bool) -> Result<Cr2
     if bytes.len() as u64 > MAX_FILE {
         return Err(refused(path, "is far larger than any CR2"));
     }
-    if cancelled() {
-        return Err(DocError::Cancelled);
+    if canceled() {
+        return Err(DocError::Canceled);
     }
-    parse_cancellable(&bytes, cancelled).map_err(|e| match e {
+    parse_cancellable(&bytes, canceled).map_err(|e| match e {
         DocError::Refused(why) => DocError::Refused(format!("{}: {why}", path.display())),
         other => other,
     })
@@ -321,8 +321,8 @@ pub fn parse(bytes: &[u8]) -> Result<Cr2> {
     parse_cancellable(bytes, &|| false)
 }
 
-/// [`parse`], asking `cancelled` once the lossless JPEG is decoded.
-fn parse_cancellable(bytes: &[u8], cancelled: &dyn Fn() -> bool) -> Result<Cr2> {
+/// [`parse`], asking `canceled` once the lossless JPEG is decoded.
+fn parse_cancellable(bytes: &[u8], canceled: &dyn Fn() -> bool) -> Result<Cr2> {
     let tiff = Tiff::new(bytes)?;
 
     // ── IFD0: make, model, orientation, and the way to the maker note.
@@ -357,7 +357,7 @@ fn parse_cancellable(bytes: &[u8], cancelled: &dyn Fn() -> bool) -> Result<Cr2> 
         .ok_or_else(|| malformed("no camera model number"))? as u32;
     let body = find_body(model_id, &model).ok_or_else(|| {
         cannot_develop(&format!(
-            "the {} (Canon model {model_id:#010x}) has no colour matrix here",
+            "the {} (Canon model {model_id:#010x}) has no color matrix here",
             if model.is_empty() { "camera" } else { &model }
         ))
     })?;
@@ -368,7 +368,7 @@ fn parse_cancellable(bytes: &[u8], cancelled: &dyn Fn() -> bool) -> Result<Cr2> 
     let cdata = tiff
         .u16s(&note, mn::COLOR_DATA)
         .ok_or_else(|| malformed("no ColorData"))?;
-    let colour = color_data(&cdata)?;
+    let color = color_data(&cdata)?;
 
     // ── The raw IFD: the strip, and how it is sliced.
     let raw_ifd = tiff.ifd(tiff.raw_ifd)?;
@@ -391,8 +391,8 @@ fn parse_cancellable(bytes: &[u8], cancelled: &dyn Fn() -> bool) -> Result<Cr2> 
     };
 
     let frame = ljpeg::decode(strip, MAX_SAMPLES)?;
-    if cancelled() {
-        return Err(DocError::Cancelled);
+    if canceled() {
+        return Err(DocError::Canceled);
     }
     if frame.components != 2 && frame.components != 4 {
         return Err(cannot_develop(&format!(
@@ -411,8 +411,8 @@ fn parse_cancellable(bytes: &[u8], cancelled: &dyn Fn() -> bool) -> Result<Cr2> 
     // Levels a 12-bit body states on a 14-bit scale come down to the data's
     // own — LibRaw's `open.cpp` does the same, for the same bodies.
     let ceiling = ((1u32 << frame.bits) - 1) as u16;
-    let mut black_mn = colour.black;
-    let mut white_mn = colour.white;
+    let mut black_mn = color.black;
+    let mut white_mn = color.white;
     if frame.bits < 14 {
         if let Some((_, specular)) = white_mn {
             if specular > ceiling {
@@ -441,8 +441,8 @@ fn parse_cancellable(bytes: &[u8], cancelled: &dyn Fn() -> bool) -> Result<Cr2> 
         black_makernote: black_mn.map(|b| rggb_to_cfa(b, body.cfa)),
         white,
         white_makernote: white_mn,
-        wb_as_shot: colour.wb,
-        color_data: (cdata.len(), colour.version),
+        wb_as_shot: color.wb,
+        color_data: (cdata.len(), color.version),
         model,
         body,
         orientation,
@@ -649,7 +649,7 @@ pub fn color_data(cd: &[u16]) -> Result<ColorData> {
             -3 => (0x47, Some(0x108), None),
             _ => {
                 return Err(cannot_develop(
-                    "this CR2's colour data is a revision not known here",
+                    "this CR2's color data is a revision not known here",
                 ))
             }
         },
@@ -659,7 +659,7 @@ pub fn color_data(cd: &[u16]) -> Result<ColorData> {
             11 => (0x3f, Some(0x2d8), Some(0x2dc)),
             _ => {
                 return Err(cannot_develop(
-                    "this CR2's colour data is a revision not known here",
+                    "this CR2's color data is a revision not known here",
                 ))
             }
         },
@@ -669,7 +669,7 @@ pub fn color_data(cd: &[u16]) -> Result<ColorData> {
         },
         _ => {
             return Err(cannot_develop(
-                "this CR2's colour data is a layout not known here",
+                "this CR2's color data is a layout not known here",
             ))
         }
     };
@@ -754,7 +754,7 @@ fn unslice(
 
     // The 1D Mark III's encoder starts two samples late, so every sample sits
     // two places right of where it belongs — dcraw's `raw_width == 3984`
-    // special case, which is the only way to recognise it.
+    // special case, which is the only way to recognize it.
     if raw_width == 3984 {
         raw.copy_within(2.., 0);
         let n = raw.len();
@@ -948,12 +948,12 @@ fn le32(b: &[u8]) -> u32 {
 // ── Lossless JPEG (ITU T.81, process 14) ────────────────────────────────────
 
 /// The lossless JPEG Canon wraps a CR2's sensor data in: Huffman-coded
-/// differences from a predicted neighbour, one scan, no restart markers.
+/// differences from a predicted neighbor, one scan, no restart markers.
 ///
 /// Only what a CR2 can contain is accepted — a lossless frame (SOF3) with
 /// every component sampled 1 × 1 and all of them in one interleaved scan —
 /// and everything else is an error rather than a guess. Within that, all
-/// seven predictors and the point transform are honoured, because they cost
+/// seven predictors and the point transform are honored, because they cost
 /// one `match` and the standard defines them.
 pub mod ljpeg {
     use crate::{DocError, Result};
@@ -1193,7 +1193,7 @@ pub mod ljpeg {
                     for c in comps.as_chunks::<3>().0 {
                         if c[1] != 0x11 {
                             return Err(DocError::Refused(
-                                "this CR2 is an sRAW or mRAW — its samples are subsampled colour, \
+                                "this CR2 is an sRAW or mRAW — its samples are subsampled color, \
                                  not a sensor mosaic; it cannot be developed, so the camera's own \
                                  preview is shown"
                                     .into(),
@@ -1969,7 +1969,7 @@ pub(crate) mod tests {
     pub(crate) const WHITE: u16 = 13500;
 
     /// The sensor the synthetic CR2 carries: black in the masked border,
-    /// and in the picture a photosite value that encodes its own colour
+    /// and in the picture a photosite value that encodes its own color
     /// (R 3000, G 6000, B 9000 above black) plus a small ramp.
     pub(crate) fn sensor() -> Vec<u16> {
         let mut raw = vec![BLACK; RAW_W * RAW_H];
@@ -2035,11 +2035,11 @@ pub(crate) mod tests {
         }
         let jpeg = encode(&stream, RAW_W / 2, RAW_H, 2, 14, spec.sampling);
 
-        let mut colour = vec![0u16; 1346];
-        colour[0] = 9;
-        colour[0x3f..0x43].copy_from_slice(&[2000, 1024, 1024, 1500]);
-        colour[0x2cf..0x2d3].copy_from_slice(&[BLACK - 1, BLACK, BLACK, BLACK + 1]);
-        colour[0x2d3..0x2d5].copy_from_slice(&[WHITE - 500, WHITE]);
+        let mut color = vec![0u16; 1346];
+        color[0] = 9;
+        color[0x3f..0x43].copy_from_slice(&[2000, 1024, 1024, 1500]);
+        color[0x2cf..0x2d3].copy_from_slice(&[BLACK - 1, BLACK, BLACK, BLACK + 1]);
+        color[0x2d3..0x2d5].copy_from_slice(&[WHITE - 500, WHITE]);
         let mut sensor_info = vec![0u16; 17];
         sensor_info[0] = 34;
         sensor_info[1] = RAW_W as u16;
@@ -2059,7 +2059,7 @@ pub(crate) mod tests {
             &[
                 (0x0010, 4, 1, spec.model_id.to_le_bytes().to_vec()),
                 (0x00E0, 3, 17, shorts(&sensor_info)),
-                (0x4001, 3, colour.len() as u32, shorts(&colour)),
+                (0x4001, 3, color.len() as u32, shorts(&color)),
             ],
             0,
         );
@@ -2268,7 +2268,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn every_colour_data_layout_reads_its_white_balance() {
+    fn every_color_data_layout_reads_its_white_balance() {
         // (length, revision, as-shot at, black at, white at)
         type Layout = (usize, i16, usize, Option<usize>, Option<usize>);
         let layouts: &[Layout] = &[

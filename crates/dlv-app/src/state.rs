@@ -1,5 +1,5 @@
 //! The decode pipeline: the cold start of §4.1, extended in M1 into a small
-//! library that can be asked for *any* file and that keeps the neighbours
+//! library that can be asked for *any* file and that keeps the neighbors
 //! warm, and in M2 into one that knows about time.
 //!
 //! Both cold-start workers still run before the window exists, so the
@@ -12,19 +12,19 @@
 //! - **Video and audio** do *not* decode here at all. The worker probes them
 //!   and hands back a [`TemporalInfo`]; the pixels come from the dv-playback
 //!   controller on the main thread, which owns the GPU.
-//! - **Only stills are decoded on spec.** Warming a neighbour must never spin
+//! - **Only stills are decoded on spec.** Warming a neighbor must never spin
 //!   up a decoder, an audio device or a waveform pass for a file nobody is
 //!   looking at — a folder of 4K video would have three decoders running to
 //!   show one.
 //!
-//! What a non-still neighbour gets instead is [`warm_neighbour`]'s **cheap
+//! What a non-still neighbor gets instead is [`warm_neighbor`]'s **cheap
 //! pass** (2026-08-10), because "nothing" turned out to be too strict: the
 //! keystroke onto a video was paying for a probe and the keystroke onto a PDF
 //! for a page render, and both are things a warm lane can do without opening
 //! anything that plays. A video's probe is cached as a [`Doc::Temporal`] exactly
 //! as a navigation would have cached it, and a video's yazi thumbnail and a
 //! PDF's first page are cached as **stand-ins** ([`ThumbCache`]) — small
-//! pictures the app draws in the neighbour slot during a swipe and crossfades
+//! pictures the app draws in the neighbor slot during a swipe and crossfades
 //! out of when the real thing lands. The pass is made once per file per visit;
 //! the `Deferred` that ends it is the record ([`warm_admits`]).
 //!
@@ -138,7 +138,7 @@ pub enum Doc {
     /// Video or audio: probed here, played by the controller.
     Temporal(TemporalInfo),
     /// A 3D model (§6 M11) or a sliced print (§6 M14): parsed on the decode
-    /// worker into an indexed mesh or a list of extrusions, in millimetres,
+    /// worker into an indexed mesh or a list of extrusions, in millimeters,
     /// and drawn by `mesh.rs`. Shared rather than copied — the export renders
     /// from the same buffers the screen does.
     Model(Arc<dlv_doc::Scene>),
@@ -191,7 +191,7 @@ pub enum Msg {
     ///
     /// Shared rather than owned: [`Library::poll`] keeps a copy in
     /// [`ThumbCache`] on the way past, so the same pixels serve the crossfade
-    /// now and the neighbour slot on the next swipe.
+    /// now and the neighbor slot on the next swipe.
     Placeholder(PathBuf, Arc<Frame>),
     /// T3: the real thing.
     Loaded(PathBuf, Doc),
@@ -231,7 +231,7 @@ pub enum Msg {
     Trashed(PathBuf, Result<Option<String>, String>),
     /// `gio trash --restore` finished, for the file it was asked about.
     Untrashed(PathBuf, Result<(), String>),
-    /// Classified during a *preload*, given [`warm_neighbour`]'s cheap pass, and
+    /// Classified during a *preload*, given [`warm_neighbor`]'s cheap pass, and
     /// deliberately **not decoded**: temporal media and vector documents are too
     /// heavy to open speculatively.
     ///
@@ -254,14 +254,14 @@ pub struct Developed {
     pub ready: Option<egui::ColorImage>,
 }
 
-/// How many decoded neighbours to hold on to. Three is the current file plus
+/// How many decoded neighbors to hold on to. Three is the current file plus
 /// one on each side — exactly what the preload fills, so nothing is ever
 /// evicted just to be fetched again by the next arrow key.
 const CACHE_CAPACITY: usize = 3;
 
 /// How many stand-ins to hold. Four: the file on screen and the two either
 /// side, plus one spare so the entry for the file just *left* outlives the
-/// keep-set recomputed the moment it stops being a neighbour.
+/// keep-set recomputed the moment it stops being a neighbor.
 ///
 /// They are small on purpose — a yazi thumbnail is a few hundred kilobytes and
 /// a page warmed at [`DEFAULT_FIT`] is about two megabytes — which is the whole
@@ -290,11 +290,11 @@ const SAFE_MAX_SIDE: u32 = 8192;
 /// the warm-up cannot be the reason the first picture is late.
 const WARM_DELAY: Duration = Duration::from_millis(500);
 
-/// The decode queues: the file being *looked at*, and the neighbours being
+/// The decode queues: the file being *looked at*, and the neighbors being
 /// warmed on spec.
 ///
 /// Two deques rather than one channel, because a channel's only priority is
-/// arrival order and arrival order is exactly wrong here. The neighbours of the
+/// arrival order and arrival order is exactly wrong here. The neighbors of the
 /// *previous* file are queued a whole keystroke before the next `→`, so a
 /// single queue hands a worker a speculative warm while the file the user is
 /// looking at waits behind it. A worker always drains `urgent` first.
@@ -306,7 +306,7 @@ const WARM_DELAY: Duration = Duration::from_millis(500);
 struct Queues {
     /// Files someone is looking at. Drained first, always.
     urgent: VecDeque<PathBuf>,
-    /// Neighbours, warmed in case navigation lands on them.
+    /// Neighbors, warmed in case navigation lands on them.
     warm: VecDeque<PathBuf>,
     /// The library is gone; the workers may stop parking and exit.
     closed: bool,
@@ -335,7 +335,7 @@ impl Decode {
         self.ready.notify_one();
     }
 
-    /// A warm neighbour someone has just navigated to: it changes lanes rather
+    /// A warm neighbor someone has just navigated to: it changes lanes rather
     /// than waiting behind the rest of the warms. `true` when it was still
     /// queued — `false` means a worker already has it, and a running job cannot
     /// be preempted.
@@ -400,7 +400,7 @@ impl Decode {
 /// that has moved is a miss, which costs one plain frame.
 ///
 /// Eviction is by age past [`THUMB_CAPACITY`], and [`Library::prune`] retains
-/// the same `{0, ±1}` keep-set the neighbour textures use, so in practice the
+/// the same `{0, ±1}` keep-set the neighbor textures use, so in practice the
 /// cap is a ceiling and not a policy.
 #[derive(Default)]
 struct ThumbCache {
@@ -435,7 +435,7 @@ impl ThumbCache {
 ///
 /// - `warmed` — a pass has already been made for this path (`Library::deferred`,
 ///   which only a real request clears). Once is the whole budget: a folder of
-///   video would otherwise re-probe both neighbours on every arrow key.
+///   video would otherwise re-probe both neighbors on every arrow key.
 /// - `cached` — what the library already holds for it.
 /// - `stand_in` — whether a stand-in for it is already held.
 fn warm_admits(warmed: bool, cached: Option<&Doc>, stand_in: bool) -> bool {
@@ -444,7 +444,7 @@ fn warm_admits(warmed: bool, cached: Option<&Doc>, stand_in: bool) -> bool {
     }
     match cached {
         // Nothing here yet: the ordinary warm — a still decodes in full,
-        // anything else gets [`warm_neighbour`]'s cheap pass.
+        // anything else gets [`warm_neighbor`]'s cheap pass.
         None => true,
         // A **heavy** doc holds no pixels on this side at all, so a warm pass
         // still has a stand-in to fetch for it. That is what makes arrowing back
@@ -622,11 +622,11 @@ impl Library {
 
     /// Warm `path` in case navigation lands on it.
     ///
-    /// A still is decoded in full. Everything else gets [`warm_neighbour`]'s
+    /// A still is decoded in full. Everything else gets [`warm_neighbor`]'s
     /// cheap pass instead — and gets it **once**: `deferred` doubles as the
     /// record that the pass has been made, and only a real [`Library::request`]
     /// clears it. Without that a folder of video would re-probe both
-    /// neighbours on every arrow key.
+    /// neighbors on every arrow key.
     pub fn preload(&mut self, path: &Path) {
         let admit = warm_admits(
             self.deferred.contains_key(path),
@@ -809,7 +809,7 @@ impl Library {
                     out.push(Msg::Failed(path, e));
                 }
                 // Filed on the way past: the app wants it *now* if it is the
-                // file on screen, and the neighbour slot wants it later either
+                // file on screen, and the neighbor slot wants it later either
                 // way.
                 Msg::Placeholder(path, frame) => {
                     self.thumbs.put(path.clone(), frame.clone());
@@ -939,7 +939,7 @@ fn spawn_developer(decode: Arc<Decode>, tx: Sender<Msg>, waker: Arc<OnceLock<Wak
             let developed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let raw = match dlv_doc::rawdev::decode_cancellable(path, superseded) {
                     Ok(raw) => raw,
-                    Err(dlv_doc::DocError::Cancelled) => return None,
+                    Err(dlv_doc::DocError::Canceled) => return None,
                     Err(e) => return Some(Err(e.to_string())),
                 };
                 let rgba = dlv_doc::rawdev::develop_neutral(&raw);
@@ -1036,7 +1036,7 @@ fn yazi_thumb(path: &Path) -> Option<Frame> {
     })
 }
 
-/// **The warm lane's stand-in pass** — what a neighbour that is not a still is
+/// **The warm lane's stand-in pass** — what a neighbor that is not a still is
 /// worth doing speculatively.
 ///
 /// The preload policy's rule has not changed: no decoder, no player, no audio
@@ -1059,7 +1059,7 @@ fn yazi_thumb(path: &Path) -> Option<Frame> {
 ///
 /// Every one of these is best-effort and silent on failure: a warm that comes
 /// back with nothing costs the keystroke exactly what it costs today.
-fn warm_neighbour(path: &Path, kind: DocKind, tx: &Sender<Msg>, waker: &Arc<OnceLock<Waker>>) {
+fn warm_neighbor(path: &Path, kind: DocKind, tx: &Sender<Msg>, waker: &Arc<OnceLock<Waker>>) {
     match kind {
         DocKind::Video => {
             if let Some(frame) = yazi_thumb(path) {
@@ -1137,7 +1137,7 @@ fn warm_first_page(path: &Path, kind: DocKind) -> Option<Frame> {
 /// first, the speculative warms after. The reasoning that used to live here
 /// ("the app requests before it preloads, so a queue is already a priority
 /// queue") was true of the *order things are asked in* and false of the order
-/// they come out: the neighbours of file N are queued before the request for
+/// they come out: the neighbors of file N are queued before the request for
 /// file N+1 exists.
 fn spawn_worker(
     decode: Arc<Decode>,
@@ -1161,7 +1161,7 @@ fn spawn_worker(
             // Everything else gets the cheap pass and then says so — the
             // `Deferred` is what stops the next arrow key warming it again.
             if preload && !matches!(kind, DocKind::Still) {
-                warm_neighbour(&path, kind, &tx, &waker);
+                warm_neighbor(&path, kind, &tx, &waker);
                 let _ = tx.send(Msg::Deferred(path, kind));
                 wake(&waker);
                 continue;
@@ -1438,7 +1438,7 @@ fn prepare_texture(f: &Frame, max_side: Option<u32>) -> Option<egui::ColorImage>
 /// Filtered downscale to fit `max` on the long side. `None` means it already
 /// fits — the overwhelmingly common case, and no copy.
 ///
-/// Catmull-Rom rather than the M0 nearest-neighbour stand-in: this path only
+/// Catmull-Rom rather than the M0 nearest-neighbor stand-in: this path only
 /// runs on images larger than the GPU's maximum texture side, which means the
 /// shrink is severe, which is precisely where point sampling aliases into
 /// glitter. It costs tens of milliseconds on an image that big — which is why
@@ -1826,15 +1826,15 @@ mod tests {
         PathBuf::from(name)
     }
 
-    /// **The guarantee the pool exists for.** A warm neighbour queued a whole
+    /// **The guarantee the pool exists for.** A warm neighbor queued a whole
     /// keystroke ago must never be handed out ahead of the file someone is
     /// looking at — which is exactly what the single arrival-ordered channel
     /// this replaced did.
     #[test]
     fn a_queued_warm_is_never_taken_before_a_queued_request() {
         let decode = Decode::default();
-        // The order the app actually asks in: last file's neighbours, then this
-        // file's request, then this file's neighbours.
+        // The order the app actually asks in: last file's neighbors, then this
+        // file's request, then this file's neighbors.
         decode.push(p("prev.png"), true);
         decode.push(p("next.png"), true);
         decode.push(p("current.png"), false);
@@ -2069,7 +2069,7 @@ mod tests {
         thumbs.put(rewritten.clone(), thumb_frame(8, 8));
         assert!(thumbs.get(rewritten).is_some());
 
-        // The keep-set discipline the neighbour textures use.
+        // The keep-set discipline the neighbor textures use.
         thumbs.retain(&[paths[2].clone()]);
         assert!(thumbs.get(&paths[2]).is_some());
         assert!(thumbs.get(rewritten).is_none(), "not in the keep-set");
@@ -2077,7 +2077,7 @@ mod tests {
 
     /// A stand-in arriving on the channel is **filed on the way past**: the app
     /// is still told about it (it may be the file on screen, mid-crossfade), and
-    /// a copy stays behind for the neighbour slot to draw on the next swipe.
+    /// a copy stays behind for the neighbor slot to draw on the next swipe.
     #[test]
     fn a_stand_in_is_both_delivered_and_kept() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2093,14 +2093,14 @@ mod tests {
         assert_eq!(
             lib.thumb(&path).map(|f| (f.width, f.height)),
             Some((160, 90)),
-            "and kept for the neighbour slot"
+            "and kept for the neighbor slot"
         );
         // A file whose bytes changed under us is forgotten outright.
         lib.forget(&path);
         assert!(lib.thumb(&path).is_none());
     }
 
-    /// **The warm lane's one pass per visit.** A neighbour that is not a still
+    /// **The warm lane's one pass per visit.** A neighbor that is not a still
     /// is warmed once and then left alone: the `Deferred` that ends the pass is
     /// what stops the next arrow key re-probing it, and a real request — someone
     /// looking at it — is the only thing that opens the question again.
@@ -2109,7 +2109,7 @@ mod tests {
     /// arrowing back to the video you just left is cheap: the probe is cached but
     /// no pixels are, so one more warm pass has a stand-in to fetch.
     #[test]
-    fn a_warmed_neighbour_is_warmed_once_and_re_warmed_only_for_its_stand_in() {
+    fn a_warmed_neighbor_is_warmed_once_and_re_warmed_only_for_its_stand_in() {
         let still = Doc::Still(Arc::new(opaque_frame(4, 4)));
         let clip = Doc::Temporal(probed(1920, 1080));
 
@@ -2204,7 +2204,7 @@ mod tests {
         }
         lib.prune(&files[..3]);
         for f in &files[..3] {
-            assert!(lib.thumb(f).is_some(), "{} is a neighbour", f.display());
+            assert!(lib.thumb(f).is_some(), "{} is a neighbor", f.display());
         }
         assert!(lib.thumb(&files[3]).is_none(), "two away is gone");
     }

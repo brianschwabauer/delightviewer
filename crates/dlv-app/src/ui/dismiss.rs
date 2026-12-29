@@ -16,7 +16,7 @@ use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Shape, Stroke};
 
 use super::{ACCENT, MARGIN};
 
-/// Badge radius, and how far its centre sits from the window edge.
+/// Badge radius, and how far its center sits from the window edge.
 const RADIUS: f32 = 21.0;
 const INSET: f32 = 30.0;
 /// The badge is fully faded in after this much drop — a few pixels, so it is
@@ -39,7 +39,7 @@ pub fn draw(painter: &Painter, area: Rect, drop: f32, threshold: f32) {
     // The badge goes to the edge the drag is heading for: the item moves out
     // that way, so that is where "and then it is gone" belongs.
     let down = drop > 0.0;
-    let centre = Pos2::new(
+    let center = Pos2::new(
         area.center().x,
         if down {
             area.bottom() - MARGIN - INSET
@@ -52,10 +52,10 @@ pub fn draw(painter: &Painter, area: Rect, drop: f32, threshold: f32) {
     };
 
     // The disc. Dark and quiet on the way there; the accent once it is armed,
-    // so "past the point of no return" is a colour change you cannot miss even
+    // so "past the point of no return" is a color change you cannot miss even
     // out of the corner of your eye.
     painter.circle_filled(
-        centre,
+        center,
         RADIUS,
         if past {
             a(ACCENT, 0.92)
@@ -66,13 +66,13 @@ pub fn draw(painter: &Painter, area: Rect, drop: f32, threshold: f32) {
     // The ring is the progress bar: it closes as the drag approaches the
     // commit distance, and a closed ring is what "armed" looks like.
     painter.circle_stroke(
-        centre,
+        center,
         RADIUS,
         Stroke::new(1.5, a(Color32::WHITE, if past { 0.0 } else { 0.16 })),
     );
     if !past {
         painter.add(Shape::line(
-            arc(centre, RADIUS, progress, down),
+            arc(center, RADIUS, progress, down),
             Stroke::new(2.0, a(Color32::WHITE, 0.85)),
         ));
     }
@@ -89,8 +89,8 @@ pub fn draw(painter: &Painter, area: Rect, drop: f32, threshold: f32) {
         for (dx, dy) in [(1.0, 1.0), (1.0, -1.0)] {
             painter.line_segment(
                 [
-                    Pos2::new(centre.x - r * dx, centre.y - r * dy),
-                    Pos2::new(centre.x + r * dx, centre.y + r * dy),
+                    Pos2::new(center.x - r * dx, center.y - r * dy),
+                    Pos2::new(center.x + r * dx, center.y + r * dy),
                 ],
                 Stroke::new(2.2, ink),
             );
@@ -103,8 +103,8 @@ pub fn draw(painter: &Painter, area: Rect, drop: f32, threshold: f32) {
         for arm in [-1.0f32, 1.0] {
             painter.line_segment(
                 [
-                    Pos2::new(centre.x + arm * w, centre.y - sy * h),
-                    Pos2::new(centre.x, centre.y + sy * h),
+                    Pos2::new(center.x + arm * w, center.y - sy * h),
+                    Pos2::new(center.x, center.y + sy * h),
                 ],
                 Stroke::new(2.2, ink),
             );
@@ -115,12 +115,12 @@ pub fn draw(painter: &Painter, area: Rect, drop: f32, threshold: f32) {
     // window, and phrased as the next thing to do rather than as a state.
     let (at, anchor) = if down {
         (
-            Pos2::new(centre.x, centre.y - RADIUS - 8.0),
+            Pos2::new(center.x, center.y - RADIUS - 8.0),
             Align2::CENTER_BOTTOM,
         )
     } else {
         (
-            Pos2::new(centre.x, centre.y + RADIUS + 8.0),
+            Pos2::new(center.x, center.y + RADIUS + 8.0),
             Align2::CENTER_TOP,
         )
     };
@@ -143,8 +143,8 @@ pub fn draw(painter: &Painter, area: Rect, drop: f32, threshold: f32) {
 
 /// The progress arc, starting at the badge's leading edge — the top for a
 /// downward drag, the bottom for an upward one — and sweeping clockwise, so it
-/// closes in the direction the item is travelling.
-fn arc(centre: Pos2, radius: f32, progress: f32, down: bool) -> Vec<Pos2> {
+/// closes in the direction the item is traveling.
+fn arc(center: Pos2, radius: f32, progress: f32, down: bool) -> Vec<Pos2> {
     let start = if down {
         -std::f32::consts::FRAC_PI_2
     } else {
@@ -155,7 +155,7 @@ fn arc(centre: Pos2, radius: f32, progress: f32, down: bool) -> Vec<Pos2> {
     (0..=steps)
         .map(|i| {
             let t = start + sweep * i as f32 / steps as f32;
-            Pos2::new(centre.x + radius * t.cos(), centre.y + radius * t.sin())
+            Pos2::new(center.x + radius * t.cos(), center.y + radius * t.sin())
         })
         .collect()
 }

@@ -8,8 +8,8 @@
 //! which is Esc as a thing to click. The keys are not written on the card:
 //! the button and the ✕ say what there is to do. Rows that would do nothing are
 //! not drawn: no Pages row for a picture or a one-page PDF, no Scale row for
-//! anything that is not a PDF (a picture always fits the page), no Colour row
-//! on a printer that only has grey, no Duplex row on one that cannot turn the
+//! anything that is not a PDF (a picture always fits the page), no Color row
+//! on a printer that only has gray, no Duplex row on one that cannot turn the
 //! paper over.
 //!
 //! **One line per row**, the label beside its control rather than above it.
@@ -92,7 +92,7 @@ pub enum Stop {
     Paper,
     Orientation,
     Scale,
-    Colour,
+    Color,
     Duplex,
     Quality,
     Print,
@@ -107,7 +107,7 @@ impl Stop {
             Stop::Paper => "Paper",
             Stop::Orientation => "Orientation",
             Stop::Scale => "Scale",
-            Stop::Colour => "Colour",
+            Stop::Color => "Color",
             Stop::Duplex => "Duplex",
             Stop::Quality => "Quality",
             Stop::Print => "Print",
@@ -223,7 +223,7 @@ pub struct PrintDialog {
     /// Fit the page to the paper (a PDF's Scale row; off, actual size, to
     /// start with). Pictures always fit.
     pub fit: bool,
-    colour: bool,
+    color: bool,
     duplex: usize,
     quality: usize,
     tx: Sender<Answer>,
@@ -275,7 +275,7 @@ impl PrintDialog {
             // already, and fitting it shrinks every page a little for the
             // printer's margins.
             fit: false,
-            colour: true,
+            color: true,
             duplex: 0,
             quality: 0,
             tx,
@@ -377,24 +377,24 @@ impl PrintDialog {
         self.values("cupsPrintQuality")
     }
 
-    /// The `ColorModel` values for grey and for colour — `None` unless the
+    /// The `ColorModel` values for gray and for color — `None` unless the
     /// printer has both, because one of them alone is not a choice.
     ///
-    /// Grey is `Gray` where the driver has it, else whichever value says grey
-    /// in its name. Colour is the driver's default when that is not grey, else
+    /// Gray is `Gray` where the driver has it, else whichever value says gray
+    /// in its name. Color is the driver's default when that is not gray, else
     /// the first value that is not.
-    fn colour_values(&self) -> Option<(String, String)> {
+    fn color_values(&self) -> Option<(String, String)> {
         let o = self.option("ColorModel")?;
-        let grey = o
+        let gray = o
             .values
             .iter()
             .find(|v| *v == "Gray")
-            .or_else(|| o.values.iter().find(|v| is_grey(v)))?;
-        let colour = o
+            .or_else(|| o.values.iter().find(|v| is_gray(v)))?;
+        let color = o
             .default_value()
-            .filter(|v| !is_grey(v))
-            .or_else(|| o.values.iter().find(|v| !is_grey(v)).map(String::as_str))?;
-        Some((grey.clone(), colour.to_string()))
+            .filter(|v| !is_gray(v))
+            .or_else(|| o.values.iter().find(|v| !is_gray(v)).map(String::as_str))?;
+        Some((gray.clone(), color.to_string()))
     }
 
     /// The duplex segments this printer can actually do, as `(value, label)`.
@@ -409,7 +409,7 @@ impl PrintDialog {
             .collect()
     }
 
-    /// Paper, colour, duplex and quality back to what *this* printer's driver
+    /// Paper, color, duplex and quality back to what *this* printer's driver
     /// starred. Run when its options land and when the printer row moves to
     /// it: a paper size picked for one printer is an index into another
     /// printer's list.
@@ -419,10 +419,10 @@ impl PrintDialog {
             .option("cupsPrintQuality")
             .map(|o| o.default)
             .unwrap_or(0);
-        self.colour = self
+        self.color = self
             .option("ColorModel")
             .and_then(PrinterOption::default_value)
-            .is_none_or(|v| !is_grey(v));
+            .is_none_or(|v| !is_gray(v));
         let starred = self
             .option("Duplex")
             .and_then(PrinterOption::default_value)
@@ -451,8 +451,8 @@ impl PrintDialog {
         if self.pdf.is_some() {
             out.push(Stop::Scale);
         }
-        if self.colour_values().is_some() {
-            out.push(Stop::Colour);
+        if self.color_values().is_some() {
+            out.push(Stop::Color);
         }
         if self.duplex_choices().len() > 1 {
             out.push(Stop::Duplex);
@@ -514,7 +514,7 @@ impl PrintDialog {
                 self.orientation = ORIENTATIONS[wrap(at, ORIENTATIONS.len())];
             }
             Stop::Scale => self.fit = !self.fit,
-            Stop::Colour => self.colour = !self.colour,
+            Stop::Color => self.color = !self.color,
             Stop::Duplex => self.duplex = wrap(self.duplex, self.duplex_choices().len()),
             Stop::Quality => self.quality = wrap(self.quality, self.quality_values().len()),
             Stop::Print => {}
@@ -591,7 +591,7 @@ impl PrintDialog {
                 self.orientation = ORIENTATIONS[i.min(ORIENTATIONS.len() - 1)]
             }
             Target::Seg(Stop::Scale, i) => self.fit = i == 0,
-            Target::Seg(Stop::Colour, i) => self.colour = i == 0,
+            Target::Seg(Stop::Color, i) => self.color = i == 0,
             Target::Seg(Stop::Duplex, i) => self.duplex = i,
             Target::Seg(Stop::Quality, i) => self.quality = i,
             Target::Seg(..) | Target::Print | Target::Close => {}
@@ -606,7 +606,7 @@ impl PrintDialog {
             Stop::Pages => owned(&["All", "This page", "Range"]),
             Stop::Orientation => owned(&["Auto", "Portrait", "Landscape"]),
             Stop::Scale => owned(&["Fit page", "Actual size"]),
-            Stop::Colour => owned(&["Colour", "Greyscale"]),
+            Stop::Color => owned(&["Color", "Grayscale"]),
             Stop::Duplex => self
                 .duplex_choices()
                 .iter()
@@ -625,7 +625,7 @@ impl PrintDialog {
                 .position(|o| *o == self.orientation)
                 .unwrap_or(0),
             Stop::Scale => usize::from(!self.fit),
-            Stop::Colour => usize::from(!self.colour),
+            Stop::Color => usize::from(!self.color),
             Stop::Duplex => self.duplex,
             Stop::Quality => self.quality,
             _ => 0,
@@ -667,7 +667,7 @@ impl PrintDialog {
         self.current_options().is_some() && self.error().is_none()
     }
 
-    /// The line between the rows and the button, and its colour: what is
+    /// The line between the rows and the button, and its color: what is
     /// wrong with the card, else what it is still waiting for — and nothing
     /// once it is ready. A printer whose settings could not be read is said
     /// here rather than left to look like one with nothing to choose.
@@ -687,16 +687,16 @@ impl PrintDialog {
         }
     }
 
-    /// Whether a PDF's pages should be drawn in grey: greyscale was chosen,
-    /// or the printer's colour modes are all grey ones. A printer whose
-    /// options could not be read is drawn for in colour, which every printer
+    /// Whether a PDF's pages should be drawn in gray: grayscale was chosen,
+    /// or the printer's color modes are all gray ones. A printer whose
+    /// options could not be read is drawn for in color, which every printer
     /// can print.
-    fn grey(&self) -> bool {
-        if self.colour_values().is_some() {
-            return !self.colour;
+    fn gray(&self) -> bool {
+        if self.color_values().is_some() {
+            return !self.color;
         }
         self.option("ColorModel")
-            .is_some_and(|o| !o.values.is_empty() && o.values.iter().all(|v| is_grey(v)))
+            .is_some_and(|o| !o.values.is_empty() && o.values.iter().all(|v| is_gray(v)))
     }
 
     /// The `lp` call the card describes, once it is [`ready`](Self::ready).
@@ -725,9 +725,9 @@ impl PrintDialog {
             orientation: self.orientation,
             fit_to_page: self.pdf.is_none() || self.fit,
             color_model: self
-                .colour_values()
-                .map(|(grey, colour)| if self.colour { colour } else { grey }),
-            grey: self.grey(),
+                .color_values()
+                .map(|(gray, color)| if self.color { color } else { gray }),
+            gray: self.gray(),
             duplex: (duplex.len() > 1)
                 .then(|| duplex.get(self.duplex).map(|(v, _)| v.to_string()))
                 .flatten(),
@@ -744,7 +744,7 @@ fn starting_printer(list: &[Printer]) -> Option<&Printer> {
     list.iter().find(|p| p.is_default).or(list.first())
 }
 
-fn is_grey(value: &str) -> bool {
+fn is_gray(value: &str) -> bool {
     let v = value.to_ascii_lowercase();
     v.contains("gray") || v.contains("grey")
 }
@@ -861,7 +861,7 @@ pub fn hit(area: Rect, d: &PrintDialog, pos: egui::Pos2) -> Option<Target> {
         return Some(Target::Close);
     }
     if l.button.is_some_and(|b| b.contains(pos)) {
-        // A greyed button is no target: no pointing hand and no hover for a
+        // A grayed button is no target: no pointing hand and no hover for a
         // click that would do nothing, as Enter would do nothing.
         return d.ready().then_some(Target::Print);
     }
@@ -963,13 +963,13 @@ pub fn draw(
             }
         }
         draw_field(ui, painter, &l, d, hovers);
-        if let Some((note, colour)) = d.footnote() {
+        if let Some((note, color)) = d.footnote() {
             painter.text(
                 l.note,
                 Align2::LEFT_TOP,
                 elide(painter, &note, 11.0, WIDTH - PAD * 2.0),
                 FontId::proportional(11.0),
-                colour,
+                color,
             );
         }
         if let Some(button) = l.button {
@@ -989,7 +989,7 @@ pub fn draw(
 
 /// The card before there are rows: still looking, or nothing to look at.
 fn draw_message(painter: &Painter, l: &Layout, d: &PrintDialog) {
-    let (message, colour) = match &d.printers {
+    let (message, color) = match &d.printers {
         None => ("Looking for printers…".to_string(), TEXT_DIM),
         Some(Ok(_)) => ("No printers are set up".to_string(), DANGER),
         Some(Err(e)) => (e.clone(), DANGER),
@@ -999,12 +999,12 @@ fn draw_message(painter: &Painter, l: &Layout, d: &PrintDialog) {
         Align2::LEFT_TOP,
         elide(painter, &message, FONT_SIZE + 1.0, WIDTH - PAD * 2.0),
         FontId::proportional(FONT_SIZE + 1.0),
-        colour,
+        color,
     );
 }
 
 /// The ✕: the signature card's, drawn rather than typed so it sits on its
-/// box's centre whatever the font's `×` looks like.
+/// box's center whatever the font's `×` looks like.
 fn draw_close(painter: &Painter, r: Rect, hovers: &Hovers) {
     let key = Hit::ExportRow(hover_id(Target::Close));
     let (hover, press) = (hovers.hover(key), hovers.press(key));
@@ -1115,7 +1115,7 @@ fn draw_cycler(
             );
         }
         hovers.ripple(painter, key, r, 5);
-        // A chevron drawn rather than typed, so it sits on the centre line
+        // A chevron drawn rather than typed, so it sits on the center line
         // whatever the font thinks a `‹` is.
         let c = r.center();
         let (dx, dy) = (3.0 * delta as f32, 4.5);
@@ -1167,7 +1167,7 @@ fn draw_cycler(
 }
 
 /// A segmented picker — Save-as's, trimmed to what this card uses: one
-/// outline round the group, a filled selection, a hairline between neighbours.
+/// outline round the group, a filled selection, a hairline between neighbors.
 fn draw_seg(
     painter: &Painter,
     strip: Rect,
@@ -1224,7 +1224,7 @@ fn draw_seg(
     );
 }
 
-/// Enter's job, as a thing you can click. Greyed while Enter would do
+/// Enter's job, as a thing you can click. Grayed while Enter would do
 /// nothing, so the button and the key never disagree.
 fn draw_button(painter: &Painter, rect: Rect, d: &PrintDialog, hovers: &Hovers) {
     let ready = d.ready();
@@ -1248,7 +1248,7 @@ fn draw_button(painter: &Painter, rect: Rect, d: &PrintDialog, hovers: &Hovers) 
     painter.rect_filled(r, CornerRadius::same(BTN_ROUNDING), fill);
     hovers.ripple(painter, key, r, BTN_ROUNDING);
     if d.focus == Stop::Print {
-        // Outside the fill: a focus line inside a solid block of colour is a
+        // Outside the fill: a focus line inside a solid block of color is a
         // focus line nobody can see.
         painter.rect_stroke(
             r.expand(2.5),
@@ -1311,7 +1311,7 @@ mod tests {
             paper: 0,
             orientation: Orientation::Auto,
             fit: false,
-            colour: true,
+            color: true,
             duplex: 0,
             quality: 0,
             tx,
@@ -1362,8 +1362,8 @@ Duplex/Duplex: *None DuplexNoTumble DuplexTumble\n",
         assert!(d.request().is_none());
     }
 
-    /// The brother: a grey-only laser with a duplexer and three qualities. A
-    /// three-page PDF gets every row but Colour.
+    /// The brother: a gray-only laser with a duplexer and three qualities. A
+    /// three-page PDF gets every row but Color.
     #[test]
     fn a_pdf_on_the_brother_has_the_rows_it_needs_and_no_others() {
         let mut d = card(Some((3, 1)));
@@ -1408,10 +1408,10 @@ Duplex/Duplex: *None DuplexNoTumble DuplexTumble\n",
         assert_eq!(req.orientation, Orientation::Auto);
         // Actual size: a PDF is laid out for its paper already.
         assert!(!req.fit_to_page);
-        // Grey is the only mode, so nothing is said about it — and the pages
-        // are drawn grey, which is all it can print.
+        // Gray is the only mode, so nothing is said about it — and the pages
+        // are drawn gray, which is all it can print.
         assert_eq!(req.color_model, None);
-        assert!(req.grey);
+        assert!(req.gray);
         assert_eq!(req.duplex.as_deref(), Some("None"));
         assert_eq!(req.quality.as_deref(), Some("Normal"));
         assert_eq!(req.title, "doc.pdf");
@@ -1483,25 +1483,25 @@ Duplex/Duplex: *None DuplexNoTumble DuplexTumble\n",
         assert_eq!(d.focus, Stop::Printer);
     }
 
-    /// A colour printer: the row appears, defaults to the driver's colour
-    /// mode, and greyscale sends `Gray`.
+    /// A color printer: the row appears, defaults to the driver's color
+    /// mode, and grayscale sends `Gray`.
     #[test]
-    fn a_colour_printer_offers_colour_and_greyscale() {
+    fn a_color_printer_offers_color_and_grayscale() {
         let mut d = card(None);
         let options = cups::parse_lpoptions("ColorModel/Output Mode: Gray *RGB\n");
         answer(&mut d, brother(), options);
-        assert!(d.stops().contains(&Stop::Colour));
+        assert!(d.stops().contains(&Stop::Color));
         assert_eq!(
             d.request().and_then(|r| r.color_model).as_deref(),
             Some("RGB")
         );
-        assert_eq!(d.request().map(|r| r.grey), Some(false));
-        d.press(Target::Seg(Stop::Colour, 1));
+        assert_eq!(d.request().map(|r| r.gray), Some(false));
+        d.press(Target::Seg(Stop::Color, 1));
         assert_eq!(
             d.request().and_then(|r| r.color_model).as_deref(),
             Some("Gray")
         );
-        assert_eq!(d.request().map(|r| r.grey), Some(true));
+        assert_eq!(d.request().map(|r| r.gray), Some(true));
     }
 
     /// A second printer's options are its own: switching resets the
@@ -1572,7 +1572,7 @@ Duplex/Duplex: *None DuplexNoTumble DuplexTumble\n",
                 TEXT_DIM
             ))
         );
-        assert!(!req.grey, "an unread printer is drawn for in colour");
+        assert!(!req.gray, "an unread printer is drawn for in color");
         d.step_value(1);
         assert_eq!(d.printer_name(), Some("brother"));
         assert_eq!(d.footnote(), None);
@@ -1582,7 +1582,7 @@ Duplex/Duplex: *None DuplexNoTumble DuplexTumble\n",
         assert_eq!(d.footnote().map(|(_, c)| c), Some(DANGER));
     }
 
-    /// A greyed button is not a target, so it neither lights nor shows the
+    /// A grayed button is not a target, so it neither lights nor shows the
     /// pointing hand; a ready one is.
     #[test]
     fn the_button_is_a_target_only_when_it_would_print() {
@@ -1610,7 +1610,7 @@ Duplex/Duplex: *None DuplexNoTumble DuplexTumble\n",
             Stop::Paper,
             Stop::Orientation,
             Stop::Scale,
-            Stop::Colour,
+            Stop::Color,
             Stop::Duplex,
             Stop::Quality,
         ] {

@@ -11,7 +11,7 @@ use std::time::SystemTime;
 
 use crate::classify::{sniff, DocKind, Family};
 
-/// One labelled row of the info panel.
+/// One labeled row of the info panel.
 pub type Row = (String, String);
 
 /// The mark on a **modification** time, when a file's two stamps differ: a
@@ -84,7 +84,7 @@ pub struct Meta {
     /// is the only place that has the parsed mesh.
     ///
     /// It rides beside `dimensions` rather than inside it because a model's
-    /// size is **three** numbers in millimetres and every other file's is two
+    /// size is **three** numbers in millimeters and every other file's is two
     /// in pixels, and a field that meant either would be a field nothing could
     /// format without asking what it was first.
     pub model: Option<ModelFacts>,
@@ -117,7 +117,7 @@ pub struct ModelFacts {
     pub pla_grams: Option<f64>,
     /// Grams of PETG, the other filament anyone prints in.
     pub petg_grams: Option<f64>,
-    /// Did the file *say* what unit it was in (3MF), or is millimetre the
+    /// Did the file *say* what unit it was in (3MF), or is millimeter the
     /// printing convention standing in for silence (STL/OBJ/PLY)?
     pub unit_assumed: bool,
 }
@@ -643,10 +643,10 @@ fn format_base(path: &Path, head: &[u8], family: Family) -> String {
         // Not "3D model": a toolpath is a print rather than a shape, and the
         // word every slicer, printer and forum post uses for it is G-code.
         Family::Gcode => "G-code",
-        // A font is named by the flavour its own first four bytes declare
+        // A font is named by the flavor its own first four bytes declare
         // (§6 M13) — "OpenType" is what the file *is*, where the extension is
         // only what somebody called it.
-        Family::Font => return crate::vector::font::flavour(head).to_string(),
+        Family::Font => return crate::vector::font::flavor(head).to_string(),
         Family::Unknown => "",
     };
     base.to_string()
@@ -691,7 +691,7 @@ pub fn sniff_path(path: &Path) -> Family {
 }
 
 /// The leading bytes of a file, for the sniffers that want to look twice —
-/// [`sniff_path`] to decide the family, and the font flavour to decide which
+/// [`sniff_path`] to decide the family, and the font flavor to decide which
 /// of the three spellings it is (§6 M13).
 ///
 /// **It is `classify`'s own head, and that is the whole of the fix.** This used
@@ -987,7 +987,7 @@ mod tests {
     /// M10's formats name themselves in the panel, and a RAW's dimension row
     /// says what the number is a number *of*.
     #[test]
-    fn the_m10_formats_are_named_and_a_raws_size_is_labelled() {
+    fn the_m10_formats_are_named_and_a_raws_size_is_labeled() {
         let dir = tempfile::tempdir().expect("tempdir");
         for (name, bytes, want) in [
             ("a.jxl", vec![0xff, 0x0a, 0x00, 0x00], "JPEG XL"),
@@ -1038,7 +1038,7 @@ mod tests {
     /// §6 M11: the mesh facts, in the words the bar and the panel print them
     /// in — and the silence where there is no volume to quote.
     #[test]
-    fn a_models_facts_read_as_millimetres_and_grams() {
+    fn a_models_facts_read_as_millimeters_and_grams() {
         let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
         let cube = dir.join("y-cube-20mm.stl");
         let mesh = crate::model::load(&cube).expect("stl");

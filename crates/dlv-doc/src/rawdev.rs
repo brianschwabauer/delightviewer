@@ -1,4 +1,4 @@
-//! Developing a camera RAW: the demosaic, the colour matrix, and the
+//! Developing a camera RAW: the demosaic, the color matrix, and the
 //! per-pixel front end that takes a sensor value to display-referred linear
 //! light.
 //!
@@ -28,9 +28,9 @@
 //! — every output pixel is a fixed weighted sum, which is what lets it run in
 //! independent row bands. The picture's edges are mirrored two photosites out
 //! about the edge photosite itself (`-1 → 1`, `-2 → 2`), which keeps every
-//! mirrored photosite the colour it would have been.
+//! mirrored photosite the color it would have been.
 //!
-//! **The colour** is dcraw's: Adobe's XYZ → camera matrix for the body
+//! **The color** is dcraw's: Adobe's XYZ → camera matrix for the body
 //! ([`crate::cr2::BODIES`]), multiplied by the sRGB primaries, each row scaled
 //! to sum to one, and inverted ([`cam_to_srgb`]). The row scaling is what makes
 //! a white-balanced neutral land on neutral: camera (1, 1, 1) after white
@@ -80,7 +80,7 @@ pub struct RawImage {
     /// white: `(raw − black) / (white − black) · CAM_ONE`. Samples the sensor
     /// clipped have been rebuilt by [`reconstruct`], so values above
     /// `clip · CAM_ONE` are estimates, never measurements. Not white
-    /// balanced, not colour-matrixed.
+    /// balanced, not color-matrixed.
     pub cam: Vec<u16>,
     /// As-shot multipliers for R, G, B, scaled so G = 1.
     pub wb_as_shot: [f32; 3],
@@ -145,23 +145,23 @@ impl std::fmt::Debug for RawImage {
 /// Decode and demosaic the RAW at `path`.
 ///
 /// Only Canon CR2 is developed. Everything else — other makers, CR3, sRAW, a
-/// body with no colour matrix here — is a [`crate::DocError::Refused`] with a
+/// body with no color matrix here — is a [`crate::DocError::Refused`] with a
 /// sentence saying so, and the caller keeps showing the embedded preview.
 pub fn decode(path: &Path) -> Result<RawImage> {
     decode_cancellable(path, &|| false)
 }
 
-/// [`decode`], asking `cancelled` between its stages — once the file is
+/// [`decode`], asking `canceled` between its stages — once the file is
 /// read, once the lossless JPEG is decoded and once the demosaic is done —
-/// and stopping with [`crate::DocError::Cancelled`] at the first that says
+/// and stopping with [`crate::DocError::Canceled`] at the first that says
 /// yes. It is what edit mode's develop runs, so that a develop for a file the
 /// viewer has already left stops within a stage instead of finishing a
 /// picture nobody will look at.
-pub fn decode_cancellable(path: &Path, cancelled: &dyn Fn() -> bool) -> Result<RawImage> {
-    let raw = cr2::read_cancellable(path, cancelled)?;
+pub fn decode_cancellable(path: &Path, canceled: &dyn Fn() -> bool) -> Result<RawImage> {
+    let raw = cr2::read_cancellable(path, canceled)?;
     let (clip, cam) = demosaiced(&raw);
-    if cancelled() {
-        return Err(crate::DocError::Cancelled);
+    if canceled() {
+        return Err(crate::DocError::Canceled);
     }
     Ok(finished(raw, clip, cam))
 }
@@ -217,7 +217,7 @@ fn finished(raw: cr2::Cr2, clip: [f32; 3], mut cam: Vec<u16>) -> RawImage {
     }
 }
 
-// ── Colour ──────────────────────────────────────────────────────────────────
+// ── Color ──────────────────────────────────────────────────────────────────
 
 /// Linear sRGB (D65) → XYZ, the numbers dcraw's `xyz_rgb` uses.
 const SRGB_TO_XYZ: [[f64; 3]; 3] = [
@@ -386,7 +386,7 @@ pub fn white_balance(as_shot: [f32; 3], temperature: f32, tint: f32) -> [f32; 3]
 /// `wb` is [`white_balance`]'s, already normalized; `m` is
 /// [`RawImage::cam_to_srgb`]. In order: white balance and clip at reference
 /// white, matrix to linear sRGB and drop the negatives the matrix makes of
-/// saturated colours, exposure (`2^exposure · BASE_GAIN`), and [`tone`] per
+/// saturated colors, exposure (`2^exposure · BASE_GAIN`), and [`tone`] per
 /// channel.
 ///
 /// The develop itself is [`develop_front`], which keeps what is above the
@@ -548,7 +548,7 @@ pub fn develop_params_for(
 /// Rec. 709 luma weights, as `grade` has them.
 const LUMA: [f32; 3] = [0.2126, 0.7152, 0.0722];
 
-/// How much of a [`RawImage::cam`] pixel's colour [`reconstruct`] made up
+/// How much of a [`RawImage::cam`] pixel's color [`reconstruct`] made up
 /// rather than measured, 0…1, from the alpha sample it keeps it in: 0 for
 /// anything the sensor measured (alpha 65535, as the demosaic leaves it).
 #[inline(always)]
@@ -558,7 +558,7 @@ pub fn invented(alpha: u16) -> f32 {
 
 /// One pixel through the develop's front end: camera RGB in reference-white
 /// units ([`RawImage::cam`] over [`CAM_ONE`], so up to [`CAM_MAX`]), and how
-/// much of its colour was invented ([`invented`] of its alpha), to
+/// much of its color was invented ([`invented`] of its alpha), to
 /// display-referred linear RGB, 0…1. For WGSL, statement by statement:
 ///
 /// ```text
@@ -590,11 +590,11 @@ pub fn invented(alpha: u16) -> f32 {
 /// then do to what was rebuilt there, its nearness to the ceiling is the
 /// same, and at neutral settings it is drawn to the same white, never to
 /// magenta or cyan. When exposure or the recovery pull a pixel down, though,
-/// its colour is in range again and the desaturation lets go — by `r`, which
+/// its color is in range again and the desaturation lets go — by `r`, which
 /// is exactly 1 when nothing is pulled down — of everything but what
-/// [`reconstruct`] invented: a measured pixel shows its own colour, a blown
-/// area the colour diffused in from its edge, and the deep middle of one,
-/// whose colour is the as-shot neutral and nothing more, stays as grey as it
+/// [`reconstruct`] invented: a measured pixel shows its own color, a blown
+/// area the color diffused in from its edge, and the deep middle of one,
+/// whose color is the as-shot neutral and nothing more, stays as gray as it
 /// always was at every white balance.
 ///
 /// **Clipped light is white** at exposure 0. A pixel whose binding channel
@@ -604,7 +604,7 @@ pub fn invented(alpha: u16) -> f32 {
 /// the ceiling is 2.0–2.6 times the reference and this does nothing; it is
 /// for the far corners of the temperature and tint sliders, where the
 /// multipliers leave the ceiling as dim as 1.4 times the reference and a
-/// blown sky's blue edge dimmer still — grey under the shoulder without it.
+/// blown sky's blue edge dimmer still — gray under the shoulder without it.
 ///
 /// On a pixel whose white-balanced channels are all below the reference
 /// white at the as-shot balance, with exposure 0 and recovery 0, every step
@@ -715,7 +715,7 @@ pub fn write_cam_le(raw: &RawImage, first_row: usize, out: &mut [u8], stride: us
 
 /// Reflect `i` into `0..n` about the edge samples themselves, so `-1` is `1`
 /// and `n` is `n - 2`: a mirror that never changes a coordinate's parity, and
-/// so never changes which colour of the Bayer pattern it lands on. `n ≥ 3`,
+/// so never changes which color of the Bayer pattern it lands on. `n ≥ 3`,
 /// and `i` is at most two outside.
 #[inline(always)]
 fn mirror(i: isize, n: usize) -> usize {
@@ -797,7 +797,7 @@ pub fn demosaic(
 
 /// One photosite's three channels by Malvar–He–Cutler, all weights × 16 so
 /// the halves in the paper's kernels are integers. `here` is the photosite's
-/// colour and `beside` its horizontal neighbours'.
+/// color and `beside` its horizontal neighbors'.
 #[inline(always)]
 fn mhc(m: &[u16], c: usize, pw: usize, here: u8, beside: u8) -> [u16; 3] {
     let p = |i: usize| m[i] as i32;
@@ -810,7 +810,7 @@ fn mhc(m: &[u16], c: usize, pw: usize, here: u8, beside: u8) -> [u16; 3] {
 
     match here {
         1 => {
-            // A green photosite: the colour beside it is interpolated along
+            // A green photosite: the color beside it is interpolated along
             // the row, the other along the column.
             let along_row = done(10 * v + 8 * (w1 + e1) - 2 * (w2 + e2) - 2 * diag + (n2 + s2));
             let along_col = done(10 * v + 8 * (n1 + s1) - 2 * (n2 + s2) - 2 * diag + (w2 + e2));
@@ -921,9 +921,9 @@ pub fn sensor_clip(
 const RECON_FROM: f32 = 0.90;
 /// …and at which it has taken over completely.
 const RECON_TO: f32 = 0.98;
-/// The side of the cells the colour map is gathered in, in pixels.
+/// The side of the cells the color map is gathered in, in pixels.
 const RECON_CELL: usize = 16;
-/// How much weight a cell needs before its own colour wins over what its
+/// How much weight a cell needs before its own color wins over what its
 /// parent cell says, at the finest level — about four bright unclipped
 /// pixels' worth. Each level up needs four times as much.
 const RECON_CONFIDENT: f32 = 4.0;
@@ -935,24 +935,24 @@ const RECON_CONFIDENT: f32 = 4.0;
 /// RECON_TO, value / clip)` — soft, so there is no contour where a gradient
 /// crosses the clip — and *unclipped* by `u = 1 − w`.
 ///
-/// 1. **A colour map.** Every pixel with nothing clipped (`min u = 1`, and a
+/// 1. **A color map.** Every pixel with nothing clipped (`min u = 1`, and a
 ///    little below by the same smoothstep) adds its chromaticity
 ///    `x / (x_r + x_g + x_b)` to its [`RECON_CELL`]-pixel cell, weighted by
-///    its nearness to the clip squared — so the colour a highlight is
+///    its nearness to the clip squared — so the color a highlight is
 ///    rebuilt with comes from the brightest unclipped light around it, not
 ///    from the shadows beside it. A push–pull pyramid then fills every cell
 ///    that had nothing (the middle of a blown sky) from the nearest cells
 ///    that did.
-/// 2. **Partly clipped pixels.** The map's colour `e` at the pixel
-///    (bilinear between cell centres) is scaled to fit the channels that are
+/// 2. **Partly clipped pixels.** The map's color `e` at the pixel
+///    (bilinear between cell centers) is scaled to fit the channels that are
 ///    still measured, `k = Σ u_c x_c / Σ u_c e_c`, and `k · e` is the estimate
 ///    for the clipped ones.
 /// 3. **Wholly clipped pixels.** As the unclipped weight left, `U = Σ u_c`,
 ///    runs out the estimate gives way, by `a = 1 − smoothstep(0, 1, U)`, to
-///    the **fill** ([`fill_field`]): the colour of the blown area's edge
+///    the **fill** ([`fill_field`]): the color of the blown area's edge
 ///    diffused in across it, fading to the as-shot neutral with distance from
 ///    the edge, at a level at or above the clip that rises gently toward the
-///    middle. How much of that colour is made up rather than carried in from
+///    middle. How much of that color is made up rather than carried in from
 ///    the edge — `a · (1 − ν)`, `ν` the fill's nearness to the edge — goes in
 ///    the pixel's alpha sample ([`invented`]), which the develop's
 ///    desaturation reads.
@@ -1090,7 +1090,7 @@ fn rebuild(cam: &mut [u16], w: usize, h: usize, clip: [f32; 3], as_shot: [f32; 3
         let sum = e[0] + e[1] + e[2];
         let e = e.map(|v| v / sum);
         let lowest = (0..3).map(|c| clip[c] / e[c]).fold(0.0f32, f32::max);
-        // The larger of the dimmest level this colour can be wholly clipped
+        // The larger of the dimmest level this color can be wholly clipped
         // at and the edge's level lifted, the lift held under the top —
         // each a smooth max or min, never on the wrong side of the hard one,
         // so the level has no crease where one gives way to the other.
@@ -1140,7 +1140,7 @@ fn rebuild(cam: &mut [u16], w: usize, h: usize, clip: [f32; 3], as_shot: [f32; 3
 
 /// The side of the cells the fill is solved on, in pixels.
 const FILL_CELL: usize = 4;
-/// How far the colour of a blown area's edge carries into it before it has
+/// How far the color of a blown area's edge carries into it before it has
 /// faded most of the way to the as-shot neutral — the fill's screening
 /// length — as a fraction of the picture's long edge: 104 pixels on a
 /// 5184-pixel frame.
@@ -1150,7 +1150,7 @@ pub const FILL_REACH: f32 = 0.02;
 /// blown sun as a soft rise rather than a flat plateau. Never past the
 /// ceiling lifted by as much — the recovery's top ([`develop_params`]).
 pub const FILL_LIFT: f32 = 0.4;
-/// A pixel starts to count as a source of colour for the fill at this
+/// A pixel starts to count as a source of color for the fill at this
 /// nearness to the clip (its brightest channel over that channel's clip)…
 const FILL_SRC_FROM: f32 = 0.6;
 /// …and counts fully from this one.
@@ -1183,7 +1183,7 @@ impl FillLevel {
     }
 
     /// The values `v` (one per cell of this level) read bilinearly between
-    /// cell centres at `(fx, fy)`, in cells, from the cells that take part;
+    /// cell centers at `(fx, fy)`, in cells, from the cells that take part;
     /// `fallback` where none of the four does.
     fn bilinear(&self, v: &[[f32; 5]], fx: f32, fy: f32, fallback: [f32; 5]) -> [f32; 5] {
         let fx = fx.clamp(0.0, (self.w - 1) as f32);
@@ -1250,7 +1250,7 @@ impl FillField {
     /// The field at pixel `(x, y)`: a cubic B-spline over the 4 × 4 cells
     /// round it, from the cells that take part — smooth to its second
     /// derivative, so the grid leaves no crease in a gradient that bilinear
-    /// reading would bend at every cell centre.
+    /// reading would bend at every cell center.
     fn at(&self, x: usize, y: usize) -> [f32; 5] {
         let l = &self.level;
         let taps = |p: usize, n: usize| {
@@ -1305,8 +1305,8 @@ impl FillField {
 /// gives its chromaticity — as the reconstruction leaves it, partly clipped
 /// channels rebuilt from the map — and the level `Λ = max_c(clip_c / e_c)`
 /// at which that chromaticity has every channel at its clip: the dimmest a
-/// wholly clipped pixel of that colour can be. The weighting is what keeps a
-/// strand of hair or a branch in front of a blown sky from colouring it: the
+/// wholly clipped pixel of that color can be. The weighting is what keeps a
+/// strand of hair or a branch in front of a blown sky from coloring it: the
 /// sky's own edge is bright and smooth, the strand's is neither.
 ///
 /// **The solve.** On a grid of [`FILL_CELL`]-pixel cells, coarse to fine
@@ -1317,7 +1317,7 @@ impl FillField {
 /// [`FILL_REACH`] of the long edge, and `Λ` relaxes without decay, so the
 /// edge's level carries across. Cells that are neither holes nor sources —
 /// anything dark or busy next to a blown area — are walls the relaxation
-/// neither reads nor writes (zero flux), so colour does not leak around them
+/// neither reads nor writes (zero flux), so color does not leak around them
 /// either. Each level starts from the one above it read bilinearly, so the
 /// pyramid leaves no blocks.
 fn fill_field(
@@ -1438,7 +1438,7 @@ fn fill_field(
 }
 
 /// [`FILL_SWEEPS`] Gauss–Seidel sweeps over `level`'s hole cells, alternately
-/// forward and backward: each takes the mean of its neighbours that take
+/// forward and backward: each takes the mean of its neighbors that take
 /// part, with the chroma offset and `ν` screened by `1 / (1 + μ/4)`, `μ =
 /// (cell / reach)²`, and blends its own sources back in by their weight
 /// against its wholly clipped weight — the share of the cell each stands
@@ -1538,15 +1538,15 @@ fn for_rows<T: Send>(
 }
 
 /// The chromaticity of the as-shot neutral, `n / Σ n` with `n = 1 / as_shot`:
-/// what the colour map says where nothing at all is known.
+/// what the color map says where nothing at all is known.
 fn neutral_chroma(as_shot: [f32; 3]) -> [f32; 3] {
     let n = as_shot.map(|v| 1.0 / v.max(1e-6));
     let s = n[0] + n[1] + n[2];
     n.map(|v| v / s)
 }
 
-/// The finished colour map: one chromaticity per cell, read bilinearly
-/// between cell centres.
+/// The finished color map: one chromaticity per cell, read bilinearly
+/// between cell centers.
 struct ChromaMap {
     w: usize,
     h: usize,
@@ -1574,7 +1574,7 @@ impl ChromaMap {
 
 /// Fill the cells that had no unclipped light from the ones that did: sum
 /// 2 × 2 blocks up a pyramid to a single cell, then come back down, each cell
-/// keeping its own colour in proportion to how much weight it has
+/// keeping its own color in proportion to how much weight it has
 /// ([`RECON_CONFIDENT`] times four per level is "enough") and taking the rest
 /// from its parent. `fallback` is the answer where the whole picture had
 /// nothing.
@@ -1642,7 +1642,7 @@ pub const MASK_SIGMA_100: f32 = 5.76e-4;
 /// `[a, b]` for a file: the variance of the denoise's luminance proxy at
 /// level `L` (reference units) is `a · L + b`.
 ///
-/// Shot noise scales with the analogue gain, so `a` is [`NOISE_SHOT_100`]
+/// Shot noise scales with the analog gain, so `a` is [`NOISE_SHOT_100`]
 /// times ISO / 100. Read noise does not follow ISO so simply, and the file
 /// measures its own: `b` is [`NOISE_READ_100`] scaled by the square of the
 /// masked columns' deviation (`black_sigma`, counts) against
@@ -1662,9 +1662,9 @@ pub fn noise_model(iso: u32, black_sigma: [f32; 4], black: [f32; 4], white: u16)
     [a, b]
 }
 
-// ── Colour temperature ──────────────────────────────────────────────────────
+// ── Color temperature ──────────────────────────────────────────────────────
 
-/// The correlated colour temperature, in kelvin, of the light that the white
+/// The correlated color temperature, in kelvin, of the light that the white
 /// balance `temperature`/`tint` makes neutral: the camera neutral `1 / wb`
 /// ([`white_balance`]'s multipliers) taken to XYZ through the inverse of the
 /// body's Adobe matrix, its chromaticity, and the nearest point on the
@@ -1738,14 +1738,14 @@ pub fn planck_xy(t: f64) -> (f64, f64) {
     (x, y)
 }
 
-/// CIE 1960 (u, v) of a chromaticity — the plane correlated colour
+/// CIE 1960 (u, v) of a chromaticity — the plane correlated color
 /// temperature is defined in.
 fn uv(x: f64, y: f64) -> (f64, f64) {
     let d = -2.0 * x + 12.0 * y + 3.0;
     (4.0 * x / d, 6.0 * y / d)
 }
 
-/// Correlated colour temperature of a chromaticity: the temperature whose
+/// Correlated color temperature of a chromaticity: the temperature whose
 /// point on the Planckian locus ([`planck_xy`]) is nearest in CIE 1960 (u, v)
 /// — the definition, found by a scan in mired (1667–25000 K, every 2 mired)
 /// and a golden-section search about the best step.
@@ -1787,7 +1787,7 @@ pub(crate) mod tests {
 
     /// A developed-looking RAW made up for tests elsewhere: the 60D's real
     /// matrix, as-shot multipliers well away from one, soft blobs of light
-    /// and colour with a per-pixel grain, a band that is blown — rebuilt, as
+    /// and color with a per-pixel grain, a band that is blown — rebuilt, as
     /// `reconstruct` leaves the middle of a large one, at the ceiling and
     /// marked wholly invented — and a band bright enough in red alone that
     /// the white balance takes it past the reference white, so every branch
@@ -2085,13 +2085,13 @@ pub(crate) mod tests {
 
     /// A blown pixel is neutral at every white balance in the sliders' range
     /// and white at exposure 0 — rebuilt at the ceiling, and also rebuilt
-    /// with an edge's colour (a pale sky, a low sun) at the dimmest level
-    /// that colour can be wholly clipped at, however little of that colour
+    /// with an edge's color (a pale sky, a low sun) at the dimmest level
+    /// that color can be wholly clipped at, however little of that color
     /// was invented. At highlights −1 the ceiling lifted by `FILL_LIFT` lands
     /// on display white exactly and the ceiling itself just under it. Far
-    /// enough down the invented middle of a blown area is grey, and pixels
-    /// climbing to it never turn magenta or cyan: their colour only ever
-    /// closes on grey.
+    /// enough down the invented middle of a blown area is gray, and pixels
+    /// climbing to it never turn magenta or cyan: their color only ever
+    /// closes on gray.
     #[test]
     fn a_blown_pixel_is_neutral_at_any_white_balance() {
         let m = matrix_60d();
@@ -2139,7 +2139,7 @@ pub(crate) mod tests {
                     (out[0] - out[1]).abs() < 1e-5 && (out[1] - out[2]).abs() < 1e-5,
                     "{t} {g}: {out:?}"
                 );
-                // Far enough down, the invented ceiling is grey, not tinted.
+                // Far enough down, the invented ceiling is gray, not tinted.
                 // (At three on both sliders it is six times the reference.)
                 let dark = develop_params_for(as_shot, clip, m, t, g, -4.0, 0.0);
                 let out = develop_front(top, 1.0, &dark);
@@ -2148,7 +2148,7 @@ pub(crate) mod tests {
                     (out[0] - out[1]).abs() < 1e-5 && (out[1] - out[2]).abs() < 1e-5,
                     "{t} {g}: {out:?}"
                 );
-                // A pixel climbing from a pale colour to the invented
+                // A pixel climbing from a pale color to the invented
                 // ceiling: its spread between channels never grows on the
                 // way.
                 let pale = [top[0] * 0.5, top[1] * 0.45, top[2] * 0.5];
@@ -2198,10 +2198,10 @@ pub(crate) mod tests {
     /// With nothing pulled down — exposure 0 or above, no recovery — how much
     /// of a pixel was invented changes nothing, bit for bit: the
     /// desaturation is the one the front end always had. Pulled down, a
-    /// measured pixel near the top gets its own colour back, and an invented
-    /// one stays as grey as it was.
+    /// measured pixel near the top gets its own color back, and an invented
+    /// one stays as gray as it was.
     #[test]
-    fn pulling_down_lets_measured_colour_back() {
+    fn pulling_down_lets_measured_color_back() {
         let m = matrix_60d();
         let as_shot = [2.1, 1.0, 1.6];
         let clip = [1.1068; 3];
@@ -2226,7 +2226,7 @@ pub(crate) mod tests {
         assert!(near_top > 10_000);
         // A warm pixel the sensor measured, bright enough to be desaturated
         // at neutral: pulled down a stop and a half, the measured one keeps
-        // its colour and the invented one does not.
+        // its color and the invented one does not.
         let warm = [top[0] * 0.95, top[1] * 0.4, top[2] * 0.3];
         let neutral = develop_params_for(as_shot, clip, m, 0.0, 0.0, 0.0, 0.0);
         let down = develop_params_for(as_shot, clip, m, 0.0, 0.0, -1.5, -1.0);
@@ -2298,8 +2298,8 @@ pub(crate) mod tests {
 
     /// Reconstruction: a green channel clipped across the middle of a smooth
     /// pale-blue gradient is rebuilt from red and blue at the gradient's own
-    /// colour; a wholly clipped patch is filled at or above the clip, with
-    /// the gradient's colour at its edge fading to the as-shot neutral at
+    /// color; a wholly clipped patch is filled at or above the clip, with
+    /// the gradient's color at its edge fading to the as-shot neutral at
     /// the ceiling or above inside it; nothing measured moves, and nothing
     /// clipped goes down.
     #[test]
@@ -2307,13 +2307,13 @@ pub(crate) mod tests {
         let (w, h) = (96usize, 64usize);
         let as_shot = [2.0, 1.0, 1.5];
         let clip = [1.1; 3];
-        let colour = [0.55, 1.0, 0.8]; // a pale sky, in camera terms
+        let color = [0.55, 1.0, 0.8]; // a pale sky, in camera terms
         let mut cam = vec![0u16; w * h * 4];
         let mut truth = vec![[0f32; 3]; w * h];
         for y in 0..h {
             for x in 0..w {
                 let l = 0.4 + 1.2 * x as f32 / w as f32; // 0.4 … 1.6
-                let mut v = colour.map(|c| c * l);
+                let mut v = color.map(|c| c * l);
                 if y >= 48 && x >= 72 {
                     v = [2.0; 3]; // everything clipped
                 }
@@ -2333,7 +2333,7 @@ pub(crate) mod tests {
             let s = v[0] + v[1] + v[2];
             v.map(|c| c / s)
         };
-        let sky = chroma(colour);
+        let sky = chroma(color);
         let off = |v: [f32; 3], from: [f32; 3]| {
             let q = chroma(v);
             (0..3)
@@ -2373,7 +2373,7 @@ pub(crate) mod tests {
                         assert!(got[1] >= top[1] - 2e-3, "({x},{y}): {got:?} vs {top:?}");
                         assert!(cam[i + 3] < 16384, "({x},{y}): alpha {}", cam[i + 3]);
                     } else if y >= 54 && x < 80 {
-                        // From the edge in, the sky's colour fades: each
+                        // From the edge in, the sky's color fades: each
                         // pixel at least as near the neutral as the one
                         // before it, and the edge itself well off it, toward
                         // the sky.
@@ -2472,12 +2472,12 @@ pub(crate) mod tests {
         assert!(kept > 1000 && filled > 500, "{kept} {filled}");
     }
 
-    /// The blown sun is filled with the warm ring's colour at its edge and
+    /// The blown sun is filled with the warm ring's color at its edge and
     /// the as-shot neutral in its middle, smoothly — no step between
-    /// neighbouring pixels anywhere in it bigger than a slow gradient makes
-    /// — and the dark hair hard against it lends it none of its colour.
+    /// neighboring pixels anywhere in it bigger than a slow gradient makes
+    /// — and the dark hair hard against it lends it none of its color.
     #[test]
-    fn a_blown_sun_takes_the_colour_of_its_edge_and_not_of_the_hair() {
+    fn a_blown_sun_takes_the_color_of_its_edge_and_not_of_the_hair() {
         let (w, h) = (480usize, 320usize);
         let clip = [1.1068; 3];
         let as_shot = [2.1, 1.0, 1.6];
@@ -2499,7 +2499,7 @@ pub(crate) mod tests {
             (0..3).all(|c| (mid[c] - neutral[c]).abs() < 0.01),
             "{mid:?} vs {neutral:?}"
         );
-        // Just inside its upper edge, the colour of the ring just outside it
+        // Just inside its upper edge, the color of the ring just outside it
         // as the reconstruction rebuilt it — warm, more red than the
         // neutral — or more than half the way there from the neutral.
         let mut y = cy;
@@ -2527,7 +2527,7 @@ pub(crate) mod tests {
             let (a, b) = (chroma(above), chroma(mirror));
             assert!(a[0] <= b[0] + 0.01, "({x}): {a:?} vs {b:?}");
         }
-        // Smooth: neighbouring blown pixels differ by little in chroma and
+        // Smooth: neighboring blown pixels differ by little in chroma and
         // level — past the pixel or two at the edge where the estimate hands
         // over to the fill.
         for y in 3..h - 3 {
@@ -2597,7 +2597,7 @@ pub(crate) mod tests {
         assert_eq!(cam, before);
     }
 
-    /// The locus and its inverse agree, and the correlated colour
+    /// The locus and its inverse agree, and the correlated color
     /// temperature of D65's white point is D65's.
     #[test]
     fn the_planckian_locus_round_trips() {
@@ -2692,7 +2692,7 @@ pub(crate) mod tests {
     /// every picture offset, edges included. A wrong phase swaps channels,
     /// and a mirror that changed parity would smear them at the border.
     #[test]
-    fn a_flat_colour_demosaics_flat_at_every_phase() {
+    fn a_flat_color_demosaics_flat_at_every_phase() {
         let (rw, rh) = (24usize, 16usize);
         for cfa in [RGGB, GBRG] {
             let raw: Vec<u16> = (0..rw * rh)
@@ -2819,10 +2819,10 @@ pub(crate) mod tests {
 
     /// A develop asked to stop stops at the next stage it reaches — after
     /// the read, after the lossless decode, after the demosaic — with
-    /// `Cancelled` rather than a refusal, and one never asked runs to the
+    /// `Canceled` rather than a refusal, and one never asked runs to the
     /// end having asked at each of the three.
     #[test]
-    fn a_cancelled_develop_stops_between_stages() {
+    fn a_canceled_develop_stops_between_stages() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("shot.cr2");
         std::fs::write(
@@ -2832,13 +2832,13 @@ pub(crate) mod tests {
         .expect("write");
         for stop_at in 1..=3 {
             let asked = std::cell::Cell::new(0);
-            let cancelled = || {
+            let canceled = || {
                 asked.set(asked.get() + 1);
                 asked.get() >= stop_at
             };
-            let got = decode_cancellable(&path, &cancelled);
+            let got = decode_cancellable(&path, &canceled);
             assert!(
-                matches!(got, Err(crate::DocError::Cancelled)),
+                matches!(got, Err(crate::DocError::Canceled)),
                 "{stop_at}: {got:?}"
             );
             assert_eq!(asked.get(), stop_at, "stopped at the first yes");
@@ -2856,13 +2856,13 @@ pub(crate) mod tests {
             decode(&path).expect("decode").cam,
             "the same develop"
         );
-        // A file that is no CR2 is still refused, not cancelled, when nobody
+        // A file that is no CR2 is still refused, not canceled, when nobody
         // asked it to stop.
         let jpeg = dir.path().join("not.cr2");
         std::fs::write(&jpeg, b"\xff\xd8 not a tiff at all").expect("write");
         assert!(!matches!(
             decode_cancellable(&jpeg, &|| false),
-            Err(crate::DocError::Cancelled)
+            Err(crate::DocError::Canceled)
         ));
     }
 
@@ -3112,7 +3112,7 @@ pub(crate) mod tests {
     }
 
     /// `kelvin` at the as-shot balance against Canon's own `ColorTempAsShot`
-    /// on ten files, and against the colour temperature Canon gives each of
+    /// on ten files, and against the color temperature Canon gives each of
     /// its white-balance presets, read with the preset's own multipliers.
     #[test]
     #[ignore = "needs DLV_RAW_DIR and exiftool"]

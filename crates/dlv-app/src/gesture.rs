@@ -11,9 +11,9 @@
 //!
 //! The Carousel transforms a viewport-sized container about its top-left with
 //! `matrix.e = x · scale`. That is awkward to reason about in a letterboxing
-//! viewer, so this port works in **screen pixels about the viewport centre**:
-//! [`View::pan`] is the offset of the content's centre from the viewport's
-//! centre, in physical screen points. The two are related by
+//! viewer, so this port works in **screen pixels about the viewport center**:
+//! [`View::pan`] is the offset of the content's center from the viewport's
+//! center, in physical screen points. The two are related by
 //! `pan = x·scale + (scale−1)·viewport/2`, and the clamp bounds in
 //! [`clamp_pan`] are that substitution applied to `calcBounds` — same numbers,
 //! same 100 px overshoot, fewer terms.
@@ -67,7 +67,7 @@ const MAX_WHEEL_DELTA: f32 = 24.0;
 /// is running out of road. An exponential is the same *ratio* per notch at
 /// every zoom, which is what "linear" means to the hand.
 const WHEEL_ZOOM_RATE: f32 = 0.045;
-/// Keyboard `=`/`-` step, anchored at the viewport centre (§4.3).
+/// Keyboard `=`/`-` step, anchored at the viewport center (§4.3).
 const KEY_ZOOM_STEP: f32 = 1.25;
 /// A double-click is two clicks inside this window (Carousel: 300 ms).
 const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(300);
@@ -120,7 +120,7 @@ pub const PAGE_SLIDE_DURATION: Duration = Duration::from_millis(240);
 /// Scale below which the view counts as "fitted" (Carousel's 1.01 epsilon).
 pub const FIT_EPSILON: f32 = 0.01;
 
-/// **The by-feel decision (§6 M1, §7 wheel behaviour).** With this off, a plain
+/// **The by-feel decision (§6 M1, §7 wheel behavior).** With this off, a plain
 /// wheel at fit zooms in, exactly like the Carousel; with it on, a plain wheel
 /// at fit ticks to the prev/next file and only zooms once you are past fit.
 ///
@@ -141,7 +141,7 @@ pub enum WheelAction {
     Navigate,
 }
 
-/// The wheel-behaviour decision, as a pure function so *both* answers stay
+/// The wheel-behavior decision, as a pure function so *both* answers stay
 /// tested however [`WHEEL_AT_FIT_NAVIGATES`] is set.
 pub fn wheel_action(scale: f32, ctrl: bool, navigates_at_fit: bool) -> WheelAction {
     let fitted = (scale - 1.0).abs() <= FIT_EPSILON;
@@ -259,7 +259,7 @@ pub fn dismiss_scale(offset: f32) -> f32 {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct View {
     pub scale: f32,
-    /// Content-centre offset from viewport centre, in screen points.
+    /// Content-center offset from viewport center, in screen points.
     pub pan: Vec2,
 }
 
@@ -339,9 +339,9 @@ pub fn fit_size(content: Vec2, viewport: Vec2) -> Vec2 {
     Vec2::new(content.x * k, content.y * k)
 }
 
-/// `clampMatrix`/`calcBounds`, in centre-relative screen points.
+/// `clampMatrix`/`calcBounds`, in center-relative screen points.
 ///
-/// Below fit the content is pinned to the centre. Above it, the content may be
+/// Below fit the content is pinned to the center. Above it, the content may be
 /// dragged until its far edge reaches the viewport edge, plus
 /// [`CLAMP_PADDING`] of overshoot — and an axis whose content is narrower than
 /// the viewport *minus* both paddings is pinned, exactly like the Carousel's
@@ -373,7 +373,7 @@ pub fn rubber_band_scale(scale: f32, factor: f32) -> f32 {
 }
 
 /// Zoom to `target_scale` while keeping the content point under `anchor`
-/// (viewport-centre-relative screen coords) under `anchor`.
+/// (viewport-center-relative screen coords) under `anchor`.
 pub fn zoom_about(view: View, target_scale: f32, anchor: Vec2) -> View {
     let k = target_scale / view.scale.max(1e-6);
     View {
@@ -551,7 +551,7 @@ pub struct Input {
     pub touch: bool,
     /// Source content size (already orientation-corrected).
     pub content: Vec2,
-    /// Pointer position, viewport-centre-relative, if it is over the window.
+    /// Pointer position, viewport-center-relative, if it is over the window.
     pub pointer: Option<Vec2>,
     pub pointer_down: bool,
     pub pointer_pressed: bool,
@@ -644,7 +644,7 @@ pub struct Gestures {
     last_viewport_width: f32,
     /// The live value of the by-feel flag. Defaults to
     /// [`WHEEL_AT_FIT_NAVIGATES`]; `DLV_WHEEL_NAV=1` flips it for a session, so
-    /// both behaviours can be felt without a rebuild.
+    /// both behaviors can be felt without a rebuild.
     pub wheel_navigates: bool,
     /// May a *gesture* leave this file? Set false by edit mode — see
     /// [`Gestures::set_swipe_navigates`].
@@ -813,7 +813,7 @@ impl Gestures {
     }
 
     /// Tell the gesture layer whether the open document has pages, and which
-    /// one is showing. `None` restores M1's behaviour exactly.
+    /// one is showing. `None` restores M1's behavior exactly.
     pub fn set_pages(&mut self, pages: Option<(usize, usize)>) {
         self.pages = pages;
         if pages.is_none() {
@@ -865,7 +865,7 @@ impl Gestures {
     /// Arrive on the new page with **no transition at all** — what a key, a
     /// typed page number and a drag on the page control all ask for.
     ///
-    /// Everything [`Gestures::start_page_slide`] does except the travelling:
+    /// Everything [`Gestures::start_page_slide`] does except the traveling:
     /// the reading position still lands on the edge the reader is arriving
     /// from, because that is a fact about where you are, not about how you got
     /// there.
@@ -1233,7 +1233,7 @@ impl Gestures {
         let phase = self.phase;
         self.phase = Phase::Idle;
 
-        // A press that neither travelled nor lingered is a click.
+        // A press that neither traveled nor lingered is a click.
         let held = self
             .press_at
             .map(|t| input.now.duration_since(t))
@@ -1390,7 +1390,7 @@ impl Gestures {
     // ── Keyboard-driven zoom (§4.3, §5) ────────────────────────────────────
 
     /// Handle a zoom/fit command. Keyboard zoom is anchored at the viewport
-    /// centre, which is what makes `=` `=` `=` feel like a telescope rather
+    /// center, which is what makes `=` `=` `=` feel like a telescope rather
     /// than like a drag.
     pub fn command(&mut self, cmd: Command, input: &Input) -> bool {
         let fitted = fit_size(input.content, input.viewport);
@@ -1563,9 +1563,9 @@ mod tests {
     }
 
     /// An axis whose content is narrower than the viewport less both paddings
-    /// is pinned dead centre — the Carousel's `imageW*scale < viewportW - 2p`.
+    /// is pinned dead center — the Carousel's `imageW*scale < viewportW - 2p`.
     #[test]
-    fn a_narrow_axis_is_pinned_to_the_centre() {
+    fn a_narrow_axis_is_pinned_to_the_center() {
         // A 200-wide letterboxed strip in an 800 viewport at scale 1.
         let fitted = Vec2::new(200.0, 600.0);
         let p = clamp_pan(Vec2::new(300.0, 0.0), fitted, VIEWPORT, 1.0);
@@ -1585,7 +1585,7 @@ mod tests {
         let after = (anchor - zoomed.pan) * (1.0 / zoomed.scale);
         assert!((before.x - after.x).abs() < 1e-3, "{before:?} vs {after:?}");
         assert!((before.y - after.y).abs() < 1e-3);
-        // Zooming about the centre never introduces a pan.
+        // Zooming about the center never introduces a pan.
         assert_eq!(zoom_about(View::FIT, 3.0, Vec2::ZERO).pan, Vec2::ZERO);
     }
 
@@ -1641,9 +1641,9 @@ mod tests {
     }
 
     /// Both sides of the by-feel flag, so flipping the const cannot silently
-    /// ship an untested behaviour.
+    /// ship an untested behavior.
     #[test]
-    fn the_wheel_behaviour_flag_decides_only_the_fitted_case() {
+    fn the_wheel_behavior_flag_decides_only_the_fitted_case() {
         // Flag off (the shipped default): the wheel always zooms.
         assert_eq!(wheel_action(1.0, false, false), WheelAction::Zoom);
         assert_eq!(wheel_action(2.5, false, false), WheelAction::Zoom);
@@ -2343,7 +2343,7 @@ mod tests {
         let i = input(t0 + Duration::from_millis(400));
         g.update(&i);
         assert!(g.view().scale > 1.0, "got {}", g.view().scale);
-        // Zooming about a point right of centre pushes the content left.
+        // Zooming about a point right of center pushes the content left.
         assert!(g.view().pan.x < 0.0, "got {}", g.view().pan.x);
     }
 
@@ -2399,7 +2399,7 @@ mod tests {
     }
 
     #[test]
-    fn keyboard_zoom_is_anchored_at_the_centre_and_zero_fits() {
+    fn keyboard_zoom_is_anchored_at_the_center_and_zero_fits() {
         let mut g = Gestures::new();
         let t0 = Instant::now();
         let i = input(t0);
@@ -2407,7 +2407,7 @@ mod tests {
         let i2 = input(t0 + Duration::from_millis(300));
         g.update(&i2);
         assert!((g.view().scale - KEY_ZOOM_STEP).abs() < 0.01);
-        assert_eq!(g.view().pan, Vec2::ZERO, "centre zoom must not pan");
+        assert_eq!(g.view().pan, Vec2::ZERO, "center zoom must not pan");
 
         assert!(g.command(Command::ZoomFit, &i2));
         let i3 = input(t0 + Duration::from_millis(700));

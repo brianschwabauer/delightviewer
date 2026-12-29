@@ -2,10 +2,10 @@
 
 Every screenshot in this folder is a capture of delightviewer's own framebuffer
 (1600 × 1000 px, the debug capture hook) showing freely licensed demo media from
-`../SOURCES.md`. Reuse of a shot carries the media's own licence: credit the
+`../SOURCES.md`. Reuse of a shot carries the media's own license: credit the
 photographer/author as listed below.
 
-| Screenshot | Media shown | Author | Licence | Source |
+| Screenshot | Media shown | Author | License | Source |
 |---|---|---|---|---|
 | `photo-clean.png` | `hintersee-hochkalter.jpg` — Hintersee lake with the Hochkalter massif, Berchtesgaden | Jörg Braukmann (Commons user *Milseburg*) | CC BY-SA 4.0 | https://commons.wikimedia.org/wiki/File:Hintersee-Hochkalter.jpg |
 | `photo-grade.png` | `kinkakuji-reflection.jpg` — Kinkaku-ji reflected in the pond, Kyoto | Basile Morin | CC BY-SA 4.0 | https://commons.wikimedia.org/wiki/File:Water_reflection_of_Kinkaku-ji_Temple_a_sunny_day,_Kyoto,_Japan.jpg |

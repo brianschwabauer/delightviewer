@@ -18,7 +18,7 @@
 //!
 //! M4 added the *edit* half of the same idea. [`edit`] is what an edit **is**
 //! — annotation ops, a crop and a grade, in source pixels, with a snapshot
-//! undo stack; [`grade`] is the CPU port of the frame shader's colour maths;
+//! undo stack; [`grade`] is the CPU port of the frame shader's color math;
 //! [`save`] bakes the three of them into a file; [`naming`] picks the `-vN` it
 //! goes to. All four are windowless and unit-tested headless, which is the
 //! whole reason saves are baked here rather than read back off the GPU (§2.6).
@@ -38,7 +38,7 @@
 //! that went in, plus one group.
 //!
 //! M11 added [`model`]: the 3D-printing set — STL, OBJ, PLY and 3MF — parsed
-//! into one indexed mesh in millimetres, with the stats the `i` bar reports
+//! into one indexed mesh in millimeters, with the stats the `i` bar reports
 //! (dimensions, triangle count, watertight, volume, filament weight). Nothing
 //! about it touches the GPU: the app draws the mesh, and every rule about what
 //! a mesh *is* is unit-tested headless like the rest of the crate.
@@ -140,10 +140,10 @@ pub enum DocError {
     /// nothing went wrong, someone changed their mind — so the app reports it
     /// as its own kind of outcome rather than as an error toast.
     ///
-    /// Every writer in this crate is temp-then-rename, so a cancelled save has
+    /// Every writer in this crate is temp-then-rename, so a canceled save has
     /// always left the destination exactly as it found it.
-    #[error("cancelled")]
-    Cancelled,
+    #[error("canceled")]
+    Canceled,
 }
 
 /// Result alias for this crate.

@@ -29,10 +29,10 @@ const GAP: f32 = 14.0;
 /// Between the formats column and the options column.
 const COL_SEP: f32 = 24.0;
 
-/// Draw the card centred on the window: two columns, the *formats* this file
+/// Draw the card centered on the window: two columns, the *formats* this file
 /// can become and then everything else `s` can do with it.
 ///
-/// Centred, unlike the toast: the toast is an aside about something that
+/// Centered, unlike the toast: the toast is an aside about something that
 /// already happened, and this is a question the app is asking — "which one?" —
 /// that has paused the keyboard until it is answered. A prompt holding the
 /// session belongs where the eyes already are.

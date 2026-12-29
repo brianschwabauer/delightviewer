@@ -33,7 +33,7 @@ const MAX_NORMALIZE: f32 = 8.0;
 
 /// The shape of the height curve, applied to every value both layers draw.
 ///
-/// A loud master lives at the top of the range, and the peaks are quantised to
+/// A loud master lives at the top of the range, and the peaks are quantized to
 /// ±127, so anything at or over full scale lands on the same number: on the
 /// song this was tuned against, three quarters of the columns peak at 1.0. Draw
 /// that straight and the result is a block with a song hidden inside it.
@@ -48,7 +48,7 @@ const CURVE: f32 = 2.0;
 
 /// The body: the mean of each column, and the layer that carries the dynamics.
 const BODY: Color32 = Color32::from_rgb(61, 74, 110);
-/// The envelope behind it — the same colour, faint enough to read as the reach
+/// The envelope behind it — the same color, faint enough to read as the reach
 /// of the loudest sample in the column rather than as the fill itself. A
 /// brickwalled master still shows as brickwalled; it just no longer swallows
 /// the shape in front of it.
@@ -113,7 +113,7 @@ pub fn rect(area: Rect, has_art: bool) -> Rect {
     rects(area, has_art).1
 }
 
-/// Where a sleeve of `size` pixels sits inside its slot: aspect-fit, centred,
+/// Where a sleeve of `size` pixels sits inside its slot: aspect-fit, centered,
 /// and never blown up past one point per pixel. A 300 px cover in a 600 pt
 /// slot draws at 300 pt with air around it, which is what it looks like in
 /// every music player — an upscaled 300 px JPEG is a smear, and the slot is
@@ -149,7 +149,7 @@ pub fn draw(painter: &Painter, area: Rect, has_art: bool, waveform: &Waveform, p
         let mut body_top: Vec<Pos2> = Vec::with_capacity(columns);
         let mut body_bottom: Vec<Pos2> = Vec::with_capacity(columns);
         for c in 0..columns {
-            // Each column summarises the bucket range it covers, so zooming
+            // Each column summarizes the bucket range it covers, so zooming
             // the window never invents detail or drops a transient.
             let lo = c * peaks.len() / columns;
             let hi = ((c + 1) * peaks.len() / columns)
@@ -189,7 +189,7 @@ pub fn draw(painter: &Painter, area: Rect, has_art: bool, waveform: &Waveform, p
     painter.circle_filled(egui::pos2(x, rect.top()), 3.0, ACCENT);
 }
 
-/// The band between two edges as a mesh: each neighbouring pair of columns
+/// The band between two edges as a mesh: each neighboring pair of columns
 /// becomes two triangles, in file order.
 ///
 /// **Not [`Shape::convex_polygon`]**, which is what this drew before the body
@@ -200,14 +200,14 @@ pub fn draw(painter: &Painter, area: Rect, has_art: bool, waveform: &Waveform, p
 /// in. On a single full-scale envelope that is invisible, which is why it
 /// survived this long; on a layer whose whole job is the dips it draws exactly
 /// the block this view exists to stop drawing. A strip only ever fills between
-/// two adjacent columns, so what lands on screen is what was summarised.
+/// two adjacent columns, so what lands on screen is what was summarized.
 ///
 /// What a mesh does not get for free is egui's antialiasing, so `feather` adds
 /// it back where this shape needs it: a strip of vertices `feather` points
 /// above the top edge and below the bottom one, fading to transparent, which is
 /// the same trick epaint's own fill uses. Vertical rather than perpendicular
 /// because the edge that stair-steps is the near-horizontal one — a column's
-/// top against its neighbour's — and a vertical ramp is exactly the correction
+/// top against its neighbor's — and a vertical ramp is exactly the correction
 /// for that. Passed in rather than assumed, so the ramp can be one screen pixel
 /// wide whatever the window's scale is.
 ///
@@ -256,7 +256,7 @@ struct Column {
     mean_min: f32,
 }
 
-/// Summarise `peaks[lo..hi]` into the four numbers one column draws.
+/// Summarize `peaks[lo..hi]` into the four numbers one column draws.
 ///
 /// Pure, and separate from the painting, because this is the part with an
 /// opinion in it: which arithmetic turns twenty-six buckets into one column is
@@ -292,7 +292,7 @@ fn column_summary(peaks: &[(i8, i8)], lo: usize, hi: usize) -> Column {
 }
 
 /// A raw peak value, in ±127 units, as a signed height in points from the zero
-/// line: normalised, clamped to full scale, bent by [`CURVE`] and scaled.
+/// line: normalized, clamped to full scale, bent by [`CURVE`] and scaled.
 ///
 /// Sign is carried around the curve rather than through it, so the two halves
 /// of the ribbon are mirror images and a silent column is a flat line.
@@ -369,7 +369,7 @@ mod tests {
         assert_eq!(art.top(), full.top());
         assert!((wave.top() - art.bottom() - ART_GAP).abs() < 0.01);
         assert_eq!(art.width(), full.width());
-        // Both slots span the same column, so nothing is off-centre.
+        // Both slots span the same column, so nothing is off-center.
         assert_eq!(art.left(), wave.left());
         assert_eq!(art.right(), wave.right());
     }
@@ -387,9 +387,9 @@ mod tests {
     }
 
     #[test]
-    fn a_sleeve_is_fitted_and_centred_but_never_enlarged() {
+    fn a_sleeve_is_fitted_and_centered_but_never_enlarged() {
         let slot = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(400.0, 300.0));
-        // Square art is bounded by the short side and centred across the long.
+        // Square art is bounded by the short side and centered across the long.
         let r = art_fit(slot, (1000, 1000));
         assert_eq!(r.size(), egui::vec2(300.0, 300.0));
         assert_eq!(r.center(), slot.center());
@@ -448,7 +448,7 @@ mod tests {
         assert!(body > 0.0, "and still be visible: {body}");
         // Mirrored below the line, so the ribbon is symmetric.
         assert!((height(c.mean_min, 1.0, amp) + body).abs() < 1e-3);
-        // And a column is summarised from its own slice, not the whole file.
+        // And a column is summarized from its own slice, not the whole file.
         let quiet = column_summary(&peaks, 0, 13);
         assert_eq!((quiet.env_max, quiet.mean_max), (0.0, 0.0));
         // A degenerate range is flat, not a panic.
@@ -462,7 +462,7 @@ mod tests {
     /// in the middle left as a gap in the band rather than spanned by a
     /// triangle reaching from the first point.
     #[test]
-    fn the_fill_spans_neighbours_and_nothing_further() {
+    fn the_fill_spans_neighbors_and_nothing_further() {
         let top = [
             egui::pos2(0.0, 0.0),
             egui::pos2(10.0, 8.0),

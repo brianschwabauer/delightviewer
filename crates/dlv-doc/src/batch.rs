@@ -550,7 +550,7 @@ fn export(
         let taken = || dest.exists();
         match save::write_cancellable_with_exif(&dest, &baked, format, source, &taken) {
             Ok(_) => return Outcome::Ok(Some(dest)),
-            Err(DocError::Cancelled) => continue,
+            Err(DocError::Canceled) => continue,
             Err(e) => return Outcome::Fail(e.to_string()),
         }
     }

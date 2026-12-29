@@ -7,7 +7,7 @@
 //! **What it shows is data.** [`TOP`] is the custom blocks over the
 //! sections — the histogram (`ui::histogram`) — and [`SECTIONS`] the
 //! sections, each a title and its [`Block`]s: a slider named by its row in
-//! `edit::grade::SLIDERS`, one of the colour mixer's three rows for the band
+//! `edit::grade::SLIDERS`, one of the color mixer's three rows for the band
 //! its chips have selected, the chips themselves, or a custom block of a
 //! fixed height whose painting is [`Panel::paint_custom`]'s. A section folds
 //! from its header and the fold is remembered (`layout.json`). A slider the
@@ -27,7 +27,7 @@
 //! does), beside it puts the grade and the finish back to neutral in one
 //! undo step (the crop and the turn stay), and beside that compares — held,
 //! the picture without the look; clicked, the same until it is clicked again
-//! ([`Compare`]). The colour section's header carries the pipette; a click
+//! ([`Compare`]). The color section's header carries the pipette; a click
 //! on the histogram, or on either of its corner marks, turns the clipping
 //! warnings on or off. Every one of them, the section headers and the
 //! mixer's chips have a tip (`ui::tooltip`).
@@ -56,11 +56,11 @@
 //! the first, and neither wraps), `Home`/`End` its ends, scrolling to keep
 //! the focus in view.
 //! `←`/`→` step the focused row (`Shift` a fifth of a step, `Ctrl` five), or
-//! on the chips pick the colour beside. `0`, `Backspace` or `Delete` put the
+//! on the chips pick the color beside. `0`, `Backspace` or `Delete` put the
 //! focused row back (on the chips, the band), and a second `0` straight after
 //! the first the whole look. `Enter` types a number into the focused row,
 //! as a click on its number does — on a developed RAW's temperature, a
-//! number from 1000 up is a colour temperature in Kelvin. `\` held shows
+//! number from 1000 up is a color temperature in Kelvin. `\` held shows
 //! the picture without the look, and tapped keeps it so (`App::comparing`).
 //! Not Space: a keyboard remapper that makes Space a layer key never sends a
 //! held one, and Space stays what it is everywhere else.
@@ -130,13 +130,13 @@ const FADE_STOPS: usize = 14;
 /// window's.
 const HISTOGRAM_H: f32 = 96.0;
 const HISTOGRAM_BLOCK: f32 = HISTOGRAM_H + 8.0;
-/// A colour chip's target (the least touch target, both ways), the chip as
+/// A color chip's target (the least touch target, both ways), the chip as
 /// drawn, and the air above and below the row of them. Eight to a row when
 /// eight fit, two rows of four when they do not.
 const CHIP_CELL: f32 = 36.0;
 const CHIP_R: f32 = 9.0;
 const CHIPS_PAD: f32 = 4.0;
-/// The header's buttons and the colour section's pipette: square, a hair
+/// The header's buttons and the color section's pipette: square, a hair
 /// inside the line they sit on, with corners concentric with its wash.
 const BUTTON: f32 = HEADER - 4.0;
 const BUTTON_RADIUS: f32 = CONTROL_RADIUS - 2.0;
@@ -148,9 +148,9 @@ const RESET_TWICE: Duration = Duration::from_millis(600);
 /// A compare let go of sooner than this (seconds) was a tap, and stays on.
 pub const COMPARE_TAP: f64 = 0.25;
 /// The section whose header carries the pipette.
-const PIPETTE_SECTION: &str = "colour";
+const PIPETTE_SECTION: &str = "color";
 
-/// The panel's ground: the overlays' card colour, opaque — a sidebar is
+/// The panel's ground: the overlays' card color, opaque — a sidebar is
 /// beside the picture, not over it.
 const PANEL_BG: Color32 = Color32::from_rgb(22, 22, 30);
 /// Washes over a flat control: hovered, and pressed.
@@ -164,10 +164,10 @@ const PRESSED: Color32 = Color32::from_rgba_premultiplied(30, 30, 30, 30);
 pub enum Block {
     /// A slider, by its label in `SLIDERS`.
     Slider(&'static str),
-    /// The colour mixer's `k`th row (hue, saturation, luminance) of whichever
+    /// The color mixer's `k`th row (hue, saturation, luminance) of whichever
     /// band its chips have selected.
     Mix(usize),
-    /// The mixer's eight colour chips.
+    /// The mixer's eight color chips.
     Chips,
     /// Something that is not a slider (the histogram), a fixed height tall,
     /// painted by [`Panel::paint_custom`] under its `id`.
@@ -187,7 +187,7 @@ pub const TOP: &[Block] = &[Block::Custom {
 }];
 
 /// The sections, in the order the eye works through a grade: the light,
-/// then the colour, the colour by colour, then what is done to the finished
+/// then the color, the color by color, then what is done to the finished
 /// picture — its detail, and its effects.
 pub const SECTIONS: &[Section] = &[
     Section {
@@ -200,7 +200,7 @@ pub const SECTIONS: &[Section] = &[
         ],
     },
     Section {
-        title: "colour",
+        title: "color",
         blocks: &[
             Block::Slider("temperature"),
             Block::Slider("tint"),
@@ -212,7 +212,7 @@ pub const SECTIONS: &[Section] = &[
     // (`grade::sliders`): on a clip the sections have nothing in them, and
     // go.
     Section {
-        title: "colour mixer",
+        title: "color mixer",
         blocks: &[Block::Chips, Block::Mix(0), Block::Mix(1), Block::Mix(2)],
     },
     Section {
@@ -375,8 +375,8 @@ fn chip_cells(r: Rect, wide: bool) -> [Rect; 8] {
     })
 }
 
-/// A chip's colour: its band's centre on the colour wheel a picker draws
-/// (`dlv_doc::grade::BAND_HUES` is the same centres in OKLab), as a fairly
+/// A chip's color: its band's center on the color wheel a picker draws
+/// (`dlv_doc::grade::BAND_HUES` is the same centers in OKLab), as a fairly
 /// saturated swatch.
 fn chip_color(band: usize) -> Color32 {
     const HUES: [f32; 8] = [0.0, 30.0, 60.0, 120.0, 180.0, 240.0, 280.0, 320.0];
@@ -397,14 +397,14 @@ fn chip_color(band: usize) -> Color32 {
     Color32::from_rgb(u8_of(r), u8_of(g), u8_of(b))
 }
 
-/// A RAW's colour temperature as the readout says it: to the nearest 50 K,
+/// A RAW's color temperature as the readout says it: to the nearest 50 K,
 /// which is finer than the eye can tell two white balances apart.
 pub fn kelvin_text(k: f32) -> Option<String> {
     (k.is_finite() && k > 0.0).then(|| format!("{} K", ((k / 50.0).round() * 50.0) as i64))
 }
 
 /// A number typed into the temperature. On a developed RAW (`to_slider`, the
-/// Kelvin-to-slider map at the current tint) one from 1000 up is a colour
+/// Kelvin-to-slider map at the current tint) one from 1000 up is a color
 /// temperature; anything smaller, and anything typed on another source, is
 /// the slider's own value.
 pub fn typed_temperature(v: f64, to_slider: Option<&dyn Fn(f32) -> f32>) -> f64 {
@@ -534,7 +534,7 @@ fn histogram_rect(g: &Geometry, p: &Placed, scroll: f32) -> Rect {
     )
 }
 
-/// The pipette, at the right of the colour section's header and clear of
+/// The pipette, at the right of the color section's header and clear of
 /// its fold mark.
 fn pipette_rect(g: &Geometry, p: &Placed, scroll: f32) -> Rect {
     let r = item_rect(g, p, scroll);
@@ -563,7 +563,7 @@ fn compare_rect(header: Rect) -> Rect {
 }
 
 /// What a button drawn at `r` answers to: at least [`BUTTON_HIT`] square,
-/// centred on it.
+/// centered on it.
 fn button_hit(r: Rect) -> Rect {
     Rect::from_center_size(r.center(), r.size().max(Vec2::splat(BUTTON_HIT)))
 }
@@ -704,7 +704,7 @@ enum Hot {
     Reset,
     /// The header's close button.
     Close,
-    /// The colour section's pipette.
+    /// The color section's pipette.
     Pipette,
     /// The histogram, or one of its corner marks.
     Histogram,
@@ -752,7 +752,7 @@ enum Capture {
         width: f32,
     },
     /// Swallowed: an Alt-reset, a press on the panel's ground, a move
-    /// cancelled with the button still down.
+    /// canceled with the button still down.
     Body,
 }
 
@@ -1556,7 +1556,7 @@ impl Panel {
     }
 
     /// `←`/`→` (`steps` of them, signed): the focused row's value, or on the
-    /// chips the colour beside — stopping at the ends, never wrapping.
+    /// chips the color beside — stopping at the ends, never wrapping.
     pub fn step(&mut self, state: &mut EditState, steps: f64, detail: (f64, f64)) {
         match self.stop(state) {
             Stop::Chips => {
@@ -2284,7 +2284,7 @@ pub fn compare_label(before: Before, key: Option<&str>) -> String {
     }
 }
 
-/// The compare's label while it is on: a small pill, top-centre of the
+/// The compare's label while it is on: a small pill, top-center of the
 /// picture's stage, saying what is on screen ([`compare_label`]).
 pub fn draw_compare_pill(painter: &Painter, stage: Rect, label: String) {
     const H: f32 = 24.0;
@@ -2743,7 +2743,7 @@ mod tests {
         for media in [Media::Video, Media::Animated] {
             let rows = row_order(&show(media), &d);
             assert_eq!(rows.len(), GRADE_ROWS, "{media:?}");
-            assert_eq!(heads(media), ["light", "colour"], "{media:?}");
+            assert_eq!(heads(media), ["light", "color"], "{media:?}");
             let list = items(&show(media), &d);
             assert!(
                 !list
@@ -2789,7 +2789,7 @@ mod tests {
         assert!((list[0].h - HISTOGRAM_BLOCK).abs() < 1e-3);
         assert_eq!(
             heads(Media::Still),
-            ["light", "colour", "colour mixer", "detail", "effects"]
+            ["light", "color", "color mixer", "detail", "effects"]
         );
         let mixer = list
             .iter()
@@ -2830,7 +2830,7 @@ mod tests {
         let still = show(Media::Still);
         let all = focus_order(&still, &l).len();
         let open = content_height(&items(&still, &l));
-        l.toggle_collapsed("colour");
+        l.toggle_collapsed("color");
         let list = items(&still, &l);
         let folded = content_height(&list);
         assert!((open - folded - 4.0 * slider::ROW - SECTION_GAP).abs() < 1e-3);
@@ -2931,16 +2931,16 @@ mod tests {
             }
         );
         assert_eq!(p.take_requests(), Requests::default(), "asked once");
-        let colour = list
+        let color = list
             .iter()
             .find(|q| q.item == Item::Head(1))
-            .expect("the colour header");
-        let pipette = pipette_rect(&g, colour, p.scroll).center();
+            .expect("the color header");
+        let pipette = pipette_rect(&g, color, p.scroll).center();
         p.pointer(window(), &mut s, &press(pipette));
         p.pointer(window(), &mut s, &at(pipette));
         assert!(p.take_requests().pick);
         assert!(
-            !p.layout_ref().is_collapsed("colour"),
+            !p.layout_ref().is_collapsed("color"),
             "the pipette is not the fold"
         );
     }
@@ -3192,7 +3192,7 @@ mod tests {
         assert!(r.contains(Pos2::new(450.0, 200.0)), "under the pointer");
         assert_eq!(p.stage(window()), window(), "a window takes nothing");
 
-        // Moved again and cancelled: back where it was.
+        // Moved again and canceled: back where it was.
         let before = p.layout_ref().place;
         let g = geometry(window(), &p.layout_ref(), fit_height(&list));
         p.pointer(window(), &mut s, &press(g.header.center()));
@@ -3360,11 +3360,11 @@ mod tests {
         assert!(steps[0] < steepest / 2.0 && steps[steps.len() - 1] < steepest / 2.0);
     }
 
-    /// The chips are a stop of their own, between the colour section's last
-    /// row and the mixer's hue; on them ←/→ pick the colour beside, stopping
+    /// The chips are a stop of their own, between the color section's last
+    /// row and the mixer's hue; on them ←/→ pick the color beside, stopping
     /// at the ends, and the reset keys put the band back in one step.
     #[test]
-    fn the_chips_take_the_focus_and_the_side_arrows_pick_a_colour() {
+    fn the_chips_take_the_focus_and_the_side_arrows_pick_a_color() {
         let mut p = panel();
         let mut s = still();
         s.grade_row = row_of("saturation");
@@ -3381,7 +3381,7 @@ mod tests {
         }
         assert_eq!(p.band, 7, "clamped at the far end too");
         p.step(&mut s, -5.0, dlv_doc::grade::SRGB_DETAIL_RANGE);
-        assert_eq!(p.band, 6, "a coarse step is still one colour");
+        assert_eq!(p.band, 6, "a coarse step is still one color");
         assert!(Look::of(&s.doc).is_identity(), "no value moved");
         // Off the chips, the rows are the band the chips picked.
         p.focus(&mut s, 1);
@@ -3449,12 +3449,12 @@ mod tests {
         let mut s = still();
         let short = Rect::from_min_size(Pos2::ZERO, Vec2::new(875.0, 300.0));
         p.pointer(short, &mut s, &at(Pos2::ZERO));
-        p.layout().toggle_collapsed("colour mixer");
+        p.layout().toggle_collapsed("color mixer");
         p.focus_section(&mut s, 1);
         assert_eq!(p.stop(&s), Stop::Row(row_of("temperature")));
         p.focus_section(&mut s, 1);
         assert_eq!(p.stop(&s), Stop::Chips, "into the mixer");
-        assert!(!p.layout_ref().is_collapsed("colour mixer"), "unfolded");
+        assert!(!p.layout_ref().is_collapsed("color mixer"), "unfolded");
         p.focus_section(&mut s, 1);
         assert_eq!(p.stop(&s), Stop::Row(row_of("sharpen")));
         p.focus_section(&mut s, 5);
@@ -3560,7 +3560,7 @@ mod tests {
         s.grade_row = row_of("tint");
         p.focus_section(&mut s, -1);
         assert_eq!(p.stop(&s), Stop::Row(row_of("exposure")));
-        // A clip's last section is the colour.
+        // A clip's last section is the color.
         let mut clip = EditState::new(Path::new("/tmp/x.mp4"), Media::Video);
         clip.grade_row = row_of("tint");
         p.focus_section(&mut clip, 1);
@@ -3597,13 +3597,13 @@ mod tests {
         assert!(!p.layout_ref().is_collapsed("light"), "unfolded");
         p.focus_section(&mut s, -1);
         assert_eq!(p.stop(&s), Stop::Row(row_of("exposure")));
-        // The folded mixer between the colour and the detail is unfolded on
+        // The folded mixer between the color and the detail is unfolded on
         // the way past it, one section at a time.
-        p.layout().toggle_collapsed("colour mixer");
+        p.layout().toggle_collapsed("color mixer");
         s.grade_row = row_of("vibrance");
         p.focus_section(&mut s, 1);
         assert_eq!(p.stop(&s), Stop::Chips);
-        assert!(!p.layout_ref().is_collapsed("colour mixer"));
+        assert!(!p.layout_ref().is_collapsed("color mixer"));
     }
 
     /// Held, the compare is on for as long as it is held; let go of within

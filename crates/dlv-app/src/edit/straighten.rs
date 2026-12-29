@@ -10,7 +10,7 @@
 //! picture, to its own edge (`dlv_doc::edit::Straighten::outline`), with the
 //! blank round it left as the stage; a crop goes anywhere on it and never
 //! over the blank, and with nothing cropped it is the frame — the largest
-//! rectangle of the picture's own aspect, centred, inside the turned
+//! rectangle of the picture's own aspect, centered, inside the turned
 //! picture.
 //!
 //! **The selector** at the ruler's left picks what it moves: the turn
@@ -24,7 +24,7 @@
 //! (`crop::CropState::reset`). Which one is selected is view state, gone
 //! with the tool.
 //!
-//! **The ruler** is a strip of ticks that slides under a fixed centre mark,
+//! **The ruler** is a strip of ticks that slides under a fixed center mark,
 //! the way a camera's dial does: drag it left or right and the angle under
 //! the mark follows, a tenth of a degree at a time, `Shift` for a fifth of
 //! the pointer's travel. Past ±45° it gives on the grade panel's rubber band
@@ -320,8 +320,8 @@ pub fn layout(stage: Rect, straight: bool, menu: bool) -> RulerLayout {
     };
     let strip_gap = if strip_w > 0.0 { INSET } else { 0.0 };
     let width = 2.0 * INSET + level_w + selector_w + strip_w + strip_gap + aspect_w;
-    let centre = Pos2::new(stage.center().x, stage.max.y + BAND / 2.0);
-    let card = Rect::from_center_size(centre, Vec2::new(width, CARD_H));
+    let center = Pos2::new(stage.center().x, stage.max.y + BAND / 2.0);
+    let card = Rect::from_center_size(center, Vec2::new(width, CARD_H));
     let square =
         |x: f32| Rect::from_min_size(Pos2::new(x, card.min.y + INSET), Vec2::splat(BUTTON));
     let mut x = card.min.x + INSET;
@@ -480,7 +480,7 @@ pub fn covers(layout: &RulerLayout, pos: Pos2) -> bool {
 
 /// A drag along the strip, from the press on.
 ///
-/// The value under the centre mark follows the strip, so a drag to the right
+/// The value under the center mark follows the strip, so a drag to the right
 /// brings smaller values under it — the ticks move with the hand. `Shift`
 /// counts [`slider::FINE`] of the travel, from wherever the value was when it
 /// went down, exactly as the slider's `DragMap` does, so changing mode never
@@ -667,7 +667,7 @@ fn fade(t: f32) -> f32 {
     0.5 - 0.5 * (std::f32::consts::PI * t.clamp(0.0, 1.0)).cos()
 }
 
-/// The band: the level button, the ticks, the centre mark and the angle; the
+/// The band: the level button, the ticks, the center mark and the angle; the
 /// lock, the ratio and the ×; and the ratio menu over it all when it is open.
 pub fn draw_ruler(
     painter: &Painter,
@@ -1101,7 +1101,7 @@ pub fn lock_icon(painter: &Painter, r: Rect, locked: bool, ink: Color32) {
 }
 
 /// A spirit level: the long body, the vial's window in the middle of it, and
-/// the bubble sitting dead centre between its two marks. Same pen and rules
+/// the bubble sitting dead center between its two marks. Same pen and rules
 /// as the editbar's icons (`ui::editbar::icon`).
 pub fn level_icon(painter: &Painter, r: Rect, ink: Color32) {
     let n = Nib::new(painter, r, 1.0, ink);
@@ -1444,8 +1444,8 @@ fn draw_line(painter: &Painter, a: Pos2, b: Pos2, pill: Option<String>, alpha: f
     let galley = painter.layout_no_wrap(text, FontId::monospace(VALUE_FONT), Color32::WHITE);
     let size = galley.size() + Vec2::new(16.0, 8.0);
     // Above the line's middle, so the pill never sits on what is being lined up.
-    let centre = Pos2::new((a.x + b.x) / 2.0, (a.y + b.y) / 2.0 - size.y / 2.0 - 10.0);
-    let pill = Rect::from_center_size(centre, size);
+    let center = Pos2::new((a.x + b.x) / 2.0, (a.y + b.y) / 2.0 - size.y / 2.0 - 10.0);
+    let pill = Rect::from_center_size(center, size);
     painter.rect_filled(
         pill.translate(drop),
         CornerRadius::same((size.y / 2.0) as u8),
@@ -1856,7 +1856,7 @@ mod tests {
     /// Leaving the crop tool lands the angle and the rectangle as one undo
     /// step; Esc drops both.
     #[test]
-    fn the_angle_is_applied_with_the_crop_and_cancelled_with_it() {
+    fn the_angle_is_applied_with_the_crop_and_canceled_with_it() {
         let mut s = cropping();
         s.crop.as_mut().unwrap().set_angle(-6.5, full());
         let bounds = frame(full(), -6.5);
@@ -1907,7 +1907,7 @@ mod tests {
     }
 
     /// A live crop the turn takes a corner from shrinks about its own
-    /// centre, at its own aspect, until the turned picture covers it — never
+    /// center, at its own aspect, until the turned picture covers it — never
     /// reaching a corner the turn left blank — and one it still covers stays
     /// put; an untouched one is the frame at every angle.
     #[test]

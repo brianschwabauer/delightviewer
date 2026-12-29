@@ -678,7 +678,7 @@ mod tests {
                 offset: [1.0, 2.0],
                 size: [300.0, FLOAT_FIT],
             },
-            collapsed: vec!["colour".to_string()],
+            collapsed: vec!["color".to_string()],
         };
         let text = l.to_json();
         assert!(text.contains("\"version\": 1"), "{text}");

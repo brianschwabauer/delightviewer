@@ -12,8 +12,8 @@
 //! the last answer until the next one lands.
 //!
 //! **Drawn additively.** Red, green and blue are each a column of their own
-//! colour, and where two overlap the column is their sum — yellow, cyan,
-//! magenta, and grey where all three do — so the three are one picture rather
+//! color, and where two overlap the column is their sum — yellow, cyan,
+//! magenta, and gray where all three do — so the three are one picture rather
 //! than three translucent sheets fighting for the top. Luma is a line over
 //! them. The corners carry the clipping marks: the top left lights when more
 //! than [`CLIP_SHOWN`] of the picture is crushed to black, the top right when
@@ -270,7 +270,7 @@ fn heights(h: &Histogram) -> Vec<[f32; 3]> {
         .collect()
 }
 
-/// The colour of a stretch of column where the channels in `on` overlap:
+/// The color of a stretch of column where the channels in `on` overlap:
 /// the well plus each of their contributions.
 fn additive(on: &[usize]) -> Color32 {
     let mut c = [WELL.r() as f32, WELL.g() as f32, WELL.b() as f32];
@@ -287,7 +287,7 @@ fn additive(on: &[usize]) -> Color32 {
     )
 }
 
-/// One bin's column as stretches from the floor up: `(from, to, colour)`,
+/// One bin's column as stretches from the floor up: `(from, to, color)`,
 /// each stretch the sum of the channels that reach past it.
 pub fn stretches(h: [f32; 3]) -> Vec<(f32, f32, Color32)> {
     let mut order = [0usize, 1, 2];
@@ -520,7 +520,7 @@ mod tests {
     }
 
     /// Where the channels overlap the column is their sum: all three are
-    /// grey, two are the secondary, one is itself.
+    /// gray, two are the secondary, one is itself.
     #[test]
     fn the_channels_add() {
         let s = stretches([0.5, 0.8, 0.2]);
@@ -531,8 +531,8 @@ mod tests {
         assert_eq!(s[1].2, additive(&[0, 1]), "red and green: yellow");
         assert_eq!((s[2].0, s[2].1), (0.5, 0.8));
         assert_eq!(s[2].2, additive(&[1]));
-        let grey = additive(&[0, 1, 2]);
-        assert!(grey.r() > 150 && grey.g() > 150 && grey.b() > 150);
+        let gray = additive(&[0, 1, 2]);
+        assert!(gray.r() > 150 && gray.g() > 150 && gray.b() > 150);
         assert!(stretches([0.0; 3]).is_empty());
         assert_eq!(
             stretches([0.4; 3]).len(),

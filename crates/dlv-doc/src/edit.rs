@@ -299,7 +299,7 @@ pub fn mat3_mul(a: &Mat3, b: &Mat3) -> Mat3 {
 }
 
 /// The inverse by the adjugate. Every map here is a homography that keeps the
-/// picture's centre where it is, so none is anywhere near singular.
+/// picture's center where it is, so none is anywhere near singular.
 pub fn mat3_inverse(m: &Mat3) -> Mat3 {
     let [a, b, c, d, e, f, g, h, i] = *m;
     let (ca, cb, cc) = (e * i - f * h, f * g - d * i, d * h - e * g);
@@ -327,10 +327,10 @@ pub fn mat3_point(m: &Mat3, x: f64, y: f64) -> (f64, f64) {
 }
 
 /// The homography `H = K·R` of showandtour's `buildGeometry`, in its
-/// centred coordinates normalised by the half diagonal (y down): `R` the turn,
+/// centered coordinates normalized by the half diagonal (y down): `R` the turn,
 /// applied first so the keystone's axes are the straightened picture's, then
 /// `K = [1, 0, 0; 0, 1, 0; b, a, 1]`, a pure projective row that keeps the
-/// centre fixed, with `a = tan(v/100 · 30°)` and `b = −tan(h/100 · 30°)`.
+/// center fixed, with `a = tan(v/100 · 30°)` and `b = −tan(h/100 · 30°)`.
 /// Source → result.
 pub fn homography(g: Geometry) -> Mat3 {
     let (s, c) = g.degrees.to_radians().sin_cos();
@@ -346,7 +346,7 @@ pub fn homography(g: Geometry) -> Mat3 {
 /// under anything an `f32` rectangle can say.
 const FIT_ITERATIONS: usize = 40;
 
-/// The largest scale `s ≤ 1` at which the centred rectangle of half extents
+/// The largest scale `s ≤ 1` at which the centered rectangle of half extents
 /// `(s·hw, s·hh)` lies inside the outline the source's own rectangle
 /// `(±hw, ±hh)` makes under `h` — showandtour's `autoFit`, by binary search on
 /// the scale.
@@ -401,19 +401,19 @@ struct Warp {
 }
 
 /// The straightened picture's grid, as the arithmetic needs it: the display
-/// grid turned by `degrees` about its own centre (positive = clockwise on
+/// grid turned by `degrees` about its own center (positive = clockwise on
 /// screen) and, when there is a keystone, put through its perspective too
 /// ([`homography`]); and the **frame** — the largest rectangle with the
-/// grid's own aspect, centred, that lies wholly inside the corrected picture.
+/// grid's own aspect, centered, that lies wholly inside the corrected picture.
 ///
 /// **The straightened grid is the coordinate space.** It is the display grid's
-/// size, its centre is the display grid's centre, and every mark and the crop
+/// size, its center is the display grid's center, and every mark and the crop
 /// are stored in it — axis-aligned, at the source's own pixel scale (exactly
-/// so at the centre, where the keystone's map has no stretch). The corrected
+/// so at the center, where the keystone's map has no stretch). The corrected
 /// picture covers the part of it inside its [`Outline`], which a turn or a
 /// keystone can carry past the grid's own edges, and a crop is good wherever
 /// its four corners are inside that outline. The frame is the crop nobody
-/// has drawn: the centred one, at the grid's aspect. At zero the frame and
+/// has drawn: the centered one, at the grid's aspect. At zero the frame and
 /// the outline are the whole grid and the map is the identity, which is what
 /// keeps every edit made before this existed exactly what it was; a turn
 /// with no keystone is the closed-form turn it always was, to the bit.
@@ -444,7 +444,7 @@ impl Straighten {
             let (cx, cy) = (w / 2.0, h / 2.0);
             let d = cx.hypot(cy);
             let hom = homography(g);
-            // Pixels → the centred, normalised coordinates and back, so the
+            // Pixels → the centered, normalized coordinates and back, so the
             // map in pixels is one matrix each way.
             let norm = [1.0 / d, 0.0, -cx / d, 0.0, 1.0 / d, -cy / d, 0.0, 0.0, 1.0];
             let denorm = [d, 0.0, cx, 0.0, d, cy, 0.0, 0.0, 1.0];
@@ -611,7 +611,7 @@ impl Straighten {
 /// How far past the outline a point may be and still count as on it, in grid
 /// pixels: the `f32` a rectangle is kept in, and the frame's own search, each
 /// leave a corner a few ten-thousandths out, and a hundredth is still far
-/// under anything a resample at pixel centres could reach.
+/// under anything a resample at pixel centers could reach.
 const OUTLINE_SLACK: f64 = 1e-2;
 
 /// The corrected picture's edge in the straightened grid ([`Straighten::outline`]):
@@ -630,8 +630,8 @@ const OUTLINE_SLACK: f64 = 1e-2;
 ///
 /// The arithmetic is in half-planes: each edge is a line with the picture on
 /// one side, a point is inside when it is on that side of all four, and the
-/// rows and columns the outline covers ([`Outline::span_x`]) and the centres a
-/// rectangle can have inside it ([`Outline::centres`]) are those four lines
+/// rows and columns the outline covers ([`Outline::span_x`]) and the centers a
+/// rectangle can have inside it ([`Outline::centers`]) are those four lines
 /// read another way — so no two of these questions can disagree about where
 /// the edge is.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -713,7 +713,7 @@ impl Outline {
     /// One line through the outline: each half-plane, with the fixed
     /// coordinate folded into its constant, bounds the free one from one side.
     ///
-    /// **Exact, with no slack**, like [`Outline::centres`]: these two are
+    /// **Exact, with no slack**, like [`Outline::centers`]: these two are
     /// where a crop is *put*, and a side put exactly on the edge is still
     /// inside the slack the predicates allow once it has been through `f32`.
     /// A side put on the slack's own edge would be outside it.
@@ -733,11 +733,11 @@ impl Outline {
         (lo <= hi).then_some((lo, hi))
     }
 
-    /// Where the centre of a rectangle of half extents `(hw, hh)` may be for
+    /// Where the center of a rectangle of half extents `(hw, hh)` may be for
     /// the whole rectangle to be on the picture: each edge moved in by the
     /// rectangle's reach toward it, which leaves a convex polygon — empty when
     /// no rectangle that size fits anywhere.
-    pub fn centres(&self, hw: f64, hh: f64) -> Vec<(f64, f64)> {
+    pub fn centers(&self, hw: f64, hh: f64) -> Vec<(f64, f64)> {
         let b = self.bounds();
         let mut poly = vec![
             (b.x0 as f64 - 1.0, b.y0 as f64 - 1.0),
@@ -759,7 +759,7 @@ impl Outline {
         nearest_in(&self.polygon(), (x, y)).unwrap_or((x, y))
     }
 
-    /// The largest copy of `r`, about its own centre and at its own aspect,
+    /// The largest copy of `r`, about its own center and at its own aspect,
     /// that is on the picture — `r` itself when it already is.
     pub fn fit(&self, r: Rect) -> Rect {
         if self.holds(r) {
@@ -787,8 +787,8 @@ impl Outline {
 
     /// What a crop becomes when the geometry under it changes and this is
     /// the new outline: the same rectangle, if it is still on the picture;
-    /// shrunk about its centre at its own aspect until it is, if its centre
-    /// still is; and otherwise moved — the centre to the nearest place a
+    /// shrunk about its center at its own aspect until it is, if its center
+    /// still is; and otherwise moved — the center to the nearest place a
     /// rectangle of its shape fits, at the largest size up to its own that
     /// fits anywhere — so a crop left hanging off a keystone that was taken
     /// away comes back onto the picture at the edge it was nearest, rather
@@ -802,7 +802,7 @@ impl Outline {
             return self.fit(r);
         }
         let (hw, hh) = (r.width() as f64 / 2.0, r.height() as f64 / 2.0);
-        let fits = |s: f64| !self.centres(hw * s, hh * s).is_empty();
+        let fits = |s: f64| !self.centers(hw * s, hh * s).is_empty();
         let s = match fits(1.0) {
             true => 1.0,
             false => {
@@ -819,7 +819,7 @@ impl Outline {
             }
         };
         let (ex, ey) = (hw * s, hh * s);
-        let (cx, cy) = nearest_in(&self.centres(ex, ey), (c.x as f64, c.y as f64))
+        let (cx, cy) = nearest_in(&self.centers(ex, ey), (c.x as f64, c.y as f64))
             .unwrap_or((c.x as f64, c.y as f64));
         Rect {
             x0: (cx - ex) as f32,
@@ -924,7 +924,7 @@ pub const FRAME_TOLERANCE: f32 = 0.5;
 
 /// A crop carried from the geometry `from` to `to` on the same grid: one
 /// that was the frame — no crop, drawn or not — stays no crop and follows the
-/// new frame; any other keeps its centre and size where the new outline
+/// new frame; any other keeps its center and size where the new outline
 /// allows it ([`Outline::carry`]).
 pub fn carry_crop(r: Rect, from: &Straighten, to: &Straighten) -> Option<Rect> {
     if r.near(from.frame(), FRAME_TOLERANCE) {
@@ -1005,7 +1005,7 @@ pub enum Upright {
 /// what is left to infinity (`a·y + w = 0`) — and `b` drops out, which is why
 /// the other keystone can stay as it is. Parallel lines meet at infinity
 /// already, and need no keystone at all. Level is the same with the axes
-/// swapped. `None` when the two lines are one line, or meet at the centre.
+/// swapped. `None` when the two lines are one line, or meet at the center.
 pub fn upright(
     lines: [((f64, f64), (f64, f64)); 2],
     w: f64,
@@ -1068,10 +1068,10 @@ pub fn upright(
 /// Straight (non-premultiplied) RGBA.
 pub type Color = [u8; 4];
 
-/// The colour palette on the number row (§5: `1`–`9`).
+/// The color palette on the number row (§5: `1`–`9`).
 ///
 /// Nine satty-ish swatches, but derived rather than eyeballed: each is an
-/// `oklch()` colour converted to sRGB, so they are perceptually even in
+/// `oklch()` color converted to sRGB, so they are perceptually even in
 /// lightness and chroma instead of being even in a channel nobody looks at.
 /// Black and white are the two achromatic ends; the ninth is the viewer's own
 /// UI accent, so an annotation can match the chrome around it.
@@ -1201,7 +1201,7 @@ pub fn pixelate_block_for(width: f32) -> f32 {
     (width * 3.0).clamp(4.0, 160.0)
 }
 
-/// Colour and thickness, shared by every op that has an outline.
+/// Color and thickness, shared by every op that has an outline.
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Style {
     pub color: Color,
@@ -1222,7 +1222,7 @@ impl Default for Style {
 /// snapshots of the document, which is only reasonable because of that.
 ///
 /// **Rotation.** The four rectangle ops carry an `angle`, in radians, clockwise
-/// on screen (the pixel grid's y runs down), about the centre of their
+/// on screen (the pixel grid's y runs down), about the center of their
 /// rectangle ([`AnnotOp::pivot`]). The arrow and the pen stroke do **not**: an
 /// arrow's angle *is* its two endpoints and a squiggle's *is* its points, so
 /// rotating either one moves what it is made of and leaves nothing to store.
@@ -1336,7 +1336,7 @@ impl AnnotOp {
         }
     }
 
-    /// The point [`AnnotOp::angle`] turns the op about: the centre of its
+    /// The point [`AnnotOp::angle`] turns the op about: the center of its
     /// rectangle, for the ops that have one.
     pub fn pivot(&self) -> Option<Point> {
         match self {
@@ -1893,7 +1893,7 @@ pub struct EditDoc {
     /// the crop sits anywhere inside the corrected picture's outline, and no
     /// crop at all means the frame.
     /// Unlike `orient` it does not rewrite the marks when it changes — the
-    /// grid keeps its size and its centre, so a mark stays where it was on the
+    /// grid keeps its size and its center, so a mark stays where it was on the
     /// screen and turns with the picture under it — but it does carry the
     /// crop along ([`EditDoc::set_straighten`]).
     pub straighten: f64,
@@ -2013,7 +2013,7 @@ impl EditDoc {
         if delta.mirrored() && self.straighten != 0.0 {
             self.straighten = -self.straighten;
         }
-        // The keystones turn with the grid. In the normalised coordinates the
+        // The keystones turn with the grid. In the normalized coordinates the
         // turn or flip is an orthogonal `T` (a signed permutation), the new
         // map is `T·K·R·T⁻¹`, and that is again a keystone after a turn: the
         // projective row `g = (b, a)` becomes `T·g`. `b` runs against the
@@ -2057,7 +2057,7 @@ impl EditDoc {
 
     /// Turn the picture to `degrees` ([`straighten_clamped`]) on a display
     /// grid of `w × h`, carrying the crop along ([`carry_crop`]): it keeps
-    /// its centre and its size where the turned picture still covers them,
+    /// its center and its size where the turned picture still covers them,
     /// and shrinks or moves only as far as it has to, so it never points at a
     /// corner the turned picture leaves blank. No crop stays no crop — the
     /// frame at the new angle. The marks keep their coordinates, which is
@@ -2341,7 +2341,7 @@ mod tests {
                 assert_eq!((f2.x, f2.y), (from.x * 2.0, from.y * 2.0));
                 assert_eq!((t2.x, t2.y), (to.x * 2.0, to.y * 2.0));
                 assert_eq!(s2.width, style.width * 2.0);
-                assert_eq!(s2.color, style.color, "colour is not a length");
+                assert_eq!(s2.color, style.color, "color is not a length");
             }
             other => panic!("{other:?}"),
         }
@@ -3130,7 +3130,7 @@ mod tests {
     }
 
     /// The frame is the closed form — `min(w / (w·c + h·s), h / (w·s + h·c))`
-    /// of the grid, centred — for either aspect and either sign, and exactly
+    /// of the grid, centered — for either aspect and either sign, and exactly
     /// the whole grid at zero.
     #[test]
     fn the_frame_is_the_largest_same_aspect_rectangle_inside_the_turn() {
@@ -3202,10 +3202,10 @@ mod tests {
 
     /// A crop the turned picture still covers is left exactly where it was,
     /// at every angle, and is exactly where it was when the angle comes back.
-    /// One it no longer covers shrinks about its own centre at its own aspect
+    /// One it no longer covers shrinks about its own center at its own aspect
     /// until it is covered. Marks keep their coordinates.
     #[test]
-    fn a_crop_keeps_its_centre_and_size_across_an_angle_change() {
+    fn a_crop_keeps_its_center_and_size_across_an_angle_change() {
         let (w, h) = (600.0f32, 400.0f32);
         let crop = Rect {
             x0: 200.0,
@@ -3358,10 +3358,10 @@ mod tests {
         }
     }
 
-    /// Where a rectangle's centre may go is where its four corners are all
+    /// Where a rectangle's center may go is where its four corners are all
     /// on the picture, and the nearest of those to anywhere is on its edge.
     #[test]
-    fn the_centres_a_rectangle_can_have_are_where_it_fits() {
+    fn the_centers_a_rectangle_can_have_are_where_it_fits() {
         let (w, h) = (600.0f32, 400.0f32);
         let t = Straighten::of(
             Geometry {
@@ -3374,7 +3374,7 @@ mod tests {
         );
         let o = t.outline();
         let (hw, hh) = (90.0f64, 50.0f64);
-        let region = o.centres(hw, hh);
+        let region = o.centers(hw, hh);
         assert!(region.len() >= 3);
         let at = |(x, y): (f64, f64)| Rect {
             x0: (x - hw) as f32,
@@ -3395,7 +3395,7 @@ mod tests {
             assert!(o.holds(at(near)), "{far:?} → {near:?}");
         }
         assert!(
-            o.centres(5000.0, 10.0).is_empty(),
+            o.centers(5000.0, 10.0).is_empty(),
             "no picture is that wide"
         );
     }
@@ -3603,7 +3603,7 @@ mod tests {
     }
 
     /// showandtour's cases: a line that falls 5 in 100 to the right wants a
-    /// turn of 2.9° anticlockwise, and a nearly vertical one leaning the other
+    /// turn of 2.9° counterclockwise, and a nearly vertical one leaning the other
     /// way wants 2.9° clockwise — it was meant to be plumb.
     #[test]
     fn a_drawn_line_folds_to_the_smaller_of_level_and_plumb() {
@@ -3733,7 +3733,7 @@ mod tests {
     }
 
     /// The forward and the inverse map undo each other, keystone or not; the
-    /// centre stays put; and the senses are showandtour's: a positive
+    /// center stays put; and the senses are showandtour's: a positive
     /// vertical widens the top, a positive horizontal enlarges the right.
     #[test]
     fn the_keystone_maps_both_ways_with_showandtours_senses() {
@@ -3785,7 +3785,7 @@ mod tests {
     }
 
     /// Through any run of the three numbers a crop stays on the picture —
-    /// kept, shrunk about its centre or moved, never past the outline — and
+    /// kept, shrunk about its center or moved, never past the outline — and
     /// keeps its aspect; a keystone is clamped to whole steps, counted and
     /// named.
     #[test]

@@ -753,7 +753,7 @@ pub fn export_image(
     scale: u32,
     format: crate::save::Format,
     dest: &Path,
-    cancelled: &dyn Fn() -> bool,
+    canceled: &dyn Fn() -> bool,
 ) -> Result<u64> {
     use resvg::tiny_skia;
 
@@ -806,7 +806,7 @@ pub fn export_image(
         crate::save::Source::Srgb(&rgba),
         crate::still::Orientation::Normal,
         &baked,
-        cancelled,
+        canceled,
     )
 }
 

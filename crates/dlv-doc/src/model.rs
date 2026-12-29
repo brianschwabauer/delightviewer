@@ -4,13 +4,13 @@
 //! graph — a mesh is a list of triangles and the shader makes it look like an
 //! object. What this module produces is therefore always the same thing however
 //! it was spelled on disk: an indexed [`Mesh`] with deduplicated vertices and a
-//! normal per vertex, in **millimetres**.
+//! normal per vertex, in **millimeters**.
 //!
-//! **Millimetres is a decision, not a reading.** STL, OBJ and PLY are unitless
+//! **Millimeters is a decision, not a reading.** STL, OBJ and PLY are unitless
 //! — the numbers in them are whatever the tool that wrote them meant — and the
 //! printing world reads them as mm, which is why a 20 mm calibration cube is
 //! "20" in every slicer on the machine. 3MF is the one format that *says*, in
-//! its `<model unit="…">` attribute, and it is honoured. [`Units`] carries
+//! its `<model unit="…">` attribute, and it is honored. [`Units`] carries
 //! which of the two happened so the info panel can say so rather than let a
 //! number stand there unqualified.
 //!
@@ -27,7 +27,7 @@ use crate::{DocError, Result};
 pub const PLA_DENSITY: f64 = 1.24;
 pub const PETG_DENSITY: f64 = 1.27;
 
-/// How the model's numbers got to be millimetres.
+/// How the model's numbers got to be millimeters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Units {
     /// STL/OBJ/PLY: the file does not say, and the printing convention is mm.
@@ -47,7 +47,7 @@ impl Units {
     }
 }
 
-/// An indexed triangle mesh, in millimetres.
+/// An indexed triangle mesh, in millimeters.
 ///
 /// `positions` and `normals` are the same length and parallel; `indices` is a
 /// flat list of triangle corners, so `indices.len()` is always a multiple of 3.
@@ -190,7 +190,7 @@ pub enum Scene {
 }
 
 impl Scene {
-    /// The bounds the camera frames, in millimetres.
+    /// The bounds the camera frames, in millimeters.
     pub fn bounds(&self) -> Option<([f32; 3], [f32; 3])> {
         match self {
             Scene::Mesh(m) => m.bounds(),
@@ -281,7 +281,7 @@ fn has_3mf_part(head: &[u8]) -> bool {
     head.windows(13).any(|w| w == b"3dmodel.model")
 }
 
-/// Parse `path` into a mesh in millimetres.
+/// Parse `path` into a mesh in millimeters.
 pub fn load(path: &Path) -> Result<Mesh> {
     let bytes = std::fs::read(path)?;
     let format =
@@ -731,7 +731,7 @@ fn read_ply_binary(body: &[u8], elements: &[PlyElement]) -> Result<PlyBody> {
 
 /// One decoded element row, filed under whichever element it belongs to.
 /// Every element but `vertex` and `face` is read and dropped — which is how a
-/// PLY full of colour, confidence and material properties still parses.
+/// PLY full of color, confidence and material properties still parses.
 fn push_ply_row(
     element: &PlyElement,
     named: &[(String, f64)],
@@ -780,8 +780,8 @@ pub fn parse_3mf(bytes: &[u8]) -> Result<Mesh> {
     parse_3mf_xml(&xml)
 }
 
-/// Millimetres per one of the unit 3MF's `<model unit="…">` names. The default
-/// when the attribute is absent is the spec's own: millimetre.
+/// Millimeters per one of the unit 3MF's `<model unit="…">` names. The default
+/// when the attribute is absent is the spec's own: millimeter.
 fn unit_scale(unit: &str) -> Option<(f32, &'static str)> {
     Some(match unit {
         "micron" => (0.001, "micron"),
@@ -1092,10 +1092,10 @@ struct Builder {
 /// merged from two bodies, or a value that round-tripped through a text format
 /// lands an ULP or two away, and an exact key would call a solid, printable
 /// part "not watertight" over a difference of one part in ten million. The
-/// lattice absorbs `f32`'s own spacing (about 6e-5 mm at a metre, well inside
+/// lattice absorbs `f32`'s own spacing (about 6e-5 mm at a meter, well inside
 /// the cell) and is far too fine to weld two corners a person meant to be
 /// apart. Two corners either side of a cell boundary still miss each other, and
-/// that is the honest cost of a lattice — it is the old behaviour, at a
+/// that is the honest cost of a lattice — it is the old behavior, at a
 /// thousandth of the old rate.
 const WELD_MM: f64 = 1.0e-4;
 
@@ -1182,7 +1182,7 @@ impl Builder {
     }
 }
 
-// ── Small vector maths ─────────────────────────────────────────────────────
+// ── Small vector math ─────────────────────────────────────────────────────
 
 fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
@@ -1392,7 +1392,7 @@ pub(crate) mod tests {
         out.into_bytes()
     }
 
-    /// The same, `binary_little_endian`, with a colour property in the middle
+    /// The same, `binary_little_endian`, with a color property in the middle
     /// that the parser has to read past rather than trip over.
     pub(crate) fn binary_ply(tris: &[[[f32; 3]; 3]]) -> Vec<u8> {
         let (verts, faces) = indexed(tris);
@@ -1730,7 +1730,7 @@ pub(crate) mod tests {
         assert!((volume - 1000.0).abs() < 0.01, "{volume}");
 
         // …and the lattice is far too fine to weld two corners anybody meant
-        // to be apart: a hundredth of a millimetre is a distance a printer can
+        // to be apart: a hundredth of a millimeter is a distance a printer can
         // very nearly resolve, and it stays two vertices.
         let apart = [[[0.0f32, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 0.01, 0.0]]];
         let mesh = parse_stl(&binary_stl(&apart)).expect("stl");
@@ -1787,7 +1787,7 @@ pub(crate) mod tests {
         for a in size {
             assert!((a - 25.4).abs() < 1e-3, "{size:?}");
         }
-        // …and one that says nothing at all is millimetres, which is both the
+        // …and one that says nothing at all is millimeters, which is both the
         // spec's default and the assumption every other format gets.
         let mm = parse_3mf(&three_mf(&tris, "millimeter", None, true)).expect("stored 3mf");
         assert_eq!(mm.stats().size_mm, [1.0, 1.0, 1.0]);

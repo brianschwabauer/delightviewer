@@ -398,7 +398,7 @@ fn write_pages(
     let mut total = 0u64;
     for (n, (page_index, dest)) in pages.iter().zip(dests).enumerate() {
         if !report(n as f32 / pages.len() as f32) {
-            return Err(DocError::Cancelled);
+            return Err(DocError::Canceled);
         }
         let index = i32::try_from(*page_index)
             .map_err(|_| DocError::Decode(format!("pdf: no page {page_index}")))?;
@@ -817,7 +817,7 @@ fn draw<'a>(
             // **A highlighter multiplies.** That is what the pen does on paper
             // — it darkens what is under it and leaves the black of the letters
             // black — and it is why a highlight over text stays readable
-            // however saturated the colour is. pdfium exposes the PDF blend
+            // however saturated the color is. pdfium exposes the PDF blend
             // modes, so this is the real thing rather than the translucent
             // wash the raster bake has to settle for.
             fill_path(
@@ -1030,7 +1030,7 @@ fn typed_signature<'a>(
 // ── Geometry ───────────────────────────────────────────────────────────────
 
 /// The four corners of a rectangle op, turned by its own angle about its own
-/// centre.
+/// center.
 fn corners(rect: Rect, angle: f32) -> Vec<Point> {
     crate::edit::corners_of(rect, angle, rect.center()).to_vec()
 }
@@ -1126,7 +1126,7 @@ pub(crate) mod tests {
     /// many threads at once. Everything a save has to prove is proved here, on
     /// one thread, against the real three-page fixture — the objects land on
     /// the page they were drawn on and on no other, a redacted word is gone
-    /// from the text of the file and its neighbours are not, and the crop box
+    /// from the text of the file and its neighbors are not, and the crop box
     /// is on **every** page.
     #[test]
     fn a_saved_pdf_carries_its_marks_on_the_right_pages() {
@@ -1310,7 +1310,7 @@ pub(crate) mod tests {
         );
 
         // The redaction: the words are gone from page 1 and the words under
-        // the region's neighbours are not, and the patch is an image object.
+        // the region's neighbors are not, and the patch is an image object.
         let text = |page: u16| -> String {
             saved
                 .pages()
@@ -1538,7 +1538,7 @@ pub(crate) mod tests {
             vec![PdfPageObjectType::Image],
             "the scan's own image object is still on the page"
         );
-        // The grey block nobody redacted is still there, and the bar that was
+        // The gray block nobody redacted is still there, and the bar that was
         // redacted is now blocks rather than the bar.
         assert!(
             dark_pixels(&picture, 150, 200, 90.0, 400.0, 500.0, 510.0) > 50,
@@ -1599,8 +1599,8 @@ pub(crate) mod tests {
 
     /// How many pixels darker than `below` a page-points rectangle of
     /// `picture` holds. The threshold is an argument because ink and a mosaic
-    /// of ink are not the same colour: a block of 10 pt type averaged over a
-    /// 10 pt square is grey, and asking it to be black would be asking the
+    /// of ink are not the same color: a block of 10 pt type averaged over a
+    /// 10 pt square is gray, and asking it to be black would be asking the
     /// mosaic not to work.
     fn dark_pixels(
         picture: &image::RgbaImage,
@@ -1751,10 +1751,10 @@ pub(crate) mod tests {
         assert!((turned.center().x - 50.0).abs() < 1e-3);
     }
 
-    /// The ellipse is a closed ring around the rectangle's centre, and turning
+    /// The ellipse is a closed ring around the rectangle's center, and turning
     /// it turns the ring rather than moving it.
     #[test]
-    fn an_ellipse_is_a_ring_about_its_own_centre() {
+    fn an_ellipse_is_a_ring_about_its_own_center() {
         let r = Rect {
             x0: 0.0,
             y0: 0.0,

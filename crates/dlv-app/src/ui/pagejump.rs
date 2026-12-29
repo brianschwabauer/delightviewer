@@ -9,7 +9,7 @@
 //! So it takes the **scrubbable number**'s grammar, the one the editbar's
 //! annotation duration wears and the one every motion tool puts a number in:
 //! **drag it sideways to turn pages, click it to type one**. Nothing else about
-//! it changes — same words, same corner, same dim grey until the pointer finds
+//! it changes — same words, same corner, same dim gray until the pointer finds
 //! it — because the caption was already in the right place and already said the
 //! right thing.
 //!
@@ -41,7 +41,7 @@ pub const PX_PER_PAGE: f32 = 14.0;
 /// wobbled — the editbar's number's own threshold, for the same reason.
 pub const SCRUB_THRESHOLD: f32 = 3.0;
 
-/// The page a scrub that started on `from` and has travelled `dx` screen points
+/// The page a scrub that started on `from` and has traveled `dx` screen points
 /// reaches, held to the document.
 ///
 /// Computed from where the press went **down** rather than accumulated per

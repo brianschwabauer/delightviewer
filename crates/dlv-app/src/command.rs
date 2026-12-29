@@ -66,7 +66,7 @@ macro_rules! commands {
 
 commands! {
     // Transport — the hard-reserved keys (§5). M1 registers them so `j k l [ ]`
-    // are genuinely spoken for; M2 gives them behaviour.
+    // are genuinely spoken for; M2 gives them behavior.
     PlayPause,        "play-pause",       "Play / pause",              Transport;
     ShuttleReverse,   "shuttle-reverse",  "Shuttle reverse",           Transport;
     ShuttleForward,   "shuttle-forward",  "Shuttle forward",           Transport;
@@ -176,7 +176,7 @@ commands! {
     // Repeated presses accumulate, because the group they compose in says they
     // do — `r r` is a half turn and `r r r r` is nothing at all.
     RotateCw,         "rotate-cw",        "Rotate 90° clockwise",      Edit;
-    RotateCcw,        "rotate-ccw",       "Rotate 90° anticlockwise",  Edit;
+    RotateCcw,        "rotate-ccw",       "Rotate 90° counterclockwise",  Edit;
     FlipHorizontal,   "flip-horizontal",  "Flip left to right",        Edit;
     FlipVertical,     "flip-vertical",    "Flip top to bottom",        Edit;
     // The straighten and the keystones, in the crop tool: a level drawn
@@ -200,15 +200,15 @@ commands! {
     WidthDown,        "width-down",       "Thinner stroke",            Edit;
     Confirm,          "confirm",          "Apply / commit",            Edit;
     DeleteAnnot,      "delete-annot",     "Delete the selected annotations", Edit;
-    Color1,           "color-1",          "Colour 1 (red)",            Edit;
-    Color2,           "color-2",          "Colour 2 (orange)",         Edit;
-    Color3,           "color-3",          "Colour 3 (yellow)",         Edit;
-    Color4,           "color-4",          "Colour 4 (green)",          Edit;
-    Color5,           "color-5",          "Colour 5 (blue)",           Edit;
-    Color6,           "color-6",          "Colour 6 (purple)",         Edit;
-    Color7,           "color-7",          "Colour 7 (black)",          Edit;
-    Color8,           "color-8",          "Colour 8 (white)",          Edit;
-    Color9,           "color-9",          "Colour 9 (accent)",         Edit;
+    Color1,           "color-1",          "Color 1 (red)",            Edit;
+    Color2,           "color-2",          "Color 2 (orange)",         Edit;
+    Color3,           "color-3",          "Color 3 (yellow)",         Edit;
+    Color4,           "color-4",          "Color 4 (green)",          Edit;
+    Color5,           "color-5",          "Color 5 (blue)",           Edit;
+    Color6,           "color-6",          "Color 6 (purple)",         Edit;
+    Color7,           "color-7",          "Color 7 (black)",          Edit;
+    Color8,           "color-8",          "Color 8 (white)",          Edit;
+    Color9,           "color-9",          "Color 9 (accent)",         Edit;
     SetIn,            "set-in",           "Set in point",              Edit;
     SetOut,           "set-out",          "Set out point",             Edit;
     // A cut is a range, and the range has two ends: `;` marks where it starts

@@ -32,7 +32,7 @@ use dlv_doc::model::Scene;
 use egui_wgpu::wgpu;
 
 use crate::mesh::{ModelRenderer, Orbit, Section};
-use crate::videoexport::{Progress, CANCELLED};
+use crate::videoexport::{Progress, CANCELED};
 
 /// **What moves** (2026-08-08, decided with Brian): the two animations a model
 /// file can be exported as.
@@ -154,7 +154,7 @@ impl TurnFormat {
         match self {
             TurnFormat::Webm => format!("VP9 · {} fps", self.fps()),
             TurnFormat::Mp4 => format!("H.264 · {} fps", self.fps()),
-            TurnFormat::Gif => format!("256 colours · {} fps", self.fps()),
+            TurnFormat::Gif => format!("256 colors · {} fps", self.fps()),
             TurnFormat::Webp => format!("keeps alpha · {} fps", self.fps()),
         }
     }
@@ -295,7 +295,7 @@ pub fn args(plan: &Plan, dest: &Path) -> Vec<String> {
             a.extend(["-movflags", "+faststart"].iter().map(|s| s.to_string()));
         }
         // **A palette per file, computed from the whole turn.** A gif has 256
-        // colours and ffmpeg's default is a fixed web palette, which turns a
+        // colors and ffmpeg's default is a fixed web palette, which turns a
         // smooth matcap into bands; `palettegen` reads the frames that are
         // actually in this file and `paletteuse` dithers against them. It costs
         // ffmpeg buffering the stream internally, which is its problem rather
@@ -331,7 +331,7 @@ pub fn args(plan: &Plan, dest: &Path) -> Vec<String> {
 
 /// Render the turn and encode it. Blocking — the save worker calls it.
 ///
-/// **The marks stay put, and that is the honest behaviour** (§6 M14 asks for
+/// **The marks stay put, and that is the honest behavior** (§6 M14 asks for
 /// this decision by name). §6 M11 settled that a model's annotations anchor to
 /// the *camera view* and not to the surface — entering edit mode freezes the
 /// camera precisely because what is being marked up is a shot. A turntable
@@ -418,7 +418,7 @@ pub fn run(
                 .write_all(&rgba)
                 .map_err(|e| format!("piping a frame to ffmpeg: {e}"))?;
             if !progress((i + 1) as f32 / frames as f32) {
-                return Err(CANCELLED.into());
+                return Err(CANCELED.into());
             }
         }
         stdin.flush().ok();

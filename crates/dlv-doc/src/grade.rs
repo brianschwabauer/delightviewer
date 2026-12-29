@@ -1,4 +1,4 @@
-//! The colour grade (§4.5, §6 M4) — the CPU side of it.
+//! The color grade (§4.5, §6 M4) — the CPU side of it.
 //!
 //! The parameters are **delightvideo's own** [`GradeParams`]
 //! (`dv_core::model`), and the packing into shader uniforms is
@@ -18,7 +18,7 @@
 //!
 //! **The finish.** A still gets more controls than a clip does — a vignette,
 //! "pop" (a large-radius unsharp mask on luminance), sharpening, noise
-//! reduction and a per-colour mixer — and they are the viewer's own
+//! reduction and a per-color mixer — and they are the viewer's own
 //! [`Finish`] rather than fields of `GradeParams`, because `GradeParams` is
 //! shared with the video editor and none of them has a meaning there yet.
 //! [`apply_still`] and [`develop_still`] are the whole still pipeline, in this
@@ -33,7 +33,7 @@
 //! 5. **pop**, which reads a small blurred luminance map ([`MapSize`]) that
 //!    both sides build the same way from the same texels;
 //! 6. **sharpen** ([`sharpen_at`]) — the one stage that needs its
-//!    neighbours *graded*, so on both sides it is a second pass over the
+//!    neighbors *graded*, so on both sides it is a second pass over the
 //!    picture as far as step 5 left it;
 //! 7. the **vignette**, then the sRGB encode.
 //!
@@ -49,7 +49,7 @@
 //!   as gains on linear light, exactly as the frame shader applies them.
 //! - **A developed RAW** ([`crate::rawdev`]) — camera RGB straight off the
 //!   demosaic. Here temperature and tint move the *camera's* white-balance
-//!   multipliers before the colour matrix, and exposure scales the light
+//!   multipliers before the color matrix, and exposure scales the light
 //!   before the tone curve, which is what makes them behave like a RAW
 //!   developer's sliders rather than a filter over a finished picture: a
 //!   blown highlight stays white at any temperature, and pulling exposure
@@ -88,14 +88,14 @@ pub struct Finish {
     /// −1…+1. Negative darkens toward the corners, positive lightens.
     pub vignette: f64,
     /// −1…+1. Local contrast: positive pushes each pixel's luminance away
-    /// from its neighbourhood's, negative pulls it toward it.
+    /// from its neighborhood's, negative pulls it toward it.
     pub pop: f64,
     /// Sharpening, relative to the source's default: [`sharpen_amount`].
     pub sharpen: f64,
     /// Noise reduction, relative to the source's default:
     /// [`denoise_amount`].
     pub denoise: f64,
-    /// Per-colour hue, saturation and luminance.
+    /// Per-color hue, saturation and luminance.
     pub mixer: Mixer,
 }
 
@@ -106,7 +106,7 @@ impl Finish {
     }
 }
 
-/// The colour mixer: one [`Band`] per colour, in [`BAND_NAMES`]' order.
+/// The color mixer: one [`Band`] per color, in [`BAND_NAMES`]' order.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Mixer {
     pub bands: [Band; 8],
@@ -118,8 +118,8 @@ impl Mixer {
     }
 }
 
-/// One colour's three sliders, each −1…+1 and 0 neutral: `hue` turns the
-/// colour by up to ±30°, `sat` scales its chroma from 0 to 2×, `lum` moves its
+/// One color's three sliders, each −1…+1 and 0 neutral: `hue` turns the
+/// color by up to ±30°, `sat` scales its chroma from 0 to 2×, `lum` moves its
 /// luminance by up to about a stop either way.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Band {
@@ -128,15 +128,15 @@ pub struct Band {
     pub lum: f64,
 }
 
-/// The mixer's colours, in [`Mixer::bands`]' order.
+/// The mixer's colors, in [`Mixer::bands`]' order.
 pub const BAND_NAMES: [&str; 8] = [
     "red", "orange", "yellow", "green", "aqua", "blue", "purple", "magenta",
 ];
 
-/// Each band's centre, as an OKLab hue angle in degrees: the hue of the
-/// fully saturated sRGB colour at the conventional HSL-panel hue — 0°, 30°,
-/// 60°, 120°, 180°, 240°, 280° and 320° — so "orange" is the orange a colour
-/// picker calls orange, while the weights between centres are measured in a
+/// Each band's center, as an OKLab hue angle in degrees: the hue of the
+/// fully saturated sRGB color at the conventional HSL-panel hue — 0°, 30°,
+/// 60°, 120°, 180°, 240°, 280° and 320° — so "orange" is the orange a color
+/// picker calls orange, while the weights between centers are measured in a
 /// space where equal angles look equally far apart. A test recomputes them.
 pub const BAND_HUES: [f32; 8] = [
     29.234, 52.776, 109.769, 142.495, 194.769, 264.052, 307.027, 349.704,
@@ -198,7 +198,7 @@ pub fn denoise_amount(raw: bool, v: f64) -> f32 {
 }
 
 /// The rectangle the vignette falls off toward, in **source** pixels: its
-/// centre and half extents.
+/// center and half extents.
 ///
 /// The vignette follows the frame that will be saved, so it is measured
 /// against the crop — but the grade runs in source pixel order, before the
@@ -227,9 +227,9 @@ pub struct Frame {
 }
 
 /// The perspective a keystoned frame carries: with `o` a source pixel less
-/// the crop centre's source pixel `(cx, cy)`, the point's place in the crop
-/// is `L·o / (1 + g·o)` grid pixels from the crop's centre — the homography
-/// from source pixels to the straightened grid, rewritten about that centre
+/// the crop center's source pixel `(cx, cy)`, the point's place in the crop
+/// is `L·o / (1 + g·o)` grid pixels from the crop's center — the homography
+/// from source pixels to the straightened grid, rewritten about that center
 /// so it is two numbers short of a matrix. A turn alone is `L` the turn and
 /// `g = 0`, which is what the shader is given for one.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -258,7 +258,7 @@ impl Frame {
         self.sin != 0.0 || self.warp.is_some()
     }
 
-    /// Where the source pixel centre `(x, y)` sits in the frame: −1…1 across
+    /// Where the source pixel center `(x, y)` sits in the frame: −1…1 across
     /// each half extent, along the frame's own axes.
     pub fn local(&self, x: f32, y: f32) -> (f32, f32) {
         let (dx, dy) = (x - self.cx, y - self.cy);
@@ -313,7 +313,7 @@ impl Frame {
     /// With one, the crop (rounded as the save rounds it) is taken back
     /// through the straightened grid's homography and the orientation into
     /// source pixels, where the map is one 3×3 `M` from source pixels to grid
-    /// pixels; [`FrameWarp`] is `M` rewritten about the crop's centre.
+    /// pixels; [`FrameWarp`] is `M` rewritten about the crop's center.
     pub fn corrected(
         w: u32,
         h: u32,
@@ -496,7 +496,7 @@ impl MapSize {
     ///
     /// Evaluated in integers — the same fraction with its denominators
     /// multiplied out — so the shader, which does the same in `u32`, lands on
-    /// the identical texel rather than on its neighbour after a float rounds
+    /// the identical texel rather than on its neighbor after a float rounds
     /// the other way.
     pub fn source_index(self, i: u32, a: u32, src: u32, map: u32) -> u32 {
         let n = self.taps as u64;
@@ -520,7 +520,7 @@ impl MapSize {
 }
 
 /// The grade, applied in place to a tightly packed RGBA8 buffer. Alpha is
-/// never touched — a grade is a colour operation, not a compositing one.
+/// never touched — a grade is a color operation, not a compositing one.
 ///
 /// An identity grade returns immediately: §4.5's "free when untouched".
 pub fn apply(rgba: &mut [u8], params: &GradeParams) {
@@ -529,7 +529,7 @@ pub fn apply(rgba: &mut [u8], params: &GradeParams) {
     }
     let g = Coeffs::new(params, &Finish::default());
     let lut = decode_lut();
-    // Per pixel and nothing else — no neighbour, no running state — so the
+    // Per pixel and nothing else — no neighbor, no running state — so the
     // bands below cannot change a byte of the answer, only the wall clock.
     let pixels = rgba.len() / 4;
     crate::par::for_bands(rgba, 4, pixels, |_, band| {
@@ -604,7 +604,7 @@ pub fn apply_still(
         })
     };
     if g.denoise > 0.0 {
-        // Denoise reads its neighbours' source bytes, which the walk below
+        // Denoise reads its neighbors' source bytes, which the walk below
         // overwrites as it goes; it reads them from a copy instead.
         let src = rgba[..w * h * 4].to_vec();
         let dn = Denoise::srgb(g.denoise);
@@ -675,7 +675,7 @@ pub fn develop_still(
     let front = RawFront::new(raw, &g);
     let g = g.for_raw();
     let map = pop_map(raw.width, raw.height, &g, |i| front.at(i));
-    // Every pixel's colour is written by the walk; the alpha it leaves alone
+    // Every pixel's color is written by the walk; the alpha it leaves alone
     // is a RAW's, which is opaque.
     let mut out = vec![u8::MAX; w * h * 4];
     if g.denoise > 0.0 {
@@ -754,7 +754,7 @@ const WALK_ROWS: usize = 32;
 
 /// The per-pixel half of a still's grade, after the pop map is built: front
 /// end, body, mixer, pop, then — directly, or after the sharpen pass —
-/// vignette and encode, written over `out`'s colour channels.
+/// vignette and encode, written over `out`'s color channels.
 ///
 /// `front(y0, bytes, lin)` fills `lin` with the front end's answer for rows
 /// `y0..` — as many as `lin` holds, row-major — given `out`'s current bytes
@@ -766,12 +766,12 @@ const WALK_ROWS: usize = 32;
 /// pixel again and the chunks are as free as `apply`'s bands. The unit is
 /// [`WALK_ROWS`] rows, so each chunk knows which rows it holds.
 ///
-/// **Sharpening** needs its neighbours as far as pop has taken them, so with
+/// **Sharpening** needs its neighbors as far as pop has taken them, so with
 /// it on the walk stops after pop and writes the picture, sRGB-encoded at 16
 /// bits with its luma beside it ([`Shaded`]), to a buffer; a second pass then
 /// sharpens, vignettes and encodes from that. On the GPU this is the same
 /// split: a pass that renders steps 1–5 to an offscreen texture of encoded
-/// colour, and the finishing pass that reads it (`dlv-app`'s
+/// color, and the finishing pass that reads it (`dlv-app`'s
 /// `edit/grade.rs`, which says what that texture holds).
 fn finish_walk(
     out: &mut [u8],
@@ -884,7 +884,7 @@ impl<'a> RawFront<'a> {
     }
 
     /// Camera RGB (pixel `i`'s, or the denoise's answer for it) through
-    /// [`rawdev::develop_front`], with how much of pixel `i`'s colour the
+    /// [`rawdev::develop_front`], with how much of pixel `i`'s color the
     /// reconstruction invented — its alpha sample, which the denoise leaves
     /// alone.
     #[inline(always)]
@@ -1095,7 +1095,7 @@ fn pop_map(w: u32, h: u32, g: &Coeffs, front: impl Fn(usize) -> [f32; 3] + Sync)
 }
 
 /// [`pop_map`] at a given map geometry. `cost` is how many byte-walk
-/// pixels one source sample is worth, for [`for_chunks`]'s judgement of
+/// pixels one source sample is worth, for [`for_chunks`]'s judgment of
 /// whether the map is worth splitting across threads: 1 for the bake's map, whose many
 /// samples per texel already make it worth it, more for a small map of
 /// expensive samples.
@@ -1174,8 +1174,8 @@ fn blur(texels: &mut [f32], mw: usize, mh: usize, weights: &[f32]) {
 }
 
 impl PopMap {
-    /// Where each of `len` full-resolution pixel centres falls between map
-    /// texel centres along one axis. Worked out once per column and once per
+    /// Where each of `len` full-resolution pixel centers falls between map
+    /// texel centers along one axis. Worked out once per column and once per
     /// row, rather than per pixel, with the shader's arithmetic.
     fn axis(&self, len: usize, map: u32) -> Vec<Tap> {
         let last = map as isize - 1;
@@ -1193,7 +1193,7 @@ impl PopMap {
             .collect()
     }
 
-    /// [`axis`](Self::axis) for one pixel centre `p` of `len`.
+    /// [`axis`](Self::axis) for one pixel center `p` of `len`.
     fn tap_at(&self, p: usize, len: usize, map: u32) -> Tap {
         let last = map as isize - 1;
         let uv = (p as f32 + 0.5) / len as f32;
@@ -1216,7 +1216,7 @@ impl PopMap {
 }
 
 /// Pop, on one graded pixel: its sRGB luminance pushed away from (or pulled
-/// toward) the blurred neighbourhood's `b`, and the colour scaled to match.
+/// toward) the blurred neighborhood's `b`, and the color scaled to match.
 ///
 /// The push fades out at both ends of the range, so the blacks do not crush
 /// and the whites do not clip into halos — local contrast is a midtone thing.
@@ -1224,7 +1224,7 @@ impl PopMap {
 /// A pull is half as strong as a push. At full strength the far end of the
 /// slider replaced every midtone's luminance with the blur's, which is not a
 /// softer picture but a smeared one; at half it is the luminance halfway to
-/// the neighbourhood's, which still reads as the same photograph.
+/// the neighborhood's, which still reads as the same photograph.
 fn pop(lin: [f32; 3], amount: f32, b: f32) -> [f32; 3] {
     let y = dot(lin, LUMA);
     if y < 1e-4 {
@@ -1253,9 +1253,9 @@ fn vignette(lin: [f32; 3], amount: f32, frame: &Frame, x: usize, y: usize) -> [f
 
 // ── The mixer ───────────────────────────────────────────────────────────────
 
-/// The chroma (OKLab `√(a² + b²)`) at and above which a colour gets the
+/// The chroma (OKLab `√(a² + b²)`) at and above which a color gets the
 /// whole of its bands' adjustment; below it the adjustment fades out with
-/// `smoothstep(0, MIX_CHROMA, C)`, so a grey is never moved and a near-grey
+/// `smoothstep(0, MIX_CHROMA, C)`, so a gray is never moved and a near-gray
 /// barely. Skin is about 0.05–0.08; a fully saturated sRGB primary 0.15–0.31.
 pub const MIX_CHROMA: f32 = 0.06;
 
@@ -1283,8 +1283,8 @@ impl MixCoeffs {
 }
 
 /// How much of each band a hue `h` (OKLab, degrees, 0…360) is in: 1 at its
-/// own centre ([`BAND_HUES`]), falling with a smoothstep to 0 at each
-/// neighbour's, so between any two adjacent centres the two weights sum to
+/// own center ([`BAND_HUES`]), falling with a smoothstep to 0 at each
+/// neighbor's, so between any two adjacent centers the two weights sum to
 /// one and every other band's is zero. Eight fixed iterations for the shader:
 ///
 /// ```text
@@ -1313,7 +1313,7 @@ pub fn band_weights(h: f32) -> [f32; 8] {
 ///
 /// ```text
 /// (L, a, b) = oklab(lin);  C = length(a, b);  h = degrees(atan2(b, a))
-/// g   = smoothstep(0, MIX_CHROMA, C)          // greys are not moved
+/// g   = smoothstep(0, MIX_CHROMA, C)          // grays are not moved
 /// w   = band_weights(h)
 /// rot = g · Σ w·turn;   k = 1 + g · Σ w·sat;   st = g · Σ w·lum
 /// (a', b') = k · rotate((a, b), rot);   L' = L · 2^(st / 3)
@@ -1359,25 +1359,25 @@ fn mixer(lin: [f32; 3], m: &MixCoeffs) -> [f32; 3] {
     ])
 }
 
-/// A colour the mixer pushed outside 0…1 brought back by moving it toward
-/// the grey of its own luminance (itself held to 0…1) just far enough, in
+/// A color the mixer pushed outside 0…1 brought back by moving it toward
+/// the gray of its own luminance (itself held to 0…1) just far enough, in
 /// closed form: per channel the largest `t` that keeps
-/// `grey + t·(c − grey)` inside, and the smallest of the three. A colour
+/// `gray + t·(c − gray)` inside, and the smallest of the three. A color
 /// already inside is returned unchanged.
 fn into_gamut(c: [f32; 3]) -> [f32; 3] {
     if c.iter().all(|v| (0.0..=1.0).contains(v)) {
         return c;
     }
-    let grey = dot(c, LUMA).clamp(0.0, 1.0);
+    let gray = dot(c, LUMA).clamp(0.0, 1.0);
     let mut t = 1.0f32;
     for v in c {
         if v > 1.0 {
-            t = t.min((1.0 - grey) / (v - grey));
+            t = t.min((1.0 - gray) / (v - gray));
         } else if v < 0.0 {
-            t = t.min(grey / (grey - v));
+            t = t.min(gray / (gray - v));
         }
     }
-    c.map(|v| (grey + (v - grey) * t).clamp(0.0, 1.0))
+    c.map(|v| (gray + (v - gray) * t).clamp(0.0, 1.0))
 }
 
 /// Linear sRGB → OKLab (Ottosson 2020).
@@ -1409,7 +1409,7 @@ fn from_oklab(c: [f32; 3]) -> [f32; 3] {
 // ── Denoise ─────────────────────────────────────────────────────────────────
 
 /// The luma filter's range at amount 1, in standard deviations of the noise
-/// at the centre pixel's level: neighbours further than this from it in the
+/// at the center pixel's level: neighbors further than this from it in the
 /// luminance proxy get no weight.
 pub const DENOISE_LUMA_RANGE: f32 = 2.0;
 /// The chroma filter's range at amount 1, in the same units.
@@ -1457,7 +1457,7 @@ impl Denoise {
         }
     }
 
-    /// How far from the centre the farthest tap is, in pixels.
+    /// How far from the center the farthest tap is, in pixels.
     const REACH: usize = 4;
 
     /// On a RAW's camera data: the proxy is Rec. 709 luma of the as-shot
@@ -1479,7 +1479,7 @@ impl Denoise {
         }
     }
 
-    /// On decoded linear sRGB: Rec. 709 luma, grey neutral, [`SRGB_NOISE`].
+    /// On decoded linear sRGB: Rec. 709 luma, gray neutral, [`SRGB_NOISE`].
     fn srgb(amount: f32) -> Denoise {
         Denoise {
             luma: DENOISE_LUMA_RANGE * amount,
@@ -1491,7 +1491,7 @@ impl Denoise {
         }
     }
 
-    /// The filtered value of the pixel whose neighbours `tap(dx, dy)` reads
+    /// The filtered value of the pixel whose neighbors `tap(dx, dy)` reads
     /// (edge-clamped source values, linear). For WGSL:
     ///
     /// ```text
@@ -1513,7 +1513,7 @@ impl Denoise {
     /// out = Lf·v + Cf
     /// ```
     ///
-    /// `LT` and `CT` are `DN_LUMA_TAPS` and `DN_CHROMA_TAPS`. The centre tap
+    /// `LT` and `CT` are `DN_LUMA_TAPS` and `DN_CHROMA_TAPS`. The center tap
     /// always has weight 1 × its spatial weight, so neither sum is ever 0.
     /// The range scales with the noise expected *at this pixel's level*, so
     /// the filter is as strong in the shadows as the highlights relative to
@@ -1587,8 +1587,8 @@ impl Denoise {
     /// value. The same arithmetic in the same order, so the same bits; only
     /// the bookkeeping differs.
     ///
-    /// Each tap of `at` works out its neighbour's proxy `L` and chroma `C`,
-    /// and every pixel is a neighbour fifty times over. Here they are worked
+    /// Each tap of `at` works out its neighbor's proxy `L` and chroma `C`,
+    /// and every pixel is a neighbor fifty times over. Here they are worked
     /// out once per chunk, into planes [`Denoise::REACH`] pixels wider than
     /// the rows on every side and filled edge-clamped — so no tap needs a
     /// clamp — and each tap is then one row of the planes against one row of
@@ -1635,12 +1635,12 @@ impl Denoise {
         let (mut s0, mut s1, mut s2, mut wc) =
             (vec![0f32; w], vec![0f32; w], vec![0f32; w], vec![0f32; w]);
         for (r, line) in out.chunks_mut(w).enumerate() {
-            let centre = (r + R) * pw + R;
-            let l0 = &pl[centre..centre + w];
+            let center = (r + R) * pw + R;
+            let l0 = &pl[center..center + w];
             let c0 = [
-                &pc0[centre..centre + w],
-                &pc1[centre..centre + w],
-                &pc2[centre..centre + w],
+                &pc0[center..center + w],
+                &pc1[center..center + w],
+                &pc2[center..center + w],
             ];
             for x in 0..w {
                 let sigma = (self.noise[0] * l0[x].max(0.0) + self.noise[1]).sqrt();
@@ -1724,12 +1724,12 @@ pub const SHARPEN_TAPS: [f32; 5] = [
 pub const SHARPEN_THRESHOLD: f32 = 1.0 / 255.0;
 /// Detail at or above this is sharpened at full strength.
 pub const SHARPEN_FULL: f32 = 4.0 / 255.0;
-/// How far past its 3 × 3 neighbourhood's darkest and brightest a sharpened
+/// How far past its 3 × 3 neighborhood's darkest and brightest a sharpened
 /// pixel may go — the halo guard.
 pub const SHARPEN_OVERSHOOT: f32 = 4.0 / 255.0;
 
 /// The picture as far as pop, held for the sharpen pass: per pixel the
-/// sRGB-encoded colour and its luma, each × 65535.
+/// sRGB-encoded color and its luma, each × 65535.
 struct Shaded<'a> {
     texels: &'a [[u16; 4]],
     w: usize,
@@ -1839,8 +1839,8 @@ impl Shaded<'_> {
 }
 
 /// Sharpening at `(x, y)`: an unsharp mask on sRGB-encoded luma with a
-/// threshold and a halo guard, returning the encoded colour, 0…1. For WGSL
-/// (`q` is a texel's encoded colour, `Y` its luma):
+/// threshold and a halo guard, returning the encoded color, 0…1. For WGSL
+/// (`q` is a texel's encoded color, `Y` its luma):
 ///
 /// ```text
 /// blur = Σ_{dy,dx ∈ −2..=2} ST[dx]·ST[dy] · Y(dx, dy)
@@ -1853,7 +1853,7 @@ impl Shaded<'_> {
 ///
 /// with `ST` = [`SHARPEN_TAPS`]. Adding the same step to all three encoded
 /// channels changes the luma by exactly that step and leaves `R′ − Y′` and
-/// `B′ − Y′` alone, so sharpening never shifts a colour.
+/// `B′ − Y′` alone, so sharpening never shifts a color.
 ///
 /// This is the mask's statement, pixel by pixel; the bake runs
 /// [`Shaded::sharpen_row`], which the tests hold to it bit for bit.
@@ -2305,7 +2305,7 @@ mod tests {
         apply(&mut rgba, &p);
         assert!(rgba[0] > 80, "{}", rgba[0]);
         assert!(rgba[4] > 10, "{}", rgba[4]);
-        // Alpha is never a colour operation's business.
+        // Alpha is never a color operation's business.
         assert_eq!(rgba[3], 255);
         assert_eq!(rgba[7], 255);
     }
@@ -2358,7 +2358,7 @@ mod tests {
     }
 
     /// A cheap deterministic scramble — a real photograph's point is only
-    /// that neighbouring pixels differ, and this differs everywhere.
+    /// that neighboring pixels differ, and this differs everywhere.
     fn noise(n: usize) -> Vec<u8> {
         let mut rgba = Vec::with_capacity(n * 4);
         let mut s = 0x2545_F491_4F6C_DD1Du64;
@@ -2372,7 +2372,7 @@ mod tests {
     }
 
     /// A picture with structure at the scale pop works on — soft blobs of
-    /// light and colour with a fine texture laid over them — so a local
+    /// light and color with a fine texture laid over them — so a local
     /// contrast change has something to find.
     fn scene(w: u32, h: u32) -> Vec<u8> {
         let grain = noise(w as usize * h as usize);
@@ -2537,11 +2537,11 @@ mod tests {
         assert!(pop_map(w, h, &on, |i| on.front_srgb(&lut, &src[i * 4..i * 4 + 4])).is_some());
     }
 
-    /// The vignette's centre is the frame's centre, and nothing near it moves;
+    /// The vignette's center is the frame's center, and nothing near it moves;
     /// the four corners move by the same amount, darker for a negative amount
     /// and lighter for a positive one.
     #[test]
-    fn the_vignette_spares_the_centre_and_treats_the_corners_alike() {
+    fn the_vignette_spares_the_center_and_treats_the_corners_alike() {
         let (w, h) = (64u32, 40u32);
         let src = gray(w, h, 120);
         let p = graded();
@@ -2578,8 +2578,8 @@ mod tests {
     }
 
     /// The falloff is measured against the crop, not the picture: the crop's
-    /// centre is untouched even when it is nowhere near the picture's, and the
-    /// picture's own centre — outside a small corner crop — is not.
+    /// center is untouched even when it is nowhere near the picture's, and the
+    /// picture's own center — outside a small corner crop — is not.
     #[test]
     fn the_vignette_is_relative_to_the_crop() {
         let (w, h) = (200u32, 100u32);
@@ -2660,10 +2660,10 @@ mod tests {
         }
     }
 
-    /// A straightened crop is a turned box in source pixels. Its centre is
-    /// where the crop's centre came from, its size is the crop's, and its
+    /// A straightened crop is a turned box in source pixels. Its center is
+    /// where the crop's center came from, its size is the crop's, and its
     /// axes are the turn — through a quarter turn and a mirror as well — so
-    /// the falloff is centred on what the bake keeps, whatever the angle.
+    /// the falloff is centered on what the bake keeps, whatever the angle.
     #[test]
     fn a_straightened_frame_is_the_crop_turned_back_into_the_source() {
         let (w, h) = (300u32, 200u32);
@@ -2693,7 +2693,7 @@ mod tests {
             );
             assert!((f.cos * f.cos + f.sin * f.sin - 1.0).abs() < 1e-5);
             assert!(f.is_turned());
-            // The crop's centre, back through the turn and the orientation.
+            // The crop's center, back through the turn and the orientation.
             let d = turn.to_display(crop.center());
             let (u, v) = o.source_uv(d.x / dw as f32, d.y / dh as f32);
             assert!(
@@ -2754,8 +2754,8 @@ mod tests {
         );
     }
 
-    /// A keystoned crop is a quadrilateral in source pixels. Its centre is
-    /// the frame's centre, every corner of it is a corner of the frame (±1),
+    /// A keystoned crop is a quadrilateral in source pixels. Its center is
+    /// the frame's center, every corner of it is a corner of the frame (±1),
     /// a point anywhere in it comes back through `to_source`, and without a
     /// keystone `corrected` is `straightened` exactly.
     #[test]
@@ -2860,7 +2860,7 @@ mod tests {
         // square, negative flattens it toward the field.
         let (w, h) = (300u32, 200u32);
         let mut src = gray(w, h, 70);
-        // Small against the blur, so its centre sees the dark field too.
+        // Small against the blur, so its center sees the dark field too.
         for y in 96..104 {
             for x in 146..154 {
                 let i = (y * w + x) as usize * 4;
@@ -2870,7 +2870,7 @@ mod tests {
         let p = params();
         let mut plain = src.clone();
         apply(&mut plain, &p);
-        let centre = px(&plain, w, 150, 100)[0];
+        let center = px(&plain, w, 150, 100)[0];
         for (amount, brighter) in [(1.0, true), (-1.0, false)] {
             let mut out = src.clone();
             let finish = Finish {
@@ -2880,13 +2880,13 @@ mod tests {
             };
             apply_still(&mut out, w, h, &p, &finish, Frame::whole(w, h));
             let got = px(&out, w, 150, 100)[0];
-            assert_eq!(got > centre, brighter, "pop {amount}: {got} vs {centre}");
+            assert_eq!(got > center, brighter, "pop {amount}: {got} vs {center}");
         }
     }
 
     /// Pop's two directions are not mirror images: a pull is half a push.
     /// On a midtone (where the fade is 1), `+1` doubles the distance to the
-    /// neighbourhood and `−1` halves it — rather than landing on the blur.
+    /// neighborhood and `−1` halves it — rather than landing on the blur.
     #[test]
     fn a_pull_is_half_as_strong_as_a_push() {
         let gray = |lg: f32| [srgb_to_linear(lg); 3];
@@ -3128,10 +3128,10 @@ mod tests {
 
     // ── The mixer ───────────────────────────────────────────────────────────
 
-    /// The band centres are what they say they are: the OKLab hue of the
-    /// fully saturated sRGB colour at each conventional panel hue.
+    /// The band centers are what they say they are: the OKLab hue of the
+    /// fully saturated sRGB color at each conventional panel hue.
     #[test]
-    fn the_band_centres_are_the_panel_colours() {
+    fn the_band_centers_are_the_panel_colors() {
         let hsv = |h: f32| -> [f32; 3] {
             let h = h / 60.0;
             let f = h - h.floor();
@@ -3160,7 +3160,7 @@ mod tests {
     }
 
     /// The weights are a partition of unity: they sum to one at every hue,
-    /// each is one at its own centre, and at most two are ever non-zero.
+    /// each is one at its own center, and at most two are ever non-zero.
     #[test]
     fn the_band_weights_sum_to_one() {
         for k in 0..3600 {
@@ -3175,7 +3175,7 @@ mod tests {
         }
     }
 
-    /// A colour of OKLab lightness `l`, chroma `c` and hue `h` degrees, as
+    /// A color of OKLab lightness `l`, chroma `c` and hue `h` degrees, as
     /// linear sRGB.
     fn lch(l: f32, c: f32, h: f32) -> [f32; 3] {
         let r = h.to_radians();
@@ -3226,9 +3226,9 @@ mod tests {
         }
     }
 
-    /// Greys are never moved, however far every band is pushed.
+    /// Grays are never moved, however far every band is pushed.
     #[test]
-    fn the_mixer_never_moves_a_grey() {
+    fn the_mixer_never_moves_a_gray() {
         for b in [
             Band {
                 hue: 1.0,
@@ -3249,8 +3249,8 @@ mod tests {
         }
     }
 
-    /// Each band turns, saturates and brightens the colour at its own centre
-    /// and leaves the colour opposite it exactly alone.
+    /// Each band turns, saturates and brightens the color at its own center
+    /// and leaves the color opposite it exactly alone.
     #[test]
     fn each_band_moves_its_own_hue_and_not_the_opposite_one() {
         for (i, &c) in BAND_HUES.iter().enumerate() {
@@ -3292,10 +3292,10 @@ mod tests {
         }
     }
 
-    /// Pushed hard, a saturated colour stays inside 0…1 and keeps its hue
-    /// side of grey rather than clipping one channel into another colour.
+    /// Pushed hard, a saturated color stays inside 0…1 and keeps its hue
+    /// side of gray rather than clipping one channel into another color.
     #[test]
-    fn the_mixer_keeps_colours_in_gamut() {
+    fn the_mixer_keeps_colors_in_gamut() {
         let m = MixCoeffs::new(&Mixer {
             bands: [Band {
                 hue: 0.0,
@@ -3398,14 +3398,14 @@ mod tests {
     }
 
     /// Sharpening steepens an edge, leaves grain below its threshold and a
-    /// flat field alone, and never moves a colour off its hue.
+    /// flat field alone, and never moves a color off its hue.
     #[test]
     fn sharpen_steepens_edges_and_leaves_flat_grain() {
         let (w, h) = (80u32, 40u32);
         let mut src = Vec::new();
         for _ in 0..h {
             for x in 0..w {
-                // A soft edge, a reddish colour on both sides.
+                // A soft edge, a reddish color on both sides.
                 let t = ((x as f32 - 40.0) / 3.0).clamp(-1.0, 1.0) * 0.5 + 0.5;
                 let v = 80.0 + 100.0 * t;
                 src.extend_from_slice(&[(v * 1.1) as u8, v as u8, (v * 0.8) as u8, 255]);
@@ -3513,16 +3513,16 @@ mod tests {
 
     // ── The white-balance pick and the histogram ────────────────────────────
 
-    /// A grey card shot under a cast: picking it gives the sliders that make
-    /// it grey again under the sRGB law, and they do.
+    /// A gray card shot under a cast: picking it gives the sliders that make
+    /// it gray again under the sRGB law, and they do.
     #[test]
-    fn picking_a_grey_card_neutralizes_it() {
+    fn picking_a_gray_card_neutralizes_it() {
         let (w, h) = (40u32, 30u32);
         for (r, g, b) in [(0.30f32, 0.25, 0.18), (0.12, 0.2, 0.3), (0.2, 0.25, 0.21)] {
             let px = [r, g, b].map(|v| (linear_to_srgb(v) * 255.0 + 0.5) as u8);
             let src = [px[0], px[1], px[2], 255].repeat((w * h) as usize);
             let (t, tint) =
-                pick_white_balance(Source::Srgb(&src), w, h, 20, 15, 5).expect("a grey card");
+                pick_white_balance(Source::Srgb(&src), w, h, 20, 15, 5).expect("a gray card");
             let p = GradeParams {
                 temperature: t as f64,
                 tint: tint as f64,
@@ -3553,7 +3553,7 @@ mod tests {
     }
 
     /// On a RAW the pick works in camera space, and the develop with the
-    /// answer renders the patch grey.
+    /// answer renders the patch gray.
     #[test]
     fn picking_on_a_raw_neutralizes_the_develop() {
         let mut raw = synthetic(40, 30, Orientation::Normal);
@@ -3737,7 +3737,7 @@ mod tests {
         }
     }
 
-    /// A picture's sRGB luma and two colour differences, 0…255.
+    /// A picture's sRGB luma and two color differences, 0…255.
     fn planes(rgba: &[u8]) -> [Vec<f32>; 3] {
         let mut y = Vec::with_capacity(rgba.len() / 4);
         let mut cb = Vec::with_capacity(rgba.len() / 4);

@@ -1,9 +1,9 @@
-//! The colour grade (§4.5, §6 M4): the panel, and the live GPU preview.
+//! The color grade (§4.5, §6 M4): the panel, and the live GPU preview.
 //!
 //! **The M4 spike, decided.** §4.5 left the choice open between an RGBA
 //! variant of dv-playback's frame shader and "a tiny second WGSL pipeline
 //! sharing `GradeParams` packing". It is the second one, and the reason is
-//! that `FRAME_WGSL` is not merely NV12-flavoured — it *starts* from two
+//! that `FRAME_WGSL` is not merely NV12-flavored — it *starts* from two
 //! planes and a YCbCr matrix, and there is no still in this viewer that has
 //! either. Feeding it a fake Y and UV pair to reach a grade block would be a
 //! conversion in both directions to avoid writing thirty lines of WGSL.
@@ -34,7 +34,7 @@
 //! divided by `rawdev::CAM_ONE` in the shader as the CPU divides them — so
 //! the headroom above the reference white arrives intact — and the shader's
 //! `develop_front` replaces the sRGB front end's `expose`: white balance on
-//! the camera's own multipliers, the colour matrix, the desaturation toward
+//! the camera's own multipliers, the color matrix, the desaturation toward
 //! the ceiling, exposure, the highlight recovery and the tone curve
 //! (`dlv_doc::rawdev::develop_front`), with everything after it shared. Its
 //! numbers arrive as uniforms computed by `rawdev::develop_params`, the call
@@ -48,14 +48,14 @@
 //! **pop**, **sharpen**, the vignette, the encode. Each is skipped outright at
 //! strength 0: the denoise's fifty taps, the mixer's OKLab round trip.
 //!
-//! **Pop** needs to know each pixel's neighbourhood, so when it is on three
+//! **Pop** needs to know each pixel's neighborhood, so when it is on three
 //! small passes run first: the graded picture's luminance boxed down into a
 //! map no more than 512 texels across, then a Gaussian across it and down it.
 //! The full-resolution pass reads that map. The map depends only on the
 //! picture, the grade and the mixer, so moving the pop or vignette slider — or
 //! the crop — does not rebuild it.
 //!
-//! **Sharpening** needs its neighbours *graded*, so with it on the
+//! **Sharpening** needs its neighbors *graded*, so with it on the
 //! full-resolution pass is split in two: `fs_shade` renders the picture as
 //! far as pop, sRGB-encoded, into an offscreen [`SHADED_FORMAT`] texture, and
 //! `fs_sharpen` reads it back for the unsharp mask, the vignette and the
@@ -86,8 +86,8 @@ const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
 /// A RAW source's texture: the camera data, linear, as the sensor's own
 /// sixteen-bit integers. Not half floats: those keep eleven of the sixteen
-/// bits, and a strong look on a saturated shadow (the colour matrix all but
-/// cancelling, then contrast, saturation and a lightening vignette on top)
+/// bits, and a strong look on a saturated shadow (the color matrix all but
+/// canceling, then contrast, saturation and a lightening vignette on top)
 /// turned that rounding into 9/255 between the preview and the saved file.
 /// Not `Rgba16Unorm`, which is an optional feature; integer textures are not.
 const RAW_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Uint;
@@ -103,7 +103,7 @@ const MAP_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R16Float;
 /// The sharpen pass's input: the picture as far as pop, sRGB-encoded, ten
 /// bits a channel — four bytes a pixel, 72 MB for an 18 MP frame. The CPU
 /// holds the same picture at sixteen bits with its luma beside it; here the
-/// luma is worked out again from the ten-bit colour, which keeps the texture
+/// luma is worked out again from the ten-bit color, which keeps the texture
 /// half the size of any four-channel sixteen-bit one, and the tolerance test
 /// shows the difference staying inside the 2/255 the preview is held to. Any
 /// three eight-bit channels would be the same four bytes and coarser.
@@ -134,7 +134,7 @@ struct Uniforms {
     // x = vignette, y = pop, z = sharpen and w = denoise — the strengths
     // (`grade::sharpen_amount`, `grade::denoise_amount`), not the sliders.
     finish: vec4<f32>,
-    // The vignette's frame in source pixels: centre, then half extents.
+    // The vignette's frame in source pixels: center, then half extents.
     frame: vec4<f32>,
     // Its map (`grade::FrameWarp`): a 2×2 `L`, row-major — the turn
     // (c, s, −s, c) unless the picture is keystoned — and the perspective
@@ -261,7 +261,7 @@ fn expose(decoded: vec3<f32>) -> vec3<f32> {
     return max(lin, vec3<f32>(0.0));
 }
 
-// How much of a RAW pixel's colour the reconstruction invented
+// How much of a RAW pixel's color the reconstruction invented
 // (`rawdev::invented`), from the alpha sample it keeps it in.
 fn invented_at(p: vec2<i32>) -> f32 {
     let q = clamp(p, vec2<i32>(0), vec2<i32>(source_size()) - vec2<i32>(1));
@@ -371,7 +371,7 @@ fn bi(u2: f32) -> f32 {
 
 // The source at `p`, denoised: a range-weighted 5 × 5 on the luminance
 // proxy, one pixel apart, and one on chroma two pixels apart, each range
-// scaled to the noise expected at the centre's level.
+// scaled to the noise expected at the center's level.
 fn denoised(p: vec2<i32>) -> vec3<f32> {
     var lt = array<f32, 5>(0.13533528, 0.60653067, 1.0, 0.60653067, 0.13533528);
     var ct = array<f32, 5>(0.2780373, 0.726149, 1.0, 0.726149, 0.2780373);
@@ -451,22 +451,22 @@ fn wrap360(v: f32) -> f32 {
     return v - 360.0 * floor(v / 360.0);
 }
 
-// Back inside 0…1 along the line to the colour's own grey (`into_gamut`).
+// Back inside 0…1 along the line to the color's own gray (`into_gamut`).
 fn into_gamut(c: vec3<f32>) -> vec3<f32> {
     if (all(c >= vec3<f32>(0.0)) && all(c <= vec3<f32>(1.0))) {
         return c;
     }
-    let grey = clamp(dot(c, LUMA), 0.0, 1.0);
+    let gray = clamp(dot(c, LUMA), 0.0, 1.0);
     var t = 1.0;
     for (var k = 0; k < 3; k = k + 1) {
         let v = c[k];
         if (v > 1.0) {
-            t = min(t, (1.0 - grey) / (v - grey));
+            t = min(t, (1.0 - gray) / (v - gray));
         } else if (v < 0.0) {
-            t = min(t, grey / (grey - v));
+            t = min(t, gray / (gray - v));
         }
     }
-    return clamp(vec3<f32>(grey) + (c - vec3<f32>(grey)) * t, vec3<f32>(0.0), vec3<f32>(1.0));
+    return clamp(vec3<f32>(gray) + (c - vec3<f32>(gray)) * t, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
 fn mixer(lin: vec3<f32>) -> vec3<f32> {
@@ -483,7 +483,7 @@ fn mixer(lin: vec3<f32>) -> vec3<f32> {
     var k = 0.0;
     var st = 0.0;
     for (var i = 0u; i < 8u; i = i + 1u) {
-        // `band_weights`: a smoothstep from each neighbour's centre to this one's.
+        // `band_weights`: a smoothstep from each neighbor's center to this one's.
         let lo = hues[(i + 7u) % 8u];
         let ce = hues[i];
         let hi = hues[(i + 1u) % 8u];
@@ -591,13 +591,13 @@ fn map_at(i: i32, j: i32) -> f32 {
 
 // Pop: the pixel's sRGB luminance pushed away from the blurred map's (or, at
 // half the strength, pulled toward it), faded out at both ends of the range,
-// and the colour scaled to match.
+// and the color scaled to match.
 fn pop(lin: vec3<f32>, pos: vec2<f32>) -> vec3<f32> {
     let y = dot(lin, LUMA);
     if (y < 1e-4) {
         return lin;
     }
-    // Bilinear by hand, between texel centres, clamped to the edge.
+    // Bilinear by hand, between texel centers, clamped to the edge.
     let size = vec2<f32>(source_size());
     let f = (pos / size) * vec2<f32>(f32(u.map.x), f32(u.map.y)) - vec2<f32>(0.5);
     let f0 = floor(f);
@@ -677,7 +677,7 @@ fn alpha_at(p: vec2<u32>) -> f32 {
 
 // The still with no sharpening: everything, then the vignette and the
 // encode, in one pass at the source's own resolution, so the fragment's
-// position is the pixel's centre.
+// position is the pixel's center.
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let p = vec2<u32>(in.pos.xy);
@@ -689,14 +689,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 }
 
 // Sharpening, pass 1: the picture as far as pop, sRGB-encoded, into the
-// offscreen texture the second pass reads its neighbours from.
+// offscreen texture the second pass reads its neighbors from.
 @fragment
 fn fs_shade(in: VsOut) -> @location(0) vec4<f32> {
     let p = vec2<u32>(in.pos.xy);
     return vec4<f32>(linear_to_srgb(shaded(p, in.pos.xy)), 1.0);
 }
 
-// The encoded colour pass 1 left at `p`, clamped to the edge, and its luma.
+// The encoded color pass 1 left at `p`, clamped to the edge, and its luma.
 fn shaded_at(p: vec2<i32>) -> vec3<f32> {
     let q = clamp(p, vec2<i32>(0), vec2<i32>(textureDimensions(shaded_tex)) - vec2<i32>(1));
     return textureLoad(shaded_tex, q, 0).rgb;
@@ -1579,7 +1579,7 @@ pub struct Slider {
     set: fn(&mut Look, f64),
     /// The value column's text. A field rather than a match on the label,
     /// because the same row can read in different units on different
-    /// pictures — a RAW's temperature is a colour temperature in Kelvin, a
+    /// pictures — a RAW's temperature is a color temperature in Kelvin, a
     /// finished picture's is a shift.
     pub format: fn(f64) -> String,
 }
@@ -1620,7 +1620,7 @@ pub const GRADE_ROWS: usize = 8;
 /// dv-core calls this "the seven sliders" and then lists eight fields;
 /// highlights and shadows are one control in the writing and two in the
 /// struct. The panel shows what the struct has, in the order the eye works
-/// through a grade: light, then colour, then the ends of the range — and on a
+/// through a grade: light, then color, then the ends of the range — and on a
 /// still, the finish after it.
 ///
 /// Temperature and tint reach ±3, three times as far as dv-core's doc comment
@@ -1776,7 +1776,7 @@ macro_rules! mixer_rows {
     };
 }
 
-/// The colour mixer's rows: hue, saturation and luminance for each of the
+/// The color mixer's rows: hue, saturation and luminance for each of the
 /// eight bands, band after band (`dlv_doc::grade::BAND_NAMES`' order). The
 /// panel shows the three of the band its chips have selected, so the labels
 /// repeat — a mixer row is found by [`mix_row`], never by its label.
@@ -2263,7 +2263,7 @@ mod tests {
     /// editing is a lie.
     ///
     /// A gradient fixture — every 8-bit level on the diagonal, plus saturated
-    /// and desaturated colour, so every branch of the grade (the smoothsteps,
+    /// and desaturated color, so every branch of the grade (the smoothsteps,
     /// the chroma divide, the clamps) is exercised — goes through **this
     /// module's real pipeline** and through the CPU port, and the maximum
     /// per-channel difference must be ≤ 2/255 (§8). The finish then gets the
@@ -2277,7 +2277,7 @@ mod tests {
     /// stage.
     ///
     /// Skipped, loudly, on a machine with no usable adapter: the test is about
-    /// the maths agreeing, not about CI having a GPU.
+    /// the math agreeing, not about CI having a GPU.
     #[test]
     fn cpu_matches_gpu() {
         let Some((device, queue)) = headless() else {
@@ -2477,7 +2477,7 @@ mod tests {
         // **The shoulder and the pull-down**: exposures that walk the
         // ramp band and the blown band across the tone curve's knee, its
         // shoulder and past white; the recovery at full with the exposure
-        // pulled, where the desaturation lets measured colour back and the
+        // pulled, where the desaturation lets measured color back and the
         // fill's shows; and the corners of the white balance, where clipped
         // light is brought up to white.
         for exposure in [-2.5, -1.75, -0.7, -0.35, 0.5] {
@@ -2871,7 +2871,7 @@ mod tests {
             sat: 1.0,
             lum: -1.0,
         };
-        let grey = Mixer {
+        let gray = Mixer {
             bands: [grade::Band {
                 hue: 0.0,
                 sat: -1.0,
@@ -2885,7 +2885,7 @@ mod tests {
                 lum: 1.0,
             }; 8],
         };
-        [busy, red, grey, turned]
+        [busy, red, gray, turned]
     }
 
     /// A device with no surface. `None` when this machine has no adapter.
@@ -2922,7 +2922,7 @@ mod tests {
     }
 
     /// A picture with something for pop to find at every scale: broad soft
-    /// blobs of light and colour, hard-edged squares, and a per-pixel grain,
+    /// blobs of light and color, hard-edged squares, and a per-pixel grain,
     /// over the whole range from black to white.
     fn scene(w: u32, h: u32) -> (u32, u32, Vec<u8>) {
         let mut out = Vec::with_capacity(w as usize * h as usize * 4);
@@ -2953,9 +2953,9 @@ mod tests {
     }
 
     /// A developed RAW to grade: the 60D's real matrix and a real 60D clip,
-    /// as-shot multipliers well away from one, smooth light and colour with
+    /// as-shot multipliers well away from one, smooth light and color with
     /// grain, a blown band as `rawdev::reconstruct` leaves one (the ceiling,
-    /// and an edge's colour filled in and lifted, above the reference white,
+    /// and an edge's color filled in and lifted, above the reference white,
     /// with every degree of invented in its alpha), a band ramping from the
     /// midtones up into it, a band whose red alone clips once
     /// white-balanced, and a dark corner down in the tone curve's toe — the
@@ -2984,7 +2984,7 @@ mod tests {
                 };
                 let l = (blob + block + grain).clamp(0.0, 1.0);
                 // The blown band as the reconstruction leaves one: on the
-                // left the ceiling, on the right an edge's colour from a low
+                // left the ceiling, on the right an edge's color from a low
                 // sun's to a blue sky's at the level it is wholly clipped
                 // at, lifted further down the band; both marked from wholly
                 // measured to wholly invented across the picture.

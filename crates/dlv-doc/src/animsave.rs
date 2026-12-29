@@ -44,7 +44,7 @@
 //!   avif loses its transparency** — it is flattened onto white, the same
 //!   answer `save.rs` gives a JPEG. `yuv444p` rather than `yuv420p`: it costs
 //!   little at these sizes, keeps odd dimensions honest and does not smear a
-//!   hard-edged annotation's colour across two chroma samples.
+//!   hard-edged annotation's color across two chroma samples.
 //!
 //! **The two ffmpeg paths take a uniform frame rate**, because the rawvideo
 //! demuxer has one. [`uniform_fps`] is the animation's own mean rate, and
@@ -76,7 +76,7 @@ pub enum AnimFormat {
 }
 
 /// crf 32 is a touch cleaner than the still default (35): an animation is
-/// looked at repeatedly and its artefacts get a chance to be noticed. speed 6
+/// looked at repeatedly and its artifacts get a chance to be noticed. speed 6
 /// rather than the still's 4 — a still is one frame and an animation is
 /// dozens, and a quick look's save is something you stand there waiting for.
 pub const ANIM_AVIF_DEFAULT_CRF: u8 = 32;
@@ -200,7 +200,7 @@ pub fn has_transparency(anim: &Animation) -> bool {
 ///
 /// It is called once per frame with `0.0..=1.0`, and what it **returns** is
 /// "keep going". An animated save is the one still path with a real loop in
-/// it, so the frame boundary is where a cancel can be honoured promptly — and
+/// it, so the frame boundary is where a cancel can be honored promptly — and
 /// a callback that already runs once per frame is the natural place to ask,
 /// rather than a second channel that would have to be polled at the same rate
 /// to do the same job.
@@ -208,7 +208,7 @@ pub type Progress<'a> = &'a mut dyn FnMut(f32) -> bool;
 
 /// Bake and write the whole animation, atomically. `progress` is called with
 /// `0.0..=1.0` as frames go by — §6 M6's "frame n/N" toast — and returning
-/// `false` from it stops the save with [`DocError::Cancelled`], leaving the
+/// `false` from it stops the save with [`DocError::Canceled`], leaving the
 /// destination untouched.
 ///
 /// Every write is temp-then-rename, exactly as `save::write` does it: an
@@ -303,7 +303,7 @@ fn write_gif(
             .encode_frame(frame)
             .map_err(|e| DocError::Decode(format!("gif: {e}")))?;
         if !progress((i + 1) as f32 / n as f32) {
-            return Err(DocError::Cancelled);
+            return Err(DocError::Canceled);
         }
     }
     Ok(())
@@ -358,7 +358,7 @@ fn write_apng(
             .write_image_data(&baked.rgba)
             .map_err(|e| DocError::Decode(format!("apng: {e}")))?;
         if !progress((i + 1) as f32 / n as f32) {
-            return Err(DocError::Cancelled);
+            return Err(DocError::Canceled);
         }
     }
     writer
@@ -504,7 +504,7 @@ fn write_ffmpeg(
                 .write_all(&rgba)
                 .map_err(|e| DocError::Decode(format!("piping a frame to ffmpeg: {e}")))?;
             if !progress((i + 1) as f32 / n as f32) {
-                return Err(DocError::Cancelled);
+                return Err(DocError::Canceled);
             }
         }
         stdin.flush().ok();
@@ -740,7 +740,7 @@ mod tests {
                 None => edge = Some(px),
                 Some(want) => assert_eq!(px, want, "frame {i} edge"),
             }
-            // …and off it, still this frame's own colour.
+            // …and off it, still this frame's own color.
             assert_eq!(at(30, 25)[0], 60 + i as u8 * 20, "frame {i} background");
         }
     }
@@ -974,7 +974,7 @@ mod tests {
                 // The fixture is a `testsrc` pattern whose saturated primaries
                 // are already near clipping, so a stop of exposure moves the
                 // mean by single figures rather than by the 144 → 197 a flat
-                // mid-grey gives (M4's number).
+                // mid-gray gives (M4's number).
                 mean(&b, i) > mean(&a, i) + 4.0,
                 "frame {i}: {} vs {}",
                 mean(&b, i),
@@ -1181,8 +1181,8 @@ mod tests {
             let drift = (f.delay_us - want).abs() as f64 / want as f64;
             assert!(drift <= 0.10, "frame {i}: {} vs {want}", f.delay_us);
         }
-        // The annotation is lossy-coded here, so the threshold is a colour
-        // judgement rather than an exact palette entry.
+        // The annotation is lossy-coded here, so the threshold is a color
+        // judgment rather than an exact palette entry.
         for i in [0usize, 3, 5] {
             let px = probe(&out, i, 60, 12);
             assert!(

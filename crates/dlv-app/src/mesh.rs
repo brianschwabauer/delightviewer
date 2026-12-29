@@ -28,7 +28,7 @@
 //! of line segments and the alternative (extruding every one of them into a
 //! camera-facing quad) would be rebuilding a million-vertex buffer on every
 //! frame of an orbit to draw the same lines. The one difference from the plate
-//! is that the scalar is a colour rather than a brightness, since a layer's
+//! is that the scalar is a color rather than a brightness, since a layer's
 //! place in the print is what the ramp is *of*.
 //!
 //! The **section plane** (§6 M14) is one `discard` in the two fragment shaders
@@ -190,7 +190,7 @@ impl ModelView {
     ///
     /// So the plane is moved by [`Orbit::screen_normal`]: project the normal
     /// into the window, take the drag's component along that projected
-    /// direction, and convert it back to millimetres at the target's depth
+    /// direction, and convert it back to millimeters at the target's depth
     /// through the same arithmetic [`Orbit::pan_by`] uses. The plane then sits
     /// under the pointer from **any** camera angle and on any of the three axes,
     /// with no sign anywhere in it.
@@ -378,7 +378,7 @@ impl Axis {
 /// **The section plane** (§6 M14): a cut through the model, along one axis,
 /// positioned as a fraction of the part's own bounding box.
 ///
-/// A fraction rather than a millimetre, because the plane belongs to the *part*
+/// A fraction rather than a millimeter, because the plane belongs to the *part*
 /// — the same drag has to cross a 6 mm bushing and a 300 mm bracket in one
 /// gesture, and a plane parked at "42 mm" would be outside half the models the
 /// viewer opens.
@@ -461,7 +461,7 @@ impl Section {
         self.flipped = !self.flipped;
     }
 
-    /// **Where the plane is**, in the scene's own millimetres along its axis —
+    /// **Where the plane is**, in the scene's own millimeters along its axis —
     /// which is the one thing about a section a flip does not change, and is
     /// therefore what the outline is drawn at.
     ///
@@ -476,7 +476,7 @@ impl Section {
     }
 }
 
-/// The build plate, in millimetres (§6 M11): a 220 mm bed with a line every
+/// The build plate, in millimeters (§6 M11): a 220 mm bed with a line every
 /// 10 mm — a Prusa/Ender-sized square, which is the bed most parts on this
 /// machine are printed on.
 pub const PLATE_MM: f32 = 220.0;
@@ -575,7 +575,7 @@ impl Orbit {
     /// angles alone. A window resize is a new aspect and the same model.
     pub fn refit(&mut self, scene: &Scene, aspect: f32) {
         let (lo, hi) = scene.bounds().unwrap_or(([0.0; 3], [10.0; 3]));
-        let centre = [
+        let center = [
             (lo[0] + hi[0]) / 2.0,
             (lo[1] + hi[1]) / 2.0,
             (lo[2] + hi[2]) / 2.0,
@@ -590,9 +590,9 @@ impl Orbit {
         let vertical = radius / (FOV_Y / 2.0).tan();
         let horizontal = radius / ((FOV_Y / 2.0).tan() * aspect.max(0.05));
         self.fit_distance = vertical.max(horizontal) * FIT_MARGIN;
-        self.fit_target = centre;
+        self.fit_target = center;
         self.distance = self.fit_distance;
-        self.target = centre;
+        self.target = center;
     }
 
     /// `0` and a double-click: back to the framing, angles included.
@@ -626,7 +626,7 @@ impl Orbit {
             .clamp(self.fit_distance / 50.0, self.fit_distance * 20.0);
     }
 
-    /// One point of drag, in millimetres at the target's depth. The whole of
+    /// One point of drag, in millimeters at the target's depth. The whole of
     /// what makes a drag move the scene by the amount the hand moved.
     pub fn mm_per_point(&self, viewport_height: f32) -> f32 {
         2.0 * self.distance * (FOV_Y / 2.0).tan() / viewport_height.max(1.0)
@@ -661,7 +661,7 @@ impl Orbit {
     /// Middle- or Shift-drag: slide the target across the screen plane, so the
     /// model moves with the hand at whatever distance it is being seen from.
     pub fn pan_by(&mut self, dx: f32, dy: f32, viewport_height: f32) {
-        // One point of drag is this many millimetres at the target's depth.
+        // One point of drag is this many millimeters at the target's depth.
         let scale = self.mm_per_point(viewport_height);
         let (right, up) = self.basis();
         for a in 0..3 {
@@ -706,14 +706,14 @@ struct Uniforms {
     /// rgb + a rim strength.
     top: [f32; 4],
     bottom: [f32; 4],
-    /// The plate's line colour; `a` is the alpha the lines are drawn at.
+    /// The plate's line color; `a` is the alpha the lines are drawn at.
     grid: [f32; 4],
     /// The section plane (§6 M14): a normal and an offset, a zero normal for
     /// "nothing is cut".
     section: [f32; 4],
     /// What the section's outline is drawn in.
     cut: [f32; 4],
-    /// The wireframe's colour and alpha, which change with the mode: ink over
+    /// The wireframe's color and alpha, which change with the mode: ink over
     /// the lit surface, light with the surface gone.
     wire: [f32; 4],
 }
@@ -788,7 +788,7 @@ fn fs_mesh(in: MeshOut) -> @location(0) vec4<f32> {
     if (sectioned(in.world)) { discard; }
     // Two-sided: a mesh with a face wound the wrong way is a mesh someone
     // still wants to look at, and a black hole in the middle of a part reads
-    // as a rendering bug rather than as a modelling one. The normal itself
+    // as a rendering bug rather than as a modeling one. The normal itself
     // already carries the crease — `crease_normals` decided, per triangle
     // corner, whether this is a curve or an edge.
     var n = normalize(in.nv);
@@ -843,7 +843,7 @@ fn fs_cut(in: GridOut) -> @location(0) vec4<f32> {
 // plane exactly as the surface it describes is — an edge left hanging in the
 // open half of a cut would be describing geometry that is not being drawn.
 //
-// Its colour comes in as a uniform because it has to change with the mode:
+// Its color comes in as a uniform because it has to change with the mode:
 // over the lit surface the edges are *ink*, and with the surface gone they are
 // the only thing on screen and have to be light enough to read off the
 // background. Neutral either way — the one warm thing in the scene is the cut.
@@ -866,7 +866,7 @@ fn fs_wire(in: WireOut) -> @location(0) vec4<f32> {
     return vec4<f32>(encode(u.wire.rgb), u.wire.a);
 }
 
-// A G-code toolpath (§6 M14): a line list carrying its own colour, which is
+// A G-code toolpath (§6 M14): a line list carrying its own color, which is
 // the layer ramp computed on the CPU. No shading at all — an extrusion has no
 // surface, and lighting a line would be inventing one.
 struct PathOut {
@@ -970,7 +970,7 @@ impl Wire {
 pub struct ModelRenderer {
     mesh_pipeline: wgpu::RenderPipeline,
     grid_pipeline: wgpu::RenderPipeline,
-    /// A toolpath's lines (§6 M14) — the plate's pipeline with a colour per
+    /// A toolpath's lines (§6 M14) — the plate's pipeline with a color per
     /// vertex instead of a brightness.
     path_pipeline: wgpu::RenderPipeline,
     /// The section's outline, which is the same line list drawn over
@@ -983,7 +983,7 @@ pub struct ModelRenderer {
     /// The uploaded mesh: positions+normals interleaved, one vertex per
     /// triangle corner, and how many there are.
     buffers: Option<(wgpu::Buffer, u32)>,
-    /// The uploaded toolpath: positions and layer colours, two vertices a
+    /// The uploaded toolpath: positions and layer colors, two vertices a
     /// segment.
     path: Option<(wgpu::Buffer, u32)>,
     /// The two vertices of the move **in flight** during a reveal, rewritten
@@ -1001,7 +1001,7 @@ pub struct ModelRenderer {
     drawn: Option<(Orbit, [u32; 4], u32, u32, RevealKey)>,
 }
 
-/// Two vertices of the path layout — position and colour, three floats each.
+/// Two vertices of the path layout — position and color, three floats each.
 const PARTIAL_BYTES: usize = 48;
 
 /// **What of a toolpath is on screen** (the review's third item).
@@ -1012,7 +1012,7 @@ const PARTIAL_BYTES: usize = 48;
 pub struct Reveal {
     /// How many complete extrusions have been printed.
     pub complete: u32,
-    /// The move being laid down right now: its two ends and its colour, already
+    /// The move being laid down right now: its two ends and its color, already
     /// in the vertex layout, with the far end pulled back to where the nozzle
     /// has actually got to.
     pub partial: Option<[f32; 12]>,
@@ -1028,7 +1028,7 @@ impl Reveal {
     /// so the view and the print export cannot disagree about what a print
     /// half-drawn looks like.
     pub fn of(toolpath: &dlv_doc::Toolpath, complete: usize, fraction: f32) -> Reveal {
-        // The move in flight, coloured by its own layer exactly as the buffer
+        // The move in flight, colored by its own layer exactly as the buffer
         // behind it is — `path_vertices` computes the same ramp.
         let partial = (fraction > 0.0)
             .then(|| toolpath.extrusions.get(complete))
@@ -1368,7 +1368,7 @@ impl ModelRenderer {
                 self.path = None;
             }
             // A toolpath goes up as it is read: two vertices a segment, each
-            // carrying its layer's colour. No dedup and no index buffer — a
+            // carrying its layer's color. No dedup and no index buffer — a
             // line list *is* the file's own structure, and interning the
             // corners would buy nothing a mesh's watertight test is not asking
             // for.
@@ -1408,7 +1408,7 @@ impl ModelRenderer {
     /// The section plane's outline (§6 M14), rebuilt whenever the plane moves.
     ///
     /// It is the rectangle where the plane crosses the part's bounding box,
-    /// blown out by a few per cent so it reads as a *frame* around the cut
+    /// blown out by a few percent so it reads as a *frame* around the cut
     /// rather than as an edge of it. §6 M14 asks for an affordance and leaves
     /// the choice open: an outline rather than a fill, because a filled plane
     /// over an open cut looks exactly like the cap the milestone decided not to
@@ -1680,7 +1680,7 @@ impl ModelRenderer {
             // nothing else on screen could be mistaken for it.
             cut: [0.96, 0.62, 0.24, 0.85],
             // Ink while there is a surface to draw it on, and the surface's own
-            // light grey once there is not — the same lines either way, read
+            // light gray once there is not — the same lines either way, read
             // against whichever of the two grounds is behind them.
             wire: match self.mode {
                 Wire::Edges => [0.72, 0.75, 0.84, 0.9],
@@ -1715,7 +1715,7 @@ impl ModelRenderer {
                     ops: wgpu::Operations {
                         // The app's own background, so a model letterboxes into
                         // the window rather than sitting on a slab of a
-                        // different grey (§6 M11: "theme background").
+                        // different gray (§6 M11: "theme background").
                         load: wgpu::LoadOp::Clear(wgpu::Color {
                             r: crate::graphics::BG.r() as f64 / 255.0,
                             g: crate::graphics::BG.g() as f64 / 255.0,
@@ -1947,7 +1947,7 @@ fn crease_normals(mesh: &Mesh) -> Vec<u8> {
 
 /// The mesh's edges as a line list, **deduplicated**.
 ///
-/// The dedup is not an optimisation, it is what makes the picture right: every
+/// The dedup is not an optimization, it is what makes the picture right: every
 /// interior edge is shared by two triangles, so drawing them per triangle
 /// draws each one twice — which over a blended line is visibly darker than the
 /// silhouette edges that really are drawn once. It halves the buffer as well,
@@ -1956,7 +1956,7 @@ fn crease_normals(mesh: &Mesh) -> Vec<u8> {
 ///
 /// It reads the mesh's **deduplicated** indices rather than the corner-split
 /// vertices `crease_normals` produces, so an edge is one pair of vertex
-/// numbers and the `HashSet` can recognise it — which is the same reason the
+/// numbers and the `HashSet` can recognize it — which is the same reason the
 /// dedup exists in `model.rs` at all.
 fn wire_vertices(mesh: &Mesh) -> Vec<u8> {
     let mut seen: std::collections::HashSet<(u32, u32)> =
@@ -1973,7 +1973,7 @@ fn wire_vertices(mesh: &Mesh) -> Vec<u8> {
                     out.extend_from_slice(&v.to_le_bytes());
                 }
                 // The shade slot the line layout carries. The wireframe's own
-                // colour is a uniform, so every vertex is simply "on".
+                // color is a uniform, so every vertex is simply "on".
                 out.extend_from_slice(&1.0f32.to_le_bytes());
             }
         }
@@ -1984,7 +1984,7 @@ fn wire_vertices(mesh: &Mesh) -> Vec<u8> {
 /// **The build plate** (§6 M11): a 220 mm square at z = 0 with a line every
 /// 10 mm, so a part's size is legible without reading a number.
 ///
-/// It is centred on the model's own footprint, snapped to the 10 mm lattice —
+/// It is centered on the model's own footprint, snapped to the 10 mm lattice —
 /// not on the world origin. A part authored 400 mm from the origin (which is
 /// what a CAD assembly exports) would otherwise be framed with the plate
 /// entirely off screen, and a scale reference nobody can see is not one. The
@@ -2008,7 +2008,7 @@ fn plate_lines(bounds: ([f32; 3], [f32; 3])) -> Vec<GridVertex> {
     let mut out = Vec::with_capacity((steps as usize + 1) * 4);
     for i in 0..=steps {
         let t = -half + i as f32 * GRID_MM;
-        // The two centre lines are the axes and the two ends are the plate's
+        // The two center lines are the axes and the two ends are the plate's
         // own edge: both read brighter, which is what turns a field of lines
         // into a *plate*.
         let shade = if i == 0 || i == steps {
@@ -2038,7 +2038,7 @@ fn plate_lines(bounds: ([f32; 3], [f32; 3])) -> Vec<GridVertex> {
     out
 }
 
-/// **How big the plate is** — half of its side, in millimetres.
+/// **How big the plate is** — half of its side, in millimeters.
 ///
 /// [`PLATE_MM`] over two is the floor and the answer for almost everything: a
 /// 20 mm cube sits on the same 220 mm bed a 200 mm bracket does, and a plate
@@ -2058,15 +2058,15 @@ fn plate_lines(bounds: ([f32; 3], [f32; 3])) -> Vec<GridVertex> {
 /// 400 × 40 mm bar looks like on a printer too.
 ///
 /// The cap is a guard rather than a limit: a file whose bounds come back as
-/// kilometres (a broken unit, a stray vertex at 1e9) would otherwise ask for a
+/// kilometers (a broken unit, a stray vertex at 1e9) would otherwise ask for a
 /// hundred thousand lines, and the picture is already unreadable long before it.
-fn plate_half(bounds: ([f32; 3], [f32; 3]), centre: (f32, f32)) -> f32 {
+fn plate_half(bounds: ([f32; 3], [f32; 3]), center: (f32, f32)) -> f32 {
     let (lo, hi) = bounds;
     let reach = [
-        (lo[0] - centre.0).abs(),
-        (hi[0] - centre.0).abs(),
-        (lo[1] - centre.1).abs(),
-        (hi[1] - centre.1).abs(),
+        (lo[0] - center.0).abs(),
+        (hi[0] - center.0).abs(),
+        (lo[1] - center.1).abs(),
+        (hi[1] - center.1).abs(),
     ]
     .into_iter()
     .fold(0.0f32, f32::max);
@@ -2077,7 +2077,7 @@ fn plate_half(bounds: ([f32; 3], [f32; 3]), centre: (f32, f32)) -> f32 {
     (cells * GRID_MM).clamp(PLATE_MM / 2.0, MAX_PLATE_MM / 2.0)
 }
 
-/// The guard on [`plate_half`] — a five-metre bed, which nothing real is and
+/// The guard on [`plate_half`] — a five-meter bed, which nothing real is and
 /// which a bad file is well past.
 const MAX_PLATE_MM: f32 = 5000.0;
 
@@ -2100,7 +2100,7 @@ fn partial_bytes(v: &[f32; 12]) -> [u8; PARTIAL_BYTES] {
 ///
 /// This is the whole difference between a reveal and a slideshow. Without it
 /// each line pops into existence complete, and the eye reads a list of moves
-/// appearing; with it there is a point travelling along a line, which is a
+/// appearing; with it there is a point traveling along a line, which is a
 /// nozzle. It costs one 48-byte write a frame.
 pub fn partial_vertices(e: &dlv_doc::gcode::Extrusion, fraction: f32, rgb: [f32; 3]) -> [f32; 12] {
     let f = fraction.clamp(0.0, 1.0);
@@ -2127,7 +2127,7 @@ fn plane_key(plane: [f32; 4]) -> [u32; 4] {
 }
 
 /// A toolpath's vertex buffer (§6 M14): two vertices per extrusion, each
-/// carrying its layer's colour.
+/// carrying its layer's color.
 fn path_vertices(toolpath: &dlv_doc::Toolpath) -> Vec<u8> {
     let last = toolpath.layer_count().saturating_sub(1).max(1) as f32;
     let ramp: Vec<[f32; 3]> = (0..toolpath.layer_count())
@@ -2156,7 +2156,7 @@ fn path_vertices(toolpath: &dlv_doc::Toolpath) -> Vec<u8> {
 /// its yellow is nearly white and its blue nearly black at the same nominal
 /// lightness — so a hue sweep through it produces bands wherever the perceived
 /// brightness lurches. oklch's lightness is perceptual, so a straight line
-/// through it is a straight line to the eye, and a layer's colour genuinely
+/// through it is a straight line to the eye, and a layer's color genuinely
 /// says how high up the print it is.
 ///
 /// The result is **linear** RGB, because the shader's last step is the sRGB
@@ -2172,7 +2172,7 @@ pub fn layer_color(t: f32) -> [f32; 3] {
 }
 
 /// oklch → linear sRGB. Björn Ottosson's own matrices, written out for the
-/// reason the matrix helpers below are: it is twelve constants, and a colour
+/// reason the matrix helpers below are: it is twelve constants, and a color
 /// dependency for twelve constants is the kind of thing this project does not
 /// do.
 fn oklch_to_linear(l: f32, chroma: f32, hue: f32) -> [f32; 3] {
@@ -2769,7 +2769,7 @@ mod tests {
 
     /// §6 M14's ramp: the bottom of a print is dark and the top is bright, the
     /// climb is monotone (which is the whole reason it is sampled in oklch),
-    /// and every rung is a colour a screen can show.
+    /// and every rung is a color a screen can show.
     #[test]
     fn the_layer_ramp_climbs_without_a_band_in_it() {
         let luma = |c: [f32; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
@@ -2792,16 +2792,16 @@ mod tests {
     }
 
     /// A toolpath goes up as two vertices a segment, each carrying its own
-    /// layer's colour — and two segments on different layers are different
-    /// colours, which is the gradient being a gradient.
+    /// layer's color — and two segments on different layers are different
+    /// colors, which is the gradient being a gradient.
     #[test]
-    fn a_toolpath_uploads_two_coloured_vertices_per_extrusion() {
+    fn a_toolpath_uploads_two_colored_vertices_per_extrusion() {
         let toolpath =
             dlv_doc::gcode::parse("M83\nG90\nG1 Z0.2\nG1 X10 E1\nG1 Y10 E1\nG1 Z0.4\nG1 X0 E1\n");
         assert_eq!(toolpath.extrusions.len(), 3);
         let bytes = path_vertices(&toolpath);
         assert_eq!(bytes.len(), 3 * 2 * 24, "two 24-byte vertices a segment");
-        let colour_at = |vertex: usize| {
+        let color_at = |vertex: usize| {
             let at = vertex * 24 + 12;
             [0, 1, 2].map(|i| {
                 f32::from_le_bytes([
@@ -2812,8 +2812,8 @@ mod tests {
                 ])
             })
         };
-        assert_eq!(colour_at(0), colour_at(1), "both ends of one segment");
-        assert_ne!(colour_at(0), colour_at(4), "two layers, two colours");
+        assert_eq!(color_at(0), color_at(1), "both ends of one segment");
+        assert_ne!(color_at(0), color_at(4), "two layers, two colors");
     }
 
     /// **One reveal, two callers.** The screen and the print export both ask
@@ -2870,7 +2870,7 @@ G1 X20 Y0 E1 F1200
         assert_eq!(&half[0..3], &e.a, "it starts where the move starts");
         assert_eq!(&half[6..9], &[20.0, 20.0, 0.5], "halfway along");
         assert_eq!(&half[3..6], &rgb);
-        assert_eq!(&half[9..12], &rgb, "both ends are the layer's colour");
+        assert_eq!(&half[9..12], &rgb, "both ends are the layer's color");
         // The ends, and anything past them.
         assert_eq!(&partial_vertices(&e, 0.0, rgb)[6..9], &e.a);
         assert_eq!(&partial_vertices(&e, 1.0, rgb)[6..9], &e.b);
@@ -2905,13 +2905,13 @@ G1 X20 Y0 E1 F1200
     /// The plate follows the part rather than the origin, and its lines stay
     /// on the 10 mm lattice.
     #[test]
-    fn the_plate_is_centred_on_the_part_and_snapped_to_the_lattice() {
+    fn the_plate_is_centered_on_the_part_and_snapped_to_the_lattice() {
         let far = model::parse_stl(&cube_stl(20.0, [403.0, -97.0, 0.0])).expect("stl");
         let lines = plate_lines(far.bounds().expect("bounds"));
         let xs: Vec<f32> = lines.iter().map(|v| v.pos[0]).collect();
         let lo = xs.iter().cloned().fold(f32::INFINITY, f32::min);
         let hi = xs.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-        // The part's own x centre is 413; snapped to the lattice that is 410.
+        // The part's own x center is 413; snapped to the lattice that is 410.
         assert!((lo - (410.0 - PLATE_MM / 2.0)).abs() < 0.01, "{lo}");
         assert!((hi - (410.0 + PLATE_MM / 2.0)).abs() < 0.01, "{hi}");
         for v in &lines {
@@ -2955,23 +2955,23 @@ G1 X20 Y0 E1 F1200
         assert!(y0 < bounds.0[1] && y1 > bounds.1[1]);
 
         // A print at the *absolute* coordinates a slicer wrote — x ∈ [50, 480],
-        // y ∈ [20, 200], which is a real bed's frame and not a centred one. The
-        // plate is centred under the print, as it has been since M11: the
+        // y ∈ [20, 200], which is a real bed's frame and not a centered one. The
+        // plate is centered under the print, as it has been since M11: the
         // alternative is a bed drawn round an origin the part is nowhere near.
         let bounds = ([50.0, 20.0, 0.0], [480.0, 200.0, 30.0]);
         let ((x0, x1), (y0, y1)) = extent(bounds);
         assert!(x0 <= 50.0 - GRID_MM && x1 >= 480.0 + GRID_MM, "{x0} {x1}");
         assert!(y0 <= 20.0 - GRID_MM && y1 >= 200.0 + GRID_MM, "{y0} {y1}");
-        let centre = (x0 + x1) / 2.0;
+        let center = (x0 + x1) / 2.0;
         assert!(
-            (centre - 265.0).abs() <= GRID_MM / 2.0,
-            "centred on the print at {centre}"
+            (center - 265.0).abs() <= GRID_MM / 2.0,
+            "centered on the print at {center}"
         );
         assert!((x1 - x0 - (y1 - y0)).abs() < 0.01, "still square");
 
         // Every line is still on the lattice, whatever size the plate came out.
         for v in plate_lines(bounds) {
-            assert!(((v.pos[0] - centre) / GRID_MM).fract().abs() < 1e-3);
+            assert!(((v.pos[0] - center) / GRID_MM).fract().abs() < 1e-3);
         }
 
         // And a file with nonsense in its bounds does not ask for a hundred

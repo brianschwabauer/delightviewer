@@ -26,7 +26,7 @@ pub const HEIGHT: f32 = 36.0;
 ///
 /// Those 12 pt are for text on a *card*, read at the distance you lean in to a
 /// panel. This is a strip of chrome you take in at a glance from wherever you
-/// are sitting, over an arbitrary photograph, and at 12 pt grey it was
+/// are sitting, over an arbitrary photograph, and at 12 pt gray it was
 /// something you had to decide to read. Bigger and brighter costs nothing —
 /// the bar's height was already set by the scrim, not by the type.
 const BAR_FONT: f32 = 13.5;
@@ -62,7 +62,7 @@ pub type DateHit = Rect;
 /// The bar is a fixed strip of chrome over a window of any width, and the facts
 /// it carries are the file's, not the window's: a mesh brings five and a font
 /// brings six. In a small window they used to run off the left edge and print
-/// over the file name — two greys on one line, both unreadable. Now the bar
+/// over the file name — two grays on one line, both unreadable. Now the bar
 /// **truncates**, and says so, and the whole of what it dropped is one hover
 /// away, which is the same bargain the dates already struck (§6 M1, revised
 /// 2026-08-09).
@@ -255,7 +255,7 @@ pub fn draw_bar(painter: &Painter, area: Rect, meta: &Meta, index: usize, total:
         );
         right -= w;
         if i > 0 {
-            // A separator rather than a gap alone: four grey strings in a row
+            // A separator rather than a gap alone: four gray strings in a row
             // read as one sentence, and they are four answers.
             let at = right - FIELD_GAP / 2.0;
             painter.text(
@@ -286,7 +286,7 @@ pub fn draw_bar(painter: &Painter, area: Rect, meta: &Meta, index: usize, total:
 /// print a small number for a big file, which is a lie a photographer would
 /// act on (§6 M10).
 fn dimension_field(meta: &Meta) -> Option<String> {
-    // A mesh is measured in millimetres in three directions, and it says so in
+    // A mesh is measured in millimeters in three directions, and it says so in
     // the value for exactly the RAW's reason: "20 × 20 × 20" with no unit on a
     // bar with no labels is a number nobody can act on, and mm is a *decision*
     // for three of the four formats (§6 M11) rather than something read out of
@@ -476,7 +476,7 @@ pub fn draw_zoom(painter: &Painter, area: Rect, percent: u32, alpha: f32, under_
 /// One transient number, in the bar's type with a shadow under it.
 ///
 /// A shadow rather than a plate: these are the two bits of chrome with no card
-/// and no scrim, and a flat grey line vanishes on a bright frame.
+/// and no scrim, and a flat gray line vanishes on a bright frame.
 fn transient(painter: &Painter, at: egui::Pos2, align: Align2, text: &str, alpha: f32) {
     let alpha = alpha.clamp(0.0, 1.0);
     painter.text(
@@ -562,7 +562,7 @@ mod tests {
 
     /// A window too small for the facts drops them from the left, marks that it
     /// did, and hands the whole set back for the hover panel — rather than
-    /// running the greys off the edge and over the file name.
+    /// running the grays off the edge and over the file name.
     #[test]
     fn a_narrow_window_truncates_and_keeps_the_whole_bar_for_the_hover() {
         let ctx = egui::Context::default();
@@ -743,7 +743,7 @@ mod tests {
     /// §6 M11: a model's dimension field is three numbers and a unit, and the
     /// mesh facts follow it as their own fields.
     #[test]
-    fn a_models_bar_says_millimetres_and_grams() {
+    fn a_models_bar_says_millimeters_and_grams() {
         let mut meta = Meta::default();
         assert_eq!(dimension_field(&meta), None);
         meta.dimensions = Some((800, 600));

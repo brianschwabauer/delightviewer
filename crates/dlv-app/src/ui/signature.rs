@@ -61,7 +61,7 @@ const EDGE: Color32 = Color32::from_rgb(59, 66, 97);
 const BASELINE: Color32 = Color32::from_rgb(59, 66, 97);
 /// The ink the pad draws with. Not the palette's — the palette is for marks
 /// *about* a document, and this card is about the signature itself, which is
-/// shown as ink on paper whatever colour it is later placed in.
+/// shown as ink on paper whatever color it is later placed in.
 const INK: Color32 = Color32::from_rgb(232, 232, 238);
 
 /// Where the baseline sits in the canvas, as a fraction of its height. Two
@@ -637,7 +637,7 @@ fn draw_close(painter: &Painter, r: Rect, hovers: &Hovers) {
 
 // ── One signature, drawn small ─────────────────────────────────────────────
 
-/// Draw `sig` inside `box_`, keeping its own proportions and centred.
+/// Draw `sig` inside `box_`, keeping its own proportions and centered.
 ///
 /// The one place a signature is drawn *as itself* rather than as a placed
 /// annotation — the dropdown's rows and nothing else — which is why it lives
@@ -680,10 +680,10 @@ mod tests {
         Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(875.0, 600.0))
     }
 
-    /// Every control the card draws is hit at its own centre, on both tabs,
-    /// and the card fits inside the window it is centred in.
+    /// Every control the card draws is hit at its own center, on both tabs,
+    /// and the card fits inside the window it is centered in.
     #[test]
-    fn every_control_is_hit_at_its_own_centre() {
+    fn every_control_is_hit_at_its_own_center() {
         for mode in [Mode::Draw, Mode::Type] {
             let mut pad = Pad::new();
             pad.set_mode(mode);

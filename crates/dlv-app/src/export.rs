@@ -306,7 +306,7 @@ pub struct StillJob {
 pub struct Cancel(Arc<AtomicU64>);
 
 impl Cancel {
-    fn is_cancelled(&self, seq: u64) -> bool {
+    fn is_canceled(&self, seq: u64) -> bool {
         self.0.load(Ordering::Relaxed) >= seq
     }
 
@@ -337,7 +337,7 @@ pub enum Done {
     },
     /// Stopped on request. Not a failure — every writer here is
     /// temp-then-rename, so nothing was left behind and nothing was replaced.
-    Cancelled {
+    Canceled {
         name: String,
     },
     /// A print the scheduler took. Not an `Ok`: nothing was written that the
@@ -353,9 +353,9 @@ pub enum Done {
     /// session it was meant to clean still dirty, but a print writes nothing
     /// the app has to reconcile, so a failed one has nothing to undo either.
     PrintFailed(String),
-    /// A print stopped before `lp` had it. Not a `Cancelled`, for the same
+    /// A print stopped before `lp` had it. Not a `Canceled`, for the same
     /// reason: the document is exactly as it was, and so is the session.
-    PrintCancelled {
+    PrintCanceled {
         name: String,
     },
     Failed(String),
@@ -398,7 +398,7 @@ impl Done {
             Done::Progress { name, fraction } => {
                 format!("Saving {name}… {}%", (fraction * 100.0).round() as i32)
             }
-            Done::Cancelled { name } => format!("Cancelled {name} — nothing was written"),
+            Done::Canceled { name } => format!("Canceled {name} — nothing was written"),
             Done::Printed {
                 name,
                 printer,
@@ -408,8 +408,8 @@ impl Done {
                 None => format!("Sent {name} to {printer}"),
             },
             Done::PrintFailed(e) => format!("Print failed: {e}"),
-            Done::PrintCancelled { name } => {
-                format!("Cancelled printing {name} — nothing was sent")
+            Done::PrintCanceled { name } => {
+                format!("Canceled printing {name} — nothing was sent")
             }
             Done::Failed(e) => format!("Save failed: {e}"),
         }
@@ -454,7 +454,7 @@ pub fn human_size(bytes: u64) -> String {
 /// claims forty names at once (§6 M9), so "release *a* reservation when
 /// something finishes" is wrong twice over: it can release a *different*
 /// job's name — leaving two workers pointed at the same file — and it leaves
-/// the other thirty-nine of a cancelled set claimed forever, burning `-vN`
+/// the other thirty-nine of a canceled set claimed forever, burning `-vN`
 /// numbers for the rest of the session. So the whole set goes back together,
 /// found by the sequence number the job was submitted with.
 struct Reservation {
@@ -504,11 +504,11 @@ impl Saver {
                 let name = file_name(&dest);
                 // A cancel that arrives while this job is still queued costs
                 // nothing at all: it never starts.
-                if worker_cancel.is_cancelled(seq) {
+                if worker_cancel.is_canceled(seq) {
                     let done = if is_print {
-                        Done::PrintCancelled { name }
+                        Done::PrintCanceled { name }
                     } else {
-                        Done::Cancelled { name }
+                        Done::Canceled { name }
                     };
                     if done_tx.send((seq, done)).is_err() {
                         return;
@@ -527,7 +527,7 @@ impl Saver {
                         &j.frame,
                         &j.edit,
                         j.exif_from.as_deref(),
-                        &|| stop.is_cancelled(seq),
+                        &|| stop.is_canceled(seq),
                     )
                     .map(|()| None),
                     Job::Animated(j) => {
@@ -541,7 +541,7 @@ impl Saver {
                         let mut last = -1i32;
                         let stop = stop.clone();
                         let mut report = move |f: f32| {
-                            if stop.is_cancelled(seq) {
+                            if stop.is_canceled(seq) {
                                 return false;
                             }
                             let n = (f * frames as f32).round() as i32;
@@ -582,7 +582,7 @@ impl Saver {
                         j.scale,
                         j.format,
                         &j.dest,
-                        &|| stop.is_cancelled(seq),
+                        &|| stop.is_canceled(seq),
                     )
                     .map(|_| None)
                     .map_err(|e| e.to_string()),
@@ -594,7 +594,7 @@ impl Saver {
                         let name = name.clone();
                         let stop = stop.clone();
                         let mut report = move |f: f32| {
-                            if stop.is_cancelled(seq) {
+                            if stop.is_canceled(seq) {
                                 return false;
                             }
                             let _ = tx.send((
@@ -627,12 +627,12 @@ impl Saver {
                         j.format,
                         &j.dest,
                         &j.edit,
-                        &|| stop.is_cancelled(seq),
+                        &|| stop.is_canceled(seq),
                     )
                     .map(|()| None),
                     Job::Print(j) => {
                         let printer = j.request.printer.clone();
-                        print(*j, &|| stop.is_cancelled(seq)).map(|job_id| {
+                        print(*j, &|| stop.is_canceled(seq)).map(|job_id| {
                             printed = Some((printer, job_id));
                             None
                         })
@@ -645,7 +645,7 @@ impl Saver {
                         let name = name.clone();
                         let stop = stop.clone();
                         let mut report = move |f: f32| {
-                            if stop.is_cancelled(seq) {
+                            if stop.is_canceled(seq) {
                                 return false;
                             }
                             let _ = tx.send((
@@ -669,7 +669,7 @@ impl Saver {
                         let name = name.clone();
                         let stop = stop.clone();
                         let mut report = move |f: f32| {
-                            if stop.is_cancelled(seq) {
+                            if stop.is_canceled(seq) {
                                 return false;
                             }
                             let _ = tx.send((
@@ -725,13 +725,13 @@ impl Saver {
                     // A cancel unwinds through the same `Err` every real
                     // failure does — the two paths are told apart here, once,
                     // rather than by every writer growing a second return type.
-                    (Err(e), _) if crate::videoexport::is_cancelled(&e) || e == "cancelled" => {
+                    (Err(e), _) if crate::videoexport::is_canceled(&e) || e == "canceled" => {
                         if is_print {
-                            log::info!("print {} cancelled", dest.display());
-                            Done::PrintCancelled { name }
+                            log::info!("print {} canceled", dest.display());
+                            Done::PrintCanceled { name }
                         } else {
-                            log::info!("save {} cancelled", dest.display());
-                            Done::Cancelled { name }
+                            log::info!("save {} canceled", dest.display());
+                            Done::Canceled { name }
                         }
                     }
                     (Err(e), _) => {
@@ -864,7 +864,7 @@ impl Saver {
         if self.running == 0 {
             return;
         }
-        log::info!("save: cancelling {} job(s)", self.running);
+        log::info!("save: canceling {} job(s)", self.running);
         self.cancel.cancel_through(self.submitted);
     }
 
@@ -879,7 +879,7 @@ impl Saver {
             self.running = self.running.saturating_sub(1);
             // **However it ended, the job gives back exactly what it claimed.**
             // A finished set has written its files, so its names are on disk
-            // and `next_versioned` will see them there; a failed or cancelled
+            // and `next_versioned` will see them there; a failed or canceled
             // one wrote nothing, so its names are free again. Either way it is
             // *this* job's set that goes, and no other job's.
             self.pending.retain(|r| r.seq != Some(seq));
@@ -898,7 +898,7 @@ fn write_still(
     frame: &Frame,
     edit: &EditDoc,
     exif_from: Option<&Path>,
-    cancelled: &dyn Fn() -> bool,
+    canceled: &dyn Fn() -> bool,
 ) -> Result<(), String> {
     match exif_from {
         Some(from) => save::save_cancellable_with_exif(
@@ -910,7 +910,7 @@ fn write_still(
             frame.orientation,
             edit,
             from,
-            cancelled,
+            canceled,
         ),
         None => save::save_cancellable(
             dest,
@@ -920,7 +920,7 @@ fn write_still(
             frame.source(),
             frame.orientation,
             edit,
-            cancelled,
+            canceled,
         ),
     }
     .map(|_| ())
@@ -938,7 +938,7 @@ fn write_video_frame(
     format: Format,
     dest: &Path,
     edit: &EditDoc,
-    cancelled: &dyn Fn() -> bool,
+    canceled: &dyn Fn() -> bool,
 ) -> Result<(), String> {
     let (w, h, rgba) = crate::videoexport::grab_frame(src, at_us, device, queue)?;
     save::save_cancellable(
@@ -951,7 +951,7 @@ fn write_video_frame(
         // is M5's problem, and the preview does not apply one either.
         dlv_doc::Orientation::Normal,
         edit,
-        cancelled,
+        canceled,
     )
     .map(|_| ())
     .map_err(|e| e.to_string())
@@ -971,7 +971,7 @@ fn write_video_frame(
 /// what comes out of the printer is what was on screen whatever CUPS's own
 /// PDF code can read (`dlv_doc::printpdf` says why that matters). An edited
 /// one is written first, through the save's own path, and drawn from that.
-fn print(job: PrintJob, cancelled: &dyn Fn() -> bool) -> Result<Option<String>, String> {
+fn print(job: PrintJob, canceled: &dyn Fn() -> bool) -> Result<Option<String>, String> {
     use std::os::unix::fs::DirBuilderExt;
 
     let PrintJob {
@@ -1000,7 +1000,7 @@ fn print(job: PrintJob, cancelled: &dyn Fn() -> bool) -> Result<Option<String>, 
     let mut edited: Option<PathBuf> = None;
     let written = match &source {
         PrintSource::Still { frame, edit } => {
-            write_still(&temp, Format::Png, frame, edit, None, cancelled)
+            write_still(&temp, Format::Png, frame, edit, None, canceled)
         }
         PrintSource::Pdf { src, edit } => {
             let from = match edit.is_clean() {
@@ -1019,10 +1019,10 @@ fn print(job: PrintJob, cancelled: &dyn Fn() -> bool) -> Result<Option<String>, 
                     .map_err(|e| e.to_string())
                 }
             };
-            from.and_then(|from| print_pages(&from, &temp, &mut request, cancelled))
+            from.and_then(|from| print_pages(&from, &temp, &mut request, canceled))
         }
         PrintSource::Svg { src, edit, scale } => {
-            dlv_doc::svgsave::export_image(src, edit, *scale, Format::Png, &temp, cancelled)
+            dlv_doc::svgsave::export_image(src, edit, *scale, Format::Png, &temp, canceled)
                 .map(|_| ())
                 .map_err(|e| e.to_string())
         }
@@ -1040,13 +1040,13 @@ fn print(job: PrintJob, cancelled: &dyn Fn() -> bool) -> Result<Option<String>, 
             Format::Png,
             &temp,
             edit,
-            cancelled,
+            canceled,
         ),
     };
     // The last moment a cancel still means nothing happened: after `lp`, the
     // job is the scheduler's.
-    let result = written.and_then(|()| match cancelled() {
-        true => Err("cancelled".to_string()),
+    let result = written.and_then(|()| match canceled() {
+        true => Err("canceled".to_string()),
         false => crate::cups::send(&request, &temp),
     });
     let _ = std::fs::remove_file(&temp);
@@ -1069,14 +1069,14 @@ fn print_dpi(quality: Option<&str>) -> f32 {
 }
 
 /// Draw `from`'s pages into `out` for the printer: the pages `request`
-/// names, or all of them, in grey when it says grey. The page list is taken
+/// names, or all of them, in gray when it says gray. The page list is taken
 /// off the request, since `out` holds those pages and no others, and a list
 /// `lp` read again would count into the wrong ones.
 fn print_pages(
     from: &Path,
     out: &Path,
     request: &mut crate::cups::LpRequest,
-    cancelled: &dyn Fn() -> bool,
+    canceled: &dyn Fn() -> bool,
 ) -> Result<(), String> {
     // The dialog checked the list against the page count; the drawing checks
     // every page it is asked for again.
@@ -1086,9 +1086,9 @@ fn print_pages(
         .map(|list| crate::cups::page_list(&list, usize::MAX));
     let raster = dlv_doc::printpdf::Raster {
         dpi: print_dpi(request.quality.as_deref()),
-        grey: request.grey,
+        gray: request.gray,
     };
-    dlv_doc::printpdf::write(from, out, pages.as_deref(), raster, cancelled)
+    dlv_doc::printpdf::write(from, out, pages.as_deref(), raster, canceled)
         .map(|_| ())
         .map_err(|e| e.to_string())
 }
@@ -1302,13 +1302,13 @@ mod tests {
     /// The cancel: a queued job never starts, nothing lands on disk, and the
     /// reservation it was holding comes back.
     #[test]
-    fn a_cancelled_save_writes_nothing_and_gives_its_name_back() {
+    fn a_canceled_save_writes_nothing_and_gives_its_name_back() {
         let dir = tempfile::tempdir().expect("tempdir");
         let source = dir.path().join("shot.png");
         let mut saver = Saver::new(Arc::new(|| {}));
         assert!(!saver.is_busy(), "a fresh saver has nothing to cancel");
 
-        // An avif, because it is the slow one: this has to be cancelled before
+        // An avif, because it is the slow one: this has to be canceled before
         // the worker can possibly have finished it.
         let dest = saver.reserve_ext(&source, "avif");
         saver.submit(Job::Still(StillJob {
@@ -1342,12 +1342,12 @@ mod tests {
         }
         assert_eq!(results.len(), 1);
         assert!(
-            matches!(&results[0], Done::Cancelled { name } if name == "shot-v1.avif"),
+            matches!(&results[0], Done::Canceled { name } if name == "shot-v1.avif"),
             "{}",
             results[0].message()
         );
         assert!(!results[0].is_error(), "a cancel is not a failure");
-        assert!(!dest.exists(), "a cancelled save left a file behind");
+        assert!(!dest.exists(), "a canceled save left a file behind");
         assert!(!saver.is_busy());
         // The reservation was released, so the next save is -v1 again.
         assert_eq!(
@@ -1358,11 +1358,11 @@ mod tests {
 
     /// A page set reserves forty names and has to give back **all** of them —
     /// and only its own. Releasing "a" reservation per result was wrong in both
-    /// directions at once: a cancelled set left the rest of its names claimed
+    /// directions at once: a canceled set left the rest of its names claimed
     /// for the session, and the one it did release could belong to a job that
     /// was still going to write it.
     #[test]
-    fn a_cancelled_page_set_gives_back_every_name_and_nobody_elses() {
+    fn a_canceled_page_set_gives_back_every_name_and_nobody_elses() {
         let dir = tempfile::tempdir().expect("tempdir");
         let doc = dir.path().join("doc.pdf");
         let shot = dir.path().join("shot.png");
@@ -1419,7 +1419,7 @@ mod tests {
         assert_eq!(results.len(), 1, "the set answered once");
         assert!(
             !set.iter().any(|p| p.exists()),
-            "a cancelled set wrote a file"
+            "a canceled set wrote a file"
         );
         // All three names are free again — the next export is `-v1`, not `-v2`.
         assert_eq!(
@@ -1514,12 +1514,12 @@ mod tests {
         let done = Done::PrintFailed("lp: no such printer".into());
         assert_eq!(done.message(), "Print failed: lp: no such printer");
         assert!(done.is_error());
-        let done = Done::PrintCancelled {
+        let done = Done::PrintCanceled {
             name: "photo.jpg".into(),
         };
         assert_eq!(
             done.message(),
-            "Cancelled printing photo.jpg — nothing was sent"
+            "Canceled printing photo.jpg — nothing was sent"
         );
         assert!(!done.is_error());
     }
@@ -1574,7 +1574,7 @@ mod tests {
             orientation: crate::cups::Orientation::Auto,
             fit_to_page: true,
             color_model: None,
-            grey: true,
+            gray: true,
             duplex: None,
             quality: None,
             title: "shot.png".into(),

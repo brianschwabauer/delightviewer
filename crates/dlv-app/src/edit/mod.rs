@@ -3,13 +3,13 @@
 //! **What lives where.** `dlv-doc`'s [`EditDoc`] is what an edit *is* —
 //! annotation ops in display-oriented source pixels, a crop, a grade — and
 //! `dlv_doc::save` is how it becomes a file. This module is the *session*: the
-//! tool in hand, the colour and width on it, the drag in progress, the undo
+//! tool in hand, the color and width on it, the drag in progress, the undo
 //! stack, and the arithmetic that turns a point on screen into a point on the
 //! picture and back.
 //!
 //! **The mapping is the whole trick.** M1's view transform draws the picture
-//! as a quad whose rect is `fit_size(content) · scale` centred at
-//! `viewport centre + pan`. [`Mapping`] is that rect plus the region of the
+//! as a quad whose rect is `fit_size(content) · scale` centered at
+//! `viewport center + pan`. [`Mapping`] is that rect plus the region of the
 //! picture it shows, so `to_image`/`to_screen` are two divisions — and because
 //! the region is the *crop* when there is one, a cropped picture needs no
 //! special case anywhere: the crop simply changes what "the content" is.
@@ -203,16 +203,16 @@ pub enum Media {
     Audio,
     /// A PDF (§6 M7). Every annotation tool and the crop, drawn in **page
     /// points** on whichever page is on screen — and no grade: a document's
-    /// colours are its author's, the ink is the ink, and an exposure slider
+    /// colors are its author's, the ink is the ink, and an exposure slider
     /// over a page of text is a control with nothing to say. No trim either;
-    /// a page has no clock, it has neighbours.
+    /// a page has no clock, it has neighbors.
     Document,
     /// A 3D model (§6 M11). Every annotation tool and the signature, in
     /// **screen space over a frozen camera** — `Tab` stops the orbit, because
     /// what you are marking up is a *shot*, the way a clip's mark is anchored
     /// at a moment rather than to the subject.
     ///
-    /// No grade, for the document's reason: the colours on screen are the
+    /// No grade, for the document's reason: the colors on screen are the
     /// shader's, not the file's, and lifting the shadows of a matcap is
     /// grading the renderer rather than the model. **And no crop**, which is
     /// the one genuinely new answer here — a crop of a shot you compose with
@@ -223,7 +223,7 @@ pub enum Media {
     /// in the drawing's own `viewBox` coordinates and saved as native elements
     /// spliced into the file's own text (`dlv_doc::svgsave`).
     ///
-    /// No grade, for the document's reason — the colours are the author's, and
+    /// No grade, for the document's reason — the colors are the author's, and
     /// they are in the source, where a slider has no business. And **no
     /// pixelate**, which is this milestone's own answer: a mosaic drawn over an
     /// SVG would leave the words it covered sitting in the markup underneath
@@ -380,7 +380,7 @@ impl Media {
         !matches!(self, Media::Audio)
     }
 
-    /// Is there a colour grade to offer?
+    /// Is there a color grade to offer?
     ///
     /// A sound file has no picture to grade and a **document** has a picture
     /// nobody wants graded: a PDF is ink on paper, and lifting its shadows is
@@ -508,20 +508,20 @@ pub struct EditState {
     pub save_menu_open: bool,
     /// Index into [`PALETTE`].
     pub color: usize,
-    /// Has anybody actually *chosen* a colour, or is this still the default?
+    /// Has anybody actually *chosen* a color, or is this still the default?
     ///
     /// One thing rests on it: **a signature is ink**, and reaching for the
     /// signature tool with the palette untouched moves it to black, because a
-    /// red signature is not a signature. Once a colour has been picked on
+    /// red signature is not a signature. Once a color has been picked on
     /// purpose the app never moves it again — a control that overrides a
     /// deliberate choice is worse than one that starts on the wrong value.
     pub color_chosen: bool,
-    /// Is the **stroke** dropdown showing — the colour, the width, and (on a
+    /// Is the **stroke** dropdown showing — the color, the width, and (on a
     /// clip) how long a mark lasts, in one plate?
     ///
     /// The toolbar wears one button, drawn as a sample of the stroke it would
-    /// make, because in practice one colour and one width do almost every job.
-    /// The nine colours, the three widths and the duration were three controls
+    /// make, because in practice one color and one width do almost every job.
+    /// The nine colors, the three widths and the duration were three controls
     /// spread across a third of the strip to say what a single line of ink
     /// says at a glance; they are one click, or a number key, away.
     pub stroke_menu_open: bool,
@@ -712,7 +712,7 @@ impl EditState {
     ///
     /// While one is, the keymap stands down entirely (`App::route_keys`): `q`
     /// has to type a `q` into a note, and — the reason this now covers two
-    /// fields rather than one — `1`–`9` is the colour palette, so typing "12"
+    /// fields rather than one — `1`–`9` is the color palette, so typing "12"
     /// into a field of digits would otherwise repaint the strip twice on its
     /// way to a number.
     pub fn claims_keyboard(&self) -> bool {
@@ -890,7 +890,7 @@ impl EditState {
         self.save_menu_open = false;
     }
 
-    /// Pick a colour, and remember that it was picked.
+    /// Pick a color, and remember that it was picked.
     pub fn set_color(&mut self, index: usize) {
         self.color = index.min(PALETTE.len() - 1);
         self.color_chosen = true;
@@ -1060,7 +1060,7 @@ pub struct Pointer {
     pub released: bool,
     /// The second click of a double, as egui counts them. Only the chrome
     /// reads it — a double-click on a *slider* is "put it back", which is the
-    /// idiom every mixer and every colour panel already has.
+    /// idiom every mixer and every color panel already has.
     pub double: bool,
     /// Is Shift down? The one modifier the picture layer reads: it keeps a
     /// resize's proportions and snaps a rotation to 15°.
@@ -1157,7 +1157,7 @@ mod tests {
         );
         // The crop is half the picture, so it is drawn twice as large…
         assert!((cropped.scale() / full.scale() - 2.0).abs() < 1e-4);
-        // …and the centre of the crop is still the centre of the window.
+        // …and the center of the crop is still the center of the window.
         let c = cropped.to_screen(Point::new(500.0, 500.0));
         assert!((c.x - 400.0).abs() < 0.01 && (c.y - 300.0).abs() < 0.01);
     }

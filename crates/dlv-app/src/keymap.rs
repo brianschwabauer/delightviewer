@@ -612,7 +612,7 @@ impl Keymap {
         reg(View, vec![Chord::shift(Key::U)], Command::Redo);
         // The undo everyone's hands already know, alongside `u`: `Ctrl+z` in,
         // and *both* common redos back out — `Ctrl+Shift+z` and `Ctrl+y` are
-        // rival conventions, and honouring only one means being wrong for half
+        // rival conventions, and honoring only one means being wrong for half
         // of everybody. Global, so they work identically in every context;
         // `Ctrl+r` is registered first so the help sheet teaches it.
         reg(
@@ -878,7 +878,7 @@ impl Keymap {
         reg(Edit, vec![Chord::shift(Key::H)], Command::FlipHorizontal);
         reg(Edit, vec![Chord::shift(Key::V)], Command::FlipVertical);
         // **`w` is the white balance** while edit mode is on: the pipette, as
-        // the colour section's button arms it. View mode's `w` is the section
+        // the color section's button arms it. View mode's `w` is the section
         // plane, which is a model's alone, so on a model the router hands the
         // key straight back to it (`App::pick_white_key`) and nothing is lost.
         reg(Edit, vec![Chord::plain(Key::W)], Command::PickWhite);
@@ -976,7 +976,7 @@ impl Keymap {
         // now that OpenWith is gone: the old danger was the *pair* — mistake
         // the mode and `o` launched an external application.
         //
-        // The cut pair sits just right of `l`, the same neighbourhood
+        // The cut pair sits just right of `l`, the same neighborhood
         // delightvideo keeps its playhead surgery in: `;` drops (or moves) the
         // start mark, `'` commits the range at the playhead, Esc abandons it.
         // Two keys rather than the old two-press `X` because an explicit start
@@ -1643,7 +1643,7 @@ mod tests {
     /// The label is the key you press: lowercase unshifted, and the capital is
     /// itself the Shift rather than a prefix in front of one.
     #[test]
-    fn letters_are_labelled_in_the_case_they_are_typed() {
+    fn letters_are_labeled_in_the_case_they_are_typed() {
         assert_eq!(Chord::plain(Key::S).label(), "s");
         assert_eq!(Chord::shift(Key::S).label(), "S");
         assert_eq!(parse_sequence("alt+s").expect("parse")[0].label(), "Alt+s");
@@ -2014,7 +2014,7 @@ mod tests {
     /// The number row is a scale in view mode and a palette in edit mode, all
     /// four digits of it.
     #[test]
-    fn the_zoom_row_is_four_deep_in_view_and_colours_in_edit() {
+    fn the_zoom_row_is_four_deep_in_view_and_colors_in_edit() {
         let km = Keymap::default_bindings();
         let view = [Context::View, Context::Global];
         let edit = [Context::Edit, Context::View, Context::Global];

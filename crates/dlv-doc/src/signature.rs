@@ -91,7 +91,7 @@ impl Ink {
     }
 
     /// The strokes of a drawn signature, placed inside `rect` and turned by
-    /// `angle` about its centre. Empty for a typed one, which is drawn by a
+    /// `angle` about its center. Empty for a typed one, which is drawn by a
     /// text engine rather than by a pen.
     pub fn strokes_in(&self, rect: Rect, angle: f32) -> Vec<Vec<Point>> {
         let Ink::Drawn(strokes) = self else {
@@ -509,7 +509,7 @@ pub fn typed_aspect(text: &str) -> Option<f32> {
 }
 
 /// Draw a typed signature into `pixmap`, filling `rect` and turned by `angle`
-/// about its centre.
+/// about its center.
 ///
 /// The ink's own box is mapped onto `rect`, which is what makes the placement
 /// exact whatever the face's side bearings and descenders happen to be — and
@@ -707,7 +707,7 @@ mod tests {
         // An unknown key is ignored, not fatal — a file from a later version
         // still opens with whatever this one understands.
         let sig = Signature::parse(&format!(
-            "{MAGIC} 1\nlabel Sam\nkind typed\ntext Sam\ncolour purple\n"
+            "{MAGIC} 1\nlabel Sam\nkind typed\ntext Sam\ncolor purple\n"
         ))
         .expect("parse");
         assert_eq!(sig.label, "Sam");
@@ -766,7 +766,7 @@ mod tests {
         assert_eq!(placed[0][0], Point::new(100.0, 50.0));
         assert_eq!(placed[0][1], Point::new(300.0, 50.0));
         assert_eq!(placed[0][2], Point::new(300.0, 100.0));
-        // Turned a half turn about the centre: the first point lands on the
+        // Turned a half turn about the center: the first point lands on the
         // opposite corner.
         let turned = ink.strokes_in(rect, std::f32::consts::PI);
         assert!((turned[0][0].x - 300.0).abs() < 1e-3, "{:?}", turned[0][0]);

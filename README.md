@@ -205,7 +205,7 @@ overwrites in place.
   checked in beside it. Some launchers only read the sized directories and
   ignore `scalable/apps` entirely, which is how the window ends up wearing a
   generic icon; three files under 6 KB are a better answer than making the
-  installer depend on a rasteriser.
+  installer depend on a rasterizer.
 
 ## Usage
 
@@ -377,7 +377,7 @@ use = ["delightviewer", "delightviewer-edit", "reveal"]
 
 Three environment variables drive and inspect the viewer without an
 input-injection stack — this is how the screenshots above are taken and how
-behaviour is verified in review.
+behavior is verified in review.
 
 | Variable | Meaning |
 | --- | --- |

@@ -18,7 +18,7 @@
 //! the entire M1 gesture layer for free.
 //!
 //! The shader is dv-playback's own `FRAME_WGSL` with dv-playback's own
-//! `FrameUniforms` packing, so the viewer's colour handling — limited range,
+//! `FrameUniforms` packing, so the viewer's color handling — limited range,
 //! BT.601/709 — cannot drift from delightvideo's (§4.2).
 //!
 //! **M5: the grade rides along.** `FRAME_WGSL`'s grade block is right there in
@@ -217,8 +217,8 @@ impl FrameConverter {
 
         // Identity placement: the target IS the source frame, at source size,
         // and the app's view transform does the framing. The grade is the one
-        // thing that is *not* left to the view transform — it is a colour
-        // operation and belongs in the shader that is already decoding colour.
+        // thing that is *not* left to the view transform — it is a color
+        // operation and belongs in the shader that is already decoding color.
         let mut uniforms = FrameUniforms::new(
             frame.limited_range,
             1.0,

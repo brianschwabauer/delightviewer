@@ -109,7 +109,7 @@ pub fn card(painter: &egui::Painter, rect: egui::Rect) {
 /// How far past the chrome the scrim keeps fading. Long on purpose — see above.
 pub const SCRIM_FADE: f32 = 132.0;
 /// Bias on the falloff. 1 is a plain raised cosine; higher pulls the darkness
-/// toward the edge, so the ramp can be long without greying the picture.
+/// toward the edge, so the ramp can be long without graying the picture.
 const SCRIM_BIAS: f32 = 2.5;
 /// How many quads the ramp is built from. Each one interpolates linearly
 /// between its two ends, so this is how finely the curve is sampled — high
@@ -191,7 +191,7 @@ pub fn scrim(painter: &egui::Painter, area: egui::Rect, hold: f32, peak: f32, fr
     painter.add(egui::Shape::mesh(mesh));
 }
 
-/// Blend two colours — the hover ramp, in the absence of a cascade.
+/// Blend two colors — the hover ramp, in the absence of a cascade.
 pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
     let lerp = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t) as u8;

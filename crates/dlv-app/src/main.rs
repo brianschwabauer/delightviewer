@@ -122,7 +122,7 @@ keys:
                 v pan · a arrow · c crop · x pixelate · g grade
                 b e h p t box/ellipse/highlight/pen/text — one toolbar
                 slot, wearing the last one used (hold it for the list)
-                1-9 colour · +/- stroke size · 0 reset all edits
+                1-9 color · +/- stroke size · 0 reset all edits
                 u / Ctrl+r undo / redo
                 video: i/o trim in/out · X cut range
                 s save -vN · S save as… (format, quality, name, audio,

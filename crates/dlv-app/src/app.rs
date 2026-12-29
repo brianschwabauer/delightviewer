@@ -307,7 +307,7 @@ struct FieldEntry {
 /// It does **not** claim the pointer: a drag on a page is a pan wherever it
 /// starts, including on a field, so the press is only remembered and the
 /// gesture machine goes on reading it. What decides between them is the
-/// distance travelled by the time the button comes up — the gesture machine's
+/// distance traveled by the time the button comes up — the gesture machine's
 /// own commit threshold, borrowed rather than reinvented so a press cannot
 /// become a pan and a fill at once.
 struct FieldPress {
@@ -482,9 +482,9 @@ enum Step {
     /// positive rightwards (which reveals the file *before* the one on screen).
     ///
     /// The third member of the family, for the same reason as the other two: a
-    /// swipe in flight draws the file in hand and the neighbour a viewport away
+    /// swipe in flight draws the file in hand and the neighbor a viewport away
     /// as one strip, a synthetic press walks through that in four frames, and
-    /// what the neighbour slot puts there — a real texture, a stand-in, a ghost
+    /// what the neighbor slot puts there — a real texture, a stand-in, a ghost
     /// slab — is a thing only a held gesture can be photographed showing.
     Swipe(f32),
     /// `pagedrag=<points>` — hold the pan-y **page** handoff at this offset,
@@ -1194,10 +1194,10 @@ struct MetaReader {
     /// What has been asked for. A draw that wants the bar asks every frame;
     /// this is what makes the second and later asks free.
     asked: Option<MetaAsk>,
-    /// The file whose neighbours have already been handed over, and whether
+    /// The file whose neighbors have already been handed over, and whether
     /// they were asked for richly. Recorded so the prefetch happens once per
     /// file rather than once per frame — and again if the info bar comes on,
-    /// which is when the expensive half of a neighbour's facts starts being
+    /// which is when the expensive half of a neighbor's facts starts being
     /// worth reading ahead.
     prefetched: Option<(PathBuf, bool)>,
 }
@@ -1218,11 +1218,11 @@ enum MetaJob {
     Read {
         seq: u64,
         ask: MetaAsk,
-        /// Is the expensive half wanted? False only for a neighbour read ahead
+        /// Is the expensive half wanted? False only for a neighbor read ahead
         /// with the info bar down — nothing on screen is about to want its
         /// EXIF.
         rich: bool,
-        /// A neighbour, read to fill the cache and **not** to be drawn: the
+        /// A neighbor, read to fill the cache and **not** to be drawn: the
         /// answer is kept and nothing is sent back, because the bar it would
         /// land on belongs to a file nobody has navigated to.
         prefetch: bool,
@@ -1436,12 +1436,12 @@ impl MetaReader {
     }
 
     /// The answer **now**, on the UI thread, if the worker has already read this
-    /// file — a neighbour it read ahead, or one this session has been on before.
+    /// file — a neighbor it read ahead, or one this session has been on before.
     ///
     /// This is the other half of what killed the flash. Asking earlier was not
     /// enough: a hit still went ask → answer → wake → poll, so the frame the
     /// arrow key landed on had no `Meta` and the bar was not drawn on it. Since
-    /// both neighbours are read ahead, arrow navigation is nearly always a hit
+    /// both neighbors are read ahead, arrow navigation is nearly always a hit
     /// here and the bar simply never changes state.
     fn cached(&self, ask: &MetaAsk) -> Option<Meta> {
         let (cheap, rich) = self.cache.lock().ok()?.any(&ask.path)?;
@@ -1470,7 +1470,7 @@ impl MetaReader {
         self.prefetched = None;
     }
 
-    /// Read a neighbour's facts into the cache, so arriving there is free.
+    /// Read a neighbor's facts into the cache, so arriving there is free.
     /// Nothing comes back — the answer is for the file's *next* visit.
     fn prefetch(&mut self, path: &Path, rich: bool) {
         let _ = self.tx.send(MetaJob::Read {
@@ -1486,7 +1486,7 @@ impl MetaReader {
         });
     }
 
-    /// Have `around`'s neighbours been read ahead, at this depth?
+    /// Have `around`'s neighbors been read ahead, at this depth?
     fn has_prefetched(&self, around: &Path, rich: bool) -> bool {
         self.prefetched
             .as_ref()
@@ -1555,7 +1555,7 @@ impl MetaReader {
 /// The edit-mode preview is a *live* one — the grade through a GPU pass, the
 /// annotations painted by egui over the picture, the crop as a different
 /// content rectangle — because it has to keep up with a drag. That preview is
-/// honest about geometry and colour and deliberately approximate about one
+/// honest about geometry and color and deliberately approximate about one
 /// thing: `Pixelate` draws as a shaded grid, since mosaicking the texture
 /// would cost a readback for something a person aiming a rectangle only needs
 /// the *shape* of.
@@ -1802,17 +1802,17 @@ pub struct App {
     /// The file being slid away from, kept alive for the slide transition.
     outgoing: Option<Texture>,
     /// The prev/next stills, uploaded ahead of need so a swipe reveals the
-    /// real neighbour sliding in beside the current file — the Carousel's
+    /// real neighbor sliding in beside the current file — the Carousel's
     /// adjacent slides, which are what make the drag read as one strip.
-    neighbours: Vec<(PathBuf, Texture)>,
-    /// The prev/next **stand-ins**, for the neighbours the decode pool will not
+    neighbors: Vec<(PathBuf, Texture)>,
+    /// The prev/next **stand-ins**, for the neighbors the decode pool will not
     /// warm: a video's yazi thumbnail, a PDF's warmed first page
-    /// (`state::warm_neighbour`). Kept apart from `neighbours` on purpose —
+    /// (`state::warm_neighbor`). Kept apart from `neighbors` on purpose —
     /// these are not the file's own pixels, so they may be drawn in the ghost
     /// slab but must never be *promoted* into `image`, which would leave a
     /// blurry copy standing where the real picture belongs.
     ghosts: Vec<(PathBuf, Texture)>,
-    /// Set when a navigation promoted a neighbour's texture into `image`, so
+    /// Set when a navigation promoted a neighbor's texture into `image`, so
     /// the upload path can skip re-uploading the identical pixels.
     promoted: Option<PathBuf>,
     /// Frames waiting for the next redraw (textures need an egui context).
@@ -1882,7 +1882,7 @@ pub struct App {
     /// frame that can upload it — every upload in this app is inside one.
     pending_develop: Option<(PathBuf, crate::state::Developed)>,
     /// What the key that started the develop asked for beyond edit mode
-    /// itself — the grade panel for `g`, a tool for `c` — honoured when the
+    /// itself — the grade panel for `g`, a tool for `c` — honored when the
     /// develop lands (`edit_on_develop`). A plain `Tab` asks for nothing more.
     after_develop: Option<AfterDevelop>,
     /// RAWs that `dlv_doc::rawdev` has already said no to this session. Edit
@@ -2021,7 +2021,7 @@ pub struct App {
     pointer_pos: Option<egui::Pos2>,
     /// The open right-click menu, if any (`ui::menu`).
     menu: Option<ui::menu::Menu>,
-    /// How far the right button has travelled since it went down, while the
+    /// How far the right button has traveled since it went down, while the
     /// menu is waiting for the release to decide whether the drag was a pan or
     /// a click. `None` whenever the menu opens on the press instead.
     secondary_travel: Option<f32>,
@@ -2093,7 +2093,7 @@ pub struct App {
     /// and whether holding it has already opened that control's dropdown.
     bar_press: Option<(ui::editbar::Hit, Instant, bool)>,
     /// A press being held on the annotation-duration number: where it started,
-    /// what the value was then, and whether it has travelled far enough to be
+    /// what the value was then, and whether it has traveled far enough to be
     /// a scrub rather than a click.
     duration_scrub: Option<DurationScrub>,
     /// The same press, on the page number in the corner (§6 M7). It lives on
@@ -2179,7 +2179,7 @@ pub struct App {
     /// looking, not an edit — it is on the app, not the document, nothing
     /// undoes it, and it carries on to the next picture.
     clipping: bool,
-    /// The white-balance pipette is armed (`w`, or the colour section's
+    /// The white-balance pipette is armed (`w`, or the color section's
     /// button): the next click on the picture reads a neutral there.
     picking_white: bool,
     /// The edit session's entry in the edit store, when it has one.
@@ -2220,7 +2220,7 @@ impl App {
             placeholder: None,
             image: None,
             outgoing: None,
-            neighbours: Vec::new(),
+            neighbors: Vec::new(),
             ghosts: Vec::new(),
             promoted: None,
             pending_placeholder: None,
@@ -2396,7 +2396,7 @@ impl App {
 
     /// The context stack, most specific first (§5). `Edit` goes in front of
     /// everything while edit mode is on, which is what makes `a`/`b`/`1`…
-    /// tools and colours there and leaves them meaningless here. `Pdf` is
+    /// tools and colors there and leaves them meaningless here. `Pdf` is
     /// pushed for **any** open vector document, not only a multi-page one: the
     /// page keys should mean the same thing (and say so in `?`) whether or not
     /// this particular PDF happens to have a second page. On a single-page
@@ -2457,7 +2457,7 @@ impl App {
         match answer {
             fileops::Picked::File(path) => self.open_path(path, Instant::now()),
             // Closing the chooser is a decision, not a failure: nothing to say.
-            fileops::Picked::Cancelled => {}
+            fileops::Picked::Canceled => {}
             fileops::Picked::Failed(e) => self
                 .toasts
                 .notify(format!("Could not open a file: {e}"), true),
@@ -2555,10 +2555,10 @@ impl App {
                         } else {
                             self.siblings.adopt(files);
                         }
-                        // There are neighbours now — which is both something to
+                        // There are neighbors now — which is both something to
                         // warm and something for the n/total indicator and the
                         // info bar to say.
-                        self.preload_neighbours();
+                        self.preload_neighbors();
                         if let Some(gfx) = &self.gfx {
                             gfx.window.set_title(&self.title());
                         }
@@ -2600,9 +2600,9 @@ impl App {
                     log::warn!("restore {}: {e}", path.display());
                     self.toasts.notify(format!("Restore failed: {e}"), true);
                 }
-                // A neighbour that was warmed rather than decoded: classified,
+                // A neighbor that was warmed rather than decoded: classified,
                 // given whatever cheap stand-in it had, and left alone (§6 M2's
-                // preload policy, `state::warm_neighbour`).
+                // preload policy, `state::warm_neighbor`).
                 //
                 // If it is what is *on screen*, the preload and the navigation
                 // raced and the preload won: it was already inside a worker when
@@ -2682,10 +2682,10 @@ impl App {
         let temporal = matches!(doc, Doc::Temporal(_));
         match doc {
             Doc::Still(f) => {
-                // Taken either way: a promoted neighbour's pixels are already
+                // Taken either way: a promoted neighbor's pixels are already
                 // on the GPU, so the worker's copy of them is now dead weight.
                 let ready = self.library.take_ready(&path);
-                // A promoted neighbour is already these exact pixels on the
+                // A promoted neighbor is already these exact pixels on the
                 // GPU; re-uploading them would only burn a frame's budget.
                 if self.promoted.as_ref() != Some(&path) {
                     self.image = Some(upload(ctx, "image", &f, ready));
@@ -2980,7 +2980,7 @@ impl App {
     }
 
     /// Hand a video/audio file to the controller, building it on first use
-    /// (§4.1 — cpal is not initialised until something actually plays).
+    /// (§4.1 — cpal is not initialized until something actually plays).
     fn open_temporal(&mut self, path: &Path, info: &crate::state::TemporalInfo) {
         let now = Instant::now();
         let Some(gfx) = &self.gfx else { return };
@@ -3183,11 +3183,11 @@ impl App {
             .reset_for_new_item(direction, now, viewport_width);
 
         let path = self.path();
-        // The neighbour that was just on screen beside the drag *is* this
+        // The neighbor that was just on screen beside the drag *is* this
         // file: promoting its texture means the incoming slot is never empty
         // for even a frame while the real upload path catches up.
-        if let Some(i) = self.neighbours.iter().position(|(p, _)| *p == path) {
-            let (p, tex) = self.neighbours.swap_remove(i);
+        if let Some(i) = self.neighbors.iter().position(|(p, _)| *p == path) {
+            let (p, tex) = self.neighbors.swap_remove(i);
             self.image = Some(tex);
             self.swapped_at = Some(now);
             self.promoted = Some(p);
@@ -3205,7 +3205,7 @@ impl App {
             } else if let Some(e) = self.library.error(&path) {
                 self.error = Some(e.to_string());
             }
-            // **The stand-in for a file with no pixels yet.** A neighbour warmed
+            // **The stand-in for a file with no pixels yet.** A neighbor warmed
             // on the warm lane left a small picture of itself behind — yazi's
             // video thumbnail, a PDF's first page — and it goes in exactly where
             // the cold start's placeholder goes (§4.1): drawn immediately, and
@@ -3224,11 +3224,11 @@ impl App {
                     self.pending_placeholder = Some((path.clone(), f));
                 }
             }
-            self.preload_neighbours();
+            self.preload_neighbors();
         } else {
             self.image = None;
             self.outgoing = None;
-            self.neighbours.clear();
+            self.neighbors.clear();
         }
 
         if let Some(gfx) = &self.gfx {
@@ -3265,16 +3265,16 @@ impl App {
     /// Turn the preloaded prev/next stills into textures, so they are already
     /// on the GPU when a drag reveals them. The current file always goes
     /// first, and a fresh navigation gets 250 ms of quiet before any
-    /// neighbour work — a held arrow key must never pay for textures it flips
+    /// neighbor work — a held arrow key must never pay for textures it flips
     /// straight past. A pointer going down waives the wait (a drag may be
-    /// about to need them), and at most one neighbour uploads per frame so
+    /// about to need them), and at most one neighbor uploads per frame so
     /// the warm-up can never hitch a live drag.
-    fn upload_neighbours(&mut self, ctx: &egui::Context, input: &gesture::Input) {
+    fn upload_neighbors(&mut self, ctx: &egui::Context, input: &gesture::Input) {
         let keep: Vec<PathBuf> = [-1isize, 1]
             .iter()
             .filter_map(|&o| self.siblings.peek(o).map(Path::to_path_buf))
             .collect();
-        self.neighbours.retain(|(p, _)| keep.iter().any(|k| k == p));
+        self.neighbors.retain(|(p, _)| keep.iter().any(|k| k == p));
         // The stand-ins follow the same keep-set the library prunes its warm
         // artifacts with: a ghost for a file two away is a texture nothing can
         // reveal.
@@ -3283,7 +3283,7 @@ impl App {
             || self.placeholder.is_some()
             || self.vector.is_some()
             || self.is_audio_view();
-        if !current_shown || !keep.iter().any(|p| self.wants_neighbour_texture(p)) {
+        if !current_shown || !keep.iter().any(|p| self.wants_neighbor_texture(p)) {
             return;
         }
         let settled = self
@@ -3293,16 +3293,16 @@ impl App {
             return;
         }
         for path in keep {
-            if self.neighbours.iter().any(|(p, _)| *p == path) {
+            if self.neighbors.iter().any(|(p, _)| *p == path) {
                 continue;
             }
             if let Some(f) = self.library.still(&path).cloned() {
                 let ready = self.library.take_ready(&path);
-                self.neighbours
-                    .push((path, upload(ctx, "neighbour", &f, ready)));
+                self.neighbors
+                    .push((path, upload(ctx, "neighbor", &f, ready)));
                 break;
             }
-            // An animated neighbour previews as its first frame — the real
+            // An animated neighbor previews as its first frame — the real
             // loop starts when it becomes the current file.
             if let Some(a) = self
                 .library
@@ -3314,8 +3314,8 @@ impl App {
                     [a.width as usize, a.height as usize],
                     &a.frames[0].rgba,
                 );
-                let handle = ctx.load_texture("neighbour", image, egui::TextureOptions::LINEAR);
-                self.neighbours.push((
+                let handle = ctx.load_texture("neighbor", image, egui::TextureOptions::LINEAR);
+                self.neighbors.push((
                     path,
                     Texture {
                         id: handle.id(),
@@ -3331,9 +3331,9 @@ impl App {
                 continue;
             }
             // Not this file's pixels but its *picture*: the warm lane's
-            // thumbnail or first page, which is the only thing the neighbour
+            // thumbnail or first page, which is the only thing the neighbor
             // slot can show for a file the decode pool deliberately never
-            // warms (`state::warm_neighbour`).
+            // warms (`state::warm_neighbor`).
             if let Some(f) = self.library.thumb(&path) {
                 self.ghosts.push((path, upload(ctx, "ghost", &f, None)));
                 break;
@@ -3341,12 +3341,12 @@ impl App {
         }
     }
 
-    /// Is there GPU work left for `path`'s neighbour slot? The same order
-    /// [`App::upload_neighbours`] takes: its own pixels first, a stand-in only
+    /// Is there GPU work left for `path`'s neighbor slot? The same order
+    /// [`App::upload_neighbors`] takes: its own pixels first, a stand-in only
     /// when there are none — so a still that finishes decoding after its ghost
     /// went up still gets its real texture.
-    fn wants_neighbour_texture(&self, path: &Path) -> bool {
-        if self.neighbours.iter().any(|(p, _)| p == path) {
+    fn wants_neighbor_texture(&self, path: &Path) -> bool {
+        if self.neighbors.iter().any(|(p, _)| p == path) {
             return false;
         }
         if self.library.still(path).is_some() || self.library.animation(path).is_some() {
@@ -3357,17 +3357,17 @@ impl App {
 
     /// Warm the two files on either side, and drop anything further away.
     ///
-    /// `preload`, not `request`: a neighbour that turns out to be a video, an
+    /// `preload`, not `request`: a neighbor that turns out to be a video, an
     /// audio file or a PDF is never *decoded* here (§6 M2). Warming those would
     /// mean a decoder — and, for audio, a full waveform pass — running for a
     /// file nobody has asked to see, three of them at a time in a folder of
     /// clips. Stills stay eagerly warmed; that is what makes `→` instant.
     ///
     /// What the others get is the warm lane's cheap pass instead
-    /// (`state::warm_neighbour`): a probe, a thumbnail, a first page. Nothing
+    /// (`state::warm_neighbor`): a probe, a thumbnail, a first page. Nothing
     /// that plays, and nothing that survives past the `{0, ±1}` keep-set this
     /// prunes with.
-    fn preload_neighbours(&mut self) {
+    fn preload_neighbors(&mut self) {
         let keep: Vec<PathBuf> = [0isize, 1, -1]
             .iter()
             .filter_map(|&o| self.siblings.peek(o).map(Path::to_path_buf))
@@ -3570,7 +3570,7 @@ impl App {
                 ) {
                 } else if self.grade_shown() {
                     // The focused row's value, or on the mixer's chips the
-                    // colour.
+                    // color.
                     if let Some(state) = &mut self.edit {
                         self.grade_panel.step(state, steps, detail);
                     }
@@ -3707,7 +3707,7 @@ impl App {
             | Command::Color9 => {
                 // The command's own name carries the swatch number, so the
                 // keymap, the help sheet and the palette cannot disagree
-                // about which key is which colour.
+                // about which key is which color.
                 let index = cmd
                     .name()
                     .strip_prefix("color-")
@@ -3716,14 +3716,14 @@ impl App {
                     .saturating_sub(1);
                 // **With the crop tool in hand the number row is a ratio**:
                 // the digit opens the band's field with itself in it, so
-                // `4`, `:`, `5`, Enter is a 4:5 crop. A colour picked mid-crop
-                // would colour nothing — there is no mark to draw while the
+                // `4`, `:`, `5`, Enter is a 4:5 crop. A color picked mid-crop
+                // would color nothing — there is no mark to draw while the
                 // crop is out — so nothing is lost by it.
                 if self.cropping() {
                     self.open_crop_field(&(index + 1).to_string());
                 } else if let Some(state) = &mut self.edit {
                     state.set_color(index);
-                    // Reaching a colour by its number is also how you find out
+                    // Reaching a color by its number is also how you find out
                     // the dropdown was not needed — so it goes away.
                     state.close_menus();
                 }
@@ -4018,7 +4018,7 @@ impl App {
         }
         self.picking_white = true;
         self.toasts.notify(
-            "Click something that should be white or grey".to_string(),
+            "Click something that should be white or gray".to_string(),
             false,
         );
     }
@@ -4715,13 +4715,13 @@ impl App {
             });
         }
         // The pages above and below, for the swipe to carry along with the one
-        // in hand. Restated every frame off the cache: a neighbour that has
+        // in hand. Restated every frame off the cache: a neighbor that has
         // not been rasterized yet is simply absent, and the strip is one page
         // wide until it arrives.
         self.page_above = None;
         self.page_below = None;
         if let Some(view) = &self.vector {
-            let (before, after) = view.neighbours();
+            let (before, after) = view.neighbors();
             self.page_above = before.and_then(|p| view.peek(p)).map(page_texture);
             self.page_below = after.and_then(|p| view.peek(p)).map(page_texture);
         }
@@ -4740,7 +4740,7 @@ impl App {
         self.pending_pages.clear();
         self.page_turned = None;
         self.page_jump = None;
-        // The neighbours' ids have just been freed with the rest of the cache;
+        // The neighbors' ids have just been freed with the rest of the cache;
         // nothing may go on holding one.
         self.page_above = None;
         self.page_below = None;
@@ -5148,9 +5148,9 @@ impl App {
             state.shape = tool;
         }
         // **A signature is ink.** Reaching for it with the palette still on the
-        // default moves the colour to black, because red is the right default
+        // default moves the color to black, because red is the right default
         // for an arrow on a screenshot and the wrong one for somebody's name on
-        // a contract. A colour picked on purpose is never overridden.
+        // a contract. A color picked on purpose is never overridden.
         if tool == Tool::Signature && !state.color_chosen {
             state.color = dlv_doc::edit::PALETTE
                 .iter()
@@ -6425,7 +6425,7 @@ impl App {
     /// and finds the expensive half already in the worker's cache, so it costs
     /// a `stat` rather than a second EXIF parse.
     ///
-    /// Once that has landed and the worker is idle, the neighbours are read
+    /// Once that has landed and the worker is idle, the neighbors are read
     /// ahead: always the cheap half, and the expensive one only with the info
     /// bar up, since that is the only state in which anything is about to print
     /// a camera and a lens.
@@ -6435,7 +6435,7 @@ impl App {
     /// no `Meta` whatever the worker already knew, and the bar was not drawn on
     /// it: one blank strip per navigation, hit or miss. So the read-ahead cache
     /// is looked in *here*, on this thread, before the ask; and since both
-    /// neighbours are read ahead, arrowing through a folder never asks at all.
+    /// neighbors are read ahead, arrowing through a folder never asks at all.
     fn tick_meta(&mut self) {
         if !self.has_file() {
             return;
@@ -6458,7 +6458,7 @@ impl App {
             };
             self.meta = self.meta_reader.as_ref().and_then(|r| r.cached(&ask));
         }
-        // Asked for whenever the expensive half is still missing — a neighbour
+        // Asked for whenever the expensive half is still missing — a neighbor
         // read ahead with the bar down is a cheap-only hit, and the EXIF the
         // panel wants is still owed. `asking` is what keeps the bare ask from
         // racing the document's own (see `asks_about`).
@@ -6468,7 +6468,7 @@ impl App {
         }
         // Idle means the file on screen has both halves. Reading ahead while
         // the current file's own EXIF is still outstanding would put a
-        // neighbour's read in front of the one somebody is looking at.
+        // neighbor's read in front of the one somebody is looking at.
         if !self.meta.as_ref().is_some_and(|m| m.rich) {
             return;
         }
@@ -6480,14 +6480,14 @@ impl App {
         {
             return;
         }
-        let neighbours: Vec<PathBuf> = [1isize, -1]
+        let neighbors: Vec<PathBuf> = [1isize, -1]
             .iter()
             .filter_map(|&o| self.siblings.peek(o).map(Path::to_path_buf))
             .filter(|p| *p != path)
             .collect();
         if let Some(reader) = &mut self.meta_reader {
-            for neighbour in &neighbours {
-                reader.prefetch(neighbour, rich);
+            for neighbor in &neighbors {
+                reader.prefetch(neighbor, rich);
             }
             reader.mark_prefetched(&path, rich);
         }
@@ -6788,7 +6788,7 @@ impl App {
                 }
                 if pointer.released {
                     if let Some(scrub) = self.duration_scrub.take() {
-                        // Never travelled: it was a click, and a click on a
+                        // Never traveled: it was a click, and a click on a
                         // number means "let me type one".
                         if !scrub.moved && over == Some(ui::editbar::Hit::Duration) {
                             if let Some(state) = &mut self.edit {
@@ -7199,10 +7199,10 @@ impl App {
             full: (full.x, full.y),
             orientation: tex.effective(),
         };
-        let centre = ui::loupe::place(pos, area);
+        let center = ui::loupe::place(pos, area);
         ui::loupe::draw(
             &painter.with_clip_rect(area),
-            centre,
+            center,
             alpha,
             tex.id,
             &sampler,
@@ -7292,11 +7292,11 @@ impl App {
                     ui::editbar::SignatureRow::Adopt => self.open_signature_pad(),
                 }
             }
-            // Picking a colour closes the menu: a dropdown that stays open
+            // Picking a color closes the menu: a dropdown that stays open
             // after it has been used is a dropdown you have to dismiss.
             //
             // **Except this one**, which is three settings in one plate. You
-            // pick a colour and then look at the widths, in that colour, right
+            // pick a color and then look at the widths, in that color, right
             // underneath — closing after the first of the three would make the
             // second and third cost a second trip. It shuts when you click off
             // it, the way the plate's own dead space no longer does anything.
@@ -7669,7 +7669,7 @@ impl App {
             }
             trim::CutPress::Cancel => {
                 state.pending_cut = None;
-                self.toasts.notify("Cut cancelled".to_string(), false);
+                self.toasts.notify("Cut canceled".to_string(), false);
             }
             trim::CutPress::NoMark => {
                 self.toasts.notify(
@@ -8169,7 +8169,7 @@ impl App {
     /// Enter on the Print card: hand the job to the save worker and put the
     /// card away. Nothing at all while the card is not ready — no printer yet,
     /// its options still on their way, a page range `lp` would refuse — which
-    /// is the same thing the greyed button says.
+    /// is the same thing the grayed button says.
     fn send_to_printer(&mut self) {
         let Some(request) = self.print_dialog.as_ref().and_then(|d| d.request()) else {
             return;
@@ -8584,7 +8584,7 @@ impl App {
     }
 
     /// Draw the card, and put the real text widget into the hole the painter
-    /// left for it — the same division of labour the Save-as card uses.
+    /// left for it — the same division of labor the Save-as card uses.
     fn draw_signature_pad(&mut self, ui: &mut egui::Ui, painter: &egui::Painter, area: egui::Rect) {
         let Some(pad) = &mut self.sigpad else { return };
         let layout = ui::signature::draw(painter, area, pad, &self.hovers);
@@ -9669,7 +9669,7 @@ impl App {
     }
 
     /// Stop whatever is being written. Nothing is left behind: every writer in
-    /// the tree is temp-then-rename, so a cancelled save never replaced a good
+    /// the tree is temp-then-rename, so a canceled save never replaced a good
     /// file with half of one and never created a new one at all.
     ///
     /// `false` when there was nothing to stop — which is what lets `Esc` fall
@@ -9685,7 +9685,7 @@ impl App {
         saver.cancel_all();
         // Calling the save off is also "never mind, stay here".
         self.quit_after_save = false;
-        // The worker answers with `Cancelled` (or `PrintCancelled`) and that
+        // The worker answers with `Canceled` (or `PrintCanceled`) and that
         // is what writes the toast; saying so here as well would be two
         // messages for one press.
         true
@@ -9743,15 +9743,15 @@ impl App {
             done,
             crate::export::Done::Printed { .. }
                 | crate::export::Done::PrintFailed(_)
-                | crate::export::Done::PrintCancelled { .. }
+                | crate::export::Done::PrintCanceled { .. }
         ) {
             return;
         }
-        // Cancelled is neither a save nor a failure: nothing was written, so
+        // Canceled is neither a save nor a failure: nothing was written, so
         // there is no file to re-read and no edit state to reconcile — but the
         // session is still dirty, because the save that would have cleaned it
         // never happened.
-        if matches!(done, crate::export::Done::Cancelled { .. }) {
+        if matches!(done, crate::export::Done::Canceled { .. }) {
             self.reveal_saved = false;
             if let Some(state) = &mut self.edit {
                 state.saved = false;
@@ -9898,7 +9898,7 @@ impl App {
         if added {
             // A new file may now be the one `→` lands on, and the whole point
             // of the preload is that it has already been decoded when it does.
-            self.preload_neighbours();
+            self.preload_neighbors();
         }
     }
 
@@ -10043,7 +10043,7 @@ impl App {
         match done {
             // Its toast says what went wrong, in a window that is still there.
             crate::export::Done::Failed(_) | crate::export::Done::PrintFailed(_) => {}
-            crate::export::Done::Cancelled { .. } | crate::export::Done::PrintCancelled { .. } => {
+            crate::export::Done::Canceled { .. } | crate::export::Done::PrintCanceled { .. } => {
                 self.quit = true
             }
             // Edits made since the save, or never part of it (a print), are
@@ -10054,7 +10054,7 @@ impl App {
 
     /// `D`, the first time: arm the confirm and say what a second `D` would
     /// take away. Deliberately *not* phrased as an error — red is the button's
-    /// colour, because the button is the dangerous part.
+    /// color, because the button is the dangerous part.
     fn ask_delete(&mut self) {
         let name = self
             .path()
@@ -10752,7 +10752,7 @@ impl App {
                 return;
             }
             if self.edit.as_mut().is_some_and(EditState::cancel) {
-                // Whatever was cancelled may have been the thing a sticky
+                // Whatever was canceled may have been the thing a sticky
                 // toast was describing (the half-typed cut is the one that
                 // matters). A message about a state that no longer exists is
                 // worse than no message, and it would never leave on its own.
@@ -11119,7 +11119,7 @@ impl App {
             Some(crop) => Vec2::new(crop.width(), crop.height()),
             None => content,
         };
-        let centre = area.center();
+        let center = area.center();
         ctx.input(|i| {
             let mut wheel = Vec::new();
             for event in &i.events {
@@ -11149,7 +11149,7 @@ impl App {
                 pointer: i
                     .pointer
                     .latest_pos()
-                    .map(|p| Vec2::new(p.x - centre.x, p.y - centre.y)),
+                    .map(|p| Vec2::new(p.x - center.x, p.y - center.y)),
                 pointer_down: i.pointer.primary_down(),
                 pointer_pressed: i.pointer.primary_pressed(),
                 pointer_released: i.pointer.primary_released(),
@@ -11636,7 +11636,7 @@ impl App {
                 next = Some(next.map_or(deadline, |n| n.min(deadline)));
             }
             // The same bargain for the position indicator's hold — plus the
-            // 250 ms after a navigation at which `upload_neighbours` decides
+            // 250 ms after a navigation at which `upload_neighbors` decides
             // the move has settled and starts prefetching, which was riding on
             // the linger's frames and would otherwise wait for the next event.
             if let Some(at) = self.navigated_at {
@@ -11776,7 +11776,7 @@ impl App {
         self.sync_edit_clock();
         self.sync_edit_page();
         self.tick_reload(Instant::now());
-        self.upload_neighbours(ui.ctx(), &input);
+        self.upload_neighbors(ui.ctx(), &input);
         // Both are answered by whatever claims the pointer below; anything they
         // are still holding from last frame is stale.
         self.cursor = None;
@@ -12520,8 +12520,8 @@ impl App {
             None => crate::mpris::Snapshot::default(),
         }
         // Whether `Next`/`Previous` can do anything is a question about the
-        // folder, not about the file — see `Snapshot::with_neighbours`.
-        .with_neighbours(
+        // folder, not about the file — see `Snapshot::with_neighbors`.
+        .with_neighbors(
             self.siblings.peek(-1).is_some(),
             self.siblings.peek(1).is_some(),
         );
@@ -12705,7 +12705,7 @@ impl App {
     /// **It does not claim the press**, and that is the design. A drag on a
     /// page is a pan wherever it starts, so the gesture machine goes on reading
     /// every press this one also sees; what tells a fill from a pan is how far
-    /// the pointer had travelled by the time the button came up, against
+    /// the pointer had traveled by the time the button came up, against
     /// [`gesture::DRAG_THRESHOLD`] — the machine's own commit distance, so the
     /// two can never disagree about which gesture happened. The only presses it
     /// does take are the ones on an open combo list, which is a thing on top of
@@ -12896,7 +12896,7 @@ impl App {
     /// The same bargain [`App::form_pointer`] strikes, deliberately restated
     /// rather than shared: **it does not claim the press**, because a drag on a
     /// page is a pan wherever it starts, and what tells a click from a pan is
-    /// how far the pointer had travelled by the time the button came up
+    /// how far the pointer had traveled by the time the button came up
     /// ([`gesture::DRAG_THRESHOLD`], the machine's own commit distance). A page
     /// dragged across the window under a link does not open it.
     ///
@@ -13288,7 +13288,7 @@ impl App {
         if moved || input.pointer_down || input.pointer_pressed {
             player.note_activity(input.now);
         }
-        // The pointer arrives centred on the viewport (gesture space); the
+        // The pointer arrives centered on the viewport (gesture space); the
         // seek targets are in screen points.
         let Some(p) = input.pointer else {
             return self.scrub.is_some();
@@ -13516,7 +13516,7 @@ impl App {
             }
         }
 
-        // The neighbours, one viewport to either side, while the strip is
+        // The neighbors, one viewport to either side, while the strip is
         // displaced by a live drag or its snap-back — the Carousel's adjacent
         // slides. During a committed slide the outgoing item plays this part.
         if x != 0.0 && self.gestures.slide().is_none() {
@@ -13528,7 +13528,7 @@ impl App {
                 let Some(path) = self.siblings.peek(o) else {
                     continue;
                 };
-                match self.neighbours.iter().find(|(p, _)| p == path) {
+                match self.neighbors.iter().find(|(p, _)| p == path) {
                     Some((_, tex)) => draw_item(painter, area, tex, View::FIT, nx, 0.0, 1.0, None),
                     // No pixels of its own yet (a video, a PDF, a still
                     // mid-decode): a quiet slab at the file's own aspect,
@@ -13548,7 +13548,7 @@ impl App {
         // point.** The horizontal drag has always shown two files moving as
         // one strip; a page turn showed one page moving and a void behind it,
         // which is why it read as a lesser gesture than the swipe it is
-        // spelled with. The neighbours ride the same offset one viewport away,
+        // spelled with. The neighbors ride the same offset one viewport away,
         // in the *same* view transform as the page in hand, so the pair is one
         // sheet of paper being pulled past the window rather than two pictures
         // that happen to be animating.
@@ -13557,7 +13557,7 @@ impl App {
         // viewport above and the page after is a viewport below, whether the
         // offset comes from a live drag or from the slide that a committed one
         // hands over to (during which the page has already changed, so the
-        // page you came from *is* the neighbour on the side you came from).
+        // page you came from *is* the neighbor on the side you came from).
         let page_y = self.gestures.page_offset(now);
         if page_y != 0.0 && self.vector.is_some() {
             let h = area.height();
@@ -14171,7 +14171,7 @@ impl App {
     }
 
     /// A real widget, like the rename field and for the same reasons — but
-    /// frameless and wearing the annotation's own font size and colour, so
+    /// frameless and wearing the annotation's own font size and color, so
     /// what is being typed already looks like what will be saved rather than
     /// like a dialog box parked on the picture.
     fn draw_text_field(&mut self, ui: &mut egui::Ui, area: egui::Rect, now: Instant) {
@@ -14285,9 +14285,9 @@ impl App {
         let ease = 1.0 - (1.0 - t) * (1.0 - t);
         let alpha = (1.0 - ease).clamp(0.0, 1.0);
         let radius = 30.0 + 16.0 * ease;
-        let centre = area.center();
+        let center = area.center();
         painter.circle_filled(
-            centre,
+            center,
             radius,
             egui::Color32::from_rgba_unmultiplied(0, 0, 0, (alpha * 120.0) as u8),
         );
@@ -14297,9 +14297,9 @@ impl App {
             // A play triangle, pointing the way it always does.
             painter.add(egui::Shape::convex_polygon(
                 vec![
-                    egui::pos2(centre.x - r * 0.62, centre.y - r),
-                    egui::pos2(centre.x + r * 0.86, centre.y),
-                    egui::pos2(centre.x - r * 0.62, centre.y + r),
+                    egui::pos2(center.x - r * 0.62, center.y - r),
+                    egui::pos2(center.x + r * 0.86, center.y),
+                    egui::pos2(center.x - r * 0.62, center.y + r),
                 ],
                 ink,
                 egui::Stroke::NONE,
@@ -14308,7 +14308,7 @@ impl App {
             for dx in [-r * 0.62, r * 0.16] {
                 painter.rect_filled(
                     egui::Rect::from_min_size(
-                        egui::pos2(centre.x + dx, centre.y - r),
+                        egui::pos2(center.x + dx, center.y - r),
                         egui::vec2(r * 0.46, r * 2.0),
                     ),
                     egui::CornerRadius::same(1),
@@ -14511,7 +14511,7 @@ impl App {
             ui::rename::Rename::draw_scrim(&painter, area);
             match rename.draw(ui, area) {
                 ui::rename::RenameOutcome::Pending => {}
-                ui::rename::RenameOutcome::Cancelled => self.rename = None,
+                ui::rename::RenameOutcome::Canceled => self.rename = None,
                 ui::rename::RenameOutcome::Commit(name) => self.commit_rename(name),
             }
         }
@@ -14854,9 +14854,9 @@ fn draw_ghost(
     if fitted.x <= 0.0 {
         return;
     }
-    let centre = rect.center() + egui::vec2(x_offset, 0.0);
+    let center = rect.center() + egui::vec2(x_offset, 0.0);
     painter.with_clip_rect(rect).rect_filled(
-        egui::Rect::from_center_size(centre, egui::vec2(fitted.x, fitted.y)),
+        egui::Rect::from_center_size(center, egui::vec2(fitted.x, fitted.y)),
         if thumb.is_some() { 0 } else { GHOST_CORNER },
         egui::Color32::from_rgb(30, 30, 36),
     );
@@ -14880,16 +14880,16 @@ fn draw_blank_page(
 ) {
     let fitted = gesture::fit_size(content, Vec2::new(rect.width(), rect.height()));
     let size = egui::vec2(fitted.x * view.scale, fitted.y * view.scale);
-    let centre = rect.center() + egui::vec2(view.pan.x + x_offset, view.pan.y + y_offset);
+    let center = rect.center() + egui::vec2(view.pan.x + x_offset, view.pan.y + y_offset);
     painter.with_clip_rect(rect).rect_filled(
-        egui::Rect::from_center_size(centre, size),
+        egui::Rect::from_center_size(center, size),
         0,
         egui::Color32::from_gray(236),
     );
 }
 
 /// Draw `tex` under the view transform: fitted inside `rect`, scaled about the
-/// centre, then panned. `x_offset` is the slide/handoff translation and
+/// center, then panned. `x_offset` is the slide/handoff translation and
 /// `y_offset` the dismiss drop, both in screen points.
 #[allow(clippy::too_many_arguments)]
 fn draw_item(
@@ -15148,7 +15148,7 @@ fn draw_background(painter: &egui::Painter, area: egui::Rect, rect: egui::Rect, 
 }
 
 /// Where a picture of `display` pixels lands on screen under the view
-/// transform — fitted, scaled about the centre, then panned.
+/// transform — fitted, scaled about the center, then panned.
 ///
 /// Shared with [`draw_background`], which is the whole reason it is a function:
 /// a backdrop drawn anywhere but exactly behind the picture is a border, and a
@@ -15172,8 +15172,8 @@ fn placed_rect(
     };
     let fitted = gesture::fit_size(display, Vec2::new(area.width(), area.height()));
     let size = egui::vec2(fitted.x * view.scale, fitted.y * view.scale);
-    let centre = area.center() + egui::vec2(view.pan.x + x_offset, view.pan.y + y_offset);
-    egui::Rect::from_center_size(centre, size)
+    let center = area.center() + egui::vec2(view.pan.x + x_offset, view.pan.y + y_offset);
+    egui::Rect::from_center_size(center, size)
 }
 
 /// A textured quad whose UVs carry the EXIF transform. Rotating the *sampling*
@@ -15461,7 +15461,7 @@ mod tests {
                     (260, 70),
                     (150, 230),
                 ] {
-                    // Source pixel centre → display grid, by the orientation's
+                    // Source pixel center → display grid, by the orientation's
                     // own forward map (its inverse's `source_uv`).
                     let (u, v) = o
                         .inverse()
@@ -16275,7 +16275,7 @@ mod tests {
 
     /// A stdin screenshot's default saves are redirected to the screenshots
     /// folder under the kept file's own name — `s` and `Ctrl`+`s` alike, with
-    /// the export's extension honoured. A typed destination is left alone,
+    /// the export's extension honored. A typed destination is left alone,
     /// and a file that is not the screenshot is not redirected at all.
     #[test]
     fn a_screenshot_session_redirects_the_default_saves() {

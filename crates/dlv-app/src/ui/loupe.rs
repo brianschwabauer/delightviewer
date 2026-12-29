@@ -78,7 +78,7 @@ pub struct Select {
 }
 
 impl Select {
-    /// Has it travelled far enough to be a drag?
+    /// Has it traveled far enough to be a drag?
     pub fn is_drag(&self) -> bool {
         (self.to - self.from).length() >= CLICK_SLOP
     }
@@ -190,7 +190,7 @@ pub fn opacity(now: f64, shown_at: f64, moved_at: f64) -> f32 {
 
 // ── Placement ──────────────────────────────────────────────────────────────
 
-/// The loupe's centre for a pointer at `pointer`: up and to the left of it,
+/// The loupe's center for a pointer at `pointer`: up and to the left of it,
 /// its edge [`GAP`] clear along the diagonal, and over to the pointer's other
 /// side on whichever axis that would take it out of `area` — then held
 /// inside, for a stage too small to flip into.
@@ -224,7 +224,7 @@ pub fn magnification(screen: f32) -> f32 {
 // ── Sampling ───────────────────────────────────────────────────────────────
 
 /// How a point of the loupe finds its pixel: a point `offset` from the
-/// loupe's centre is the straightened-grid point `offset / zoom` from the
+/// loupe's center is the straightened-grid point `offset / zoom` from the
 /// one under the pointer, which the turn takes into the display grid and
 /// the orientation into the texture.
 #[derive(Debug, Clone, Copy)]
@@ -243,7 +243,7 @@ pub struct Sampler {
 }
 
 impl Sampler {
-    /// The grid point a loupe point `offset` from the centre shows.
+    /// The grid point a loupe point `offset` from the center shows.
     pub fn grid(&self, offset: Vec2) -> Point {
         let k = self.zoom.max(1e-6);
         Point::new(self.at.x + offset.x / k, self.at.y + offset.y / k)
@@ -262,17 +262,17 @@ impl Sampler {
     }
 
     /// The grid rectangle `window` (what the picture on screen shows) where
-    /// it lands in a loupe centred at `centre`.
-    pub fn window_on_screen(&self, window: dlv_doc::edit::Rect, centre: Pos2) -> Rect {
+    /// it lands in a loupe centered at `center`.
+    pub fn window_on_screen(&self, window: dlv_doc::edit::Rect, center: Pos2) -> Rect {
         let k = self.zoom;
         Rect::from_min_max(
             Pos2::new(
-                centre.x + (window.x0 - self.at.x) * k,
-                centre.y + (window.y0 - self.at.y) * k,
+                center.x + (window.x0 - self.at.x) * k,
+                center.y + (window.y0 - self.at.y) * k,
             ),
             Pos2::new(
-                centre.x + (window.x1 - self.at.x) * k,
-                centre.y + (window.y1 - self.at.y) * k,
+                center.x + (window.x1 - self.at.x) * k,
+                center.y + (window.y1 - self.at.y) * k,
             ),
         )
     }
@@ -319,25 +319,25 @@ pub fn clip(points: &[Pos2], r: Rect) -> Vec<Pos2> {
     out
 }
 
-/// The circle's outline, `SEGMENTS` points round `centre`.
-fn ring(centre: Pos2, radius: f32) -> Vec<Pos2> {
+/// The circle's outline, `SEGMENTS` points round `center`.
+fn ring(center: Pos2, radius: f32) -> Vec<Pos2> {
     (0..SEGMENTS)
         .map(|i| {
             let a = i as f32 / SEGMENTS as f32 * std::f32::consts::TAU;
-            centre + Vec2::new(a.cos(), a.sin()) * radius
+            center + Vec2::new(a.cos(), a.sin()) * radius
         })
         .collect()
 }
 
 // ── Drawing ────────────────────────────────────────────────────────────────
 
-/// The loupe at `centre`, showing texture `texture` through `sampler`, at
+/// The loupe at `center`, showing texture `texture` through `sampler`, at
 /// `alpha`. `window` is the grid rectangle the picture on screen shows —
 /// the crop, or the frame — which is all the loupe may show too; `ground`
 /// is what is behind the picture on the stage.
 pub fn draw(
     painter: &Painter,
-    centre: Pos2,
+    center: Pos2,
     alpha: f32,
     texture: TextureId,
     sampler: &Sampler,
@@ -372,8 +372,8 @@ pub fn draw(
         for i in 0..SEGMENTS {
             let a = i as f32 / SEGMENTS as f32 * std::f32::consts::TAU;
             let d = Vec2::new(a.cos(), a.sin());
-            shadow.colored_vertex(centre + drop + d * r0, c0);
-            shadow.colored_vertex(centre + drop + d * r1, c1);
+            shadow.colored_vertex(center + drop + d * r0, c0);
+            shadow.colored_vertex(center + drop + d * r1, c1);
         }
         for i in 0..SEGMENTS as u32 {
             let j = (i + 1) % SEGMENTS as u32;
@@ -390,20 +390,20 @@ pub fn draw(
     painter.add(Shape::mesh(shadow));
 
     // The ground, for whatever part of the loupe is past the picture's edge.
-    painter.circle_filled(centre, RADIUS, fade(ground));
+    painter.circle_filled(center, RADIUS, fade(ground));
 
     // The picture: the circle clipped to the window, fanned from its first
     // corner — a convex polygon is a fan from any of its corners.
     let shown = clip(
-        &ring(centre, RADIUS),
-        sampler.window_on_screen(window, centre),
+        &ring(center, RADIUS),
+        sampler.window_on_screen(window, center),
     );
     if shown.len() >= 3 {
         let tint = Color32::from_white_alpha((alpha * 255.0).round() as u8);
         let mut mesh = Mesh::with_texture(texture);
         let vertex = |p: Pos2| egui::epaint::Vertex {
             pos: p,
-            uv: sampler.uv(p - centre),
+            uv: sampler.uv(p - center),
             color: tint,
         };
         if sampler.turn.is_projective() {
@@ -445,13 +445,13 @@ pub fn draw(
     // cross with a gap at its heart so the pixel under the pointer stays
     // visible, white on a dark casing so it reads on any picture.
     painter.circle_stroke(
-        centre,
+        center,
         RADIUS - 0.5,
         Stroke::new(1.0, fade(Color32::from_white_alpha(150))),
     );
     let c = Pos2::new(
-        painter.round_to_pixel_center(centre.x),
-        painter.round_to_pixel_center(centre.y),
+        painter.round_to_pixel_center(center.x),
+        painter.round_to_pixel_center(center.y),
     );
     for (width, ink) in [
         (3.0, Color32::from_black_alpha(130)),
@@ -518,7 +518,7 @@ pub fn zoom_to_rect(view: View, sel: Rect, area: Rect, fitted: gesture::Vec2) ->
     }
 }
 
-/// The view a double-click at `anchor` (centre-relative screen points) asks
+/// The view a double-click at `anchor` (center-relative screen points) asks
 /// for, on a picture shown at `screen` points per source pixel: one to one
 /// from the fit or from anything closer to the fit than that, and the fit
 /// from anywhere else. A picture already past one to one at the fit goes to
@@ -587,7 +587,7 @@ mod tests {
             let c = place(p, a);
             assert!(a.shrink(RADIUS - 0.01).contains(c), "{p:?} → {c:?}");
         }
-        // A stage too small for it: centred, not thrown off it.
+        // A stage too small for it: centered, not thrown off it.
         let tiny = Rect::from_min_size(Pos2::ZERO, Vec2::new(100.0, 600.0));
         assert_eq!(place(Pos2::new(50.0, 300.0), tiny).x, 50.0);
     }
@@ -676,18 +676,18 @@ mod tests {
         let full = (400.0, 200.0);
         // The pointer on the window's left edge: half the loupe is past it.
         let s = sampler(Point::new(0.0, 100.0), 2.0, 0.0, Orientation::Normal, full);
-        let centre = Pos2::new(300.0, 300.0);
-        let window = s.window_on_screen(DocRect::from_size(400.0, 200.0), centre);
-        assert_eq!(window.min.x, centre.x);
-        let shown = clip(&ring(centre, RADIUS), window);
-        assert!(shown.iter().all(|p| p.x >= centre.x - 1e-3), "{shown:?}");
-        assert!(shown.iter().all(|p| s.uv(*p - centre).x >= -1e-6));
+        let center = Pos2::new(300.0, 300.0);
+        let window = s.window_on_screen(DocRect::from_size(400.0, 200.0), center);
+        assert_eq!(window.min.x, center.x);
+        let shown = clip(&ring(center, RADIUS), window);
+        assert!(shown.iter().all(|p| p.x >= center.x - 1e-3), "{shown:?}");
+        assert!(shown.iter().all(|p| s.uv(*p - center).x >= -1e-6));
         // Nowhere near: nothing.
         let off = Rect::from_min_size(Pos2::new(1000.0, 1000.0), Vec2::splat(10.0));
-        assert!(clip(&ring(centre, RADIUS), off).is_empty());
+        assert!(clip(&ring(center, RADIUS), off).is_empty());
         // Wholly inside: the circle as it was.
-        let big = Rect::from_center_size(centre, Vec2::splat(1000.0));
-        assert_eq!(clip(&ring(centre, RADIUS), big).len(), SEGMENTS);
+        let big = Rect::from_center_size(center, Vec2::splat(1000.0));
+        assert_eq!(clip(&ring(center, RADIUS), big).len(), SEGMENTS);
     }
 
     /// The region fills the stage — its longer side to the stage's — on the

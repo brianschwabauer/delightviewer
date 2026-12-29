@@ -16,7 +16,7 @@
 //! picture's outline — the source's rectangle as the three numbers warp it,
 //! which a keystone stretches past the grid it is stored in — and nothing
 //! tighter: its four corners on the picture, and so no blank pixel in it. The
-//! centred frame of the picture's own aspect is only where a crop starts, and
+//! centered frame of the picture's own aspect is only where a crop starts, and
 //! what no crop means. A strong keystone zooms in and leaves a choice of what
 //! to keep; the rectangle can be moved there. Every way of changing it is
 //! held to the outline: a move slides along the edge it meets, a side or a
@@ -68,7 +68,7 @@ const SEARCH: usize = 32;
 /// to the furthest place along the same gesture that it does.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Bounds {
-    /// The crop nobody has drawn — the centred frame of the picture's own
+    /// The crop nobody has drawn — the centered frame of the picture's own
     /// aspect at the geometry in hand.
     pub frame: Rect,
     /// The box round the picture.
@@ -150,10 +150,10 @@ impl Bounds {
         (lo <= hi).then_some((lo as f32, hi as f32))
     }
 
-    /// Where a `w × h` rectangle may be centred, nearest `to` — `None` when
+    /// Where a `w × h` rectangle may be centered, nearest `to` — `None` when
     /// it fits nowhere.
-    fn centre_for(&self, w: f32, h: f32, to: Point) -> Option<Point> {
-        let region = self.outline().centres(w as f64 / 2.0, h as f64 / 2.0);
+    fn center_for(&self, w: f32, h: f32, to: Point) -> Option<Point> {
+        let region = self.outline().centers(w as f64 / 2.0, h as f64 / 2.0);
         let (x, y) = nearest_in(&region, (to.x as f64, to.y as f64))?;
         Some(Point::new(x as f32, y as f32))
     }
@@ -166,7 +166,7 @@ impl Bounds {
         }
         let region = self
             .outline()
-            .centres(r.width() as f64 / 2.0, r.height() as f64 / 2.0);
+            .centers(r.width() as f64 / 2.0, r.height() as f64 / 2.0);
         let (lo, hi) = region.iter().fold(
             (
                 (f64::INFINITY, f64::INFINITY),
@@ -183,15 +183,15 @@ impl Bounds {
         if self.outline.is_none() || self.holds(r) {
             return r;
         }
-        match self.centre_for(r.width(), r.height(), r.center()) {
-            Some(c) => at_centre(c, r.width(), r.height()),
+        match self.center_for(r.width(), r.height(), r.center()) {
+            Some(c) => at_center(c, r.width(), r.height()),
             None => r,
         }
     }
 }
 
-/// A `w × h` rectangle centred on `c`.
-fn at_centre(c: Point, w: f32, h: f32) -> Rect {
+/// A `w × h` rectangle centered on `c`.
+fn at_center(c: Point, w: f32, h: f32) -> Rect {
     Rect {
         x0: c.x - w / 2.0,
         y0: c.y - h / 2.0,
@@ -326,7 +326,7 @@ pub fn nudge(r: Rect, edge: Edge, delta: f32, bounds: impl Into<Bounds>) -> Rect
 
 /// [`nudge`] with the aspect held at `ratio` (width / height): the edge moves
 /// by `delta`, and the two sides either side of it move in — or out — by
-/// half the difference each, so the rectangle keeps its centre on that axis.
+/// half the difference each, so the rectangle keeps its center on that axis.
 /// Nudging the top down pulls the left and the right in equally.
 ///
 /// Against the picture's edge: a grow that would cross it on one side slides
@@ -353,7 +353,7 @@ pub fn nudge_locked(
 /// `fixed` and the rectangle lying on the `dir` side of it (+1 toward larger
 /// coordinates). `horizontal` is a left or right side, whose rectangle takes
 /// its height from its width; a top or bottom takes its width from its
-/// height. The other axis is centred on `centre` and slid inside `bounds`.
+/// height. The other axis is centered on `center` and slid inside `bounds`.
 ///
 /// `floor` keeps both sides at least [`MIN_SIDE`], which an adjustment wants
 /// and a sweep — whose too-small answer is a click — does not.
@@ -369,7 +369,7 @@ fn locked_side(
     fixed: f32,
     to: f32,
     dir: f32,
-    centre: f32,
+    center: f32,
     horizontal: bool,
     ratio: f32,
     b: &Bounds,
@@ -399,7 +399,7 @@ fn locked_side(
             true => (fixed, fixed + len),
             false => (fixed - len, fixed),
         };
-        let (b0, b1) = centred(centre, len * k, lo, hi);
+        let (b0, b1) = centered(center, len * k, lo, hi);
         match horizontal {
             true => Rect {
                 x0: a0,
@@ -444,14 +444,14 @@ fn locked_side(
     }
     match across(ok) {
         Some((lo, hi)) => build(ok, lo, hi),
-        None => build(0.0, centre, centre),
+        None => build(0.0, center, center),
     }
 }
 
-/// A span of `len` centred on `centre`, slid — never shrunk — to lie inside
+/// A span of `len` centered on `center`, slid — never shrunk — to lie inside
 /// `lo..hi`.
-fn centred(centre: f32, len: f32, lo: f32, hi: f32) -> (f32, f32) {
-    let start = (centre - len / 2.0).clamp(lo, (hi - len).max(lo));
+fn centered(center: f32, len: f32, lo: f32, hi: f32) -> (f32, f32) {
+    let start = (center - len / 2.0).clamp(lo, (hi - len).max(lo));
     (start, start + len)
 }
 
@@ -538,7 +538,7 @@ fn locked_corner_in(
     Rect::from_corners(anchor, Point::new(anchor.x + sx * w, anchor.y + sy * h))
 }
 
-/// The largest rectangle of `ratio` inside `r`, centred on it — what picking
+/// The largest rectangle of `ratio` inside `r`, centered on it — what picking
 /// a ratio does to the crop in hand.
 pub fn fit_ratio(r: Rect, ratio: f32) -> Rect {
     let ratio = ratio.max(1e-3);
@@ -555,7 +555,7 @@ pub fn fit_ratio(r: Rect, ratio: f32) -> Rect {
 
 /// `r` in whole pixels, at the integer size nearest `ratio` that fits inside
 /// `bounds` — which may itself be fractional (a straightened frame) — and as
-/// near `r`'s own size and centre as that allows.
+/// near `r`'s own size and center as that allows.
 ///
 /// The candidates are the four sizes either side of `r`'s width and height
 /// with the other side worked out from the ratio; the one whose ratio is
@@ -805,7 +805,7 @@ impl CropState {
     }
 
     /// Pick a ratio: the lock goes on, and the rectangle becomes the largest
-    /// of that ratio inside the one in hand, on the same centre — which, with
+    /// of that ratio inside the one in hand, on the same center — which, with
     /// no crop yet, is inside the frame. Picking the ratio already held does
     /// the same, which is what makes it a way back to the ratio after a crop
     /// was dragged freely.
@@ -865,8 +865,8 @@ impl CropState {
     /// [`CropState::set_angle`] for all three: each held to its control's
     /// range and step, and the rectangle carried onto the picture they
     /// leave. A rectangle that was the frame — nothing cropped yet — is the
-    /// new frame; any other keeps its centre and size where the new picture
-    /// covers them, and otherwise shrinks about its centre, or moves to the
+    /// new frame; any other keeps its center and size where the new picture
+    /// covers them, and otherwise shrinks about its center, or moves to the
     /// nearest place its shape fits, only as far as it has to
     /// (`dlv_doc::edit::Outline::carry`). The level, the guided upright and
     /// every key and ruler come through here. False when nothing moved.
@@ -1062,7 +1062,7 @@ pub fn update(
 
 /// [`moved`] with the aspect held: a corner keeps the ratio with the opposite
 /// corner where it was, a side moves as the arrow keys move it — the other
-/// axis in or out by half each way about the rectangle's centre — and the
+/// axis in or out by half each way about the rectangle's center — and the
 /// middle moves the rectangle as it always does. A sweep is a corner whose
 /// opposite is the press.
 ///
@@ -1220,11 +1220,11 @@ fn at_ratio(r: Rect, ratio: f32) -> bool {
 /// and never inverted.
 ///
 /// On a corrected picture each kind of drag has an exact answer, because
-/// each is held to a convex set: the middle's centre to the centres the
-/// rectangle can have ([`dlv_doc::edit::Outline::centres`]), so a move into
+/// each is held to a convex set: the middle's center to the centers the
+/// rectangle can have ([`dlv_doc::edit::Outline::centers`]), so a move into
 /// an edge slides along it rather than stopping dead; a side to the stretch
 /// the two sides beside it have in common; and a corner to the part of the
-/// picture where both of its neighbours stay on it too. Each takes the point
+/// picture where both of its neighbors stay on it too. Each takes the point
 /// of its set nearest where the pointer is.
 fn moved(r: Rect, handle: Handle, to: Point, b: &Bounds) -> Rect {
     let Some(outline) = &b.outline else {
@@ -1233,8 +1233,8 @@ fn moved(r: Rect, handle: Handle, to: Point, b: &Bounds) -> Rect {
     let (x0, y0, x1, y1) = (r.x0, r.y0, r.x1, r.y1);
     let flip = |a: Point, c: Point| Rect::from_corners(a, c);
     match handle {
-        Handle::Inside => match b.centre_for(r.width(), r.height(), to) {
-            Some(c) => at_centre(c, r.width(), r.height()),
+        Handle::Inside => match b.center_for(r.width(), r.height(), to) {
+            Some(c) => at_center(c, r.width(), r.height()),
             None => r,
         },
         Handle::Left | Handle::Right => {
@@ -1347,7 +1347,7 @@ const CASING: egui::Color32 = egui::Color32::from_rgba_premultiplied(0, 0, 0, 90
 
 /// The faint line round a corrected picture's edge while the crop tool shows
 /// all of it: enough to tell where the picture stops on a dark one, where the
-/// dimmed picture and the stage are nearly the same colour, and too faint to
+/// dimmed picture and the stage are nearly the same color, and too faint to
 /// read as part of the crop.
 const OUTLINE_EDGE: egui::Color32 = egui::Color32::from_rgba_premultiplied(70, 70, 76, 70);
 
@@ -1665,8 +1665,8 @@ mod tests {
             }
         );
         // …and once there *is* a crop, the middle moves it again.
-        let centre = s.crop.as_ref().expect("crop").rect.center();
-        update(&mut s, &m, &press(centre.x, centre.y), bounds());
+        let center = s.crop.as_ref().expect("crop").rect.center();
+        update(&mut s, &m, &press(center.x, center.y), bounds());
         assert!(!s.crop.as_ref().expect("crop").sweeping);
     }
 
@@ -1677,8 +1677,8 @@ mod tests {
         update(&mut s, &m, &press(0.0, 0.0), bounds());
         update(&mut s, &m, &release(100.0, 100.0), bounds());
         // A 300×200 rect at (100,100). Grab its middle and shove it right.
-        let centre = s.crop.as_ref().expect("crop").rect.center();
-        update(&mut s, &m, &press(centre.x, centre.y), bounds());
+        let center = s.crop.as_ref().expect("crop").rect.center();
+        update(&mut s, &m, &press(center.x, center.y), bounds());
         update(&mut s, &m, &release(9000.0, 9000.0), bounds());
         let r = s.crop.as_ref().expect("crop").rect;
         assert_eq!((r.width(), r.height()), (300.0, 200.0), "size changed");
@@ -1792,7 +1792,7 @@ mod tests {
     /// Esc during a crop throws the live rectangle away and leaves the
     /// document alone (§5's layered Esc).
     #[test]
-    fn cancelling_a_crop_leaves_the_document_untouched() {
+    fn canceling_a_crop_leaves_the_document_untouched() {
         let mut s = state();
         let m = mapping();
         update(&mut s, &m, &press(0.0, 0.0), bounds());
@@ -1845,9 +1845,9 @@ mod tests {
     }
 
     /// Each arrow moves its edge and takes the other axis in or out by half
-    /// each way about the centre, so the ratio holds.
+    /// each way about the center, so the ratio holds.
     #[test]
-    fn a_locked_nudge_holds_the_ratio_about_the_centre() {
+    fn a_locked_nudge_holds_the_ratio_about_the_center() {
         let b = bounds();
         // 4:3 is the frame's own; start from a crop well inside it.
         let r = Rect {
@@ -1862,7 +1862,7 @@ mod tests {
         assert_eq!((t.y0, t.y1), (90.0, 225.0));
         assert!(close(t.x0, 110.0) && close(t.x1, 290.0), "{t:?}");
         assert!(close(ratio_of(t), ratio));
-        // Bottom up: the top stays, the sides come in about the same centre.
+        // Bottom up: the top stays, the sides come in about the same center.
         let t = nudge_locked(r, Edge::Bottom, 15.0, b, ratio);
         assert_eq!((t.y0, t.y1), (75.0, 210.0));
         assert!(close(t.center().x, 200.0) && close(ratio_of(t), ratio));
@@ -1873,7 +1873,7 @@ mod tests {
         let t = nudge_locked(r, Edge::Right, 20.0, b, ratio);
         assert_eq!((t.x0, t.x1), (100.0, 280.0));
         assert!(close(t.center().y, 150.0) && close(ratio_of(t), ratio));
-        // Alt grows: the right edge out, the height out about its centre.
+        // Alt grows: the right edge out, the height out about its center.
         let t = nudge_locked(r, Edge::Right, -40.0, b, ratio);
         assert_eq!(t.x1, 340.0);
         assert!(close(t.y0, 60.0) && close(t.y1, 240.0));
@@ -1976,7 +1976,7 @@ mod tests {
         update(&mut s, &m, &release(250.0, 240.0), bounds());
         let r = s.crop.as_ref().expect("crop").rect;
         assert!(close(r.width(), 220.0) && close(r.height(), 220.0), "{r:?}");
-        // The right edge pulled out: wider, and taller about the centre.
+        // The right edge pulled out: wider, and taller about the center.
         update(&mut s, &m, &press(270.0, 110.0), bounds());
         update(&mut s, &m, &release(320.0, 160.0), bounds());
         let r = s.crop.as_ref().expect("crop").rect;
@@ -2067,7 +2067,7 @@ mod tests {
     }
 
     /// Picking a ratio refits: the largest of it inside the crop in hand, on
-    /// the same centre — inside the frame when nothing is cropped yet — and
+    /// the same center — inside the frame when nothing is cropped yet — and
     /// the lock goes on.
     #[test]
     fn picking_a_ratio_refits_the_crop() {
@@ -2351,7 +2351,7 @@ mod tests {
     }
 
     /// A side drawn out past the picture stops on it; a corner stops where
-    /// it and both its neighbours are still on it — and either is as far out
+    /// it and both its neighbors are still on it — and either is as far out
     /// as that allows.
     #[test]
     fn a_resized_crop_stops_at_the_outline() {
@@ -2479,7 +2479,7 @@ mod tests {
     }
 
     /// The live crop under a change of the geometry: kept when the new
-    /// picture covers it, shrunk about its centre when its centre is still
+    /// picture covers it, shrunk about its center when its center is still
     /// on it, moved onto it when not — and the frame, which is no crop,
     /// follows the frame.
     #[test]
@@ -2502,7 +2502,7 @@ mod tests {
             r.y0.abs() < 0.05 && (r.center().x - 300.0).abs() < 0.05,
             "onto the top edge: {r:?}"
         );
-        // A smaller keystone that still reaches its centre: shrunk about it.
+        // A smaller keystone that still reaches its center: shrunk about it.
         let mut c = CropState::start(Some(strip), b.frame, g);
         c.set_geometry(keyed(0.0, 50.0), wide());
         let (r, now) = (c.rect, Bounds::of(wide(), keyed(0.0, 50.0)));

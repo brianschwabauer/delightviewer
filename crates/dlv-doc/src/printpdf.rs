@@ -17,7 +17,7 @@
 //! ## What a picture costs
 //!
 //! 600 dots an inch is the resolution of the laser printers this is for, so
-//! the picture is as sharp as the paper can show. A grey letter page there
+//! the picture is as sharp as the paper can show. A gray letter page there
 //! is 34 megapixels, which deflates to a few hundred kilobytes when it is
 //! text on white; an eight-page packet is about two megabytes. A page much
 //! larger than paper is drawn at fewer dots rather than more pixels
@@ -51,9 +51,9 @@ const DEFLATE_LEVEL: u8 = 1;
 pub struct Raster {
     /// Dots per inch.
     pub dpi: f32,
-    /// Grey pictures rather than colour: a third of the size, for a printer
-    /// that has no colour or a print asked to be greyscale.
-    pub grey: bool,
+    /// Gray pictures rather than color: a third of the size, for a printer
+    /// that has no color or a print asked to be grayscale.
+    pub gray: bool,
 }
 
 /// The pixels a page of `width` × `height` points is drawn at, at `dpi`, held
@@ -75,7 +75,7 @@ pub fn pixels_for(width: f32, height: f32, dpi: f32) -> (u32, u32) {
 /// order given; `None` for every page), each a picture drawn at `raster`, on
 /// a page the size the source's is. The number of pages written comes back.
 ///
-/// `cancelled` is asked between pages; a cancelled write returns an error
+/// `canceled` is asked between pages; a canceled write returns an error
 /// and leaves `out` half written for the caller to remove, as it removes the
 /// finished one.
 pub fn write(
@@ -83,7 +83,7 @@ pub fn write(
     out: &Path,
     pages: Option<&[usize]>,
     raster: Raster,
-    cancelled: &dyn Fn() -> bool,
+    canceled: &dyn Fn() -> bool,
 ) -> Result<usize> {
     let doc = Source::open(src)?;
     let wanted: Vec<usize> = match pages {
@@ -103,11 +103,11 @@ pub fn write(
     let file = File::create(out).map_err(DocError::Io)?;
     let mut pdf = Writer::new(BufWriter::new(file)).map_err(DocError::Io)?;
     for page in &wanted {
-        if cancelled() {
-            return Err(DocError::Decode("cancelled".into()));
+        if canceled() {
+            return Err(DocError::Decode("canceled".into()));
         }
         let drawn = doc.draw(*page, raster)?;
-        pdf.page(&drawn, raster.grey).map_err(DocError::Io)?;
+        pdf.page(&drawn, raster.gray).map_err(DocError::Io)?;
     }
     pdf.finish().map_err(DocError::Io)?;
     Ok(wanted.len())
@@ -135,7 +135,7 @@ impl Source {
     }
 
     /// One page: its size in points, its picture's in pixels, and the
-    /// picture as grey or RGB bytes, row by row from the top.
+    /// picture as gray or RGB bytes, row by row from the top.
     fn draw(&self, page: usize, raster: Raster) -> Result<Drawn> {
         let index = i32::try_from(page)
             .map_err(|_| DocError::Decode(format!("pdf: no page {}", page + 1)))?;
@@ -157,7 +157,7 @@ impl Source {
                 .render_form_data(true)
                 .render_annotations(true)
                 .use_print_quality(true)
-                .use_grayscale_rendering(raster.grey);
+                .use_grayscale_rendering(raster.gray);
             let bitmap = page
                 .render_with_config(&config)
                 .map_err(|e| DocError::Decode(format!("pdf: render: {e}")))?;
@@ -167,7 +167,7 @@ impl Source {
         let (width, height, w, h, mut bytes) = rgba;
         let (w, h) = (w.max(1), h.max(1));
         bytes.resize(w as usize * h as usize * 4, 255);
-        let pixels = match raster.grey {
+        let pixels = match raster.gray {
             // Rec. 601 luma, in integers.
             true => bytes
                 .as_chunks::<4>()
@@ -256,7 +256,7 @@ impl<W: Write> Writer<W> {
     }
 
     /// One page, covered by its picture.
-    fn page(&mut self, drawn: &Drawn, grey: bool) -> std::io::Result<()> {
+    fn page(&mut self, drawn: &Drawn, gray: bool) -> std::io::Result<()> {
         let Drawn {
             width,
             height,
@@ -283,7 +283,7 @@ impl<W: Write> Writer<W> {
             format!(
                 "<< /Type /XObject /Subtype /Image /Width {w} /Height {h} \
                  /ColorSpace /{} /BitsPerComponent 8 /Filter /FlateDecode /Length {} >>\nstream\n",
-                if grey { "DeviceGray" } else { "DeviceRGB" },
+                if gray { "DeviceGray" } else { "DeviceRGB" },
                 squeezed.len()
             )
             .as_bytes(),

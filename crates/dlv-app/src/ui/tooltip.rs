@@ -275,7 +275,7 @@ enum Keys {
     Text(String),
 }
 
-/// Where the card goes for a control at `anchor`: centred under it, kept
+/// Where the card goes for a control at `anchor`: centered under it, kept
 /// [`EDGE`] inside the window, and above the control when there is no room
 /// below.
 fn place(window: Rect, anchor: Rect, size: Vec2) -> Rect {

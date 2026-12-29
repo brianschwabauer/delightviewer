@@ -66,7 +66,7 @@ pub fn is_openable(path: &Path) -> bool {
 }
 
 /// What [`compare_names`] actually compares: the folded name, then the raw one
-/// as the tiebreak. Materialising it lets a sort fold each name **once** rather
+/// as the tiebreak. Materializing it lets a sort fold each name **once** rather
 /// than twice per comparison — `to_lowercase` is a Unicode case mapping and an
 /// allocation, and a 20k-file folder is ~300k comparisons on the cold-start
 /// path. Ordering is identical either way; `(String, String)` compares

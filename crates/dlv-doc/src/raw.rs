@@ -5,7 +5,7 @@
 //! already made: every one of these formats carries a full-size JPEG rendered
 //! by the camera's own processing, and that is what every quick-look on every
 //! platform shows. Demosaicing the sensor data is declined (§6 M10) — it is a
-//! different program, and one that would need a colour pipeline, a white
+//! different program, and one that would need a color pipeline, a white
 //! balance and half a second per file to disagree with the camera about what
 //! the picture looks like. (That program now exists for Canon CR2 alone, in
 //! [`crate::cr2`] and [`crate::rawdev`], and edit mode runs it when it is
@@ -90,7 +90,7 @@ impl Preview {
     ///
     /// This is the classic double-apply: a RAW says its orientation in IFD0,
     /// the embedded JPEG usually carries an EXIF block saying the *same*
-    /// thing, and a viewer that honours both turns the picture twice. The
+    /// thing, and a viewer that honors both turns the picture twice. The
     /// pixels the camera wrote into the preview are almost always in sensor
     /// order — unturned — so one rotation is what is wanted and the only
     /// question is which tag to take it from.
@@ -182,7 +182,7 @@ const MAX_IFD_DEPTH: u32 = 4;
 /// The magic number after it is *not* checked against 42: the RAW families
 /// each put their own there (Olympus writes `RO`/`RS`, Panasonic writes 85),
 /// and the thing that makes the rest of the parse safe is bounds-checking
-/// every offset, not recognising the number.
+/// every offset, not recognizing the number.
 fn byte_order(head: &[u8]) -> Option<bool> {
     match head.get(..2)? {
         b"II" => Some(true),

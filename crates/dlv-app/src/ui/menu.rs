@@ -14,7 +14,7 @@
 //! `App::context_menu`: preview mode offers the view, the file and the way
 //! into edit mode; edit mode offers the way out, the tools this document
 //! actually has, and what can be done to the selection. A row that would do
-//! nothing is not drawn greyed out — it is not there. A greyed row is a
+//! nothing is not drawn grayed out — it is not there. A grayed row is a
 //! promise you have to read to find out is empty.
 
 use egui::{Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Stroke, StrokeKind, Vec2};

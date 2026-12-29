@@ -29,7 +29,7 @@ use crate::ui::editbar::Hit;
 pub trait Key: Copy + PartialEq {}
 impl<T: Copy + PartialEq> Key for T {}
 
-/// Hover fade-out, delightstack's 300 ms colour transition rounded to the
+/// Hover fade-out, delightstack's 300 ms color transition rounded to the
 /// length that still reads as a trail rather than as lag.
 pub const FADE: f32 = 0.24;
 /// Press release. Quicker: the button is coming *back*, and a slow return

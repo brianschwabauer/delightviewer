@@ -169,11 +169,11 @@ fn orient_pixels(
     (dw, dh, out)
 }
 
-/// What an open-a-file request came back with. `Cancelled` is a first-class
+/// What an open-a-file request came back with. `Canceled` is a first-class
 /// answer, not a failure: closing the picker is a decision.
 pub enum Picked {
     File(PathBuf),
-    Cancelled,
+    Canceled,
     Failed(String),
 }
 
@@ -189,7 +189,7 @@ pub fn pick_file(waker: crate::state::Waker) -> std::sync::mpsc::Receiver<Picked
         let filter = dlv_doc::siblings::OPENABLE_EXTENSIONS;
         let answer = match crate::dbus::pick_file("Open a media file", filter) {
             Ok(Some(path)) => Picked::File(path),
-            Ok(None) => Picked::Cancelled,
+            Ok(None) => Picked::Canceled,
             Err(e) => {
                 log::warn!("file chooser: {e}");
                 Picked::Failed(e)
@@ -261,7 +261,7 @@ pub fn openable_uri(uri: &str) -> bool {
 }
 
 /// Follow a document's link with whatever the desktop opens it with (`§6 M8`'s
-/// neighbour — a link is read, not edited).
+/// neighbor — a link is read, not edited).
 ///
 /// The allowlist is checked **here** as well as at the call site, so there is
 /// no path to `xdg-open` that skipped it. Blocking, like everything else in
