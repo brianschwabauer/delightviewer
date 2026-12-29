@@ -33,6 +33,7 @@ use crate::ui;
 
 mod anim;
 mod debug_script;
+mod first_size;
 mod leaving;
 mod meta;
 mod pdf;
@@ -49,8 +50,8 @@ use pdf::{FieldEntry, FieldPress, LinkPress, PageField, PageScrub};
 use save::{Dest, PendingSave};
 use store::StoreLink;
 
-/// Fixed floating size, matched by the Hyprland windowrule (§1). Content
-/// letterboxes inside it; there is deliberately no probe-then-size.
+/// The window size for content whose dimensions are not known up front (see
+/// `first_size`). A compositor rule can still override any requested size.
 const WINDOW_SIZE: (f64, f64) = (875.0, 600.0);
 
 /// Wayland app_id — also the class the `+floating-window` tag rule matches.
@@ -1148,9 +1149,21 @@ impl App {
     fn init_gfx(&mut self, event_loop: &ActiveEventLoop) -> Result<(), crate::graphics::GfxError> {
         use winit::platform::wayland::WindowAttributesExtWayland;
 
+        // Sized once, from the file the app starts on; nothing resizes it
+        // later. Only a header is read, so this stays inside the cold-start
+        // budget.
+        let peek_started = Instant::now();
+        let content = first_size::peek(&self.path());
+        log::debug!(
+            "t+{:>6.1}ms  first-size-peek  {content:?} in {:.3}ms",
+            crate::since_start_ms(),
+            peek_started.elapsed().as_secs_f64() * 1000.0
+        );
+        let (width, height) =
+            first_size::window_size(content, first_size::monitor_size(event_loop));
         let attrs = Window::default_attributes()
             .with_title(self.title())
-            .with_inner_size(winit::dpi::LogicalSize::new(WINDOW_SIZE.0, WINDOW_SIZE.1))
+            .with_inner_size(winit::dpi::LogicalSize::new(width, height))
             .with_name(APP_ID, APP_ID);
         let window = Arc::new(
             event_loop

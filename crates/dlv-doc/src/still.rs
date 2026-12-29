@@ -408,7 +408,16 @@ fn orientation_of(exif: Option<&exif::Exif>) -> Orientation {
 
 /// EXIF orientation, if the file carries one.
 pub fn read_orientation(path: &Path) -> Option<Orientation> {
-    let exif = read_exif(path)?;
+    let file = std::fs::File::open(path).ok()?;
+    read_orientation_from(&mut std::io::BufReader::new(file))
+}
+
+/// EXIF orientation from a reader, for a caller that holds only the start of
+/// the file and must not read more of it.
+pub fn read_orientation_from<R: std::io::BufRead + std::io::Seek>(
+    reader: &mut R,
+) -> Option<Orientation> {
+    let exif = exif::Reader::new().read_from_container(reader).ok()?;
     let field = exif.get_field(exif::Tag::Orientation, exif::In::PRIMARY)?;
     let value = field.value.get_uint(0)?;
     Some(Orientation::from_exif(value as u16))
