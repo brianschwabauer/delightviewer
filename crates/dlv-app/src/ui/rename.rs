@@ -181,9 +181,7 @@ impl Rename {
 }
 
 fn file_name(path: &Path) -> String {
-    path.file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default()
+    dlv_doc::shown_name(path)
 }
 
 #[cfg(test)]

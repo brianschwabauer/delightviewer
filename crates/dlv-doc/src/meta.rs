@@ -305,10 +305,8 @@ impl Meta {
     pub fn naming(path: &Path) -> Meta {
         Meta {
             path: path.to_path_buf(),
-            file_name: path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default(),
+            // A stream's name without the password in its URL.
+            file_name: crate::shown_name(path),
             ..Meta::default()
         }
     }
@@ -332,10 +330,8 @@ impl Meta {
         let family = sniff(&head, path);
         Meta {
             path: path.to_path_buf(),
-            file_name: path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default(),
+            // A stream's name without the password in its URL.
+            file_name: crate::shown_name(path),
             format: format_base(path, &head, family),
             family,
             rich: false,

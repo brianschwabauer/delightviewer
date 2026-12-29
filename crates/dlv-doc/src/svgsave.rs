@@ -596,7 +596,8 @@ fn typed_signature(
         x1: (rect.x1 - box_.x0) * scale,
         y1: (rect.y1 - box_.y0) * scale,
     };
-    crate::signature::render_typed(&mut pixmap.as_mut(), text, local, angle, color);
+    crate::signature::render_typed(&mut pixmap.as_mut(), text, local, angle, color)
+        .map_err(|e| DocError::Decode(format!("could not draw the signature: {e}")))?;
     let mut rgba = Vec::with_capacity((w as usize) * (h as usize) * 4);
     for px in pixmap.pixels() {
         let c = px.demultiply();
@@ -666,6 +667,10 @@ fn rotation(angle: f32, pivot: Point) -> String {
     )
 }
 
+/// `s` escaped for XML text or an attribute. Characters XML 1.0 does not
+/// allow at all (control characters other than tab, newline and carriage
+/// return, and U+FFFE/U+FFFF) are left out: written, they make the file
+/// ill-formed, and no reader opens it.
 fn xml(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -675,6 +680,8 @@ fn xml(s: &str) -> String {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
+            '\t' | '\n' | '\r' => out.push(c),
+            c if c < ' ' || c == '\u{FFFE}' || c == '\u{FFFF}' => {}
             _ => out.push(c),
         }
     }
@@ -1116,6 +1123,28 @@ mod tests {
         // And it still parses.
         let map = render(&out, 200, 100);
         assert!(map.pixels().iter().any(|p| p.red() < 100));
+    }
+
+    /// A note with a character XML does not allow still saves to a file
+    /// that parses: the character is left out.
+    #[test]
+    fn a_note_with_a_control_character_saves_to_an_svg_that_parses() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = dir.path().join("drawing.svg");
+        let dest = dir.path().join("drawing-v1.svg");
+        std::fs::write(&source, DOC).expect("write the source");
+        let edit = doc_with(vec![AnnotOp::Text {
+            at: Point::new(10.0, 50.0),
+            text: "bad \u{1} note".into(),
+            color: [22, 22, 22, 255],
+            size: 10.0,
+        }]);
+        save(&source, &dest, &edit).expect("saved");
+        let out = std::fs::read_to_string(&dest).expect("read the save");
+        assert!(!out.contains('\u{1}'), "{out:?}");
+        assert!(out.contains("bad  note"), "{out}");
+        resvg::usvg::Tree::from_data(out.as_bytes(), &resvg::usvg::Options::default())
+            .expect("the saved SVG parses");
     }
 
     /// A drawn signature is real strokes; a typed one is a picture with its

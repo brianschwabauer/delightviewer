@@ -178,6 +178,69 @@ pub(crate) fn read_capped(path: &std::path::Path, cap: u64, what: &str) -> Resul
     Ok(bytes)
 }
 
+/// `text` with the userinfo taken out of every URL in it:
+/// `rtsp://user:pass@host/x` becomes `rtsp://host/x`.
+///
+/// A live stream's path is its URL, and a camera's URL carries its password,
+/// so anything that logs, shows or publishes a path or an error about one
+/// passes it through here first. Only an `@` between `scheme://` and the end
+/// of that URL's authority is userinfo; one in a file name, a later path
+/// segment or an e-mail address is left alone.
+pub fn without_userinfo(text: &str) -> std::borrow::Cow<'_, str> {
+    // Where the authority ends: a path, a query, a fragment, or something
+    // that cannot be in a URL written into a sentence.
+    let ends =
+        |c: char| matches!(c, '/' | '?' | '#' | '"' | '\'' | '<' | '>' | '`') || c.is_whitespace();
+    let mut out = String::new();
+    // The part of `text` already copied to `out`, or skipped.
+    let mut done = 0;
+    let mut from = 0;
+    while let Some(found) = text[from..].find("://") {
+        let at = from + found;
+        let start = at + 3;
+        from = start;
+        // Some scheme has to come before it: letters, digits, `+`, `-`, `.`.
+        let scheme = text[..at]
+            .rsplit(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
+            .next()
+            .unwrap_or("");
+        if scheme.is_empty() {
+            continue;
+        }
+        let authority = &text[start..];
+        let authority = &authority[..authority.find(ends).unwrap_or(authority.len())];
+        // The last `@`: a password with an unescaped `@` in it is still a
+        // password.
+        if let Some(userinfo) = authority.rfind('@') {
+            out.push_str(&text[done..start]);
+            done = start + userinfo + 1;
+            from = done;
+        }
+    }
+    if done == 0 {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    out.push_str(&text[done..]);
+    std::borrow::Cow::Owned(out)
+}
+
+/// A path's file name as the viewer shows it. A stream's is taken from its
+/// URL with the userinfo out, so one with no path shows its host rather than
+/// `user:pass@host`.
+pub fn shown_name(path: &std::path::Path) -> String {
+    let cleaned;
+    let path = match dv_media::is_stream_url(path) {
+        true => {
+            cleaned = std::path::PathBuf::from(without_userinfo(&path.to_string_lossy()).as_ref());
+            cleaned.as_path()
+        }
+        false => path,
+    };
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
 /// The refusal for a file larger than delightviewer reads.
 pub(crate) fn too_large(path: &std::path::Path, what: &str, cap: u64) -> DocError {
     DocError::Refused(format!(
@@ -185,4 +248,88 @@ pub(crate) fn too_large(path: &std::path::Path, what: &str, cap: u64) -> DocErro
         path.display(),
         cap >> 20
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{shown_name, without_userinfo};
+    use std::path::Path;
+
+    #[test]
+    fn a_stream_is_named_without_its_userinfo() {
+        assert_eq!(
+            shown_name(Path::new("rtsp://u:p@cam.local:554")),
+            "cam.local:554"
+        );
+        assert_eq!(shown_name(Path::new("rtsp://u:p@cam/live")), "live");
+        assert_eq!(shown_name(Path::new("/photos/me@work.png")), "me@work.png");
+        assert_eq!(shown_name(Path::new("")), "");
+    }
+
+    #[test]
+    fn userinfo_is_taken_out_of_every_url_and_nothing_else_is_touched() {
+        // A URL without userinfo, and text with no URL, come back as they were.
+        for plain in [
+            "rtsp://camera.local:554/stream1",
+            "open /home/b/photo.png: no such file",
+            "",
+        ] {
+            assert!(matches!(
+                without_userinfo(plain),
+                std::borrow::Cow::Borrowed(_)
+            ));
+        }
+        assert_eq!(
+            without_userinfo("open rtsp://admin:hunter2@192.168.1.5:554/live: refused"),
+            "open rtsp://192.168.1.5:554/live: refused"
+        );
+        assert_eq!(without_userinfo("rtsp://admin@cam/x"), "rtsp://cam/x");
+        // No path: the authority runs to the end of the word.
+        assert_eq!(
+            without_userinfo("live reopen rtsps://u:p@cam.local: timed out"),
+            "live reopen rtsps://cam.local: timed out"
+        );
+        // A password with an `@` in it is still all userinfo.
+        assert_eq!(without_userinfo("rtsp://u:p@ss@cam/x"), "rtsp://cam/x");
+        // Several URLs in one message.
+        assert_eq!(
+            without_userinfo("rtsp://a:b@one/x and http://c:d@two?q=1 and rtsp://three/y"),
+            "rtsp://one/x and http://two?q=1 and rtsp://three/y"
+        );
+        // An `@` that is not userinfo stays.
+        for kept in [
+            "/home/b/me@work.png",
+            "mail b@example.com about rtsp://cam/x",
+            "https://example.com/users/@brian",
+            "file:///tmp/a@b.png",
+            "rtsp://cam/x?user=a@b",
+            "see \"rtsp://cam\" or me@example.com",
+        ] {
+            assert_eq!(without_userinfo(kept), kept);
+        }
+    }
+
+    #[test]
+    fn odd_input_does_not_panic() {
+        for odd in [
+            "://",
+            "://@",
+            "a://@",
+            "a://",
+            "@://",
+            "1a://u@h",
+            "x:///@",
+            "é://ü@ö/ä",
+            "rtsp://ü:ö@ä",
+            "rtsp://@",
+            "://a@b://c@d",
+            "a://b@c://d@e",
+        ] {
+            let _ = without_userinfo(odd);
+        }
+        assert_eq!(without_userinfo("1a://u@h"), "1a://h");
+        assert_eq!(without_userinfo("://u@h"), "://u@h");
+        assert_eq!(without_userinfo("rtsp://@cam/x"), "rtsp://cam/x");
+        assert_eq!(without_userinfo("rtsp://ü:ö@ä/x"), "rtsp://ä/x");
+    }
 }

@@ -10,7 +10,8 @@
 //! 2. `~/.local/lib/delightviewer/libpdfium.so` — where the README tells you to
 //!    put the prebuilt library from bblanchon/pdfium-binaries.
 //! 3. `$CARGO_MANIFEST_DIR/../../target/libpdfium.so` — a copy next to a
-//!    development build, so a checkout can be self-contained.
+//!    development build, so a checkout can be self-contained. Debug builds
+//!    only.
 //! 4. The system loader (`libpdfium.so` on the default search path), which is
 //!    what the AUR `pdfium-binaries` package installs.
 //!
@@ -67,11 +68,15 @@ fn candidates() -> Vec<PathBuf> {
                 .join("libpdfium.so"),
         );
     }
-    out.push(
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target")
-            .join("libpdfium.so"),
-    );
+    // A debug build only: a release binary must not load a library from
+    // wherever the source tree it was built from happens to be.
+    if cfg!(debug_assertions) {
+        out.push(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target")
+                .join("libpdfium.so"),
+        );
+    }
     out
 }
 

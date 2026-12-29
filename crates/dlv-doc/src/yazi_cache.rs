@@ -107,9 +107,18 @@ fn cache_key(path: &Path, meta: &std::fs::Metadata, skip: usize) -> String {
 /// user who set an explicit `cache_dir` in `yazi.toml` gets no placeholder —
 /// acceptable for a best-effort optimization, and cheap to add later.
 fn cache_dir() -> Option<PathBuf> {
+    let uid = uid()?;
     let mut dir = std::env::temp_dir();
-    dir.push(format!("yazi-{}", uid()?));
-    dir.is_dir().then_some(dir)
+    dir.push(format!("yazi-{uid}"));
+    owned_dir(&dir, uid).then_some(dir)
+}
+
+/// Is `dir` a real directory, not a symlink, owned by `uid`? The temp dir is
+/// shared, so another user can make `yazi-<uid>` first and fill it with
+/// pictures of their choosing.
+fn owned_dir(dir: &Path, uid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir() && m.uid() == uid)
 }
 
 /// The process's uid, without a libc dependency: `/proc/self` is owned by it.
@@ -144,6 +153,23 @@ mod tests {
         std::fs::write(&other, b"hello").expect("write");
         let other_meta = std::fs::metadata(&other).expect("metadata");
         assert_ne!(key, cache_key(&other, &other_meta, 0));
+    }
+
+    /// Only a real directory of our own is a cache: not a symlink to one, not
+    /// a file, and not a directory some other user owns.
+    #[test]
+    fn the_cache_must_be_our_own_directory() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let me = uid().expect("uid");
+        assert!(owned_dir(dir.path(), me));
+        assert!(!owned_dir(dir.path(), me.wrapping_add(1)));
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(dir.path(), &link).expect("symlink");
+        assert!(!owned_dir(&link, me));
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"x").expect("write");
+        assert!(!owned_dir(&file, me));
+        assert!(!owned_dir(&dir.path().join("missing"), me));
     }
 
     /// A file yazi has never previewed simply misses.

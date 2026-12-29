@@ -1,6 +1,7 @@
 //! The leave guards: what a navigation or a quit does when it would lose
 //! unsaved edits or cut off a save still being written.
 
+use std::path::PathBuf;
 use std::time::Instant;
 
 use crate::edit::annotate;
@@ -10,26 +11,90 @@ use crate::ui;
 use super::App;
 
 /// Where a departure held up by unsaved edits was going.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Leaving {
     /// To another file, by `App::proceed_navigation`'s offset.
     Go(i32),
+    /// To a file the chooser handed back (`App::open_path`).
+    Open(PathBuf),
     /// Out: the window closes.
     Quit,
 }
 
-/// What a navigation press does while a save of the session is running.
+/// What a departure does while a save of the session may be running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Hold {
     /// It waits for the save.
     Held,
     /// It goes now, without asking, and the save keeps running.
     GoNow,
-    /// No save of the session is running: the ordinary leave guard decides.
+    /// The ordinary leave guard decides.
     Free,
 }
 
+/// What the session's saves look like at the moment of a departure.
+#[derive(Debug, Clone, Copy, Default)]
+struct Press {
+    /// A departure is already waiting on a save: this is the second press.
+    held: bool,
+    /// The unsaved-edits question is up, and this press answers it.
+    asked: bool,
+    /// A cleaning save of the session is running.
+    saving: bool,
+    /// The session is exactly what a running cleaning save is writing.
+    covered: bool,
+    /// Leaving now would lose something.
+    loses: bool,
+}
+
+/// What a departure does (`App::hold_navigation`). A press that answers the
+/// question goes to the leave guard, which discards. A second press goes
+/// now only when the running save holds everything the session has;
+/// otherwise the leave guard asks about the rest. A first press waits for
+/// a running save when leaving would lose something.
+fn on_press(p: Press) -> Hold {
+    if p.asked {
+        return Hold::Free;
+    }
+    if p.held {
+        return if p.covered { Hold::GoNow } else { Hold::Free };
+    }
+    if p.saving && p.loses {
+        Hold::Held
+    } else {
+        Hold::Free
+    }
+}
+
+/// What a save's end does to a departure held on the session's saves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AfterSave {
+    /// Not a save it waits on, or not the last of them: it keeps waiting.
+    Keep,
+    /// The last cleaning save of the session has landed: it goes.
+    Go,
+    /// A cleaning save of the session failed or was called off: the held
+    /// departure is dropped, and the unsaved-edits question is disarmed,
+    /// so the next press asks afresh.
+    Drop,
+}
+
+/// [`AfterSave`] for a save that `landed` (or did not), that `cleans` the
+/// session on screen (or does not), with `left` saying whether another
+/// cleaning save of the session is still running.
+pub(super) fn after_save(landed: bool, cleans: bool, left: bool) -> AfterSave {
+    match (cleans, landed, left) {
+        (false, _, _) => AfterSave::Keep,
+        (true, false, _) => AfterSave::Drop,
+        (true, true, true) => AfterSave::Keep,
+        (true, true, false) => AfterSave::Go,
+    }
+}
+
 /// The notice for a navigation waiting on a save.
-const HELD: &str = "Still saving — moves on when it's done · press again to go now";
+pub(super) const HELD: &str = "Still saving — moves on when it's done · press again to go now";
+/// The notice for a window waiting on a save to close.
+pub(super) const QUIT_HELD: &str = "Still saving — closes when it's done";
 
 /// What of `doc` is lost when its session is left: all of it, or — when the
 /// edit store keeps the session (`kept`) — only what an entry does not hold.
@@ -64,29 +129,53 @@ impl App {
     /// **A save of the session that is still running holds the navigation**
     /// rather than counting as saved: the save may yet fail, and the session
     /// is the only copy of the edits until it lands. The first press waits
-    /// for it and goes when it lands (`App::settle_save`); a second press
-    /// goes now and leaves the save running.
+    /// for it and goes when it lands (`App::settle_save`). A second press
+    /// goes now and leaves the save running, but only when the save holds
+    /// the session as it is; after later edits it asks like any departure.
     pub(super) fn guard_navigation(&mut self, offset: i32) -> bool {
-        match self.hold_navigation(offset) {
+        self.guard_departure(Leaving::Go(offset))
+    }
+
+    /// `guard_navigation` for any departure to another file: `true` when it
+    /// is held or asked about, and does not happen now.
+    pub(super) fn guard_departure(&mut self, leaving: Leaving) -> bool {
+        // What the store keeps is what is decided on, so it is written now,
+        // whatever the throttle says.
+        self.store_write(None);
+        match self.hold_navigation(&leaving) {
             Hold::Held => true,
             Hold::GoNow => false,
-            Hold::Free => self.guard_leaving(Leaving::Go(offset)),
+            Hold::Free => self.guard_leaving(leaving),
         }
     }
 
-    /// The save half of `guard_navigation`: hold a navigation behind a
-    /// running save of the session, when leaving now would lose something.
-    fn hold_navigation(&mut self, offset: i32) -> Hold {
-        if self.held_leave.take().is_some() {
-            // The second press: go, and let the save finish on its own.
-            self.saving_toast("Still saving".to_string());
-            return Hold::GoNow;
+    /// The save half of `guard_departure` ([`on_press`]).
+    fn hold_navigation(&mut self, leaving: &Leaving) -> Hold {
+        let held = self.held_leave.take().is_some();
+        let hold = on_press(Press {
+            held,
+            asked: self.question_live(),
+            saving: self.saving_session(),
+            covered: self.saving_as_is(),
+            loses: self.edits_lost_by_leaving().is_some(),
+        });
+        match hold {
+            Hold::Held => self.hold(leaving.clone()),
+            // The save goes on by itself, and its notice says so.
+            Hold::GoNow => self.saving_toast("Still saving".to_string()),
+            // The hold's notice is not true any more. The leave guard puts
+            // its question over this when it asks.
+            Hold::Free if held => self.saving_toast("Still saving".to_string()),
+            Hold::Free => {}
         }
-        if !self.saving_session() || self.edits_lost_by_leaving().is_none() {
-            return Hold::Free;
-        }
-        self.hold(Leaving::Go(offset));
-        Hold::Held
+        hold
+    }
+
+    /// Is the unsaved-edits question up and still answerable?
+    fn question_live(&self) -> bool {
+        self.nav_confirm
+            .as_ref()
+            .is_some_and(|(_, at)| at.elapsed() <= ui::toast::CONFIRM_LIFETIME)
     }
 
     /// Hold `leaving` until the session's save lands. Held, it does not
@@ -94,24 +183,42 @@ impl App {
     fn hold(&mut self, leaving: Leaving) {
         self.nav_confirm = None;
         self.held_leave = Some(leaving);
+        self.hold_toast();
+    }
+
+    /// The notice for whatever is waiting on a save: the window, or a
+    /// departure.
+    pub(super) fn hold_toast(&mut self) {
+        let message = if self.quit_after_save {
+            QUIT_HELD
+        } else {
+            HELD
+        };
         self.toasts.notify_sticky_with(
-            HELD,
+            message,
             false,
             &[("Cancel", ui::toast::ToastAction::Cancel, true)],
         );
     }
 
-    /// A save of the session was just submitted. If it answers the
-    /// unsaved-edits question a navigation asked (`s s`), that navigation
-    /// is held until the save lands instead of expiring with the question.
-    /// `true` when it was.
-    pub(super) fn hold_asked_navigation(&mut self) -> bool {
-        match self.nav_confirm {
-            Some((leaving @ Leaving::Go(_), _)) => {
+    /// A cleaning save of the session was just submitted. If it answers the
+    /// unsaved-edits question (`s s`), what the question was about waits for
+    /// it instead of expiring with the question: a departure is held, and a
+    /// quit waits through `quit_after_save` and is checked again when the
+    /// save lands (`App::finish_quit`). `true` when it did.
+    pub(super) fn hold_asked(&mut self) -> bool {
+        match self.nav_confirm.take() {
+            Some((Leaving::Quit, _)) => {
+                self.held_leave = None;
+                self.quit_after_save = true;
+                self.hold_toast();
+                true
+            }
+            Some((leaving, _)) => {
                 self.hold(leaving);
                 true
             }
-            _ => false,
+            None => false,
         }
     }
 
@@ -188,6 +295,7 @@ impl App {
     pub(super) fn proceed(&mut self, leaving: Leaving) {
         match leaving {
             Leaving::Go(offset) => self.proceed_navigation(offset, Instant::now()),
+            Leaving::Open(path) => self.open_path(path, Instant::now()),
             Leaving::Quit => self.quit = true,
         }
     }
@@ -201,6 +309,8 @@ impl App {
         if let Some(state) = &mut self.edit {
             annotate::commit_text(state);
         }
+        // What the store keeps is what is decided on (`guard_departure`).
+        self.store_write(None);
         if self.hold_for_saves() || self.guard_leaving(Leaving::Quit) {
             return;
         }
@@ -220,11 +330,7 @@ impl App {
             saver.cancel_all();
         } else {
             self.quit_after_save = true;
-            self.toasts.notify_sticky_with(
-                "Still saving — closes when it's done",
-                false,
-                &[("Cancel", ui::toast::ToastAction::Cancel, true)],
-            );
+            self.hold_toast();
         }
         true
     }
@@ -294,6 +400,89 @@ mod tests {
             lost.summary(),
             "1 annotation",
             "which is what the question names"
+        );
+    }
+
+    /// A departure while a save of the session runs waits for it. Pressed
+    /// again, it goes now only when the save holds the session as it is;
+    /// after later edits the leave guard asks. A press that answers the
+    /// question goes to the guard, which discards.
+    #[test]
+    fn a_second_press_goes_now_only_when_the_save_holds_the_session() {
+        let saving = Press {
+            saving: true,
+            loses: true,
+            ..Press::default()
+        };
+        assert_eq!(on_press(saving), Hold::Held, "the first press waits");
+        assert_eq!(
+            on_press(Press {
+                held: true,
+                covered: true,
+                ..saving
+            }),
+            Hold::GoNow,
+            "nothing since the save: it goes"
+        );
+        assert_eq!(
+            on_press(Press {
+                held: true,
+                covered: false,
+                ..saving
+            }),
+            Hold::Free,
+            "edited since the save: the guard asks"
+        );
+        assert_eq!(
+            on_press(Press {
+                asked: true,
+                ..saving
+            }),
+            Hold::Free,
+            "the press after the question is its answer"
+        );
+        assert_eq!(
+            on_press(Press {
+                loses: false,
+                ..saving
+            }),
+            Hold::Free,
+            "nothing to lose: no wait"
+        );
+        assert_eq!(on_press(Press::default()), Hold::Free, "no save");
+    }
+
+    /// A held departure goes when the last cleaning save of the session
+    /// lands. A save that does not clean the session never moves it; a
+    /// cleaning save that fails drops it.
+    #[test]
+    fn a_held_departure_waits_for_the_last_cleaning_save() {
+        assert_eq!(
+            after_save(true, false, false),
+            AfterSave::Keep,
+            "a frame export landed"
+        );
+        assert_eq!(
+            after_save(false, false, false),
+            AfterSave::Keep,
+            "a frame export failed"
+        );
+        assert_eq!(
+            after_save(false, true, true),
+            AfterSave::Drop,
+            "a save failed"
+        );
+        assert_eq!(after_save(false, true, false), AfterSave::Drop);
+        // Two saves of the session in flight.
+        assert_eq!(
+            after_save(true, true, true),
+            AfterSave::Keep,
+            "the first landed"
+        );
+        assert_eq!(
+            after_save(true, true, false),
+            AfterSave::Go,
+            "the second landed"
         );
     }
 }

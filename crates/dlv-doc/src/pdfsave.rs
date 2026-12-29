@@ -1001,7 +1001,8 @@ fn typed_signature<'a>(
         x1: (rect.x1 - bounds.x0) * scale,
         y1: (rect.y1 - bounds.y0) * scale,
     };
-    crate::signature::render_typed(&mut pixmap.as_mut(), text, local, angle, color);
+    crate::signature::render_typed(&mut pixmap.as_mut(), text, local, angle, color)
+        .map_err(|e| DocError::Decode(format!("could not draw the signature: {e}")))?;
     let mut rgba = Vec::with_capacity((w as usize) * (h as usize) * 4);
     for px in pixmap.pixels() {
         let c = px.demultiply();

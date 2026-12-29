@@ -376,6 +376,22 @@ impl PointerOwner {
     }
 }
 
+/// What takes the keyboard whole (`App::key_taker`): a field being typed in,
+/// or a card or sheet that reads its own keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyTaker {
+    GradeTyping,
+    Rename,
+    PageField,
+    FormField,
+    SaveAs,
+    Print,
+    SignaturePad,
+    CropField,
+    EditField,
+    Help,
+}
+
 /// Preview mode's answer to "what would this file look like if I saved it".
 ///
 /// The edit-mode preview is a *live* one — the grade through a GPU pass, the
@@ -597,9 +613,9 @@ pub struct App {
     /// The window was asked to close while a save was running: it closes when
     /// the save has landed (`App::finish_save`).
     quit_after_save: bool,
-    /// A navigation held until the session's save lands (`App::guard_navigation`).
-    /// It does not expire: it goes when the save lands, and is dropped when
-    /// the save fails or is called off.
+    /// A departure held until the session's saves land (`App::guard_departure`).
+    /// It does not expire: it goes when the last of them lands, and is
+    /// dropped when one fails or is called off.
     held_leave: Option<Leaving>,
     /// The saves submitted and not yet answered, oldest first
     /// (`App::submit_save`).
@@ -672,10 +688,6 @@ pub struct App {
     /// *chord*, not the settings, because the settings a chord uses are the
     /// format's own defaults and are therefore already in it.
     last_export: Option<Command>,
-    /// `s o`: show the next saved file in the file manager. A save is
-    /// asynchronous, so the request has to outlive the keystroke and is
-    /// answered in `finish_save`, where the path finally exists.
-    reveal_saved: bool,
 
     /// Is the info bar switched on? A *setting*, not a mode: it survives
     /// navigation and it survives a trip through edit mode, where it is hidden
@@ -964,7 +976,6 @@ impl App {
             pending_chords_at: None,
             looping: false,
             last_export: None,
-            reveal_saved: false,
             info_open: launch.info,
             details_open: false,
             bg: Background::default(),
@@ -1294,6 +1305,8 @@ impl App {
                     // unless going back would lose edits made since on the
                     // file now on screen. Then it is only put back in the
                     // list, and its edits wait for it there.
+                    // What the store keeps is what is decided on.
+                    self.store_write(None);
                     if self.edits_lost_by_leaving().is_some() {
                         self.siblings.add(&path);
                     } else {
@@ -2508,10 +2521,7 @@ impl App {
                 Some(cmd) => self.export_format(cmd, false),
                 None => self.save_edits(Dest::Versioned, None),
             },
-            Command::ExportReveal => {
-                self.reveal_saved = true;
-                self.save_edits(Dest::Versioned, None);
-            }
+            Command::ExportReveal => self.save_and_reveal(),
 
             Command::ZoomIn
             | Command::ZoomOut
@@ -6318,11 +6328,7 @@ impl App {
     /// take away. Deliberately *not* phrased as an error — red is the button's
     /// color, because the button is the dangerous part.
     fn ask_delete(&mut self) {
-        let name = self
-            .path()
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        let name = dlv_doc::shown_name(&self.path());
         self.delete_confirm = Some(Instant::now());
         self.toasts.notify_confirm(
             format!("Delete {name} permanently? D again to confirm, Esc to keep it"),
@@ -7168,10 +7174,7 @@ impl App {
             self.toasts.notify(format!("Trash failed: {e}"), true);
             return;
         }
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        let name = dlv_doc::shown_name(&path);
         self.library.forget(&path);
         self.forget_meta(&path);
         // The file's edits are set aside, not dropped, until the trash says
@@ -7204,10 +7207,7 @@ impl App {
         let path = self.path();
         match fileops::delete(&path) {
             Ok(()) => {
-                let name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
+                let name = dlv_doc::shown_name(&path);
                 self.library.forget(&path);
                 self.forget_meta(&path);
                 self.siblings.remove_current();
@@ -7235,13 +7235,9 @@ impl App {
             // chooser, and the first one would still be there to answer.
             return;
         }
-        // Opening another file is a departure, so unsaved edits get the same
-        // question a navigation gets — asked *here*, before a dialog goes up,
-        // rather than after someone has already chosen. A second `o` is the
-        // "press again to discard" the question asks for.
-        if self.guard_navigation(0) {
-            return;
-        }
+        // The chooser replaces nothing, so it is neither asked about nor
+        // held: the leave guard decides once a file has been chosen
+        // (`open_path`).
         let waker = self.library.waker_handle();
         self.picker = Some(fileops::pick_file(std::sync::Arc::new(move || {
             if let Some(w) = waker.get() {
@@ -7266,6 +7262,11 @@ impl App {
             path.canonicalize().unwrap_or(path)
         };
         if Some(path.as_path()) == self.siblings.current() {
+            return;
+        }
+        // Opening it replaces the session: unsaved edits are asked about and
+        // a running save of them is waited for, as on any departure.
+        if self.guard_departure(Leaving::Open(path.clone())) {
             return;
         }
         // Re-decoded rather than trusted: the chooser may well have been used
@@ -7522,59 +7523,50 @@ impl App {
         self.help.scroll = (self.help.scroll - wheel).max(0.0);
     }
 
-    fn route_keys(&mut self, ctx: &egui::Context) -> Vec<(Command, bool, Mods)> {
-        let mut out = Vec::new();
-        // `Esc` while the grade panel is being moved puts it back, and is
-        // spent there: the keymap's `Esc` (leave the tool, leave the mode)
-        // would be a second thing the one key did.
-        if self.grade_panel.dragging()
-            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-        {
-            self.grade_panel.cancel_drag();
-        }
+    /// What takes the keyboard whole this frame, when anything does: a field
+    /// being typed in, or a card or sheet that reads its own keys. While one
+    /// is up the keymap, and every navigation key with it, is not reached
+    /// (`route_keys`). The first that applies, in this order.
+    fn key_taker(&self) -> Option<KeyTaker> {
         // A number being typed into a grade slider takes the keyboard whole,
         // as every field here does: `1` types a 1 rather than picking red.
         if self.grade_panel.is_typing() {
-            self.route_grade_typing(ctx);
-            return out;
+            return Some(KeyTaker::GradeTyping);
         }
         // While the rename field is up the keymap is bypassed entirely, so
         // typing a file name cannot trash the file it names.
         if self.rename.is_some() {
-            return out;
+            return Some(KeyTaker::Rename);
         }
         // …and while the page number is open for typing, for the same reason
         // the duration number takes the keyboard whole: it is a field of
         // *digits*, and `1`/`2` are zoom levels.
         if self.page_field.is_some() {
-            return out;
+            return Some(KeyTaker::PageField);
         }
         // A form field takes it whole for the same reason and one more: a
         // document's questions are answered in *words*, so `q` has to type a q
         // rather than quit the viewer over an unfinished form (§6 M8).
         if self.field_entry.is_some() {
-            return out;
+            return Some(KeyTaker::FormField);
         }
         // Save-as has a name field in it, so it takes the keyboard whole for
         // the same reason — and reading its own keys is also what lets one set
         // of arrows mean four different things depending on where the focus
         // is, without four commands fighting over them in the keymap.
         if self.saveas.is_some() {
-            self.route_save_as(ctx);
-            return out;
+            return Some(KeyTaker::SaveAs);
         }
         // The Print card, for the same reason: it has a field in it, and its
         // arrows mean one thing per row.
         if self.print_dialog.is_some() {
-            self.route_print_dialog(ctx);
-            return out;
+            return Some(KeyTaker::Print);
         }
         // The signature card, which has a field of *words* in it on one tab and
         // a canvas on the other — and is modal either way, so it reads its own
         // three keys and lets nothing through (§6 M9).
         if self.sigpad.is_some() {
-            self.route_signature_pad(ctx);
-            return out;
+            return Some(KeyTaker::SignaturePad);
         }
         // The crop band's ratio field, the same way: `1` types a 1 there
         // rather than opening the field over again.
@@ -7585,8 +7577,7 @@ impl App {
                 .and_then(|s| s.crop.as_ref())
                 .is_some_and(|c| c.field.is_some())
         {
-            self.route_crop_field(ctx);
-            return out;
+            return Some(KeyTaker::CropField);
         }
         // Same for the strip's own fields — the text annotation, and the
         // duration number once it has been clicked open (`claims_keyboard`):
@@ -7597,14 +7588,53 @@ impl App {
                 .as_ref()
                 .is_some_and(crate::edit::EditState::claims_keyboard)
         {
-            return out;
+            return Some(KeyTaker::EditField);
         }
         // …and for the help sheet, which is a filter field the moment it is up.
         // It swallows the keyboard whole: a sheet you can type into and a
         // keymap that also reads what you type is a sheet where searching for
         // "delete" deletes the file.
         if self.help.open {
-            self.route_help(ctx);
+            return Some(KeyTaker::Help);
+        }
+        None
+    }
+
+    /// Would a navigation key be taken now? Not while something takes the
+    /// keyboard whole (`key_taker`), nor while a pointer button is down: a
+    /// departure held for a save that lands then is dropped, not taken.
+    fn takes_departure(&self) -> bool {
+        self.key_taker().is_none()
+            && !self
+                .egui_ctx()
+                .is_some_and(|ctx| ctx.input(|i| i.pointer.any_down()))
+    }
+
+    fn route_keys(&mut self, ctx: &egui::Context) -> Vec<(Command, bool, Mods)> {
+        let mut out = Vec::new();
+        // `Esc` while the grade panel is being moved puts it back, and is
+        // spent there: the keymap's `Esc` (leave the tool, leave the mode)
+        // would be a second thing the one key did.
+        if self.grade_panel.dragging()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.grade_panel.cancel_drag();
+        }
+        // A field or a card that takes the keyboard whole reads its own keys,
+        // and the keymap is not reached (`key_taker`).
+        if let Some(taker) = self.key_taker() {
+            match taker {
+                KeyTaker::GradeTyping => self.route_grade_typing(ctx),
+                KeyTaker::SaveAs => self.route_save_as(ctx),
+                KeyTaker::Print => self.route_print_dialog(ctx),
+                KeyTaker::SignaturePad => self.route_signature_pad(ctx),
+                KeyTaker::CropField => self.route_crop_field(ctx),
+                KeyTaker::Help => self.route_help(ctx),
+                KeyTaker::Rename
+                | KeyTaker::PageField
+                | KeyTaker::FormField
+                | KeyTaker::EditField => {}
+            }
             return out;
         }
         // The confirm questions do not take the keyboard at all any more: every

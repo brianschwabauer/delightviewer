@@ -267,6 +267,10 @@ pub fn openable_uri(uri: &str) -> bool {
 /// no path to `xdg-open` that skipped it. Blocking, like everything else in
 /// this module — the caller runs it on a thread.
 pub fn open_uri(uri: &str) -> Result<(), String> {
+    // A `mailto:` loses every query key but the four a mail client needs, and
+    // what is left is what gets checked and spawned.
+    let uri = dlv_doc::link::trim_mailto(uri);
+    let uri = uri.as_ref();
     if !openable_uri(uri) {
         return Err(format!("{uri}: not a scheme this viewer opens"));
     }

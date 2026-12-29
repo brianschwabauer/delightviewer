@@ -956,7 +956,8 @@ fn draw_op(pixmap: &mut tiny_skia::Pixmap, op: &AnnotOp) -> Result<()> {
                 }
             }
             if let crate::signature::Ink::Typed { text, .. } = ink {
-                crate::signature::render_typed(&mut pixmap.as_mut(), text, *rect, *angle, *color);
+                crate::signature::render_typed(&mut pixmap.as_mut(), text, *rect, *angle, *color)
+                    .map_err(|e| DocError::Decode(format!("could not draw the signature: {e}")))?;
             }
         }
         AnnotOp::Text {
@@ -1131,12 +1132,28 @@ fn draw_text(
     };
     let tree = usvg::Tree::from_str(&svg, &options)
         .map_err(|e| DocError::Decode(format!("could not draw the text annotation: {e}")))?;
+    if draws_nothing(&tree, text) {
+        return Err(DocError::Decode(
+            "could not draw the text annotation: no font draws it".to_string(),
+        ));
+    }
     resvg::render(
         &tree,
         tiny_skia::Transform::identity(),
         &mut pixmap.as_mut(),
     );
     Ok(())
+}
+
+/// Does `tree`, laid out from a note saying `text`, put no ink down although
+/// the note has something to show? usvg drops a text no font resolves for
+/// and reports no error, so an empty tree is how a missing font shows.
+fn draws_nothing(tree: &resvg::usvg::Tree, text: &str) -> bool {
+    if text.chars().all(char::is_whitespace) {
+        return false;
+    }
+    let ink = tree.root().abs_bounding_box();
+    !tree.root().has_children() || ink.width() <= 0.0 || ink.height() <= 0.0
 }
 
 /// Where a line's baseline sits below its top, as a fraction of the font size.
@@ -1410,6 +1427,36 @@ mod tests {
         assert_eq!(px(&baked, 32, 32)[0], 40);
         // …as is everything outside both. (Even columns are the dark stripe.)
         assert_eq!(px(&baked, 6, 6)[0], 40);
+    }
+
+    /// A note no font can draw lays out as an empty tree, with no error from
+    /// usvg: that is what `draw_text` checks for.
+    #[test]
+    fn text_no_font_draws_is_noticed() {
+        use resvg::usvg;
+        let svg = |text: &str| {
+            format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><text x="2" y="20" font-size="16">{text}</text></svg>"#
+            )
+        };
+        // No fonts at all: usvg drops the text and reports nothing.
+        let bare = usvg::Options::default();
+        let tree = usvg::Tree::from_str(&svg("note"), &bare).expect("parses");
+        assert!(draws_nothing(&tree, "note"));
+        // Nothing to show is not a missing font.
+        let tree = usvg::Tree::from_str(&svg(" "), &bare).expect("parses");
+        assert!(!draws_nothing(&tree, " "));
+        // With the app's fonts the same note puts ink down.
+        let fonts = usvg::Options {
+            fontdb: crate::vector::svg::fonts(),
+            ..Default::default()
+        };
+        let family = crate::vector::svg::bold_sans_family().unwrap_or_else(|| "sans-serif".into());
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><text x="2" y="20" font-family="{family}" font-size="16">note</text></svg>"#
+        );
+        let tree = usvg::Tree::from_str(&svg, &fonts).expect("parses");
+        assert!(!draws_nothing(&tree, "note"));
     }
 
     /// A text annotation that cannot be drawn fails the save, and nothing is

@@ -88,7 +88,7 @@ impl Toasts {
 
     pub fn notify(&mut self, message: impl Into<String>, error: bool) {
         self.current = Some(Toast {
-            message: message.into(),
+            message: shown(message.into()),
             error,
             undo: None,
             born: Instant::now(),
@@ -118,7 +118,7 @@ impl Toasts {
         buttons: &[(&'static str, ToastAction, bool)],
     ) {
         self.current = Some(Toast {
-            message: message.into(),
+            message: shown(message.into()),
             error,
             undo: None,
             born: Instant::now(),
@@ -147,7 +147,7 @@ impl Toasts {
         error: bool,
     ) {
         self.current = Some(Toast {
-            message: message.into(),
+            message: shown(message.into()),
             error,
             undo: None,
             born: Instant::now(),
@@ -195,7 +195,7 @@ impl Toasts {
     /// A toast that offers to put something back.
     pub fn notify_undoable(&mut self, message: impl Into<String>, undo: Undoable) {
         self.current = Some(Toast {
-            message: message.into(),
+            message: shown(message.into()),
             error: false,
             undo: Some(undo),
             born: Instant::now(),
@@ -394,9 +394,31 @@ impl Toasts {
     }
 }
 
+/// A toast's text with the userinfo out of any URL in it
+/// ([`dlv_doc::without_userinfo`]): an error about a live stream can carry its
+/// URL, and the URL carries the camera's password.
+fn shown(message: String) -> String {
+    match dlv_doc::without_userinfo(&message) {
+        std::borrow::Cow::Borrowed(_) => message,
+        std::borrow::Cow::Owned(clean) => clean,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whatever a toast is handed, a URL's password is not what it shows.
+    #[test]
+    fn a_toast_never_shows_a_urls_userinfo() {
+        let mut toasts = Toasts::new();
+        toasts.notify("Trash failed: rtsp://admin:hunter2@cam/live: no", true);
+        let shown = toasts.current.as_ref().map(|t| t.message.as_str());
+        assert_eq!(shown, Some("Trash failed: rtsp://cam/live: no"));
+        toasts.notify_sticky("Saved me@work.png", false);
+        let shown = toasts.current.as_ref().map(|t| t.message.as_str());
+        assert_eq!(shown, Some("Saved me@work.png"));
+    }
 
     /// A sticky toast outlives every clock a plain notice answers to, and asks
     /// for no repaints while it waits.

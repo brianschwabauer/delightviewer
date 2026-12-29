@@ -96,7 +96,7 @@ The library is looked for in this order:
 
 1. `$DLV_PDFIUM_LIB` — an explicit path to the `.so`.
 2. `~/.local/lib/delightviewer/libpdfium.so`
-3. `target/libpdfium.so` in this checkout.
+3. `target/libpdfium.so` in this checkout (debug builds only).
 4. The system library path — which is what the AUR package installs.
 
 Pick **one** of:

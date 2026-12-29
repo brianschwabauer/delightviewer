@@ -805,6 +805,9 @@ impl Library {
                 }
                 Msg::Failed(path, e) => {
                     self.in_flight.remove(&path);
+                    // The error view shows this, and a stream's error can
+                    // carry its URL with the password in it.
+                    let e = dlv_doc::without_userinfo(&e).into_owned();
                     self.failed.insert(path.clone(), e.clone());
                     out.push(Msg::Failed(path, e));
                 }
@@ -1801,16 +1804,21 @@ fn stream_duration_us(path: &Path, has_video: bool, has_audio: bool) -> i64 {
 /// (delightvideo keeps these in its content-hash cache; a quick look has no
 /// project to key a cache off, and the pass is fast.)
 fn load_waveform(path: &Path) -> Result<Waveform, String> {
-    let scratch = std::env::temp_dir().join(format!(
-        "delightviewer-{}-{:x}.pk",
-        std::process::id(),
-        path.as_os_str().len()
-    ));
+    let scratch = crate::scratch_dir()?.join(waveform_scratch_name(path));
     let result = dv_media::generate_waveform(path, &scratch)
         .map_err(|e| e.to_string())
         .and_then(|_| Waveform::load(&scratch).map_err(|e| e.to_string()));
     let _ = std::fs::remove_file(&scratch);
     result
+}
+
+/// The scratch file's name, by a hash of the whole path: two files never
+/// share one unless their paths do.
+fn waveform_scratch_name(path: &Path) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    path.hash(&mut hasher);
+    format!("waveform-{:016x}.pk", hasher.finish())
 }
 
 fn from_still(s: Still, kind: DocKind) -> Frame {
@@ -1827,6 +1835,15 @@ fn from_still(s: Still, kind: DocKind) -> Frame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Paths of the same length used to share a waveform scratch file.
+    #[test]
+    fn waveform_scratch_files_are_named_by_the_whole_path() {
+        let a = waveform_scratch_name(Path::new("/music/a.flac"));
+        assert_eq!(a, waveform_scratch_name(Path::new("/music/a.flac")));
+        assert_ne!(a, waveform_scratch_name(Path::new("/music/b.flac")));
+        assert!(a.starts_with("waveform-") && a.ends_with(".pk"), "{a}");
+    }
 
     /// One develop at a time, and the newest wins: one asked for while
     /// another runs waits in the single slot, a second replaces it there

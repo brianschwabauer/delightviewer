@@ -966,8 +966,8 @@ fn write_video_frame(
 /// A print, start to finish: make the file `lp` is going to read, hand it
 /// over, and take the file away again however that went.
 ///
-/// The temp file lives in a directory of this process's own under the system
-/// temp dir, named after the source (`photo.png` for `photo.jpg`), because the
+/// The temp file lives in the process's private scratch folder
+/// ([`crate::scratch_dir`]), named after the source (`photo.png` for `photo.jpg`), because the
 /// name is what `lp` would otherwise show in places the title does not reach.
 /// It goes the moment `lp` returns: by then the spool has its own copy, or
 /// there was never going to be one.
@@ -978,20 +978,14 @@ fn write_video_frame(
 /// PDF code can read (`dlv_doc::printpdf` says why that matters). An edited
 /// one is written first, through the save's own path, and drawn from that.
 fn print(job: PrintJob, canceled: &dyn Fn() -> bool) -> Result<Option<String>, String> {
-    use std::os::unix::fs::DirBuilderExt;
-
     let PrintJob {
         source,
         mut request,
         display_name,
     } = job;
-    let dir = std::env::temp_dir().join(format!("delightviewer-print-{}", std::process::id()));
-    // A render of a possibly private document must not sit world-readable in /tmp, even briefly.
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&dir)
-        .map_err(|e| format!("{}: {e}", dir.display()))?;
+    // A render of a possibly private document goes only where no other user
+    // can read it, even briefly.
+    let dir = crate::scratch_dir()?;
     let stem = Path::new(&display_name)
         .file_stem()
         .and_then(|s| s.to_str())
@@ -1059,9 +1053,6 @@ fn print(job: PrintJob, canceled: &dyn Fn() -> bool) -> Result<Option<String>, S
     if let Some(edited) = edited {
         let _ = std::fs::remove_file(edited);
     }
-    // Empty now — this worker prints one thing at a time — and the next print
-    // makes it again.
-    let _ = std::fs::remove_dir(&dir);
     result
 }
 
@@ -1633,7 +1624,7 @@ mod tests {
             "{}",
             results[0].message()
         );
-        let dir = std::env::temp_dir().join(format!("delightviewer-print-{}", std::process::id()));
+        let dir = crate::scratch_dir().expect("scratch dir");
         assert!(!dir.join("shot.png").exists(), "the temp file outlived lp");
         assert!(!saver.is_busy());
         // Nothing was reserved, so nothing is still claimed.

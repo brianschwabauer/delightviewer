@@ -473,25 +473,25 @@ fn typed_svg(text: &str, size: f32, color: crate::edit::Color) -> String {
 }
 
 /// Parse a typed signature into a usvg tree, and the box its ink occupies.
-fn typed_tree(text: &str, color: crate::edit::Color) -> Option<(resvg::usvg::Tree, Rect)> {
+/// An error when it cannot be laid out, or lays out as no ink at all — which
+/// is what a missing face does: usvg drops text no font can draw.
+fn typed_tree(
+    text: &str,
+    color: crate::edit::Color,
+) -> std::result::Result<(resvg::usvg::Tree, Rect), String> {
     use resvg::usvg;
     const MEASURE_AT: f32 = 100.0;
     let options = usvg::Options {
         fontdb: crate::vector::svg::fonts(),
         ..Default::default()
     };
-    let tree = match usvg::Tree::from_str(&typed_svg(text, MEASURE_AT, color), &options) {
-        Ok(tree) => tree,
-        Err(e) => {
-            log::warn!("signature: cannot lay out {text:?}: {e}");
-            return None;
-        }
-    };
+    let tree = usvg::Tree::from_str(&typed_svg(text, MEASURE_AT, color), &options)
+        .map_err(|e| format!("cannot lay out {text:?}: {e}"))?;
     let b = tree.root().abs_bounding_box();
     if b.width() <= 0.0 || b.height() <= 0.0 {
-        return None;
+        return Err(format!("no font draws {text:?}"));
     }
-    Some((
+    Ok((
         tree,
         Rect {
             x0: b.x(),
@@ -504,7 +504,9 @@ fn typed_tree(text: &str, color: crate::edit::Color) -> Option<(resvg::usvg::Tre
 
 /// A typed signature's width ÷ height, in the face it is set in.
 pub fn typed_aspect(text: &str) -> Option<f32> {
-    let (_, ink) = typed_tree(text, [0, 0, 0, 255])?;
+    let (_, ink) = typed_tree(text, [0, 0, 0, 255])
+        .inspect_err(|e| log::warn!("signature: {e}"))
+        .ok()?;
     Some((ink.width() / ink.height().max(1e-3)).clamp(0.05, 40.0))
 }
 
@@ -515,16 +517,17 @@ pub fn typed_aspect(text: &str) -> Option<f32> {
 /// exact whatever the face's side bearings and descenders happen to be — and
 /// it is why [`typed_aspect`] measures the same box: place a signature at its
 /// own aspect and this scales it evenly.
+///
+/// An error when the text draws no ink (`typed_tree`): a save must not write
+/// a signature that is not there.
 pub fn render_typed(
     pixmap: &mut tiny_skia::PixmapMut,
     text: &str,
     rect: Rect,
     angle: f32,
     color: crate::edit::Color,
-) {
-    let Some((tree, ink)) = typed_tree(text, color) else {
-        return;
-    };
+) -> std::result::Result<(), String> {
+    let (tree, ink) = typed_tree(text, color)?;
     let sx = rect.width() / ink.width().max(1e-3);
     let sy = rect.height() / ink.height().max(1e-3);
     let pivot = rect.center();
@@ -533,6 +536,7 @@ pub fn render_typed(
         .pre_scale(sx, sy)
         .pre_translate(-ink.x0, -ink.y0);
     resvg::render(&tree, transform, pixmap);
+    Ok(())
 }
 
 fn xml(s: &str) -> String {
@@ -847,7 +851,7 @@ mod tests {
             x1: 360.0,
             y1: 140.0,
         };
-        render_typed(&mut pixmap.as_mut(), "Brian", rect, 0.0, [0, 0, 0, 255]);
+        render_typed(&mut pixmap.as_mut(), "Brian", rect, 0.0, [0, 0, 0, 255]).expect("drawn");
         let inked = |x: u32, y: u32| pixmap.pixel(x, y).map(|p| p.red() < 200) == Some(true);
         let any =
             |x0: u32, y0: u32, x1: u32, y1: u32| (y0..y1).any(|y| (x0..x1).any(|x| inked(x, y)));
@@ -856,5 +860,8 @@ mod tests {
         assert!(!any(0, 0, 400, 55), "ink above the box");
         assert!(!any(0, 145, 400, 200), "ink below the box");
         assert!(!any(0, 0, 35, 200), "ink left of the box");
+        // Text that draws no ink is an error, not a blank signature.
+        let mut blank = tiny_skia::Pixmap::new(40, 20).expect("pixmap");
+        assert!(render_typed(&mut blank.as_mut(), "   ", rect, 0.0, [0, 0, 0, 255]).is_err());
     }
 }

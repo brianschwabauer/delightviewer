@@ -39,6 +39,8 @@
 //! caller (`PdfDoc::links`) is already holding it, and the mutex is not
 //! reentrant.
 
+use std::borrow::Cow;
+
 use pdfium_render::prelude::{PdfAction, PdfDocument, PdfPageAnnotationCommon};
 
 use crate::edit::Rect;
@@ -50,9 +52,10 @@ pub enum Target {
     /// document's own length by [`read`], so a link into thin air never
     /// reaches the app.
     Page(usize),
-    /// Somewhere outside it, exactly as the file spells it. **Not vetted
-    /// here**: this crate reads documents and does not open programs, so the
-    /// scheme is the app's question and the string arrives unjudged.
+    /// Somewhere outside it, as the file spells it, except that a `mailto:`
+    /// keeps only the query keys [`trim_mailto`] allows. **The scheme is not
+    /// vetted here**: this crate reads documents and does not open programs,
+    /// so the scheme is the app's question.
     Uri(String),
 }
 
@@ -126,7 +129,7 @@ pub fn read(document: &PdfDocument) -> Vec<Link> {
                     .uri()
                     .ok()
                     .filter(|uri| !uri.is_empty())
-                    .map(Target::Uri),
+                    .map(|uri| Target::Uri(trim_mailto(&uri).into_owned())),
                 // A jump inside this document, however the link spells it:
                 // `FPDFLink_GetDest` reads a bare `/Dest` and a `/GoTo`'s
                 // destination through the one door, so both arrive here.
@@ -167,10 +170,63 @@ pub fn read(document: &PdfDocument) -> Vec<Link> {
     out
 }
 
+/// The query keys a `mailto:` link may hand to the mail client. Any other key
+/// is dropped: `attach`, for one, asks some clients to attach a file from the
+/// reader's disk.
+const MAILTO_KEYS: [&str; 4] = ["subject", "body", "cc", "bcc"];
+
+/// `uri` with a `mailto:`'s query cut down to [`MAILTO_KEYS`], compared
+/// without regard to case. The address is kept as it is, and any other URI
+/// comes back unchanged.
+pub fn trim_mailto(uri: &str) -> Cow<'_, str> {
+    let is_mailto = uri
+        .get(..7)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("mailto:"));
+    let Some((address, query)) = uri.split_once('?').filter(|_| is_mailto) else {
+        return Cow::Borrowed(uri);
+    };
+    let kept: Vec<&str> = query
+        .split('&')
+        .filter(|pair| {
+            let key = pair.split('=').next().unwrap_or("");
+            MAILTO_KEYS.iter().any(|k| key.eq_ignore_ascii_case(k))
+        })
+        .collect();
+    if kept.is_empty() {
+        Cow::Owned(address.to_string())
+    } else {
+        Cow::Owned(format!("{address}?{}", kept.join("&")))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::vector::VectorDoc;
+
+    #[test]
+    fn a_mailto_keeps_its_address_and_only_the_allowed_keys() {
+        assert_eq!(
+            trim_mailto("mailto:a@example.com?subject=Hi&attach=/etc/passwd&Body=x&CC=b@example.com&bcc=c@example.com&x=1"),
+            "mailto:a@example.com?subject=Hi&Body=x&CC=b@example.com&bcc=c@example.com"
+        );
+        assert_eq!(
+            trim_mailto("MAILTO:a@example.com?attach=%2Fhome%2Fme%2F.ssh%2Fid_ed25519"),
+            "MAILTO:a@example.com"
+        );
+        // A key spelled with an escape is not one of the allowed keys.
+        assert_eq!(
+            trim_mailto("mailto:a@example.com?%61ttach=/etc/passwd&subject=Hi"),
+            "mailto:a@example.com?subject=Hi"
+        );
+        assert_eq!(trim_mailto("mailto:a@example.com"), "mailto:a@example.com");
+        assert_eq!(
+            trim_mailto("https://example.com/?attach=x"),
+            "https://example.com/?attach=x"
+        );
+        assert_eq!(trim_mailto("mail"), "mail");
+        assert_eq!(trim_mailto("mailto:é?attach=1"), "mailto:é");
+    }
     use std::path::PathBuf;
 
     /// **One** PDF test, for the reason `vector.rs` and `form.rs` each give

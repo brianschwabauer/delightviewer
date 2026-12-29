@@ -57,6 +57,128 @@ pub fn since_start_ms() -> f32 {
         .unwrap_or(0.0)
 }
 
+/// env_logger, with the userinfo taken out of every URL in every message
+/// before it is written ([`dlv_doc::without_userinfo`]). The vendored player
+/// logs a stream's full URL, password included, and this is the one place
+/// every crate's log passes through. The format is env_logger's own.
+struct Redacting(env_logger::Logger);
+
+impl log::Log for Redacting {
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        self.0.enabled(metadata)
+    }
+
+    fn log(&self, record: &log::Record) {
+        if !self.0.matches(record) {
+            return;
+        }
+        let text = record.args().to_string();
+        let clean = dlv_doc::without_userinfo(&text);
+        self.0.log(
+            &log::Record::builder()
+                .args(format_args!("{clean}"))
+                .level(record.level())
+                .target(record.target())
+                .module_path(record.module_path())
+                .file(record.file())
+                .line(record.line())
+                .build(),
+        );
+    }
+
+    fn flush(&self) {
+        self.0.flush();
+    }
+}
+
+/// The process's private scratch folder, once it has been made.
+static SCRATCH: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+/// The process's private scratch folder, made on first use: a print's render
+/// and a waveform pass's peaks file go here.
+///
+/// It lives in `$XDG_RUNTIME_DIR` when that is a directory, else in the
+/// system temp dir. It is made fresh, mode `0700`, under a name nobody else
+/// can have made first: a name that is already taken is never reused, because
+/// a folder another user made in `/tmp` is a folder they can read.
+pub fn scratch_dir() -> Result<PathBuf, String> {
+    let mut slot = SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(dir) = slot.as_ref() {
+        return Ok(dir.clone());
+    }
+    // Tests have no exit to clean up at, so they share one folder of their
+    // own instead of leaving a new one behind on every run.
+    #[cfg(test)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        let dir = std::env::temp_dir().join("delightviewer-tests");
+        let _ = std::fs::DirBuilder::new().mode(0o700).create(&dir);
+        let ours = std::fs::metadata("/proc/self").map(|m| m.uid()).ok();
+        let kept = std::fs::symlink_metadata(&dir)
+            .is_ok_and(|m| m.is_dir() && Some(m.uid()) == ours);
+        if kept {
+            *slot = Some(dir.clone());
+            return Ok(dir);
+        }
+    }
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_dir())
+        .unwrap_or_else(std::env::temp_dir);
+    let pid = std::process::id();
+    let names = (0..100u32).map(|n| {
+        let clock = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos());
+        format!("delightviewer-{pid}-{clock:08x}{n}")
+    });
+    let dir = create_private_dir(&base, names)
+        .map_err(|e| format!("{}: {e}", base.join("delightviewer-*").display()))?;
+    *slot = Some(dir.clone());
+    Ok(dir)
+}
+
+/// Make the first of `names` under `base` that does not exist yet, mode
+/// `0700`. The create itself is the check: a name that exists already,
+/// symlink or not, fails it and the next name is tried.
+fn create_private_dir(
+    base: &std::path::Path,
+    names: impl Iterator<Item = String>,
+) -> std::io::Result<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt;
+    for name in names {
+        let dir = base.join(name);
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "every name tried was taken",
+    ))
+}
+
+/// Remove the scratch folder, if one was made, and whatever is still in it.
+fn remove_scratch_dir() {
+    let mut slot = SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(dir) = slot.take() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// Install the logger, at `default` unless `RUST_LOG` says otherwise.
+fn init_log(default: &str) {
+    let logger =
+        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(default))
+            .build();
+    let level = logger.filter();
+    if log::set_boxed_logger(Box::new(Redacting(logger))).is_ok() {
+        log::set_max_level(level);
+    }
+}
+
 const HELP: &str = "\
 delightviewer — view any media file
 
@@ -143,7 +265,7 @@ fn main() {
         Ok(Args::Done) => return,
         Err(code) => std::process::exit(code),
     };
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    init_log("info");
     let (path, screenshot) = match source {
         // A kept screenshot opened again is the screenshot session it was.
         Source::Open(p) => {
@@ -201,6 +323,7 @@ fn main() {
     };
     let mut app = app::App::new(path, library, options);
     let result = event_loop.run_app(&mut app);
+    remove_scratch_dir();
     if let Err(e) = result {
         eprintln!("error: {e}");
         std::process::exit(1);
@@ -325,7 +448,7 @@ where
 /// the log stays at warnings, because stderr is where the summary goes and a
 /// caller reading it should find the summary there.
 fn batch(request: &dlv_doc::batch::Request) -> i32 {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    init_log("warn");
     let Some(store) = dlv_doc::store::Store::user() else {
         eprintln!("error: no data directory (neither XDG_DATA_HOME nor HOME is set)");
         return 1;
@@ -461,6 +584,66 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
     use dlv_doc::batch::{Mode, Request};
+
+    /// Whatever crate logs a stream's URL, the line written carries no
+    /// password, and is otherwise env_logger's own line.
+    #[test]
+    fn the_log_never_writes_a_urls_userinfo() {
+        #[derive(Clone, Default)]
+        struct Sink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let sink = Sink::default();
+        let logger = env_logger::Builder::new()
+            .filter_level(log::LevelFilter::Info)
+            .write_style(env_logger::WriteStyle::Never)
+            .target(env_logger::Target::Pipe(Box::new(sink.clone())))
+            .build();
+        let url = "rtsp://admin:hunter2@cam.local/live";
+        log::Log::log(
+            &Redacting(logger),
+            &log::Record::builder()
+                .args(format_args!("open {url}: refused"))
+                .level(log::Level::Warn)
+                .target("dv_playback::controller")
+                .build(),
+        );
+        let out = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+        assert!(out.starts_with('[') && out.contains(" WARN "), "{out}");
+        assert!(
+            out.ends_with("dv_playback::controller] open rtsp://cam.local/live: refused\n"),
+            "{out}"
+        );
+    }
+
+    /// A name somebody else took first, a directory or a symlink, is passed
+    /// over and left as it was; the folder made is private.
+    #[test]
+    fn a_private_dir_is_new_and_never_one_that_was_there() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = tempfile::tempdir().unwrap();
+        std::fs::create_dir(base.path().join("taken")).unwrap();
+        std::os::unix::fs::symlink(base.path().join("taken"), base.path().join("link")).unwrap();
+        let names = ["taken", "link", "fresh"].map(String::from);
+        let dir = create_private_dir(base.path(), names.into_iter()).unwrap();
+        assert_eq!(dir, base.path().join("fresh"));
+        let mode = std::fs::symlink_metadata(&dir)
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700, "{mode:o}");
+        // Nothing left to try is an error, not a folder that was there.
+        assert!(create_private_dir(base.path(), ["taken".to_string()].into_iter()).is_err());
+        // One folder per process, the same one every time.
+        assert_eq!(scratch_dir().unwrap(), scratch_dir().unwrap());
+    }
 
     fn parse(args: &[&str]) -> Result<Args, i32> {
         parse_args(args.iter().map(std::ffi::OsString::from))

@@ -47,6 +47,12 @@ use std::time::{Duration, Instant};
 
 /// Little-endian, which is what every machine this runs on is.
 const LE: u8 = b'l';
+/// Big-endian: measured so it can be skipped, and never parsed.
+const BE: u8 = b'B';
+
+/// How deep variants and structs may nest inside one another. A value deeper
+/// than this is refused rather than followed down the stack.
+const MAX_DEPTH: usize = 64;
 
 const MSG_METHOD_CALL: u8 = 1;
 const MSG_METHOD_RETURN: u8 = 2;
@@ -375,18 +381,29 @@ impl Bus {
         Ok(serial)
     }
 
-    /// Read exactly one message off the wire.
+    /// Read the next message this reader understands off the wire.
+    ///
+    /// A message that frames correctly but does not parse (big-endian, a type
+    /// the reader does not handle, nested too deeply) is dropped whole and
+    /// the next one is read: one odd message from some other client must not
+    /// end the connection. Only an I/O error or a header whose length cannot
+    /// be trusted is an error, because after either the stream is out of step.
     pub fn read_message(&mut self) -> Result<Message, String> {
-        // The fixed header is 16 bytes; the field array's length is the last
-        // 4 of them, which is what makes the rest measurable.
-        self.fill(16)?;
-        let total = frame_len(&self.buf)?;
-        self.fill(total)?;
-        let msg = parse_message(&self.buf[..total])?;
-        // Anything the socket handed over past this message belongs to the
-        // next one.
-        self.buf.drain(..total);
-        Ok(msg)
+        loop {
+            // The fixed header is 16 bytes; the field array's length is the
+            // last 4 of them, which is what makes the rest measurable.
+            self.fill(16)?;
+            let total = frame_len(&self.buf)?;
+            self.fill(total)?;
+            let parsed = parse_message(&self.buf[..total]);
+            // Anything the socket handed over past this message belongs to the
+            // next one.
+            self.buf.drain(..total);
+            match parsed {
+                Ok(msg) => return Ok(msg),
+                Err(e) => log::debug!("dbus: skipped a message ({e})"),
+            }
+        }
     }
 
     /// Read until `self.buf` holds at least `want` bytes.
@@ -496,12 +513,15 @@ impl Message {
 }
 
 /// How many bytes the message starting at `head` occupies, from its first 16.
+/// A big-endian message is measured too, so it can be stepped over.
 fn frame_len(head: &[u8]) -> Result<usize, String> {
-    if head.first() != Some(&LE) {
-        return Err("big-endian message from the bus (unsupported)".into());
-    }
-    let body_len = u32_at(head, 4)? as usize;
-    let fields_len = u32_at(head, 12)? as usize;
+    let read: fn(&[u8], usize) -> Result<u32, String> = match head.first() {
+        Some(&LE) => u32_at,
+        Some(&BE) => u32_be_at,
+        _ => return Err("not a D-Bus message".into()),
+    };
+    let body_len = read(head, 4)? as usize;
+    let fields_len = read(head, 12)? as usize;
     let total = (16 + fields_len).next_multiple_of(8) + body_len;
     if total > 64 * 1024 * 1024 {
         return Err("absurd message length from the bus".into());
@@ -512,6 +532,9 @@ fn frame_len(head: &[u8]) -> Result<usize, String> {
 /// One complete message, understood. Split from the framing above so a
 /// hand-built message can be checked without a socket.
 fn parse_message(bytes: &[u8]) -> Result<Message, String> {
+    if bytes.first() == Some(&BE) {
+        return Err("big-endian message from the bus (unsupported)".into());
+    }
     let total = frame_len(bytes)?;
     if bytes.len() < total {
         return Err("truncated D-Bus message".into());
@@ -1014,6 +1037,14 @@ impl<'a> Reader<'a> {
     /// Step over a value of `sig` without interpreting it. Enough of the type
     /// system to get past anything the portal is likely to include.
     fn skip(&mut self, sig: &str) -> Result<(), String> {
+        self.skip_nested(sig, 0)
+    }
+
+    /// [`Reader::skip`], `depth` variants and structs down.
+    fn skip_nested(&mut self, sig: &str, depth: usize) -> Result<(), String> {
+        if depth > MAX_DEPTH {
+            return Err("D-Bus value nested too deeply".into());
+        }
         let mut chars = sig.chars().peekable();
         while let Some(c) = chars.next() {
             match c {
@@ -1041,7 +1072,7 @@ impl<'a> Reader<'a> {
                 }
                 'v' => {
                     let inner = self.signature()?;
-                    self.skip(&inner)?;
+                    self.skip_nested(&inner, depth + 1)?;
                 }
                 'a' => {
                     let element: String = take_one_type(&mut chars);
@@ -1060,14 +1091,14 @@ impl<'a> Reader<'a> {
                     // The rest of this struct is skipped element by element;
                     // `take_one_type` above is what keeps arrays of them whole,
                     // so reaching here means a bare struct in a variant.
-                    let mut depth = 1;
+                    let mut open = 1;
                     let mut inner = String::new();
                     for c in chars.by_ref() {
                         match c {
-                            '(' | '{' => depth += 1,
+                            '(' | '{' => open += 1,
                             ')' | '}' => {
-                                depth -= 1;
-                                if depth == 0 {
+                                open -= 1;
+                                if open == 0 {
                                     break;
                                 }
                             }
@@ -1075,7 +1106,7 @@ impl<'a> Reader<'a> {
                         }
                         inner.push(c);
                     }
-                    self.skip(&inner)?;
+                    self.skip_nested(&inner, depth + 1)?;
                 }
                 other => return Err(format!("unhandled D-Bus type '{other}'")),
             }
@@ -1120,6 +1151,14 @@ fn u32_at(bytes: &[u8], at: usize) -> Result<u32, String> {
         .get(at..at + 4)
         .and_then(|b| b.try_into().ok())
         .map(u32::from_le_bytes)
+        .ok_or_else(|| "truncated D-Bus message".to_string())
+}
+
+fn u32_be_at(bytes: &[u8], at: usize) -> Result<u32, String> {
+    bytes
+        .get(at..at + 4)
+        .and_then(|b| b.try_into().ok())
+        .map(u32::from_be_bytes)
         .ok_or_else(|| "truncated D-Bus message".to_string())
 }
 
@@ -1566,6 +1605,88 @@ mod tests {
             let _ = (r.string(), r.string());
             let _ = Reader::new(&msg.body).skip("sa{sv}as");
         });
+    }
+
+    /// `k` variants, each holding the next, around one byte.
+    fn nested_variants(k: usize) -> Vec<u8> {
+        let mut out = [1, b'v', 0].repeat(k);
+        out.extend_from_slice(&[1, b'y', 0, 7]);
+        out
+    }
+
+    /// Variants inside variants are followed 64 deep and no further, and a
+    /// message made of nothing else is an error rather than a stack overflow.
+    #[test]
+    fn nesting_is_capped_at_sixty_four() {
+        assert_eq!(Reader::new(&nested_variants(63)).skip("v"), Ok(()));
+        assert_eq!(
+            Reader::new(&nested_variants(64)).skip("v"),
+            Err("D-Bus value nested too deeply".to_string())
+        );
+        assert!(Reader::new(&nested_variants(1_000_000)).skip("v").is_err());
+        // Structs count the same way.
+        let deep = format!("{}y{}", "(".repeat(70), ")".repeat(70));
+        assert!(Reader::new(&[0u8; 8]).skip(&deep).is_err());
+        let shallow = format!("{}y{}", "(".repeat(10), ")".repeat(10));
+        assert_eq!(Reader::new(&[0u8; 8]).skip(&shallow), Ok(()));
+    }
+
+    /// A message that frames but does not parse is stepped over and the next
+    /// one is read; a header that cannot be measured ends the connection.
+    #[test]
+    fn an_unreadable_message_is_skipped_and_the_connection_goes_on() {
+        let (ours, mut theirs) = UnixStream::pair().expect("pair");
+        ours.set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        let mut bus = Bus {
+            sock: ours,
+            serial: 0,
+            buf: Vec::new(),
+        };
+        let mut wire = Vec::new();
+        // Big-endian, with an 8-byte body.
+        wire.extend_from_slice(&[BE, MSG_SIGNAL, 0, 1, 0, 0, 0, 8, 0, 0, 0, 1, 0, 0, 0, 0]);
+        wire.extend_from_slice(&[0xaa; 8]);
+        // A header field nested a hundred variants deep.
+        let mut fields = vec![0x50];
+        fields.extend_from_slice(&nested_variants(100));
+        wire.extend(encode_message(
+            MSG_SIGNAL,
+            NO_REPLY_EXPECTED,
+            2,
+            &fields,
+            &[],
+        ));
+        // A header field of a type the reader does not handle (a unix fd).
+        let fields = [0x51, 1, b'h', 0, 0, 0, 0, 0];
+        wire.extend(encode_message(
+            MSG_SIGNAL,
+            NO_REPLY_EXPECTED,
+            3,
+            &fields,
+            &[],
+        ));
+        // And then one it does.
+        let mut fields = Vec::new();
+        push_field(&mut fields, F_MEMBER, 's', "Ping");
+        wire.extend(encode_message(
+            MSG_SIGNAL,
+            NO_REPLY_EXPECTED,
+            4,
+            &fields,
+            &[],
+        ));
+        // Then sixteen bytes that are not a D-Bus header at all.
+        wire.extend_from_slice(b"XXXXXXXXXXXXXXXX");
+        theirs.write_all(&wire).expect("write");
+
+        let msg = bus.read_message().expect("the readable message");
+        assert_eq!(msg.serial, 4);
+        assert_eq!(msg.member.as_deref(), Some("Ping"));
+        assert_eq!(
+            bus.read_message().err(),
+            Some("not a D-Bus message".to_string())
+        );
     }
 
     /// A key this client does not care about must be stepped over, not choked

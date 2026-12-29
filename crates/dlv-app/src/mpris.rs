@@ -33,7 +33,7 @@
 //! away mid-session — means *no MPRIS* and nothing else. It is an optional
 //! integration in the sense the README's list means: pdfium, `wl-copy`, `gio`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, OnceLock};
 
@@ -97,15 +97,26 @@ pub struct Snapshot {
 impl Snapshot {
     /// The state of a clip the player has open.
     pub fn of(path: &Path, playing: bool, position_us: i64, duration_us: i64, volume: f64) -> Self {
+        // Every session-bus client reads these, so a stream's URL is published
+        // without its userinfo, and the title and track id are made from that
+        // same cleaned URL.
+        let stream = dv_media::is_stream_url(path);
+        let shown = match stream {
+            true => PathBuf::from(dlv_doc::without_userinfo(&path.to_string_lossy()).as_ref()),
+            false => path.to_path_buf(),
+        };
         Snapshot {
             temporal: true,
             playing,
-            title: path
+            title: shown
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default(),
-            url: dbus::file_uri(path),
-            track: track_id(path),
+            url: match stream {
+                true => shown.to_string_lossy().into_owned(),
+                false => dbus::file_uri(path),
+            },
+            track: track_id(&shown),
             length_us: duration_us.max(0),
             position_us: position_us.max(0),
             volume,
@@ -215,7 +226,8 @@ fn serve(
     log::info!("t+{:>6.1}ms  mpris-ready  {name}", crate::since_start_ms());
 
     std::thread::spawn(move || {
-        // A read error is the connection ending, which is the only way out.
+        // A read error is the connection ending, which is the only way out:
+        // `read_message` steps over a whole message it cannot interpret.
         while let Ok(msg) = bus.read_message() {
             if !msg.is_call() {
                 continue;
@@ -292,7 +304,11 @@ fn answer(
         }
         (PROPS, "Get") => {
             let mut r = dbus::Reader::new(&msg.body);
-            let (iface, prop) = (r.string()?, r.string()?);
+            // A body that does not read is the caller's mistake, answered as
+            // one; returning the error would end the service.
+            let (Ok(iface), Ok(prop)) = (r.string(), r.string()) else {
+                return invalid_args(server, msg);
+            };
             match property(&iface, &prop, state) {
                 Some(value) => {
                     let mut body = Vec::new();
@@ -307,7 +323,9 @@ fn answer(
             }
         }
         (PROPS, "GetAll") => {
-            let iface = dbus::Reader::new(&msg.body).string()?;
+            let Ok(iface) = dbus::Reader::new(&msg.body).string() else {
+                return invalid_args(server, msg);
+            };
             // An unknown interface gets an empty dictionary rather than an
             // error, which is what the spec asks for and what clients that
             // probe every interface they know expect.
@@ -363,6 +381,15 @@ fn answer(
             &format!("delightviewer does not implement {member}"),
         ),
     }
+}
+
+/// The answer to a call whose arguments do not read.
+fn invalid_args(server: &mut Server, msg: &Message) -> Result<(), String> {
+    server.error(
+        msg,
+        "org.freedesktop.DBus.Error.InvalidArgs",
+        "the arguments do not read as this method's",
+    )
 }
 
 /// Tell the bus what changed. The comparison is per-property against the
@@ -631,6 +658,70 @@ mod tests {
             panic!("no metadata");
         };
         assert!(!meta.iter().any(|(k, _)| k == "mpris:length"));
+    }
+
+    /// A `Get` or `GetAll` whose body does not read is refused, and the
+    /// service goes on; an error here used to end it for the session.
+    #[test]
+    fn a_call_with_a_body_that_does_not_read_is_refused_not_fatal() {
+        use std::io::Read;
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().expect("pair");
+        theirs
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .expect("timeout");
+        let mut server = Server::new(ours);
+        let (actions, _rx) = mpsc::channel();
+        let waker = Arc::new(OnceLock::new());
+        for member in ["Get", "GetAll"] {
+            let mut call = Message::default();
+            call.path = Some(OBJECT.into());
+            call.interface = Some(PROPS.into());
+            call.member = Some(member.into());
+            call.serial = 9;
+            call.body = vec![0xff, 0xff];
+            assert_eq!(
+                answer(&mut server, &call, &Snapshot::default(), &actions, &waker),
+                Ok(())
+            );
+            let mut buf = [0u8; 512];
+            let n = (&theirs).read(&mut buf).expect("a reply");
+            let reply = String::from_utf8_lossy(&buf[..n]);
+            assert!(reply.contains("InvalidArgs"), "{reply}");
+        }
+    }
+
+    /// A stream's password never reaches the bus: not in the URL, the title
+    /// or the track id. A local file is still a `file://` URI.
+    #[test]
+    fn a_stream_is_published_without_its_credentials() {
+        let secret = Snapshot::of(
+            Path::new("rtsp://admin:hunter2@cam.local:554/live"),
+            true,
+            0,
+            0,
+            1.0,
+        );
+        let clean = Snapshot::of(Path::new("rtsp://cam.local:554/live"), true, 0, 0, 1.0);
+        assert_eq!(secret.url, "rtsp://cam.local:554/live");
+        assert_eq!(secret.title, "live");
+        assert_eq!(secret.track, clean.track);
+        // With no path, the name is the host, not the userinfo.
+        let bare = Snapshot::of(Path::new("rtsp://admin:hunter2@cam.local"), true, 0, 0, 1.0);
+        assert_eq!(bare.url, "rtsp://cam.local");
+        assert_eq!(bare.title, "cam.local");
+        for s in [&secret, &bare] {
+            assert!(
+                ![&s.url, &s.title, &s.track]
+                    .iter()
+                    .any(|f| f.contains("hunter2") || f.contains("admin")),
+                "{} {} {}",
+                s.url,
+                s.title,
+                s.track
+            );
+        }
+        let file = Snapshot::of(Path::new("/tmp/a b.mp4"), true, 0, 0, 1.0);
+        assert_eq!(file.url, "file:///tmp/a%20b.mp4");
     }
 
     #[test]

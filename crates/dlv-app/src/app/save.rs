@@ -14,6 +14,7 @@ use crate::fileops;
 use crate::state::Frame;
 use crate::ui;
 
+use super::leaving::{after_save, AfterSave};
 use super::{export_names, is_export_format, App};
 
 /// What `s` writes a model's view at, as a multiple of the window (§6 M11).
@@ -38,6 +39,8 @@ pub(super) struct PendingSave {
     cleans: bool,
     /// The file an overwrite replaces, and the store entry its old bytes had.
     overwrite: Option<(PathBuf, Option<dlv_doc::store::Fingerprint>)>,
+    /// `s o`: show the file in the file manager once it has landed.
+    reveal: bool,
 }
 
 impl PendingSave {
@@ -51,74 +54,45 @@ impl PendingSave {
     }
 }
 
-/// What a save that has ended means for the session on screen
-/// (`session_after_save`). An overwrite has its own answer ([`Landed`]).
+/// What a save that has landed means for the session on screen
+/// (`session_after_save`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Settled {
-    /// The save landed with the session exactly as it is now: it is saved.
-    Clean,
-    /// The save landed, but the session has moved since it was asked for.
-    /// It stays unsaved.
+    /// The session is the one the save was made from, untouched since: it
+    /// is saved. After an overwrite its edits are in the file now, and it
+    /// starts again from nothing.
+    Saved,
+    /// The session is on the saved file but has moved since the save was
+    /// asked for: it stays unsaved. After an overwrite what it holds now
+    /// goes on top of the file as written — the part that was baked cannot
+    /// be taken back out of an edit in general.
     LaterEdits,
-    /// Not this save's business: it failed or was called off, or the
-    /// session is some other file's, or the save did not stand for it.
+    /// The session is some other file's, or there is none, or the save did
+    /// not stand for it: not this save's business.
     Untouched,
 }
 
-/// [`Settled`] for a session (`path`, `doc`) when a save ends that was made
-/// from `submitted` (`None` when it does not stand for a session). Only a
-/// save that `landed` changes anything, and only on the file it was made
-/// from: a failed save never touches a session, its own or another file's.
+/// [`Settled`] for a session (`path`, `doc`) when a save lands that was made
+/// from `submitted` (`None` when it does not stand for a session).
+/// `overwrote` is the file an overwrite replaced: a session on that file is
+/// the save's business even when the save was not made from it.
 fn session_after_save(
     session: Option<(&Path, &dlv_doc::edit::EditDoc)>,
     submitted: Option<(&Path, &dlv_doc::edit::EditDoc)>,
-    landed: bool,
+    overwrote: Option<&Path>,
 ) -> Settled {
-    match (session, submitted) {
-        (Some((path, doc)), Some((from, saved))) if landed && path == from => {
-            if doc == saved {
-                Settled::Clean
-            } else {
-                Settled::LaterEdits
-            }
-        }
-        _ => Settled::Untouched,
-    }
-}
-
-/// What an overwrite that has landed means for the session on screen
-/// (`overwrite_landed`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Landed {
-    /// The session is the one the file was written from, untouched since:
-    /// its edits are in the file now, and it starts again from nothing.
-    Reset,
-    /// The session is on the file, but has moved since the save was asked
-    /// for. What it holds now goes on top of the file as written — the part
-    /// that was baked cannot be taken back out of an edit in general — and it
-    /// is unsaved again.
-    Kept,
-    /// The session is some other file's, or there is none: it is not this
-    /// save's business.
-    Elsewhere,
-}
-
-/// [`Landed`] for a session (`path`, `doc`) when an overwrite of `dest`
-/// lands that was made from `submitted`.
-fn overwrite_landed(
-    session: Option<(&Path, &dlv_doc::edit::EditDoc)>,
-    dest: &Path,
-    submitted: Option<&dlv_doc::edit::EditDoc>,
-) -> Landed {
-    match session {
-        Some((path, doc)) if path == dest => {
-            if submitted == Some(doc) {
-                Landed::Reset
-            } else {
-                Landed::Kept
-            }
-        }
-        _ => Landed::Elsewhere,
+    let Some((path, doc)) = session else {
+        return Settled::Untouched;
+    };
+    let Some(target) = overwrote.or(submitted.map(|(from, _)| from)) else {
+        return Settled::Untouched;
+    };
+    if path != target {
+        Settled::Untouched
+    } else if submitted == Some((path, doc)) {
+        Settled::Saved
+    } else {
+        Settled::LaterEdits
     }
 }
 
@@ -1537,13 +1511,28 @@ impl App {
             session,
             cleans,
             overwrite,
+            reveal: false,
         });
-        // `s s` answering the unsaved-edits question: the navigation it held
-        // goes once this save lands.
-        if cleans && self.hold_asked_navigation() {
+        // `s s` answering the unsaved-edits question: what it asked about
+        // waits for this save.
+        if cleans && self.hold_asked() {
             return;
         }
+        // A save that does not stand for the session answers nothing, and
+        // its notice takes the question's place: the question goes with it.
+        self.nav_confirm = None;
         self.saving_toast(toast);
+    }
+
+    /// `s o`: save a new version, and show it in the file manager once it
+    /// has landed. The request rides on the save's own record, so another
+    /// save landing first does not answer it.
+    pub(super) fn save_and_reveal(&mut self) {
+        let before = self.pending_saves.len();
+        self.save_edits(Dest::Versioned, None);
+        for pending in self.pending_saves.iter_mut().skip(before) {
+            pending.reveal = true;
+        }
     }
 
     /// Is a save of the session on screen still running? A navigation then
@@ -1557,6 +1546,19 @@ impl App {
                 .pending_saves
                 .iter()
                 .any(|p| p.cleans && p.doc_for(&state.path).is_some())
+    }
+
+    /// Is a cleaning save running that holds the session exactly as it is
+    /// now? Leaving then loses nothing once it lands.
+    pub(super) fn saving_as_is(&self) -> bool {
+        let Some(state) = &self.edit else {
+            return false;
+        };
+        self.saver.as_ref().is_some_and(Saver::is_busy)
+            && self
+                .pending_saves
+                .iter()
+                .any(|p| p.cleans && p.doc_for(&state.path) == Some(&state.doc))
     }
 
     /// The save worker, built on the first save of the session.
@@ -1616,7 +1618,7 @@ impl App {
     /// edit and applying it twice would double it. Only the edits of the
     /// session that was saved, though, and only as they were saved: a session
     /// on another file, or one that has moved on since, is left alone
-    /// ([`overwrite_landed`]).
+    /// ([`session_after_save`]).
     pub(super) fn finish_save(&mut self, seq: u64, done: crate::export::Done) {
         self.settle_save(seq, &done);
         if !matches!(done, crate::export::Done::Progress { .. }) {
@@ -1636,13 +1638,7 @@ impl App {
             // notice carries the button that does it — and says which key does
             // the same thing, because a minutes-long encode is exactly the
             // moment nobody wants to go looking for the mouse.
-            let then = if self.quit_after_save {
-                "closes when it's done"
-            } else if self.held_leave.is_some() {
-                "moves on when it's done · press again to go now"
-            } else {
-                "Esc to cancel"
-            };
+            let then = self.waiting_tail().unwrap_or("Esc to cancel");
             self.toasts.notify_sticky_with(
                 format!("{} · {then}", done.message()),
                 false,
@@ -1650,55 +1646,117 @@ impl App {
             );
             return;
         }
-        self.toasts.notify(done.message(), done.is_error());
         // However it ended, the job is over, and so is its record.
         let pending = self
             .pending_saves
             .iter()
             .position(|p| p.seq == seq)
             .map(|i| self.pending_saves.remove(i));
-        // Was this the save a held navigation is waiting on: one that stands
-        // for the session on screen?
-        let held_on = self.held_leave.is_some()
-            && pending.as_ref().is_some_and(|p| {
-                p.cleans
-                    && self
-                        .edit
-                        .as_ref()
-                        .is_some_and(|s| p.doc_for(&s.path).is_some())
-            });
         // A print wrote nothing the app has to know about: no file to index,
         // no edits it has made permanent, no session it has cleaned. The toast
-        // is the whole of it — and the same goes for one that failed or was
-        // called off, which must not disarm a pending `s o` or mark the
-        // session unsaved on the way out.
+        // is the whole of it.
         if matches!(
             done,
             crate::export::Done::Printed { .. }
                 | crate::export::Done::PrintFailed(_)
                 | crate::export::Done::PrintCanceled { .. }
         ) {
+            self.toasts.notify(done.message(), done.is_error());
             return;
         }
-        let crate::export::Done::Ok {
+        // What this end means for a departure held on the session's saves,
+        // and for the unsaved-edits question ([`after_save`]).
+        let session = self.edit.as_ref().map(|s| s.path.clone());
+        let cleans_session = |p: &PendingSave| {
+            p.cleans
+                && session
+                    .as_ref()
+                    .is_some_and(|path| p.doc_for(path).is_some())
+        };
+        let cleans = pending.as_ref().is_some_and(cleans_session);
+        let left = self.pending_saves.iter().any(cleans_session);
+        let landed = matches!(done, crate::export::Done::Ok { .. });
+        let mut leaving = None;
+        match after_save(landed, cleans, left) {
+            AfterSave::Keep => {}
+            AfterSave::Go => leaving = self.held_leave.take(),
+            AfterSave::Drop => {
+                self.held_leave = None;
+                self.nav_confirm = None;
+            }
+        }
+        // Canceled or failed: nothing was written, so there is no file to
+        // re-read and no session to reconcile. The session was never marked
+        // saved for it, so it is as dirty as it was, and its `s o` goes with
+        // its record.
+        let mut later_edits = false;
+        if let crate::export::Done::Ok {
             dest,
             dests,
             overwrite,
             ..
         } = done
-        else {
-            // Canceled or failed: nothing was written, so there is no file to
-            // re-read and no session to reconcile. The session was never
-            // marked saved for it, so it is as dirty as it was. A save that
-            // did not happen has nothing to show anybody, and the request
-            // must not sit armed for the next one. A navigation waiting on
-            // it stays where it is, with the edits.
-            self.reveal_saved = false;
-            if held_on {
-                self.held_leave = None;
+        {
+            later_edits = self.land_save(pending.as_ref(), dest, dests, *overwrite);
+        }
+        self.toast_save_end(done, later_edits);
+        // A departure held for the session's saves goes now that the last of
+        // them has landed — into a view that would take the key that asked
+        // for it. With a card up, a field being typed in or a drag under
+        // way, it is dropped instead. It goes through the leave guard again,
+        // which asks about anything edited since.
+        if let Some(leaving) = leaving {
+            if self.takes_departure() {
+                self.proceed(leaving);
             }
-            return;
-        };
+        }
+    }
+
+    /// What is waiting on the running saves, as the end of a notice: the
+    /// window, or a departure. `None` when nothing is.
+    fn waiting_tail(&self) -> Option<&'static str> {
+        if self.quit_after_save {
+            Some("closes when it's done")
+        } else if self.held_leave.is_some() {
+            Some("moves on when it's done · press again to go now")
+        } else {
+            None
+        }
+    }
+
+    /// The notice for a save that has ended. While something still waits on
+    /// other saves, its notice stays: a landing is not news then, and a
+    /// failure says so with the wait still in it.
+    fn toast_save_end(&mut self, done: &crate::export::Done, later_edits: bool) {
+        // This notice takes the place of an unsaved-edits question, and a
+        // question nobody can see must not still be arming keys.
+        self.nav_confirm = None;
+        let busy = self.saver.as_ref().is_some_and(Saver::is_busy);
+        let waiting = self.held_leave.is_some() || (self.quit_after_save && busy);
+        match self.waiting_tail().filter(|_| waiting) {
+            Some(tail) if done.is_error() => self.toasts.notify_sticky_with(
+                format!("{} · {tail}", done.message()),
+                true,
+                &[("Cancel", ui::toast::ToastAction::Cancel, true)],
+            ),
+            Some(_) => self.hold_toast(),
+            None if later_edits => self
+                .toasts
+                .notify("Saved; later edits are still unsaved".to_string(), false),
+            None => self.toasts.notify(done.message(), done.is_error()),
+        }
+    }
+
+    /// A save that has landed at `dest`: index what it wrote, answer its
+    /// `s o`, and reconcile the session on screen with it. `true` when the
+    /// session was edited after the save was asked for and is still unsaved.
+    fn land_save(
+        &mut self,
+        pending: Option<&PendingSave>,
+        dest: &Path,
+        dests: &[PathBuf],
+        overwrite: bool,
+    ) -> bool {
         // A file that was written next to the one on screen is now one of its
         // siblings, and `←`/`→` have to know that: the folder was indexed when
         // it was opened, and the save is the one change to it the viewer made
@@ -1708,11 +1766,11 @@ impl App {
         self.index_saved(dests);
         // `s o`: the file exists now, which is the first moment it could be
         // pointed at.
-        if std::mem::take(&mut self.reveal_saved) {
-            self.reveal_file(dest.clone());
+        if pending.is_some_and(|p| p.reveal) {
+            self.reveal_file(dest.to_path_buf());
         }
-        if *overwrite {
-            let dest = dest.clone();
+        let dest = dest.to_path_buf();
+        if overwrite {
             self.library.forget(&dest);
             self.forget_meta(&dest);
             // The graded texture was made from the old pixels — when they are
@@ -1720,29 +1778,35 @@ impl App {
             if dest == self.path() {
                 self.close_grade();
             }
-            let submitted = pending.as_ref().and_then(|p| p.doc_for(&dest));
-            let session = self.edit.as_ref().map(|s| (s.path.as_path(), &s.doc));
-            match overwrite_landed(session, &dest, submitted) {
-                Landed::Reset => {
-                    if let Some(state) = &mut self.edit {
+        }
+        // An overwrite is the business of a session on its file whatever it
+        // was made from; any other save only of the session it stands for.
+        let submitted = pending
+            .filter(|p| p.cleans || overwrite)
+            .and_then(|p| p.session.as_ref())
+            .map(|(path, doc)| (path.as_path(), doc));
+        let session = self.edit.as_ref().map(|s| (s.path.as_path(), &s.doc));
+        let mut later_edits = false;
+        match session_after_save(session, submitted, overwrite.then_some(dest.as_path())) {
+            Settled::Saved => {
+                if let Some(state) = &mut self.edit {
+                    if overwrite {
                         state.doc = Default::default();
                         state.history.clear();
-                        state.saved = true;
                     }
+                    state.saved = true;
                 }
-                Landed::Kept => {
-                    if let Some(state) = &mut self.edit {
-                        state.saved = false;
-                        if !state.doc.is_clean() {
-                            self.toasts
-                                .notify("Saved; later edits are still unsaved".to_string(), false);
-                        }
-                    }
-                }
-                Landed::Elsewhere => {}
             }
+            Settled::LaterEdits => {
+                if let Some(state) = &mut self.edit {
+                    state.saved = false;
+                    later_edits = !state.doc.is_clean();
+                }
+            }
+            Settled::Untouched => {}
+        }
+        if overwrite {
             let was = pending
-                .as_ref()
                 .and_then(|p| p.overwrite.as_ref())
                 .filter(|(to, _)| *to == dest)
                 .and_then(|(_, fingerprint)| *fingerprint);
@@ -1774,43 +1838,8 @@ impl App {
                 self.image = None;
                 self.swapped_at = None;
             }
-        } else {
-            let submitted = pending
-                .as_ref()
-                .filter(|p| p.cleans)
-                .and_then(|p| p.session.as_ref())
-                .map(|(path, doc)| (path.as_path(), doc));
-            let session = self.edit.as_ref().map(|s| (s.path.as_path(), &s.doc));
-            match session_after_save(session, submitted, true) {
-                Settled::Clean => {
-                    if let Some(state) = &mut self.edit {
-                        state.saved = true;
-                    }
-                }
-                Settled::LaterEdits => {
-                    if let Some(state) = &mut self.edit {
-                        state.saved = false;
-                        if !state.doc.is_clean() {
-                            self.toasts
-                                .notify("Saved; later edits are still unsaved".to_string(), false);
-                        }
-                    }
-                }
-                Settled::Untouched => {}
-            }
         }
-        // The pending navigation the save was standing in for.
-        if let Some((leaving, _)) = self.nav_confirm.take() {
-            self.proceed(leaving);
-        }
-        // A navigation held for this save goes now, once nothing else of the
-        // session is still being written. It goes through the leave guard
-        // again, which asks about anything edited since.
-        if held_on && !self.saving_session() {
-            if let Some(leaving) = self.held_leave.take() {
-                self.proceed(leaving);
-            }
-        }
+        later_edits
     }
 
     /// Fold files the viewer has just written into the folder's index, so that
@@ -2136,101 +2165,126 @@ mod tests {
         );
     }
 
-    /// An overwrite that lands resets only the session it was written from,
-    /// and only as it was written: a session on another file — the one the
-    /// viewer moved on to while the save ran — is not touched, and one that
-    /// has been edited since keeps those edits.
+    /// A landed overwrite resets the session it was written from, untouched
+    /// since — its edits are in the file now — and only that one: a session
+    /// on another file is not touched, and one edited since keeps its edits.
     #[test]
     fn a_landed_overwrite_resets_only_the_session_it_saved() {
         let a = Path::new("/pics/a.jpg");
         let b = Path::new("/pics/b.jpg");
         let mut saved = dlv_doc::edit::EditDoc::default();
         saved.grade.exposure = 1.0;
-        // The session that was saved, untouched since: its edits are in the
-        // file now.
+        let over = |session, submitted| session_after_save(session, submitted, Some(a));
+        assert_eq!(over(Some((a, &saved)), Some((a, &saved))), Settled::Saved);
+        // The viewer moved on to b: not a's save's business, whatever b holds.
         assert_eq!(
-            overwrite_landed(Some((a, &saved)), a, Some(&saved)),
-            Landed::Reset
-        );
-        // The viewer moved on to b: b's session is not a's save's business,
-        // whatever it holds.
-        assert_eq!(
-            overwrite_landed(Some((b, &saved)), a, Some(&saved)),
-            Landed::Elsewhere
+            over(Some((b, &saved)), Some((a, &saved))),
+            Settled::Untouched
         );
         let other = dlv_doc::edit::EditDoc::default();
         assert_eq!(
-            overwrite_landed(Some((b, &other)), a, Some(&saved)),
-            Landed::Elsewhere
+            over(Some((b, &other)), Some((a, &saved))),
+            Settled::Untouched
         );
-        assert_eq!(overwrite_landed(None, a, Some(&saved)), Landed::Elsewhere);
+        assert_eq!(over(None, Some((a, &saved))), Settled::Untouched);
         // Edited after the save was asked for: kept.
         let mut later = saved.clone();
         later.grade.contrast = 1.3;
         assert_eq!(
-            overwrite_landed(Some((a, &later)), a, Some(&saved)),
-            Landed::Kept
+            over(Some((a, &later)), Some((a, &saved))),
+            Settled::LaterEdits
         );
-        // Back on a after the save, in a session that only looks the same
-        // because nothing was restored into it: still a's, and not what was
-        // saved, so not wiped either.
+        // Back on a in a session that only looks the same because nothing
+        // was restored into it: still a's, and not what was saved.
         assert_eq!(
-            overwrite_landed(Some((a, &other)), a, Some(&saved)),
-            Landed::Kept
+            over(Some((a, &other)), Some((a, &saved))),
+            Settled::LaterEdits
         );
         // A save made with no session on the file proves nothing about one.
-        assert_eq!(overwrite_landed(Some((a, &saved)), a, None), Landed::Kept);
+        assert_eq!(over(Some((a, &saved)), None), Settled::LaterEdits);
     }
 
-    /// A save cleans the session only when it has landed, only on the file
-    /// it was made from, and only as it was made: a failed or canceled save
-    /// touches no session, its own or another file's, and one edited since
-    /// the save was asked for stays unsaved.
+    /// A landed save cleans the session only on the file it was made from,
+    /// and only as it was made: one edited since stays unsaved.
     #[test]
-    fn a_save_cleans_only_the_session_it_saved_once_it_lands() {
+    fn a_save_cleans_only_the_session_it_saved() {
         let a = Path::new("/pics/a.jpg");
         let b = Path::new("/pics/b.jpg");
         let mut saved = dlv_doc::edit::EditDoc::default();
         saved.grade.exposure = 1.0;
-        let mut other = dlv_doc::edit::EditDoc::default();
-        other.grade.contrast = 1.2;
-
-        // Failed or canceled: nothing changes, on another file or its own.
-        assert_eq!(
-            session_after_save(Some((b, &other)), Some((a, &saved)), false),
-            Settled::Untouched
-        );
-        assert_eq!(
-            session_after_save(Some((a, &saved)), Some((a, &saved)), false),
-            Settled::Untouched
-        );
-        // Landed, untouched since: saved.
-        assert_eq!(
-            session_after_save(Some((a, &saved)), Some((a, &saved)), true),
-            Settled::Clean
-        );
-        // Landed, edited since: still unsaved.
+        let landed = |session, submitted| session_after_save(session, submitted, None);
+        assert_eq!(landed(Some((a, &saved)), Some((a, &saved))), Settled::Saved);
         let mut later = saved.clone();
         later.grade.contrast = 1.3;
         assert_eq!(
-            session_after_save(Some((a, &later)), Some((a, &saved)), true),
+            landed(Some((a, &later)), Some((a, &saved))),
             Settled::LaterEdits
         );
-        // Landed while another file is on screen, or with no session, or
-        // from an export that does not stand for the session: not its
-        // business.
+        // Another file on screen, no session, or an export that does not
+        // stand for the session: not its business.
         assert_eq!(
-            session_after_save(Some((b, &saved)), Some((a, &saved)), true),
+            landed(Some((b, &saved)), Some((a, &saved))),
             Settled::Untouched
         );
+        assert_eq!(landed(None, Some((a, &saved))), Settled::Untouched);
+        assert_eq!(landed(Some((a, &saved)), None), Settled::Untouched);
+    }
+
+    /// Two cleaning saves of the session in flight: a frame export landing
+    /// moves nothing, the first landing keeps the held departure and its
+    /// notice, and the second lets it go. A cleaning save that fails drops
+    /// the hold and disarms the question.
+    #[test]
+    fn a_held_departure_settles_with_the_sessions_saves() {
+        use super::super::leaving::{Leaving, HELD};
+        use crate::export::Done;
+        let launch = crate::app::LaunchOptions {
+            edit: false,
+            info: false,
+            autoplay: false,
+            screenshot: None,
+        };
+        let mut app = App::new(None, crate::state::Library::start(None), launch);
+        let path = Path::new("/pics/a.jpg");
+        let mut state = crate::edit::EditState::new(path, crate::edit::Media::Still);
+        state.doc.grade.exposure = 0.5;
+        let doc = state.doc.clone();
+        app.edit = Some(state);
+        let pending = |seq, cleans| PendingSave {
+            seq,
+            session: Some((path.to_path_buf(), doc.clone())),
+            cleans,
+            overwrite: None,
+            reveal: false,
+        };
+        let ok = || Done::Ok {
+            dest: PathBuf::from("/pics/a-v1.avif"),
+            dests: Vec::new(),
+            bytes: 1,
+            millis: 1,
+            overwrite: false,
+            snap_us: None,
+        };
+        app.pending_saves = vec![pending(1, true), pending(2, true), pending(3, false)];
+        app.held_leave = Some(Leaving::Go(1));
+        app.settle_save(3, &ok());
+        assert_eq!(app.held_leave, Some(Leaving::Go(1)), "a frame export");
+        app.settle_save(1, &ok());
         assert_eq!(
-            session_after_save(None, Some((a, &saved)), true),
-            Settled::Untouched
+            app.held_leave,
+            Some(Leaving::Go(1)),
+            "one save still running"
         );
-        assert_eq!(
-            session_after_save(Some((a, &saved)), None, true),
-            Settled::Untouched
-        );
+        assert!(app.toasts.clear_sticky_if(HELD), "its notice is still up");
+        app.settle_save(2, &ok());
+        assert_eq!(app.held_leave, None, "the last one landed: it went");
+
+        app.pending_saves = vec![pending(4, true)];
+        app.held_leave = Some(Leaving::Go(1));
+        app.nav_confirm = Some((Leaving::Go(1), Instant::now()));
+        app.settle_save(4, &Done::Failed("disk full".into()));
+        assert_eq!(app.held_leave, None, "dropped");
+        assert!(app.nav_confirm.is_none(), "and the question disarmed");
     }
 
     /// A stdin screenshot's default saves are redirected to the screenshots
