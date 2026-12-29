@@ -25,6 +25,7 @@ use std::sync::Once;
 use thiserror::Error;
 
 pub mod cache;
+pub mod color;
 pub mod cover;
 pub mod decode;
 pub mod keyframe;
@@ -38,6 +39,7 @@ pub mod transcribe;
 pub mod waveform;
 
 pub use cache::CacheDir;
+pub use color::read_as_tagged;
 pub use cover::{cover_art, CoverArt};
 pub use decode::{
     AudioChunk, AudioDecoder, ColorMatrix, DecodePath, HwDevice, Nv12Frame, Transfer,

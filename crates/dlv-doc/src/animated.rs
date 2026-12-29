@@ -175,18 +175,18 @@ fn decode_with_ffmpeg(path: &Path) -> Result<Animation> {
                 None => {
                     *width = w;
                     *height = h;
-                    *scaler = Some(
-                        Scaler::get(
-                            decoded.format(),
-                            w,
-                            h,
-                            ffmpeg::format::Pixel::RGBA,
-                            w,
-                            h,
-                            ScaleFlags::BILINEAR,
-                        )
-                        .map_err(media)?,
-                    );
+                    let mut made = Scaler::get(
+                        decoded.format(),
+                        w,
+                        h,
+                        ffmpeg::format::Pixel::RGBA,
+                        w,
+                        h,
+                        ScaleFlags::BILINEAR,
+                    )
+                    .map_err(media)?;
+                    dv_media::read_as_tagged(&mut made, &decoded);
+                    *scaler = Some(made);
                     scaler.as_mut().ok_or_else(|| decode("scaler"))?
                 }
             };

@@ -537,6 +537,7 @@ fn decode_with_ffmpeg(path: &Path, largest: bool) -> Result<(u32, u32, Vec<u8>, 
         ScaleFlags::BILINEAR,
     )
     .map_err(|e| DocError::Decode(e.to_string()))?;
+    dv_media::read_as_tagged(&mut scaler, &decoded);
     let mut rgba = VideoFrame::empty();
     scaler
         .run(&decoded, &mut rgba)
@@ -1787,7 +1788,8 @@ pub(crate) mod tests {
     }
 
     /// The ffmpeg path: a profile attached to the frame, and P3 named by the
-    /// primaries and transfer alone. Both lossless, flat (200, 60, 40).
+    /// primaries and transfer alone. Both flat (200, 60, 40), in full-range
+    /// YUV: ffmpeg 8 misreads a lossless RGB AV1 picture.
     #[test]
     fn an_ffmpeg_still_is_converted_by_its_profile_or_its_primaries() {
         for name in ["zr-p3-icc.avif", "zr-p3-nclx.avif"] {
