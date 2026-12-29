@@ -30,7 +30,7 @@ mod ui;
 mod video;
 mod videoexport;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Instant;
 
@@ -184,6 +184,10 @@ delightviewer — view any media file
 
 usage:
   delightviewer <file>
+  delightviewer <folder>   open its first file; the arrows walk the folder
+  delightviewer <file|folder>...
+                           open the first; the arrows walk just these, in
+                           this order, each folder's files in its place
   delightviewer rtsp://…   watch a live stream (a camera): plays on open,
                            view-only — no seeking, no edit, and it reconnects
                            by itself when the stream drops
@@ -258,7 +262,7 @@ fn main() {
     let _ = START.set(Instant::now());
 
     // Argv by hand (§4.1): a clap parse is measurable next to a 250 ms budget,
-    // and there is at most one argument plus a few boolean flags.
+    // and there are only paths plus a few boolean flags.
     let (source, launch) = match parse_args(std::env::args_os().skip(1)) {
         Ok(Args::Run(source, launch)) => (source, launch),
         Ok(Args::Batch(request)) => std::process::exit(batch(&request)),
@@ -266,7 +270,7 @@ fn main() {
         Err(code) => std::process::exit(code),
     };
     init_log("info");
-    let (path, screenshot) = match source {
+    let (path, named, screenshot) = match source {
         // A kept screenshot opened again is the screenshot session it was.
         Source::Open(p) => {
             let dest = dlv_doc::kept::root()
@@ -274,14 +278,16 @@ fn main() {
                 .and(p.file_name())
                 .map(|name| screenshots_dir().join(name));
             let screenshot = dest.map(|dest| (p.clone(), dest));
-            (Some(p), screenshot)
+            (Some(p), None, screenshot)
         }
+        // The first named file is what opens; the rest are where the arrows go.
+        Source::List(files) => (files.first().cloned(), Some(files), None),
         // A bare `delightviewer` opens a window with nothing in it rather than
         // printing usage and leaving. Usage is what `--help` is for; a viewer
         // that can open a file from inside itself has somewhere to put you.
-        Source::Blank => (None, None),
+        Source::Blank => (None, None, None),
         Source::Stdin => match stdin_screenshot() {
-            Ok(s) => (Some(s.kept.clone()), Some((s.kept, s.dest))),
+            Ok(s) => (Some(s.kept.clone()), None, Some((s.kept, s.dest))),
             Err(e) => {
                 eprintln!("error: {e}");
                 std::process::exit(1);
@@ -302,7 +308,7 @@ fn main() {
 
     // Workers first, window second — the decode is already running while wgpu
     // negotiates an adapter (§4.1).
-    let library = state::Library::start(path.as_deref());
+    let library = state::Library::start(path.as_deref(), named);
 
     let event_loop = match EventLoop::<Wake>::with_user_event().build() {
         Ok(e) => e,
@@ -341,7 +347,11 @@ struct Launch {
 /// Where the picture comes from.
 #[derive(Debug, PartialEq, Eq)]
 enum Source {
+    /// One file, or a folder's first file.
     Open(PathBuf),
+    /// Several paths, each folder expanded in its place: the files the arrows
+    /// walk, in this order, with no path twice. Never empty.
+    List(Vec<PathBuf>),
     /// `-`: image bytes on stdin — the screenshot pipe.
     Stdin,
     /// No file named: a window with nothing in it.
@@ -385,8 +395,7 @@ where
             }
         };
     }
-    let mut file: Option<PathBuf> = None;
-    let mut stdin = false;
+    let mut paths: Vec<PathBuf> = Vec::new();
     let mut launch = Launch::default();
     for arg in args {
         match arg.to_str() {
@@ -401,7 +410,6 @@ where
             Some("--edit") => launch.edit = true,
             Some("--info") => launch.info = true,
             Some("--autoplay") => launch.autoplay = true,
-            Some("-") if file.is_none() && !stdin => stdin = true,
             Some(s) if dlv_doc::batch::is_mode(s) => {
                 eprintln!("error: {s} must be the first argument\n\n{HELP}");
                 return Err(2);
@@ -410,36 +418,82 @@ where
                 eprintln!("error: unknown option {s}\n\n{HELP}");
                 return Err(2);
             }
-            _ if file.is_none() && !stdin => file = Some(PathBuf::from(arg)),
-            _ => {
-                eprintln!("error: delightviewer opens one file at a time\n\n{HELP}");
-                return Err(2);
-            }
+            _ => paths.push(PathBuf::from(arg)),
         }
     }
-    if stdin {
-        return Ok(Args::Run(Source::Stdin, launch));
-    }
-    match file {
+    Ok(Args::Run(source(paths)?, launch))
+}
+
+/// What the paths on the command line open. Prints its own error and returns
+/// the exit code on a mistake.
+fn source(paths: Vec<PathBuf>) -> Result<Source, i32> {
+    let stdin = |p: &PathBuf| p.as_os_str() == "-";
+    match paths.as_slice() {
+        [] => return Ok(Source::Blank),
+        [one] if stdin(one) => return Ok(Source::Stdin),
         // A stream URL is opened as it was typed: it has no canonical form and
         // nothing on disk to exist. `dv_media::is_stream_url` is the same
         // predicate every downstream file assumption steps aside on.
-        Some(p) if dv_media::is_stream_url(&p) => Ok(Args::Run(Source::Open(p), launch)),
-        // Canonicalized once, here, so that every later comparison — decode
-        // results against the displayed file, the sibling list against its
-        // members — is comparing the same spelling of the same path.
-        Some(p) if p.exists() => Ok(Args::Run(
-            Source::Open(p.canonicalize().unwrap_or(p)),
-            launch,
-        )),
-        // A **named** file that is not there is still an error: the caller
-        // said which file they wanted and it is not the blank state they get.
-        Some(p) => {
-            eprintln!("error: {} does not exist", p.display());
-            Err(1)
-        }
-        None => Ok(Args::Run(Source::Blank, launch)),
+        [one] if dv_media::is_stream_url(one) => return Ok(Source::Open(one.clone())),
+        _ => {}
     }
+    // Stdin and a stream are each a session of their own, with nothing to
+    // walk to. The URL is not printed: it can carry a password.
+    if paths.iter().any(stdin) {
+        eprintln!("error: - (stdin) opens on its own, not with other files\n\n{HELP}");
+        return Err(2);
+    }
+    if paths.iter().any(|p| dv_media::is_stream_url(p)) {
+        eprintln!("error: a stream opens on its own, not with other files\n\n{HELP}");
+        return Err(2);
+    }
+    // A **named** file that is not there is still an error: the caller said
+    // which file they wanted and it is not the blank state they get.
+    if let Some(missing) = paths.iter().find(|p| !p.exists()) {
+        eprintln!("error: {} does not exist", missing.display());
+        return Err(1);
+    }
+    let no_files = |folder: &Path| -> Result<Source, i32> {
+        eprintln!("error: no files to open in {}", folder.display());
+        Err(1)
+    };
+    // Canonicalized once, here, so that every later comparison — decode
+    // results against the displayed file, the sibling list against its
+    // members — is comparing the same spelling of the same path.
+    let canonical = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    if let [one] = paths.as_slice() {
+        let path = canonical(one);
+        if !path.is_dir() {
+            return Ok(Source::Open(path));
+        }
+        // A folder opens on its first file, exactly as if that file had been
+        // named: the folder's own listing is what the arrows walk.
+        return match dlv_doc::siblings::list(&path).into_iter().next() {
+            Some(first) => Ok(Source::Open(first)),
+            None => no_files(one),
+        };
+    }
+    // Several paths are the listing itself. A named file stays whatever its
+    // extension; a folder adds its openable files, not its subfolders.
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for path in &paths {
+        let path = canonical(path);
+        let members = match path.is_dir() {
+            true => dlv_doc::siblings::list(&path),
+            false => vec![path],
+        };
+        for member in members {
+            if seen.insert(member.clone()) {
+                files.push(member);
+            }
+        }
+    }
+    if files.is_empty() {
+        // Every path was a folder, and every folder had nothing to open.
+        return paths.first().map_or(Err(1), |folder| no_files(folder));
+    }
+    Ok(Source::List(files))
 }
 
 /// A batch run, start to finish: the exit status it ends with.
@@ -703,12 +757,163 @@ mod tests {
 
         let missing = dir.path().join("gone.png");
         assert_eq!(parse(&[missing.to_str().unwrap()]), Err(1));
-        assert_eq!(parse(&[name, name]), Err(2), "one file at a time");
         assert_eq!(parse(&["-", name]), Err(2));
         assert_eq!(parse(&["--frobnicate", name]), Err(2));
         // A batch mode anywhere but first is a mistake, not a file.
         assert_eq!(parse(&[name, "--export"]), Err(2));
         assert_eq!(parse(&["--edit", "--has-edits", name]), Err(2));
+    }
+
+    /// A folder of `names`, each file holding one byte.
+    fn folder(names: &[&str]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        for name in names {
+            std::fs::write(dir.path().join(name), b"x").unwrap();
+        }
+        dir
+    }
+
+    fn run(source: Source) -> Result<Args, i32> {
+        Ok(Args::Run(source, Launch::default()))
+    }
+
+    /// Several files are the listing, in the order given, and a file named
+    /// with an extension the folder scan would skip is kept.
+    #[test]
+    fn several_files_are_walked_in_the_order_given() {
+        let tmp = folder(&["a.jpg", "b.png", "c.pdf", "notes.txt"]);
+        let dir = tmp.path().canonicalize().unwrap();
+        let arg = |name: &str| dir.join(name).to_str().unwrap().to_string();
+        let (c, a, notes) = (arg("c.pdf"), arg("a.jpg"), arg("notes.txt"));
+        assert_eq!(
+            parse(&[&c, &a, &notes]),
+            run(Source::List(vec![
+                dir.join("c.pdf"),
+                dir.join("a.jpg"),
+                dir.join("notes.txt"),
+            ]))
+        );
+        // A path given twice is there once, where it came first, however it
+        // was spelled.
+        let again = tmp.path().join("sub/../c.pdf");
+        std::fs::create_dir(tmp.path().join("sub")).unwrap();
+        assert_eq!(
+            parse(&[&c, &a, again.to_str().unwrap(), &a]),
+            run(Source::List(vec![dir.join("c.pdf"), dir.join("a.jpg")]))
+        );
+        // The same file twice is still a listing, of one.
+        assert_eq!(parse(&[&a, &a]), run(Source::List(vec![dir.join("a.jpg")])));
+    }
+
+    /// One folder opens its first openable file, in the folder's sort, as
+    /// if that file had been named. Subfolders and dotfiles are not files to
+    /// open, and a folder with nothing to open is the missing file's error.
+    #[test]
+    fn a_folder_opens_its_first_file() {
+        let tmp = folder(&["b.png", "A.jpg", ".hidden.png", "notes.txt"]);
+        std::fs::create_dir(tmp.path().join("0-sub")).unwrap();
+        std::fs::write(tmp.path().join("0-sub/0.png"), b"x").unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        assert_eq!(
+            parse(&[tmp.path().to_str().unwrap()]),
+            run(Source::Open(dir.join("A.jpg")))
+        );
+
+        let empty = folder(&["notes.txt"]);
+        assert_eq!(parse(&[empty.path().to_str().unwrap()]), Err(1));
+    }
+
+    /// In a list, each folder becomes its files in its place, and a file the
+    /// folder also holds stays where it first came.
+    #[test]
+    fn a_folder_in_a_list_expands_in_place() {
+        let tmp = folder(&["z.png", "b.png", "a.png"]);
+        let dir = tmp.path().canonicalize().unwrap();
+        let other = folder(&["solo.jpg"]);
+        let solo = other.path().canonicalize().unwrap().join("solo.jpg");
+        let b = dir.join("b.png");
+        assert_eq!(
+            parse(&[
+                b.to_str().unwrap(),
+                tmp.path().to_str().unwrap(),
+                solo.to_str().unwrap()
+            ]),
+            run(Source::List(vec![
+                b.clone(),
+                dir.join("a.png"),
+                dir.join("z.png"),
+                solo.clone(),
+            ]))
+        );
+        // A folder with nothing to open adds nothing; a list of only such
+        // folders has nothing to open at all.
+        let empty = folder(&["notes.txt"]);
+        assert_eq!(
+            parse(&[empty.path().to_str().unwrap(), solo.to_str().unwrap()]),
+            run(Source::List(vec![solo.clone()]))
+        );
+        let empty2 = folder(&[]);
+        assert_eq!(
+            parse(&[
+                empty.path().to_str().unwrap(),
+                empty2.path().to_str().unwrap()
+            ]),
+            Err(1)
+        );
+    }
+
+    /// One path that is not there among several is the single missing
+    /// file's error; stdin and a stream will not share the command line.
+    #[test]
+    fn a_list_with_a_missing_path_or_a_session_of_its_own_is_refused() {
+        let tmp = folder(&["a.png"]);
+        let a = tmp.path().join("a.png");
+        let a = a.to_str().unwrap();
+        let gone = tmp.path().join("gone.png");
+        let gone = gone.to_str().unwrap();
+        assert_eq!(parse(&[a, gone]), Err(1));
+        assert_eq!(parse(&[gone, a, "elsewhere.png"]), Err(1));
+        assert_eq!(parse(&[a, "-"]), Err(2));
+        assert_eq!(parse(&["-", "-"]), Err(2));
+        assert_eq!(parse(&["rtsp://camera.local/stream", a]), Err(2));
+        assert_eq!(parse(&[a, "rtsp://camera.local/stream"]), Err(2));
+    }
+
+    /// The flags can come before, between or after the paths, and mean the
+    /// same thing wherever they are.
+    #[test]
+    fn flags_go_anywhere_among_the_paths() {
+        let tmp = folder(&["a.png", "b.png", "c.png"]);
+        let dir = tmp.path().canonicalize().unwrap();
+        let [a, b, c] = ["a.png", "b.png", "c.png"].map(|n| dir.join(n));
+        let (sa, sb, sc) = (
+            a.to_str().unwrap(),
+            b.to_str().unwrap(),
+            c.to_str().unwrap(),
+        );
+        let all = || Launch {
+            edit: true,
+            info: true,
+            autoplay: true,
+        };
+        let listing = || Source::List(vec![c.clone(), a.clone(), b.clone()]);
+        for args in [
+            vec!["--edit", "--info", "--autoplay", sc, sa, sb],
+            vec![sc, "--edit", sa, "--info", sb, "--autoplay"],
+            vec![sc, sa, sb, "--autoplay", "--info", "--edit"],
+        ] {
+            assert_eq!(parse(&args), Ok(Args::Run(listing(), all())), "{args:?}");
+        }
+        assert_eq!(
+            parse(&[sc, "--info", sa]),
+            Ok(Args::Run(
+                Source::List(vec![c.clone(), a.clone()]),
+                Launch {
+                    info: true,
+                    ..Launch::default()
+                }
+            ))
+        );
     }
 
     #[test]

@@ -19,6 +19,10 @@
 //!   cargo test -p dlv-app snapshot -- --ignored --nocapture
 //! ```
 //!
+//! `DLV_SNAPSHOT_FILES`, one path a line, opens those files the way the
+//! command line opens several (the first shown, the arrows walking the rest
+//! in that order) and takes the place of `DLV_SNAPSHOT_FILE`.
+//!
 //! The `XDG_*` folders keep the run off the real ones: the edit store, the
 //! copied look and the panel's `layout.json` all live under them, so a script
 //! starts from nothing and leaves nothing behind. Leave `XDG_CONFIG_HOME` out
@@ -617,11 +621,23 @@ fn env_path(name: &str) -> PathBuf {
 fn snapshot() {
     let out = env_path("DLV_SNAPSHOT_DIR");
     let script = std::fs::read_to_string(env_path("DLV_SNAPSHOT_SCRIPT")).expect("read the script");
-    let file = env_path("DLV_SNAPSHOT_FILE");
     std::fs::create_dir_all(&out).expect("make the shots folder");
-    let file: &Path = &file;
-    let file = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
-    let library = Library::start(Some(&file));
+    let canonical = |file: &Path| file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
+    // Several files, as the command line names them: one path a line.
+    let named: Option<Vec<PathBuf>> = std::env::var("DLV_SNAPSHOT_FILES").ok().map(|list| {
+        list.lines()
+            .filter(|line| !line.is_empty())
+            .map(|line| canonical(Path::new(line)))
+            .collect()
+    });
+    let file = match &named {
+        Some(files) => files
+            .first()
+            .cloned()
+            .expect("DLV_SNAPSHOT_FILES names a file"),
+        None => canonical(&env_path("DLV_SNAPSHOT_FILE")),
+    };
+    let library = Library::start(Some(&file), named);
     let launch = LaunchOptions {
         edit: false,
         info: false,

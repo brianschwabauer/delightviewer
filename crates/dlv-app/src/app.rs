@@ -11345,7 +11345,7 @@ mod tests {
             autoplay: false,
             screenshot: None,
         };
-        let mut app = App::new(None, Library::start(None), launch);
+        let mut app = App::new(None, Library::start(None, None), launch);
         app.window = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
         app.edit_mode = true;
         let mut state = EditState::new(Path::new("/tmp/x.png"), crate::edit::Media::Still);

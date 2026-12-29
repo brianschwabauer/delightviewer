@@ -8,8 +8,8 @@ Comment=Quick-look viewer for images, video, audio, PDF, 3D models and fonts
 # Wayland app_id the window sets (APP_ID in crates/dlv-app/src/app.rs), and
 # that match is what lets a compositor find the icon below.
 Icon=delightviewer
-# One file. The viewer takes a single path and refuses a list, so %f, never %F.
-Exec=delightviewer %f
+# Every file handed over: the first opens and the arrows walk the selection.
+Exec=delightviewer %F
 Terminal=false
 StartupNotify=false
 StartupWMClass=delightviewer
@@ -24,9 +24,9 @@ MimeType=image/png;image/apng;image/jpeg;image/webp;image/gif;image/bmp;image/ti
 [Desktop Action Edit]
 Name=Edit
 Icon=delightviewer
-Exec=delightviewer --edit %f
+Exec=delightviewer --edit %F
 
 [Desktop Action Autoplay]
 Name=Play
 Icon=delightviewer
-Exec=delightviewer --autoplay %f
+Exec=delightviewer --autoplay %F

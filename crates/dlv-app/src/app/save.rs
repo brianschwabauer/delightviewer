@@ -2246,7 +2246,7 @@ mod tests {
             autoplay: false,
             screenshot: None,
         };
-        let mut app = App::new(None, crate::state::Library::start(None), launch);
+        let mut app = App::new(None, crate::state::Library::start(None, None), launch);
         let path = Path::new("/pics/a.jpg");
         let mut state = crate::edit::EditState::new(path, crate::edit::Media::Still);
         state.doc.grade.exposure = 0.5;

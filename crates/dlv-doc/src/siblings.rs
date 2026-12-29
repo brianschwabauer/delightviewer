@@ -603,6 +603,50 @@ mod tests {
         );
     }
 
+    /// Files named on the command line are walked as given: their order, the
+    /// one with an extension the folder scan would skip included. The arrows,
+    /// the jumps and the counter go over exactly them, and a save joins beside
+    /// the file on screen.
+    #[test]
+    fn an_explicit_listing_keeps_its_order_and_every_member() {
+        let tmp = dir_with(&["a.jpg", "b.png", "c.pdf", "notes.txt", "z.png"]);
+        let dir = tmp.path().canonicalize().unwrap();
+        let named = ["c.pdf", "notes.txt", "a.jpg", "b.png"].map(|n| dir.join(n));
+        let mut s = Siblings::single(&named[0]);
+        s.adopt_given(named.to_vec());
+        assert_eq!(names(s.files()), ["c.pdf", "notes.txt", "a.jpg", "b.png"]);
+        // The counter reads index + 1 of len.
+        assert_eq!((s.index(), s.len()), (0, 4));
+
+        assert_eq!(s.next_file().map(file_name), Some("notes.txt".into()));
+        assert_eq!(s.peek(2).map(file_name), Some("b.png".into()));
+        assert_eq!(s.peek(-1).map(file_name), Some("c.pdf".into()));
+        assert_eq!(s.step(5).map(file_name), Some("a.jpg".into()));
+        assert_eq!(s.last().map(file_name), Some("b.png".into()));
+        assert_eq!((s.index(), s.len()), (3, 4));
+        assert!(s.last().is_none(), "already last");
+        assert_eq!(s.first().map(file_name), Some("c.pdf".into()));
+        assert!(s.first().is_none(), "already first");
+        assert_eq!(s.prev_file().map(file_name), Some("b.png".into()));
+
+        // On `a.jpg`, a save of it lands right after it, not where it sorts.
+        s.prev_file();
+        assert_eq!(s.current().map(file_name), Some("a.jpg".into()));
+        std::fs::write(dir.join("a-v1.jpg"), b"x").unwrap();
+        assert!(s.add(&dir.join("a-v1.jpg")));
+        assert_eq!(
+            names(s.files()),
+            ["c.pdf", "notes.txt", "a.jpg", "a-v1.jpg", "b.png"]
+        );
+        assert_eq!((s.index(), s.len()), (2, 5));
+        // A trash takes it out of the listing and lands on what follows.
+        assert_eq!(s.remove_current().map(file_name), Some("a-v1.jpg".into()));
+        assert_eq!(
+            names(s.files()),
+            ["c.pdf", "notes.txt", "a-v1.jpg", "b.png"]
+        );
+    }
+
     /// The opened row can be a link, or in a folder reached through one.
     #[cfg(unix)]
     #[test]

@@ -40,6 +40,7 @@
 //! 20 000-file `read_dir`.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -522,7 +523,10 @@ impl Library {
     /// whole job is to be one keystroke away from a file, and paying for the
     /// threads at that keystroke instead would put them on the critical path
     /// of the one moment §4.1 exists to protect.
-    pub fn start(first: Option<&Path>) -> Library {
+    ///
+    /// `named` is the listing the command line gave, when it named several
+    /// paths: the order the arrows walk, ahead of delightfile's.
+    pub fn start(first: Option<&Path>, named: Option<Vec<PathBuf>>) -> Library {
         let (msg_tx, rx) = mpsc::channel();
         let (vectors, vec_rx) = mpsc::channel::<VecRequest>();
         let (scans, scan_rx) = mpsc::channel::<Scan>();
@@ -563,7 +567,7 @@ impl Library {
         };
         if let Some(first) = first {
             lib.request(first);
-            let rows = std::env::var_os(dlv_doc::siblings::ROWS_ENV).map(PathBuf::from);
+            let rows = launch_rows(named, std::env::var_os(dlv_doc::siblings::ROWS_ENV));
             let _ = lib.scans.send((first.to_path_buf(), rows));
         }
         lib
@@ -1400,7 +1404,43 @@ fn spawn_cover(path: PathBuf, tx: Sender<Msg>, waker: Arc<OnceLock<Waker>>) {
 }
 
 /// A file whose folder is to be listed, and the listing it was opened from.
-type Scan = (PathBuf, Option<PathBuf>);
+type Scan = (PathBuf, Option<Rows>);
+
+/// A listing that comes with its own order, which the arrows walk as it is.
+#[derive(Debug, PartialEq, Eq)]
+enum Rows {
+    /// delightfile's file of rows (`dlv_doc::siblings::ROWS_ENV`), read on
+    /// the scan worker.
+    File(PathBuf),
+    /// The files the command line named, folders already expanded.
+    Named(Vec<PathBuf>),
+}
+
+/// The listing the launch file comes with: the command line's when it named
+/// several paths, else the file delightfile left in `rows_env`.
+fn launch_rows(named: Option<Vec<PathBuf>>, rows_env: Option<OsString>) -> Option<Rows> {
+    match named {
+        Some(files) => Some(Rows::Named(files)),
+        None => rows_env.map(|file| Rows::File(PathBuf::from(file))),
+    }
+}
+
+/// The files `path` is walked among, and whether that order came with them
+/// rather than from the folder's sort.
+fn listing(path: &Path, rows: Option<Rows>) -> (Vec<PathBuf>, bool) {
+    let given = match rows {
+        Some(Rows::File(file)) => dlv_doc::siblings::given_rows(&file, path),
+        Some(Rows::Named(files)) => Some(files),
+        None => None,
+    };
+    match given {
+        Some(files) => (files, true),
+        None => {
+            let dir = path.parent().unwrap_or(Path::new("."));
+            (dlv_doc::siblings::list(dir), false)
+        }
+    }
+}
 
 /// **The scan worker** — `read_dir` plus a Unicode-fold sort of every name in
 /// it, which on a 20 000-file folder is tens of milliseconds and used to run in
@@ -1412,7 +1452,8 @@ type Scan = (PathBuf, Option<PathBuf>);
 /// about somewhere the viewer has left, and the app drops it by its tag.
 ///
 /// The file the viewer was started on may come with the listing it was opened
-/// from (`dlv_doc::siblings::given_rows`), which is then the answer.
+/// from (`dlv_doc::siblings::given_rows`) or the files the command line named,
+/// which is then the answer.
 fn spawn_scan_worker(requests: Receiver<Scan>, tx: Sender<Msg>, waker: Arc<OnceLock<Waker>>) {
     std::thread::spawn(move || {
         for (path, rows) in requests {
@@ -1420,11 +1461,7 @@ fn spawn_scan_worker(requests: Receiver<Scan>, tx: Sender<Msg>, waker: Arc<OnceL
             let dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
             // A listing that crashes its reader leaves the app on the
             // one-file list it started with.
-            let Ok((files, given)) = contain(&path, || {
-                let rows = rows.and_then(|file| dlv_doc::siblings::given_rows(&file, &path));
-                let given = rows.is_some();
-                (rows.unwrap_or_else(|| dlv_doc::siblings::list(&dir)), given)
-            }) else {
+            let Ok((files, given)) = contain(&path, || listing(&path, rows)) else {
                 continue;
             };
             log::info!(
@@ -1853,6 +1890,48 @@ mod tests {
         assert!(a.starts_with("waveform-") && a.ends_with(".pk"), "{a}");
     }
 
+    /// One file opened from delightfile walks delightfile's listing, as it
+    /// always has. Files named on the command line are walked in their order
+    /// instead, whatever delightfile left behind.
+    #[test]
+    fn named_files_take_the_place_of_delightfiles_listing() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().canonicalize().expect("canonical");
+        for name in ["a.png", "b.png", "c.png", "d.png"] {
+            std::fs::write(dir.join(name), b"x").expect("write");
+        }
+        let rows = dir.join("rows");
+        let text = ["c.png", "a.png", "b.png"]
+            .map(|name| format!("{}\0", dir.join(name).display()))
+            .concat();
+        std::fs::write(&rows, text).expect("write rows");
+        let env = Some(OsString::from(&rows));
+        let a = dir.join("a.png");
+
+        // One file, the variable set: delightfile's order.
+        let one = launch_rows(None, env.clone());
+        assert_eq!(one, Some(Rows::File(rows.clone())));
+        assert_eq!(
+            listing(&a, one),
+            (vec![dir.join("c.png"), a.clone(), dir.join("b.png")], true)
+        );
+        // One file, no variable: the folder's sort.
+        assert_eq!(
+            listing(&a, launch_rows(None, None)),
+            (
+                ["a.png", "b.png", "c.png", "d.png"]
+                    .map(|n| dir.join(n))
+                    .to_vec(),
+                false
+            )
+        );
+        // Several files: theirs, with the variable set or not.
+        let named = vec![a.clone(), dir.join("d.png")];
+        let several = launch_rows(Some(named.clone()), env);
+        assert_eq!(several, Some(Rows::Named(named.clone())));
+        assert_eq!(listing(&a, several), (named, true));
+    }
+
     /// One develop at a time, and the newest wins: one asked for while
     /// another runs waits in the single slot, a second replaces it there
     /// before it ever starts, and the one running stops at its next stage
@@ -2059,7 +2138,7 @@ mod tests {
     /// still's ready pixels waiting for the upload that takes them.
     #[test]
     fn the_library_files_a_waveform_and_holds_ready_pixels_for_the_upload() {
-        let mut lib = Library::start(None);
+        let mut lib = Library::start(None, None);
         let path = p("/tmp/does-not-need-to-exist.wav");
         let peaks = Arc::new(Waveform {
             meta: dv_media::WaveformMeta {
@@ -2097,7 +2176,7 @@ mod tests {
     /// song's picture over another's peaks.
     #[test]
     fn a_sleeve_is_filed_forwarded_and_evicted_like_a_waveform() {
-        let mut lib = Library::start(None);
+        let mut lib = Library::start(None, None);
         let path = p("/tmp/does-not-need-to-exist.mp3");
         let art = Arc::new(dv_media::CoverArt {
             width: 2,
@@ -2190,7 +2269,7 @@ mod tests {
         let path = dir.path().join("clip.mp4");
         std::fs::write(&path, b"x").expect("write");
 
-        let mut lib = Library::start(None);
+        let mut lib = Library::start(None, None);
         lib.sender()
             .send(Msg::Placeholder(path.clone(), thumb_frame(160, 90)))
             .expect("send");
@@ -2237,7 +2316,7 @@ mod tests {
     /// again, and being looked at is what opens it up.
     #[test]
     fn the_library_stops_re_warming_a_file_it_has_already_warmed() {
-        let mut lib = Library::start(None);
+        let mut lib = Library::start(None, None);
         let clip = p("/tmp/delightviewer-warm-policy.mp4");
         lib.sender()
             .send(Msg::Deferred(clip.clone(), DocKind::Video))
@@ -2304,7 +2383,7 @@ mod tests {
                 p
             })
             .collect();
-        let mut lib = Library::start(None);
+        let mut lib = Library::start(None, None);
         for f in &files {
             lib.thumbs.put(f.clone(), thumb_frame(8, 8));
         }
