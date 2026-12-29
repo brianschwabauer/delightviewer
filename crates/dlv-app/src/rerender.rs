@@ -74,6 +74,9 @@ struct Entry {
     id: egui::TextureId,
     /// Bump counter for the LRU.
     used: u64,
+    /// A picture of the file as it was before a reload: drawn until its
+    /// replacement lands, never counted as the page being rendered.
+    stale: bool,
 }
 
 /// The registered page textures, most recent last.
@@ -101,7 +104,26 @@ impl PageCache {
     }
 
     fn has(&self, page: usize) -> bool {
-        self.entries.iter().any(|e| e.key.page == page)
+        self.entries.iter().any(|e| e.key.page == page && !e.stale)
+    }
+
+    /// After a reload: free every page but `from`, which stays as a stale
+    /// stand-in for `to` until a fresh raster of `to` replaces it.
+    fn keep_stale(&mut self, renderer: &mut egui_wgpu::Renderer, from: usize, to: usize) {
+        for entry in std::mem::take(&mut self.entries) {
+            if entry.key.page == from {
+                self.entries.push(Entry {
+                    key: RenderKey {
+                        page: to,
+                        ..entry.key
+                    },
+                    stale: true,
+                    ..entry
+                });
+            } else {
+                renderer.free_texture(&entry.id);
+            }
+        }
     }
 
     /// Upload a finished raster into a brand-new texture, replacing any older
@@ -162,6 +184,7 @@ impl PageCache {
             _texture: texture,
             id,
             used: self.clock,
+            stale: false,
         });
         self.evict(renderer, protect);
     }
@@ -294,7 +317,11 @@ impl VectorView {
     /// that has been used, and letting a neighbor outrank the page you are
     /// reading is how a cache of four starts evicting the wrong thing.
     pub fn peek(&self, page: usize) -> Option<PageTexture> {
-        let entry = self.cache.entries.iter().find(|e| e.key.page == page)?;
+        let entry = self
+            .cache
+            .entries
+            .iter()
+            .find(|e| e.key.page == page && !e.stale)?;
         Some(PageTexture {
             id: entry.id,
             size: nominal_size(self.info.page_size(page)),
@@ -478,7 +505,7 @@ impl VectorView {
             .cache
             .entries
             .iter()
-            .find(|e| e.key.page == page)
+            .find(|e| e.key.page == page && !e.stale)
             .map(|e| e.key);
         // The new page may be at the wrong density; the debounce will notice on
         // the next tick and fix it without a flash.
@@ -520,6 +547,21 @@ impl VectorView {
             }
             _ => None,
         }
+    }
+
+    /// The file was read again under the view: take its new shape and keep
+    /// the page on screen (clamped when the document got shorter). Its old
+    /// raster stays up until the new one lands; every other page goes.
+    pub fn reload(&mut self, info: VectorInfo, renderer: &mut egui_wgpu::Renderer) {
+        let from = self.page;
+        self.info = info;
+        self.page = from.min(self.page_count().saturating_sub(1));
+        self.cache.keep_stale(renderer, from, self.page);
+        self.current = None;
+        self.pending = None;
+        self.failed = None;
+        self.switching = None;
+        self.dirty_since = None;
     }
 
     /// Free every page texture. Must run before the renderer does, and before

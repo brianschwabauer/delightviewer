@@ -218,11 +218,13 @@ pub enum Msg {
     /// The folder this file lives in, listed and sorted off the event loop.
     /// `path` is the file the scan was *asked about*, so the app can tell a
     /// listing for what is on screen from one for a folder it has since left.
-    /// `given` is whether the order came with the list.
+    /// `given` is whether the order came with the list. `seq` numbers the
+    /// scan it answers ([`Library::scan`]).
     Siblings {
         path: PathBuf,
         files: Vec<PathBuf>,
         given: bool,
+        seq: u64,
     },
     /// A clipboard copy finished (`fileops::copy_async`). `quit` is the
     /// screenshot session's Enter: copy, then close the window.
@@ -464,8 +466,20 @@ fn warm_admits(warmed: bool, cached: Option<&Doc>, stand_in: bool) -> bool {
 /// A file's modification time, or `None` for anything unreadable — which
 /// compares equal to itself, so a file that has gone away is not spuriously a
 /// key change.
-fn modified(path: &Path) -> Option<SystemTime> {
+pub fn modified(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).ok()?.modified().ok()
+}
+
+/// What a file looks like from the outside: its modified time and length,
+/// together. A `touch` that keeps the bytes is still a change by this measure,
+/// and an editor that rewrites a file within one timestamp tick usually
+/// changes its length.
+pub type Stamp = (SystemTime, u64);
+
+/// `path`'s [`Stamp`], or `None` for a file that is not there.
+pub fn file_stamp(path: &Path) -> Option<Stamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
 }
 
 /// The decode side of the app: two priority lanes out, results in, and a small
@@ -509,6 +523,15 @@ pub struct Library {
     /// what makes it worth warming again once it is left behind.
     deferred: HashMap<PathBuf, DocKind>,
     failed: HashMap<PathBuf, String>,
+    /// Each file's [`Stamp`] when its decode was asked for. The open file is
+    /// compared against this, so a neighbor that was rewritten after it was
+    /// preloaded still counts as changed once it is on screen.
+    stamps: HashMap<PathBuf, Option<Stamp>>,
+    /// The folder last listed for a folder listing, and its modified time
+    /// when the scan was asked for.
+    scanned: Option<(PathBuf, Option<SystemTime>)>,
+    /// Scans asked for so far: the number of the newest one.
+    scan_seq: u64,
     /// The develop worker ([`Library::develop`]), started by the first
     /// develop.
     develops: OnceLock<Develops>,
@@ -563,14 +586,45 @@ impl Library {
             in_flight: HashSet::new(),
             deferred: HashMap::new(),
             failed: HashMap::new(),
+            stamps: HashMap::new(),
+            scanned: None,
+            scan_seq: 0,
             develops: OnceLock::new(),
         };
         if let Some(first) = first {
             lib.request(first);
             let rows = launch_rows(named, std::env::var_os(dlv_doc::siblings::ROWS_ENV));
-            let _ = lib.scans.send((first.to_path_buf(), rows));
+            let seq = lib.note_scan(first);
+            let _ = lib.scans.send((first.to_path_buf(), rows, seq));
         }
         lib
+    }
+
+    /// Remember the folder being listed and its modified time now, before the
+    /// listing is read, so a change made during the scan is still seen. The
+    /// scan's number.
+    fn note_scan(&mut self, path: &Path) -> u64 {
+        let dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
+        let stamp = modified(&dir);
+        self.scanned = Some((dir, stamp));
+        self.scan_seq += 1;
+        self.scan_seq
+    }
+
+    /// The folder last listed and its modified time when it was asked for.
+    pub fn scanned(&self) -> Option<(&Path, Option<SystemTime>)> {
+        self.scanned.as_ref().map(|(dir, at)| (dir.as_path(), *at))
+    }
+
+    /// The stamp `path` had when its decode was asked for. `None` when it was
+    /// never asked for, or has been forgotten since.
+    pub fn baseline(&self, path: &Path) -> Option<Option<Stamp>> {
+        self.stamps.get(path).copied()
+    }
+
+    /// Is a decode of `path` queued or running?
+    pub fn in_flight(&self, path: &Path) -> bool {
+        self.in_flight.contains(path)
     }
 
     /// Hand the workers the event loop's doorbell. Set once, after the event
@@ -606,8 +660,9 @@ impl Library {
 
     /// List `path`'s folder on the scan worker. The answer is
     /// [`Msg::Siblings`], tagged with this same path.
-    pub fn scan(&self, path: &Path) {
-        let _ = self.scans.send((path.to_path_buf(), None));
+    pub fn scan(&mut self, path: &Path) {
+        let seq = self.note_scan(path);
+        let _ = self.scans.send((path.to_path_buf(), None, seq));
     }
 
     /// The upload-ready pixels for `path`, if a worker made some. Taken, not
@@ -666,6 +721,9 @@ impl Library {
             return;
         }
         self.in_flight.insert(path.to_path_buf());
+        // Taken before the worker reads the file: a change made while it
+        // decodes then shows up as a change, never as the baseline.
+        self.stamps.insert(path.to_path_buf(), file_stamp(path));
         self.decode.push(path.to_path_buf(), preload);
     }
 
@@ -736,6 +794,7 @@ impl Library {
         self.failed.remove(path);
         self.deferred.remove(path);
         self.in_flight.remove(path);
+        self.stamps.remove(path);
     }
 
     pub fn get(&self, path: &Path) -> Option<&Doc> {
@@ -803,6 +862,13 @@ impl Library {
                     self.covers.insert(path.clone(), c.clone());
                     out.push(Msg::Cover(path, c));
                 }
+                // A folder listing with a newer scan of it already asked for
+                // may be from before the change that scan is for: the newer
+                // answer is the one to adopt. A listing that came with its
+                // own order always goes through.
+                Msg::Siblings {
+                    given: false, seq, ..
+                } if seq != self.scan_seq => {}
                 // Rasters are GPU-bound and large; they go straight through to
                 // the app, which owns the page-texture cache (§4.4).
                 Msg::Page(path, raster) => out.push(Msg::Page(path, raster)),
@@ -840,13 +906,21 @@ impl Library {
         // The warm artifacts follow the same keep-set as the textures made from
         // them: a stand-in for a file two away is a picture nothing can reveal.
         self.thumbs.retain(keep);
-        if self.cache.len() <= CACHE_CAPACITY {
-            return;
+        if self.cache.len() > CACHE_CAPACITY {
+            self.cache.retain(|p, _| keep.contains(p));
+            // The ready copies follow the cache exactly — a still nobody is
+            // going to draw has no texture to be made ready for.
+            self.ready.retain(|p, _| keep.contains(p));
         }
-        self.cache.retain(|p, _| keep.contains(p));
-        // The ready copies follow the cache exactly — a still nobody is going
-        // to draw has no texture to be made ready for.
-        self.ready.retain(|p, _| keep.contains(p));
+        // A stamp lives as long as anything it is the baseline for.
+        let (cache, failed, in_flight, deferred) =
+            (&self.cache, &self.failed, &self.in_flight, &self.deferred);
+        self.stamps.retain(|p, _| {
+            cache.contains_key(p)
+                || failed.contains_key(p)
+                || in_flight.contains(p)
+                || deferred.contains_key(p)
+        });
     }
 }
 
@@ -1403,8 +1477,9 @@ fn spawn_cover(path: PathBuf, tx: Sender<Msg>, waker: Arc<OnceLock<Waker>>) {
     });
 }
 
-/// A file whose folder is to be listed, and the listing it was opened from.
-type Scan = (PathBuf, Option<Rows>);
+/// A file whose folder is to be listed, the listing it was opened from, and
+/// the scan's number.
+type Scan = (PathBuf, Option<Rows>, u64);
 
 /// A listing that comes with its own order, which the arrows walk as it is.
 #[derive(Debug, PartialEq, Eq)]
@@ -1456,7 +1531,7 @@ fn listing(path: &Path, rows: Option<Rows>) -> (Vec<PathBuf>, bool) {
 /// which is then the answer.
 fn spawn_scan_worker(requests: Receiver<Scan>, tx: Sender<Msg>, waker: Arc<OnceLock<Waker>>) {
     std::thread::spawn(move || {
-        for (path, rows) in requests {
+        for (path, rows, seq) in requests {
             let t = Instant::now();
             let dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
             // A listing that crashes its reader leaves the app on the
@@ -1471,7 +1546,13 @@ fn spawn_scan_worker(requests: Receiver<Scan>, tx: Sender<Msg>, waker: Arc<OnceL
                 t.elapsed().as_secs_f32() * 1e3,
                 dir.display()
             );
-            if tx.send(Msg::Siblings { path, files, given }).is_err() {
+            let msg = Msg::Siblings {
+                path,
+                files,
+                given,
+                seq,
+            };
+            if tx.send(msg).is_err() {
                 return;
             }
             wake(&waker);

@@ -238,6 +238,12 @@ impl Toasts {
         self.current = None;
     }
 
+    /// What the toast up now says.
+    #[cfg(test)]
+    pub fn message(&self) -> Option<&str> {
+        self.current.as_ref().map(|t| t.message.as_str())
+    }
+
     pub fn is_showing(&self) -> bool {
         self.current.is_some()
     }

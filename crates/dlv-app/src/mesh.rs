@@ -341,6 +341,20 @@ impl ModelView {
         self.section.plane(self.bounds())
     }
 
+    /// The same file read again: the camera stays exactly where `old` had it
+    /// (angles, distance and target), and `0` frames the new scene.
+    pub fn keep_camera(&mut self, old: &ModelView) {
+        let fit = self.orbit;
+        self.orbit = Orbit {
+            fit_distance: fit.fit_distance,
+            fit_target: fit.fit_target,
+            ..old.orbit
+        };
+        self.frozen = old.frozen;
+        // Already at this window's size, so the first render does not refit.
+        self.size = old.size;
+    }
+
     /// Re-frame for a new window shape without moving the camera's angles.
     pub fn refit(&mut self, aspect: f32) {
         let scene = self.scene.clone();

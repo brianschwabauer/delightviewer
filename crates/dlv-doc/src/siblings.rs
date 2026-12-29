@@ -278,6 +278,29 @@ impl Siblings {
         self.files.iter().position(|p| p == &path).unwrap_or(0)
     }
 
+    /// Did the order come with the list ([`Self::adopt_given`])? Such a list
+    /// is kept as it was given and never replaced by a folder listing.
+    pub fn is_given(&self) -> bool {
+        self.given
+    }
+
+    /// Take `path` out of the list, keeping the current file selected. Not
+    /// the current file itself: that is [`Self::remove_current`]'s job.
+    /// `true` when it was a member.
+    pub fn remove(&mut self, path: &Path) -> bool {
+        let Some(at) = self.files.iter().position(|p| p == path) else {
+            return false;
+        };
+        if at == self.index {
+            return false;
+        }
+        self.files.remove(at);
+        if at < self.index {
+            self.index -= 1;
+        }
+        true
+    }
+
     pub fn len(&self) -> usize {
         self.files.len()
     }
@@ -882,6 +905,29 @@ mod tests {
         let mut empty = Siblings::empty();
         empty.adopt(list(dir.path()));
         assert!(empty.is_empty(), "a blank window has no file to anchor on");
+    }
+
+    /// A fresh listing that lost the file on screen keeps it current, and
+    /// taking it out later (once it has been left) keeps whatever is current
+    /// then. The current file itself is never removed this way.
+    #[test]
+    fn a_vanished_file_stays_current_until_it_is_taken_out() {
+        let dir = dir_with(&["a.png", "m.png", "z.png"]);
+        let opened = dir.path().join("m.png");
+        let mut s = Siblings::single(&opened);
+        s.adopt(list(dir.path()));
+        assert!(!s.is_given());
+        std::fs::remove_file(&opened).unwrap();
+        s.adopt(list(dir.path()));
+        assert_eq!(names(s.files()), vec!["a.png", "m.png", "z.png"]);
+        assert_eq!(s.current().map(file_name), Some("m.png".to_string()));
+        assert!(!s.remove(&opened), "not while it is on screen");
+
+        s.next_file();
+        assert!(s.remove(&opened));
+        assert_eq!(names(s.files()), vec!["a.png", "z.png"]);
+        assert_eq!(s.current().map(file_name), Some("z.png".to_string()));
+        assert!(!s.remove(&opened), "already gone");
     }
 
     fn file_name(p: &Path) -> String {

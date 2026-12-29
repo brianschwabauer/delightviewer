@@ -43,6 +43,21 @@ pub(super) struct PendingSave {
     reveal: bool,
 }
 
+#[cfg(test)]
+impl PendingSave {
+    /// A running save over `path` with no session, as `submit_save` would
+    /// record it.
+    pub(super) fn over(seq: u64, path: &Path) -> PendingSave {
+        PendingSave {
+            seq,
+            session: None,
+            cleans: false,
+            overwrite: Some((path.to_path_buf(), None)),
+            reveal: false,
+        }
+    }
+}
+
 impl PendingSave {
     /// The session document this save was made from, when it was made from
     /// the session on `path`.
@@ -1480,6 +1495,14 @@ impl App {
             queue,
         }));
         self.submit_save(job, overwritten, true, format!("Saving {name}…"));
+    }
+
+    /// Is a save running that writes over `path`? Its bytes are the app's
+    /// own, so the watcher leaves the file alone until it lands.
+    pub(super) fn saving_over(&self, path: &Path) -> bool {
+        self.pending_saves
+            .iter()
+            .any(|p| p.overwrite.as_ref().is_some_and(|(to, _)| to == path))
     }
 
     /// The end every save shares: hand `job` to the worker, remember what it

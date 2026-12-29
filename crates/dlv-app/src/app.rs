@@ -39,6 +39,7 @@ mod pdf;
 mod save;
 mod signatures;
 mod store;
+mod watch;
 
 use anim::AnimState;
 use debug_script::{DebugScript, Step, SynthDrag};
@@ -832,9 +833,21 @@ pub struct App {
 
     /// Deadline for the next scheduled repaint (repaint-on-event policy).
     repaint_at: Option<Instant>,
-    /// The open drawing, and when it was last looked at on disk (§6 M12's
-    /// live reload).
-    watch: Option<Watch>,
+    /// The open file and its folder, as last looked at on disk (§6 M12's
+    /// live reload, `app/watch.rs`).
+    watch: watch::Watch,
+    /// The last frame ran without the compositor asking for it, so the
+    /// window is hidden. Nothing is polled on disk while it is.
+    hidden: bool,
+    /// The file being read again in place: its old picture stays up until
+    /// the new one lands, and goes if the new bytes fail.
+    reloading: Option<PathBuf>,
+    /// The file on screen, missing from the folder's latest listing. It stays
+    /// the current entry until it is left, and is taken out then.
+    vanished: Option<PathBuf>,
+    /// How many times the watcher reloaded the file on screen.
+    #[cfg(test)]
+    reloads: usize,
     /// A transport key pressed before the controller for the file existed: the
     /// command, whether it came from key repeat, the file it was meant for, and
     /// when. `open_temporal` replays it, and only for that same file and within
@@ -1023,7 +1036,12 @@ impl App {
             debug: DebugScript::from_env(),
             quit: false,
             repaint_at: None,
-            watch: None,
+            watch: watch::Watch::default(),
+            hidden: false,
+            reloading: None,
+            vanished: None,
+            #[cfg(test)]
+            reloads: 0,
             pending_transport: None,
             logged_first_frame: false,
             copying: false,
@@ -1257,12 +1275,32 @@ impl App {
                 Msg::Ready(_, _) => {}
                 // The folder, listed off the event loop. Only adopted for the
                 // file it was asked about: a scan that answers about somewhere
-                // the viewer has since left would move the picture.
-                Msg::Siblings { path, files, given } => {
-                    if Some(path.as_path()) == self.siblings.current() {
+                // the viewer has since left would move the picture. A rescan
+                // of the folder on screen (`app/watch.rs`) answers for
+                // whichever of its files is current by then, and never
+                // replaces a list that came with its own order.
+                Msg::Siblings {
+                    path, files, given, ..
+                } => {
+                    let here = self.siblings.current().map(Path::to_path_buf);
+                    let asked = here.as_deref() == Some(path.as_path());
+                    let same_folder = !given
+                        && !self.siblings.is_given()
+                        && here.as_deref().and_then(Path::parent) == path.parent();
+                    // A folder that changed again since the scan was asked for
+                    // may have lost a file the listing still names (a trash,
+                    // a rename). It is listed again on the next poll instead.
+                    let fresh = given
+                        || self.library.scanned().is_some_and(|(dir, at)| {
+                            path.parent() == Some(dir) && crate::state::modified(dir) == at
+                        });
+                    if (asked || same_folder) && fresh {
                         if given {
                             self.siblings.adopt_given(files);
                         } else {
+                            // A file deleted under the viewer stays current
+                            // until it is left (`after_file_change`).
+                            self.vanished = here.filter(|p| !files.contains(p));
                             self.siblings.adopt(files);
                         }
                         // There are neighbors now — which is both something to
@@ -1374,6 +1412,11 @@ impl App {
                         view.failed();
                     }
                     if path == current {
+                        // New bytes that do not decode: the old picture goes,
+                        // so the error view is what shows.
+                        if self.reloading.as_ref() == Some(&path) {
+                            self.drop_reloaded_picture();
+                        }
                         self.error = Some(e);
                     }
                 }
@@ -1403,6 +1446,12 @@ impl App {
         let Some((path, doc)) = self.pending_doc.take() else {
             return;
         };
+        // A reload in place has landed: whatever was worked out from the old
+        // pixels is asked again.
+        if self.reloading.as_ref() == Some(&path) {
+            self.reloading = None;
+            self.transparency = None;
+        }
         let temporal = matches!(doc, Doc::Temporal(_));
         match doc {
             Doc::Still(f) => {
@@ -1528,13 +1577,19 @@ impl App {
                     return;
                 };
                 let aspect = width as f32 / height.max(1) as f32;
-                let view = crate::mesh::ModelView::new(
+                let mut view = crate::mesh::ModelView::new(
                     device,
                     path.clone(),
                     scene,
                     aspect,
                     Instant::now(),
                 );
+                // A reload in place keeps the camera where it was. The old
+                // view goes now; the new one renders on this same frame.
+                if let Some(old) = self.model.as_ref().filter(|m| m.path == path) {
+                    view.keep_camera(old);
+                }
+                self.close_model();
                 self.model = Some(view);
                 // The pixels arrive from `tick_model` on this same frame; the
                 // crossfade starts when they do, not now.
@@ -1557,12 +1612,31 @@ impl App {
                     info.page_size(0).0,
                     info.page_size(0).1
                 );
-                let mut view = VectorView::new(path.clone(), (*info).clone());
-                // An overwrite re-reads the file under the reader; it must not
-                // also send them back to page 1 (`finish_save`).
-                if let Some(page) = self.restore_page.take() {
-                    view.start_on(page);
-                }
+                let view = match self.vector.take() {
+                    // A reload in place: same page, and the page on screen
+                    // stays up until its new raster lands.
+                    Some(mut view) if view.path == path => {
+                        if let Some((_, _, renderer)) = self.gpu() {
+                            view.reload((*info).clone(), renderer);
+                        }
+                        // Their ids went with the rest of the old pages.
+                        self.page_above = None;
+                        self.page_below = None;
+                        view
+                    }
+                    other => {
+                        self.vector = other;
+                        self.close_vector();
+                        let mut view = VectorView::new(path.clone(), (*info).clone());
+                        // An overwrite re-reads the file under the reader; it
+                        // must not also send them back to page 1
+                        // (`finish_save`).
+                        if let Some(page) = self.restore_page.take() {
+                            view.start_on(page);
+                        }
+                        view
+                    }
+                };
                 self.vector = Some(view);
                 // The pages themselves arrive as rasters; the crossfade starts
                 // when the first one does, not now.
@@ -1868,6 +1942,15 @@ impl App {
         self.error = None;
         self.swapped_at = None;
         self.video_swap_pending = false;
+        self.reloading = None;
+        // A file deleted under the viewer leaves the list once it is left.
+        if let Some(gone) = self.vanished.take() {
+            if self.siblings.current() == Some(gone.as_path()) {
+                self.vanished = Some(gone);
+            } else if !gone.exists() {
+                self.siblings.remove(&gone);
+            }
+        }
         self.meta = None;
         // The question the reader is holding was about the file we just left.
         if let Some(reader) = &mut self.meta_reader {
@@ -4483,96 +4566,6 @@ impl App {
         }
     }
 
-    /// **The icon-editing loop** (§6 M12): the open drawing is looked at every
-    /// [`RELOAD_POLL`], and a file that has changed underneath the viewer is
-    /// re-read into the same view.
-    ///
-    /// Only a drawing is watched, and deliberately so: an SVG is *source*, it
-    /// is edited in another window by the person looking at it here, and the
-    /// half-second round trip from `:w` to a redrawn icon is the whole feature.
-    /// Nothing else in the app is edited that way — a photograph is not
-    /// rewritten by a text editor — so nothing else pays for the `stat`.
-    ///
-    /// **An open session with unsaved marks stops the reload**, and says so
-    /// once. The conservative answer is the only defensible one: re-reading
-    /// the file rebuilds the page and leaves the marks floating over a picture
-    /// that may have moved under them, and silently discarding somebody's
-    /// annotations because another program touched the file is not a thing a
-    /// viewer may do. The new stamp is recorded either way, so the warning
-    /// happens once per change and not once per poll.
-    fn tick_reload(&mut self, now: Instant) {
-        let drawing = self
-            .vector
-            .as_ref()
-            .filter(|v| v.info.kind == DocKind::Svg)
-            .map(|v| v.path.clone());
-        let Some(path) = drawing else {
-            self.watch = None;
-            return;
-        };
-        match &mut self.watch {
-            // A different file, or the first one: start from what is there now.
-            Some(watch) if watch.path == path => {
-                // **The `stat` is inside the poll interval, not outside it.**
-                // It used to be taken before this early-out, which meant one
-                // `fs::metadata` per frame for as long as a drawing was on
-                // screen — sixty a second to answer a question asked four times
-                // a second.
-                if now < watch.next {
-                    return;
-                }
-                watch.next = now + RELOAD_POLL;
-                let stamp = file_stamp(&path);
-                if watch.stamp == stamp {
-                    return;
-                }
-                watch.stamp = stamp;
-            }
-            _ => {
-                self.watch = Some(Watch {
-                    stamp: file_stamp(&path),
-                    path,
-                    next: now + RELOAD_POLL,
-                    warned: false,
-                });
-                return;
-            }
-        }
-        let Some(watch) = &mut self.watch else { return };
-        let path = watch.path.clone();
-        let dirty = self
-            .edit
-            .as_ref()
-            .is_some_and(|s| s.path == path && s.is_dirty());
-        if dirty {
-            let first = !watch.warned;
-            watch.warned = true;
-            if first {
-                self.toasts.notify(
-                    "The file changed on disk — your marks are still here, so the view is not reloading"
-                        .to_string(),
-                    false,
-                );
-            }
-            return;
-        }
-        watch.warned = false;
-        log::info!("reloading {} — it changed on disk", path.display());
-        self.restore_page = None;
-        self.close_vector();
-        self.library.forget(&path);
-        self.forget_meta(&path);
-        self.library.request(&path);
-        // The pixels are about to be rebuilt, and so is the answer to "is any
-        // of this transparent" — an icon can gain or lose its alpha in an edit.
-        self.transparency = None;
-        self.image = None;
-        self.swapped_at = None;
-        // The view transform is untouched on purpose: this is the same file,
-        // and coming back to a re-fitted picture every time you save in the
-        // other window would make the loop useless at any zoom but the first.
-    }
-
     /// Does the file on screen have anything transparent in it — and therefore
     /// is there a background for `b` to put behind it (§6 M12)?
     ///
@@ -7170,11 +7163,19 @@ impl App {
     /// before a subprocess that deletes things, and an optimistic UI must not be
     /// what runs first.
     fn trash(&mut self, now: Instant) {
+        if let Some(path) = self.trash_in_view(now) {
+            fileops::trash_async(path, self.library.sender(), self.library.waker_handle());
+        }
+    }
+
+    /// The view's half of [`Self::trash`]: everything but `gio`. The path to
+    /// hand to it, or `None` when the fence refused.
+    fn trash_in_view(&mut self, now: Instant) -> Option<PathBuf> {
         let path = self.path();
         if let Err(e) = fileops::require_path(&path) {
             log::warn!("trash {}: {e}", path.display());
             self.toasts.notify(format!("Trash failed: {e}"), true);
-            return;
+            return None;
         }
         let name = dlv_doc::shown_name(&path);
         self.library.forget(&path);
@@ -7199,7 +7200,7 @@ impl App {
             format!("Trashed {name}"),
             ui::toast::Undoable::Trash(fileops::Trashed::pending(path.clone())),
         );
-        fileops::trash_async(path, self.library.sender(), self.library.waker_handle());
+        Some(path)
     }
 
     /// `D` — delete the file outright. Same bookkeeping as [`Self::trash`],
@@ -7707,6 +7708,16 @@ impl App {
         Some(asked + crate::graphics::HIDDEN_FRAME)
     }
 
+    /// When the event loop next has to wake up by itself: a scheduled repaint,
+    /// an overdue frame, or the next look at the disk. The last one wakes the
+    /// loop without drawing anything.
+    fn next_wake(&self) -> Option<Instant> {
+        [self.repaint_at, self.overdue_at(), self.watch_deadline()]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
     /// Run a frame; draw it when the window is `shown`.
     fn redraw(&mut self, event_loop: &ActiveEventLoop, shown: bool) {
         self.repaint_at = None;
@@ -7834,12 +7845,6 @@ impl App {
             // §4.4's 220 ms re-render debounce: one more link in the same
             // chain, exactly as M2's handoff note anticipated.
             if let Some(deadline) = self.vector.as_ref().and_then(VectorView::deadline) {
-                next = Some(next.map_or(deadline, |n| n.min(deadline)));
-            }
-            // §6 M12's live reload: the poll is the last link in the same
-            // chain, so an idle event loop still wakes up twice a second while
-            // a drawing is on screen — and not at all when one is not.
-            if let Some(deadline) = self.watch.as_ref().map(|w| w.next) {
                 next = Some(next.map_or(deadline, |n| n.min(deadline)));
             }
             // A toast that is up but standing still: one wake-up, at the
@@ -7987,7 +7992,6 @@ impl App {
         self.gestures.set_swipe_navigates(!self.edit_mode);
         self.sync_edit_clock();
         self.sync_edit_page();
-        self.tick_reload(Instant::now());
         self.upload_neighbors(ui.ctx(), &input);
         // Both are answered by whatever claims the pointer below; anything they
         // are still holding from last frame is stale.
@@ -9901,7 +9905,14 @@ impl ApplicationHandler<crate::Wake> for App {
                 gfx.resize(size.width, size.height);
                 gfx.request_redraw();
             }
-            WindowEvent::RedrawRequested => self.redraw(event_loop, true),
+            WindowEvent::RedrawRequested => {
+                // Shown again after being hidden: look at the disk now rather
+                // than at the next poll.
+                if std::mem::take(&mut self.hidden) {
+                    self.watch.wake();
+                }
+                self.redraw(event_loop, true);
+            }
             _ => {}
         }
     }
@@ -9923,6 +9934,13 @@ impl ApplicationHandler<crate::Wake> for App {
                 gfx.request_redraw();
             }
         }
+        // The disk is polled here, outside any frame, and a frame is asked
+        // for only when the poll changed something.
+        if self.tick_watch(Instant::now()) {
+            if let Some(gfx) = &self.gfx {
+                gfx.request_redraw();
+            }
+        }
         if self.repaint_at.is_some_and(|at| at <= Instant::now()) {
             self.repaint_at = None;
             if let Some(gfx) = &self.gfx {
@@ -9930,13 +9948,11 @@ impl ApplicationHandler<crate::Wake> for App {
             }
         }
         if self.overdue_at().is_some_and(|at| at <= Instant::now()) {
+            // The compositor never asked for the frame: the window is hidden.
+            self.hidden = true;
             self.redraw(event_loop, false);
         }
-        let wake = [self.repaint_at, self.overdue_at()]
-            .into_iter()
-            .flatten()
-            .min();
-        event_loop.set_control_flow(match wake {
+        event_loop.set_control_flow(match self.next_wake() {
             Some(at) => ControlFlow::WaitUntil(at),
             None => ControlFlow::Wait,
         });
@@ -10354,33 +10370,6 @@ fn draw_item_turned(
     // Clip to the window so a zoomed or sliding image cannot paint over the
     // overlays' margins.
     painter.with_clip_rect(rect).add(egui::Shape::mesh(mesh));
-}
-
-/// How often the open drawing is looked at on disk (§6 M12). Half a second is
-/// the number §6 asks for, and it is the right one: a `stat` is nothing, and a
-/// reload anybody notices waiting for is not a live reload.
-const RELOAD_POLL: Duration = Duration::from_millis(500);
-
-/// The open drawing, as the reload watcher holds it.
-struct Watch {
-    path: PathBuf,
-    /// Modified time and length, together — a `touch` that does not change the
-    /// bytes is not a change, and an editor that rewrites a file within a
-    /// filesystem timestamp tick usually changes its length.
-    stamp: Option<(std::time::SystemTime, u64)>,
-    /// When it is next worth looking.
-    next: Instant,
-    /// Has the "your marks are in the way" warning already been given for the
-    /// change on disk? One per change, not one per poll.
-    warned: bool,
-}
-
-/// What a file looks like from the outside, for [`Watch`]. `None` for a file
-/// that is not there — which is itself a change worth noticing, and equally a
-/// state a reload cannot do anything about.
-fn file_stamp(path: &Path) -> Option<(std::time::SystemTime, u64)> {
-    let meta = std::fs::metadata(path).ok()?;
-    Some((meta.modified().ok()?, meta.len()))
 }
 
 /// What goes behind a picture that has transparency in it (§6 M12), cycled by
@@ -11283,21 +11272,21 @@ mod tests {
         let dir = tempfile::tempdir().expect("tmp");
         let path = dir.path().join("icon.svg");
         assert_eq!(
-            file_stamp(&path),
+            crate::state::file_stamp(&path),
             None,
             "a file that is not there has no stamp"
         );
         std::fs::write(&path, "<svg/>").expect("write");
-        let first = file_stamp(&path).expect("a stamp");
+        let first = crate::state::file_stamp(&path).expect("a stamp");
         std::fs::write(&path, "<svg></svg>").expect("rewrite");
-        let second = file_stamp(&path).expect("a stamp");
+        let second = crate::state::file_stamp(&path).expect("a stamp");
         assert_ne!(
             first, second,
             "a rewrite that changed the length was missed"
         );
         assert_eq!(
             second,
-            file_stamp(&path).expect("a stamp"),
+            crate::state::file_stamp(&path).expect("a stamp"),
             "and it is stable"
         );
     }

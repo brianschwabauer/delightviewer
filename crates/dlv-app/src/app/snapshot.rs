@@ -52,6 +52,11 @@
 //! - `cmd NAME` — a command by its keymap name (`grade-panel`, `tool-crop`,
 //!   `play-pause`, `page-down`)
 //! - `shot NAME` — write `NAME.png`
+//! - `replace PATH` — overwrite the open file with `PATH`'s bytes, as another
+//!   program saving over it would · `copyin PATH` — copy `PATH` into the open
+//!   file's folder under its own name. Both change the disk under the viewer,
+//!   which notices on its next polls (`app/watch.rs`): `wait` a second or two,
+//!   then `settle`
 //!
 //! A chord egui-winit would have read as the clipboard's (`Ctrl`+`c`, `v`,
 //! `x`) arrives the way a window delivers it: the clipboard event, and the
@@ -161,6 +166,8 @@ impl Driver {
             gpu.size = pixels;
         }
         self.app.poll_workers();
+        // As `about_to_wait` does, between the workers and the frame.
+        self.app.tick_watch(Instant::now());
         let raw = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
             time: Some(self.started.elapsed().as_secs_f64()),
@@ -215,6 +222,7 @@ impl Driver {
             || a.histogram.busy()
             || a.pending_bake.is_some()
             || a.saver.as_ref().is_some_and(Saver::is_busy)
+            || a.reloading.is_some()
     }
 
     fn settle(&mut self, ms: u64) {
@@ -580,6 +588,22 @@ impl Driver {
                     });
                     self.frames(2);
                     self.app.debug = None;
+                }
+                "replace" => {
+                    let to = self.app.path();
+                    std::fs::copy(rest, &to)
+                        .unwrap_or_else(|e| panic!("line {}: replace: {e}", number + 1));
+                    self.frames(2);
+                }
+                "copyin" => {
+                    let from = Path::new(rest);
+                    let dir = self.app.path().parent().map(Path::to_path_buf);
+                    let (Some(dir), Some(name)) = (dir, from.file_name()) else {
+                        panic!("line {}: copyin: no folder or no name", number + 1);
+                    };
+                    std::fs::copy(from, dir.join(name))
+                        .unwrap_or_else(|e| panic!("line {}: copyin: {e}", number + 1));
+                    self.frames(2);
                 }
                 "shot" => {
                     // Two frames first, so a press this line made has painted.
