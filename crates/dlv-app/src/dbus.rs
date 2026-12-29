@@ -1433,6 +1433,141 @@ mod tests {
         assert_eq!(r.string().as_deref(), Ok("PlaybackStatus"));
     }
 
+    /// Whatever comes off the bus, the reader returns: a mutated copy of each
+    /// message this client reads is parsed, and its body read every way the
+    /// client and the MPRIS service read one.
+    #[test]
+    fn corrupt_messages() {
+        let mut seeds = Vec::new();
+
+        // The portal's `Response`: a code and the results dictionary.
+        let mut fields = Vec::new();
+        push_field(
+            &mut fields,
+            F_PATH,
+            'o',
+            "/org/freedesktop/portal/desktop/request/1_2/t",
+        );
+        push_field(
+            &mut fields,
+            F_INTERFACE,
+            's',
+            "org.freedesktop.portal.Request",
+        );
+        push_field(&mut fields, F_MEMBER, 's', "Response");
+        push_field(&mut fields, F_SENDER, 's', ":1.9");
+        push_signature_field(&mut fields, "ua{sv}");
+        let mut body = 0u32.to_le_bytes().to_vec();
+        Val::Dict(vec![
+            (
+                "uris".into(),
+                Val::Strs(vec!["file:///tmp/a%20b.png".into()]),
+            ),
+            ("writable".into(), Val::Bool(true)),
+            (
+                "current_filter".into(),
+                Val::Dict(vec![("Images".into(), Val::Strs(vec!["*.png".into()]))]),
+            ),
+        ])
+        .marshal(&mut body);
+        seeds.push(encode_message(
+            MSG_SIGNAL,
+            NO_REPLY_EXPECTED,
+            4,
+            &fields,
+            &body,
+        ));
+
+        // An error reply.
+        let mut fields = Vec::new();
+        push_u32_field(&mut fields, F_REPLY_SERIAL, 3);
+        push_field(
+            &mut fields,
+            F_ERROR_NAME,
+            's',
+            "org.freedesktop.DBus.Error.Failed",
+        );
+        push_signature_field(&mut fields, "s");
+        let mut body = Vec::new();
+        marshal_string(&mut body, "it failed");
+        seeds.push(encode_message(
+            MSG_ERROR,
+            NO_REPLY_EXPECTED,
+            5,
+            &fields,
+            &body,
+        ));
+
+        // A `Properties.Get` call to the MPRIS service.
+        let mut fields = Vec::new();
+        push_field(&mut fields, F_PATH, 'o', "/org/mpris/MediaPlayer2");
+        push_field(
+            &mut fields,
+            F_INTERFACE,
+            's',
+            "org.freedesktop.DBus.Properties",
+        );
+        push_field(&mut fields, F_MEMBER, 's', "Get");
+        push_field(
+            &mut fields,
+            F_DESTINATION,
+            's',
+            "org.mpris.MediaPlayer2.delightviewer",
+        );
+        push_signature_field(&mut fields, "ss");
+        let mut body = Vec::new();
+        marshal_string(&mut body, "org.mpris.MediaPlayer2.Player");
+        marshal_string(&mut body, "Metadata");
+        seeds.push(encode_message(MSG_METHOD_CALL, 0, 6, &fields, &body));
+
+        // A `PropertiesChanged` signal, with every value type in it.
+        let mut fields = Vec::new();
+        push_field(&mut fields, F_PATH, 'o', "/org/mpris/MediaPlayer2");
+        push_field(
+            &mut fields,
+            F_INTERFACE,
+            's',
+            "org.freedesktop.DBus.Properties",
+        );
+        push_field(&mut fields, F_MEMBER, 's', "PropertiesChanged");
+        push_signature_field(&mut fields, "sa{sv}as");
+        let mut body = Vec::new();
+        Val::Str("org.mpris.MediaPlayer2.Player".into()).marshal(&mut body);
+        Val::Dict(vec![
+            ("Position".into(), Val::I64(12)),
+            ("Rate".into(), Val::F64(1.0)),
+            ("mpris:trackid".into(), Val::Path("/t/1".into())),
+        ])
+        .marshal(&mut body);
+        Val::Strs(vec!["Volume".into()]).marshal(&mut body);
+        seeds.push(encode_message(
+            MSG_SIGNAL,
+            NO_REPLY_EXPECTED,
+            7,
+            &fields,
+            &body,
+        ));
+
+        crate::corrupt::fuzz("messages", 4000, seeds, false, |bytes| {
+            let _ = frame_len(bytes);
+            let Ok(msg) = parse_message(bytes) else {
+                return;
+            };
+            let _ = (msg.call(), msg.is_call(), msg.error_text());
+            let mut r = Reader::new(&msg.body);
+            if r.u32().is_ok() {
+                if let Ok(uris) = r.results_uris() {
+                    for uri in uris {
+                        let _ = uri_to_path(&uri);
+                    }
+                }
+            }
+            let mut r = Reader::new(&msg.body);
+            let _ = (r.string(), r.string());
+            let _ = Reader::new(&msg.body).skip("sa{sv}as");
+        });
+    }
+
     /// A key this client does not care about must be stepped over, not choked
     /// on — the portal is free to add results at any time.
     #[test]

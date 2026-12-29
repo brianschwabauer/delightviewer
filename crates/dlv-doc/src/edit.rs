@@ -112,7 +112,16 @@ impl Rect {
     /// negative pixel. Rounded the same way and never empty, but not clamped
     /// — a crop inside the grid comes out exactly as `to_pixels` has it.
     pub fn to_grid_pixels(&self) -> (i64, i64, u32, u32) {
-        let finite = |v: f32| if v.is_finite() { v.round() as i64 } else { 0 };
+        // Held to ±2³⁰, far past any picture, so the width below cannot
+        // overflow on a rectangle with absurd corners.
+        const FAR: f32 = (1u32 << 30) as f32;
+        let finite = |v: f32| {
+            if v.is_finite() {
+                v.round().clamp(-FAR, FAR) as i64
+            } else {
+                0
+            }
+        };
         let (x0, y0) = (finite(self.x0), finite(self.y0));
         let x1 = finite(self.x1).max(x0 + 1);
         let y1 = finite(self.y1).max(y0 + 1);

@@ -187,7 +187,17 @@ pub fn head(path: &Path) -> Vec<u8> {
 
 /// Read up to [`HEAD_LEN`] bytes. A short file is fine — every sniffer below
 /// length-checks before indexing.
+///
+/// Only a regular file, after symlinks are followed: opening a FIFO blocks
+/// until something writes to it, and a device can read without end, so a
+/// `x.png` that is either would hold a worker for good.
 fn read_head(path: &Path) -> Result<Vec<u8>> {
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(DocError::Refused(format!(
+            "{}: not a regular file",
+            path.display()
+        )));
+    }
     let mut f = File::open(path)?;
     let mut buf = vec![0u8; HEAD_LEN];
     let mut filled = 0;
@@ -493,6 +503,29 @@ mod tests {
         img.write_to(&mut out, image::ImageFormat::Png)
             .expect("encode png");
         out.into_inner()
+    }
+
+    /// A FIFO named like a picture: opening it would block until a writer
+    /// came, so it is refused before it is opened.
+    #[test]
+    fn a_fifo_named_like_a_png_is_refused_without_blocking() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("x.png");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .expect("mkfifo");
+        assert!(made.success());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let asked = path.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send((classify(&asked).map_err(|e| e.to_string()), head(&asked)));
+        });
+        let (kind, head) = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("classify blocked on a FIFO");
+        assert!(kind.expect_err("refused").contains("not a regular file"));
+        assert!(head.is_empty());
     }
 
     #[test]

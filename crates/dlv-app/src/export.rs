@@ -520,177 +520,183 @@ impl Saver {
                 // Which printer took it and what it called the job — set only
                 // by a print, and what tells its `Ok` apart from a save's.
                 let mut printed: Option<(String, Option<String>)> = None;
-                let result: Result<Option<i64>, String> = match job {
-                    Job::Still(j) => write_still(
-                        &j.dest,
-                        j.format,
-                        &j.frame,
-                        &j.edit,
-                        j.exif_from.as_deref(),
-                        &|| stop.is_canceled(seq),
-                    )
-                    .map(|()| None),
-                    Job::Animated(j) => {
-                        // Every frame is a full bake and an encode, so this is
-                        // the second job kind that has to count itself out
-                        // loud (§6 M6's "frame n/N").
-                        let tx = done_tx.clone();
-                        let waker = waker.clone();
-                        let name = name.clone();
-                        let frames = j.anim.frames.len().max(1);
-                        let mut last = -1i32;
-                        let stop = stop.clone();
-                        let mut report = move |f: f32| {
-                            if stop.is_canceled(seq) {
-                                return false;
-                            }
-                            let n = (f * frames as f32).round() as i32;
-                            if n == last {
-                                return true;
-                            }
-                            last = n;
-                            let _ = tx.send((
-                                seq,
-                                Done::Progress {
-                                    name: name.clone(),
-                                    fraction: f,
-                                },
-                            ));
-                            waker();
-                            true
-                        };
-                        animsave::save_animation(
+                // A panic while reading the source fails this job only; the
+                // worker goes on to the next one.
+                let result: Result<Option<i64>, String> =
+                    crate::state::contain(&dest, || match job {
+                        Job::Still(j) => write_still(
                             &j.dest,
                             j.format,
-                            &j.anim,
-                            j.orientation,
+                            &j.frame,
                             &j.edit,
-                            &mut report,
+                            j.exif_from.as_deref(),
+                            &|| stop.is_canceled(seq),
                         )
-                        .map(|_| None)
-                        .map_err(|e| e.to_string())
-                    }
-                    Job::Pdf(j) => dlv_doc::pdfsave::save_with(&j.src, &j.dest, &j.edit, j.options)
-                        .map(|_| None)
-                        .map_err(|e| e.to_string()),
-                    Job::Svg(j) => dlv_doc::svgsave::save(&j.src, &j.dest, &j.edit)
-                        .map(|_| None)
-                        .map_err(|e| e.to_string()),
-                    Job::SvgImage(j) => dlv_doc::svgsave::export_image(
-                        &j.src,
-                        &j.edit,
-                        j.scale,
-                        j.format,
-                        &j.dest,
-                        &|| stop.is_canceled(seq),
-                    )
-                    .map(|_| None)
-                    .map_err(|e| e.to_string()),
-                    Job::PdfImages(j) => {
-                        // Every page is a render and an encode, so this is the
-                        // third job kind that has to count itself out loud.
-                        let tx = done_tx.clone();
-                        let waker = waker.clone();
-                        let name = name.clone();
-                        let stop = stop.clone();
-                        let mut report = move |f: f32| {
-                            if stop.is_canceled(seq) {
-                                return false;
-                            }
-                            let _ = tx.send((
-                                seq,
-                                Done::Progress {
-                                    name: name.clone(),
-                                    fraction: f,
-                                },
-                            ));
-                            waker();
-                            true
-                        };
-                        dlv_doc::pdfsave::export_pages(
+                        .map(|()| None),
+                        Job::Animated(j) => {
+                            // Every frame is a full bake and an encode, so this is
+                            // the second job kind that has to count itself out
+                            // loud (§6 M6's "frame n/N").
+                            let tx = done_tx.clone();
+                            let waker = waker.clone();
+                            let name = name.clone();
+                            let frames = j.anim.frames.len().max(1);
+                            let mut last = -1i32;
+                            let stop = stop.clone();
+                            let mut report = move |f: f32| {
+                                if stop.is_canceled(seq) {
+                                    return false;
+                                }
+                                let n = (f * frames as f32).round() as i32;
+                                if n == last {
+                                    return true;
+                                }
+                                last = n;
+                                let _ = tx.send((
+                                    seq,
+                                    Done::Progress {
+                                        name: name.clone(),
+                                        fraction: f,
+                                    },
+                                ));
+                                waker();
+                                true
+                            };
+                            animsave::save_animation(
+                                &j.dest,
+                                j.format,
+                                &j.anim,
+                                j.orientation,
+                                &j.edit,
+                                &mut report,
+                            )
+                            .map(|_| None)
+                            .map_err(|e| e.to_string())
+                        }
+                        Job::Pdf(j) => {
+                            dlv_doc::pdfsave::save_with(&j.src, &j.dest, &j.edit, j.options)
+                                .map(|_| None)
+                                .map_err(|e| e.to_string())
+                        }
+                        Job::Svg(j) => dlv_doc::svgsave::save(&j.src, &j.dest, &j.edit)
+                            .map(|_| None)
+                            .map_err(|e| e.to_string()),
+                        Job::SvgImage(j) => dlv_doc::svgsave::export_image(
                             &j.src,
                             &j.edit,
-                            &j.pages,
-                            j.dpi,
+                            j.scale,
                             j.format,
-                            &j.dests,
-                            &mut report,
+                            &j.dest,
+                            &|| stop.is_canceled(seq),
                         )
                         .map(|_| None)
-                        .map_err(|e| e.to_string())
-                    }
-                    Job::VideoFrame(j) => write_video_frame(
-                        &j.src,
-                        j.at_us,
-                        &j.device,
-                        &j.queue,
-                        j.format,
-                        &j.dest,
-                        &j.edit,
-                        &|| stop.is_canceled(seq),
-                    )
-                    .map(|()| None),
-                    Job::Print(j) => {
-                        let printer = j.request.printer.clone();
-                        print(*j, &|| stop.is_canceled(seq)).map(|job_id| {
-                            printed = Some((printer, job_id));
-                            None
-                        })
-                    }
-                    Job::Turntable(j) => {
-                        // A turn is a hundred renders and an encode, so it
-                        // counts itself out loud like every other long job.
-                        let tx = done_tx.clone();
-                        let waker = waker.clone();
-                        let name = name.clone();
-                        let stop = stop.clone();
-                        let mut report = move |f: f32| {
-                            if stop.is_canceled(seq) {
-                                return false;
-                            }
-                            let _ = tx.send((
-                                seq,
-                                Done::Progress {
-                                    name: name.clone(),
-                                    fraction: f,
-                                },
-                            ));
-                            waker();
-                            true
-                        };
-                        crate::turntable::run(&j.plan, &j.device, &j.queue, &mut report)
+                        .map_err(|e| e.to_string()),
+                        Job::PdfImages(j) => {
+                            // Every page is a render and an encode, so this is the
+                            // third job kind that has to count itself out loud.
+                            let tx = done_tx.clone();
+                            let waker = waker.clone();
+                            let name = name.clone();
+                            let stop = stop.clone();
+                            let mut report = move |f: f32| {
+                                if stop.is_canceled(seq) {
+                                    return false;
+                                }
+                                let _ = tx.send((
+                                    seq,
+                                    Done::Progress {
+                                        name: name.clone(),
+                                        fraction: f,
+                                    },
+                                ));
+                                waker();
+                                true
+                            };
+                            dlv_doc::pdfsave::export_pages(
+                                &j.src,
+                                &j.edit,
+                                &j.pages,
+                                j.dpi,
+                                j.format,
+                                &j.dests,
+                                &mut report,
+                            )
                             .map(|_| None)
-                    }
-                    Job::Video(j) => {
-                        // A long job reports in as it goes; the toast is the
-                        // only place a five-second encode is visible.
-                        let tx = done_tx.clone();
-                        let waker = waker.clone();
-                        let name = name.clone();
-                        let stop = stop.clone();
-                        let mut report = move |f: f32| {
-                            if stop.is_canceled(seq) {
-                                return false;
-                            }
-                            let _ = tx.send((
-                                seq,
-                                Done::Progress {
-                                    name: name.clone(),
-                                    fraction: f,
-                                },
-                            ));
-                            waker();
-                            true
-                        };
-                        crate::videoexport::run(
-                            &j.plan,
-                            j.device.as_ref(),
-                            j.queue.as_ref(),
-                            &mut report,
+                            .map_err(|e| e.to_string())
+                        }
+                        Job::VideoFrame(j) => write_video_frame(
+                            &j.src,
+                            j.at_us,
+                            &j.device,
+                            &j.queue,
+                            j.format,
+                            &j.dest,
+                            &j.edit,
+                            &|| stop.is_canceled(seq),
                         )
-                        .map(|o| o.snap_us)
-                    }
-                };
+                        .map(|()| None),
+                        Job::Print(j) => {
+                            let printer = j.request.printer.clone();
+                            print(*j, &|| stop.is_canceled(seq)).map(|job_id| {
+                                printed = Some((printer, job_id));
+                                None
+                            })
+                        }
+                        Job::Turntable(j) => {
+                            // A turn is a hundred renders and an encode, so it
+                            // counts itself out loud like every other long job.
+                            let tx = done_tx.clone();
+                            let waker = waker.clone();
+                            let name = name.clone();
+                            let stop = stop.clone();
+                            let mut report = move |f: f32| {
+                                if stop.is_canceled(seq) {
+                                    return false;
+                                }
+                                let _ = tx.send((
+                                    seq,
+                                    Done::Progress {
+                                        name: name.clone(),
+                                        fraction: f,
+                                    },
+                                ));
+                                waker();
+                                true
+                            };
+                            crate::turntable::run(&j.plan, &j.device, &j.queue, &mut report)
+                                .map(|_| None)
+                        }
+                        Job::Video(j) => {
+                            // A long job reports in as it goes; the toast is the
+                            // only place a five-second encode is visible.
+                            let tx = done_tx.clone();
+                            let waker = waker.clone();
+                            let name = name.clone();
+                            let stop = stop.clone();
+                            let mut report = move |f: f32| {
+                                if stop.is_canceled(seq) {
+                                    return false;
+                                }
+                                let _ = tx.send((
+                                    seq,
+                                    Done::Progress {
+                                        name: name.clone(),
+                                        fraction: f,
+                                    },
+                                ));
+                                waker();
+                                true
+                            };
+                            crate::videoexport::run(
+                                &j.plan,
+                                j.device.as_ref(),
+                                j.queue.as_ref(),
+                                &mut report,
+                            )
+                            .map(|o| o.snap_us)
+                        }
+                    })
+                    .and_then(|r| r);
                 let done = match (result, printed) {
                     (Ok(_), Some((printer, job_id))) => {
                         log::info!(
@@ -1152,13 +1158,18 @@ impl PreviewBaker {
             };
             // From the camera data when the still is a developed RAW: the
             // neutral develop beside it is for drawing, not for grading.
-            let baked = match save::bake_source(
-                job.frame.width,
-                job.frame.height,
-                job.frame.source(),
-                job.frame.orientation,
-                &job.doc,
-            ) {
+            let bake = || {
+                save::bake_source(
+                    job.frame.width,
+                    job.frame.height,
+                    job.frame.source(),
+                    job.frame.orientation,
+                    &job.doc,
+                )
+                .map_err(|e| e.to_string())
+            };
+            // A panic in the bake is a failed bake, not a dead baker.
+            let baked = match crate::state::contain(&job.path, bake).and_then(|r| r) {
                 Ok(baked) => Some(baked),
                 Err(e) => {
                     log::warn!("preview bake: {e}");

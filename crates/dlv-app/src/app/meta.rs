@@ -226,56 +226,65 @@ impl MetaReader {
                 if ask.path.as_os_str().is_empty() {
                     continue;
                 }
-                // The `stat` first, off the lock: the timestamp is the other
-                // half of the key, so it has to be known before the lookup it
-                // decides.
-                let stamp = stamp_of(&ask.path);
-                let held = held_cache
-                    .lock()
-                    .ok()
-                    .and_then(|mut c| c.held(&ask.path, stamp));
-                let (cheap, mut have) = match held {
-                    Some((cheap, have)) => (cheap, have),
-                    None => {
-                        let cheap = Meta::read_cheap(&ask.path);
-                        if let Ok(mut cache) = held_cache.lock() {
-                            cache.put(&ask.path, stamp, cheap.clone());
-                        }
-                        (cheap, None)
-                    }
-                };
-                let mut meta =
-                    cheap
-                        .clone()
-                        .with_doc(ask.kind, ask.dimensions, ask.format.as_deref());
-                // The cheap answer goes out on its own **unless the expensive
-                // half is already in hand** — an arrow key back onto a file
-                // read a moment ago has the whole story to tell, and telling it
-                // in two messages would relayout the bar for nothing.
-                if !prefetch && !(rich && have.is_some()) {
-                    if done.send((seq, meta.clone())).is_err() {
-                        return;
-                    }
-                    waker();
-                }
-                if rich {
-                    let full = match have.take() {
-                        Some(r) => r,
+                // A reader that panics on this file costs its facts, not the
+                // worker: the bar keeps what it already has.
+                let served = crate::state::contain(&ask.path, || {
+                    // The `stat` first, off the lock: the timestamp is the other
+                    // half of the key, so it has to be known before the lookup it
+                    // decides.
+                    let stamp = stamp_of(&ask.path);
+                    let held = held_cache
+                        .lock()
+                        .ok()
+                        .and_then(|mut c| c.held(&ask.path, stamp));
+                    let (cheap, mut have) = match held {
+                        Some((cheap, have)) => (cheap, have),
                         None => {
-                            let r = RichMeta::read(&ask.path, cheap.family, meta.format.is_empty());
+                            let cheap = Meta::read_cheap(&ask.path);
                             if let Ok(mut cache) = held_cache.lock() {
-                                cache.put_rich(&ask.path, stamp, r.clone());
+                                cache.put(&ask.path, stamp, cheap.clone());
                             }
-                            r
+                            (cheap, None)
                         }
                     };
-                    meta.merge(full);
-                    if !prefetch {
-                        if done.send((seq, meta)).is_err() {
-                            return;
+                    let mut meta =
+                        cheap
+                            .clone()
+                            .with_doc(ask.kind, ask.dimensions, ask.format.as_deref());
+                    // The cheap answer goes out on its own **unless the expensive
+                    // half is already in hand** — an arrow key back onto a file
+                    // read a moment ago has the whole story to tell, and telling it
+                    // in two messages would relayout the bar for nothing.
+                    if !prefetch && !(rich && have.is_some()) {
+                        if done.send((seq, meta.clone())).is_err() {
+                            return false;
                         }
                         waker();
                     }
+                    if rich {
+                        let full = match have.take() {
+                            Some(r) => r,
+                            None => {
+                                let r =
+                                    RichMeta::read(&ask.path, cheap.family, meta.format.is_empty());
+                                if let Ok(mut cache) = held_cache.lock() {
+                                    cache.put_rich(&ask.path, stamp, r.clone());
+                                }
+                                r
+                            }
+                        };
+                        meta.merge(full);
+                        if !prefetch {
+                            if done.send((seq, meta)).is_err() {
+                                return false;
+                            }
+                            waker();
+                        }
+                    }
+                    true
+                });
+                if served == Ok(false) {
+                    return; // the app is gone
                 }
             }
         });

@@ -36,6 +36,7 @@
 //! is not a preview either: it is the sensor data, which CR2 and DNG store
 //! that way, and it is always the largest JPEG in the file.
 
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -176,6 +177,10 @@ const JPEG_COMPRESSIONS: [u64; 2] = [6, 7];
 const MAX_IFDS: usize = 64;
 /// How deep SubIFDs may nest. Two is the deepest any of these formats goes.
 const MAX_IFD_DEPTH: u32 = 4;
+/// How many directories may wait to be visited at once. One IFD can name
+/// thousands of SubIFDs; no more than [`MAX_IFDS`] are ever visited, so a
+/// longer queue is only memory.
+const MAX_QUEUE: usize = MAX_IFDS;
 
 /// The byte order a TIFF-shaped header declares — `true` for little-endian.
 ///
@@ -200,16 +205,25 @@ fn tiff_preview(file: &mut File, head: &[u8], len: u64, path: &Path) -> Result<P
     };
 
     // Breadth-first over the IFD chain and its SubIFDs, largest JPEG wins.
+    // An offset is queued at most once, ever, so a file whose every SubIFD
+    // points at the same place costs one visit rather than millions of
+    // queue entries.
     let mut queue: Vec<(u64, u32)> = vec![(first, 0)];
-    let mut seen: Vec<u64> = Vec::new();
+    let mut queued: HashSet<u64> = HashSet::from([first]);
+    let mut visited = 0usize;
     let mut best: Option<(u64, u64)> = None;
     let mut orientation = None;
+    let mut enqueue = |queue: &mut Vec<(u64, u32)>, offset: u64, depth: u32| {
+        if queue.len() < MAX_QUEUE && queued.insert(offset) {
+            queue.push((offset, depth));
+        }
+    };
 
     while let Some((offset, depth)) = queue.pop() {
-        if seen.len() >= MAX_IFDS || seen.contains(&offset) || past_end(offset, 2, len) {
+        if visited >= MAX_IFDS || past_end(offset, 2, len) {
             continue;
         }
-        seen.push(offset);
+        visited += 1;
         let Some(entries) = read_ifd(file, offset, le, len)? else {
             continue;
         };
@@ -224,19 +238,18 @@ fn tiff_preview(file: &mut File, head: &[u8], len: u64, path: &Path) -> Result<P
                 .map(|v| Orientation::from_exif(v as u16));
         }
 
-        for entry in &entries {
-            match entry.tag {
-                tag::SUB_IFDS if depth < MAX_IFD_DEPTH => {
-                    for sub in entry.values(file, le, len)? {
-                        queue.push((sub, depth + 1));
-                    }
+        // A directory has one SubIFDs tag. Only the first is read: each
+        // repeat would be another read of up to 1024 offsets.
+        if depth < MAX_IFD_DEPTH {
+            if let Some(entry) = entries.iter().find(|e| e.tag == tag::SUB_IFDS) {
+                for sub in entry.values(file, le, len)? {
+                    enqueue(&mut queue, sub, depth + 1);
                 }
-                _ => {}
             }
         }
         if let Some(next) = ifd_next(file, offset, entries.len(), le, len)? {
             if next != 0 {
-                queue.push((next, depth));
+                enqueue(&mut queue, next, depth);
             }
         }
 
@@ -1057,6 +1070,27 @@ pub(crate) mod tests {
         bytes.extend_from_slice(&ifd(&[entry(tag::SUB_IFDS, 4, 1, 8)], 8));
         let (_dir, path) = written("loop.dng", &bytes);
         assert!(preview(&path).is_err());
+    }
+
+    /// 65535 SubIFDs tags of 1024 offsets each, all naming IFD0 again: the
+    /// walk used to queue every one of those 67 million offsets.
+    #[test]
+    fn a_directory_of_repeated_subifds_is_walked_once() {
+        const ENTRIES: usize = u16::MAX as usize;
+        let array_at = (8 + 2 + ENTRIES * 12 + 4) as u32;
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"II\x2a\x00");
+        bytes.extend_from_slice(&8u32.to_le_bytes());
+        let entries = vec![entry(tag::SUB_IFDS, 4, 1024, array_at); ENTRIES];
+        bytes.extend_from_slice(&ifd(&entries, 0));
+        assert_eq!(bytes.len() as u32, array_at);
+        for _ in 0..1024 {
+            bytes.extend_from_slice(&8u32.to_le_bytes());
+        }
+        let (_dir, path) = written("subifds.dng", &bytes);
+        let started = std::time::Instant::now();
+        assert!(preview(&path).is_err());
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 
     /// A `LONG8` SubIFD pointer near `u64::MAX` must be refused rather than

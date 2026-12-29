@@ -71,7 +71,14 @@ impl Extrusion {
     /// which is the whole of the clock (see [`Toolpath::total_us`]).
     pub fn duration_us(&self) -> i64 {
         let feed = self.feed_mm_s.max(MIN_FEED_MM_S);
-        ((self.length_mm() / feed) as f64 * 1_000_000.0) as i64
+        let us = (self.length_mm() / feed) as f64 * 1_000_000.0;
+        // A coordinate of `1e30` makes the length infinite and two of them
+        // make it NaN: neither is a time, so both are held inside the clock.
+        if us.is_nan() {
+            0
+        } else {
+            us.clamp(0.0, MAX_CLOCK_US as f64) as i64
+        }
     }
 }
 
@@ -84,6 +91,15 @@ const DEFAULT_FEED_MM_S: f32 = 30.0;
 /// The floor a stated feed is clamped to. `F0` is a real thing to find in a
 /// file and it would otherwise be a move of infinite duration.
 const MIN_FEED_MM_S: f32 = 0.1;
+
+/// The latest the print's clock runs to: a hundred years, in microseconds.
+/// Far past any print, and far enough below `i64::MAX` that the transport's
+/// own arithmetic on a time cannot overflow.
+const MAX_CLOCK_US: i64 = 100 * 365 * 24 * 3600 * 1_000_000;
+
+/// The largest G-code file read into memory. A long print is tens of
+/// megabytes; past this the file is refused before any of it is read.
+pub(crate) const MAX_FILE: u64 = 1 << 30;
 
 /// A parsed toolpath: the extrusions, the layers they are on, and whatever the
 /// slicer said about the print in its comments.
@@ -339,7 +355,7 @@ fn is_command_line(line: &str) -> bool {
 
 /// Read and parse `path`.
 pub fn load(path: &Path) -> Result<Toolpath> {
-    let bytes = std::fs::read(path)?;
+    let bytes = crate::read_capped(path, MAX_FILE, "G-code file")?;
     let path_owned = path.display().to_string();
     let toolpath = parse(&String::from_utf8_lossy(&bytes));
     if toolpath.extrusions.is_empty() {
@@ -515,7 +531,9 @@ pub fn parse(text: &str) -> Toolpath {
     let ends_us = extrusions
         .iter()
         .map(|e| {
-            clock += e.duration_us().max(1);
+            clock = clock
+                .saturating_add(e.duration_us().max(1))
+                .min(MAX_CLOCK_US);
             clock
         })
         .collect();

@@ -8,6 +8,8 @@
 mod app;
 mod chapters;
 mod command;
+#[cfg(test)]
+mod corrupt;
 mod cups;
 mod dbus;
 mod edit;
@@ -366,6 +368,10 @@ struct StdinScreenshot {
     dest: PathBuf,
 }
 
+/// The most of stdin read as a picture. A screenshot is megabytes; an endless
+/// pipe must not fill memory.
+const MAX_STDIN: u64 = 1 << 30;
+
 /// Read the whole of stdin into a file of its own.
 ///
 /// A file rather than an in-memory decode because everything downstream —
@@ -374,10 +380,19 @@ struct StdinScreenshot {
 fn stdin_screenshot() -> Result<StdinScreenshot, String> {
     use std::io::Read;
     let mut bytes = Vec::new();
+    // One byte past the cap is read, so a longer stream is told apart from
+    // one exactly at it.
     std::io::stdin()
         .lock()
+        .take(MAX_STDIN + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| format!("reading stdin: {e}"))?;
+    if bytes.len() as u64 > MAX_STDIN {
+        return Err(format!(
+            "stdin is larger than {} MiB, more than delightviewer reads",
+            MAX_STDIN >> 20
+        ));
+    }
     if bytes.is_empty() {
         return Err("stdin was empty".to_string());
     }

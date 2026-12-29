@@ -27,6 +27,17 @@ use crate::{DocError, Result};
 pub const PLA_DENSITY: f64 = 1.24;
 pub const PETG_DENSITY: f64 = 1.27;
 
+/// The largest model file read into memory. A printable part is megabytes;
+/// past this the file is refused before any of it is read.
+const MAX_FILE: u64 = 1 << 30;
+
+/// The most triangles one model may produce. A dense scan is a few million;
+/// a file asking for more is refused rather than allowed to fill memory.
+pub const MAX_TRIANGLES: usize = 30_000_000;
+
+/// The most a 3MF's model part may inflate to, whatever its zip entry claims.
+const MAX_3MF_PART: usize = 1 << 30;
+
 /// How the model's numbers got to be millimeters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Units {
@@ -222,7 +233,9 @@ impl Scene {
 /// from an `.stl` is asked once more here rather than being carried along in a
 /// flag — the sniff is a string comparison and the parse is a file read.
 pub fn load_scene(path: &Path) -> Result<Scene> {
-    let head = std::fs::read(path)?;
+    // One read serves both the sniff and the parse. The two families share
+    // the one cap.
+    let head = crate::read_capped(path, MAX_FILE.min(crate::gcode::MAX_FILE), "3D file")?;
     if crate::gcode::sniff(&head, path) {
         let toolpath = crate::gcode::parse(&String::from_utf8_lossy(&head));
         if toolpath.extrusions.is_empty() {
@@ -233,7 +246,7 @@ pub fn load_scene(path: &Path) -> Result<Scene> {
         }
         return Ok(Scene::Path(toolpath));
     }
-    Ok(Scene::Mesh(load(path)?))
+    Ok(Scene::Mesh(load_bytes(path, &head)?))
 }
 
 /// **How a mesh is recognized, and why it is mostly the name.**
@@ -283,14 +296,19 @@ fn has_3mf_part(head: &[u8]) -> bool {
 
 /// Parse `path` into a mesh in millimeters.
 pub fn load(path: &Path) -> Result<Mesh> {
-    let bytes = std::fs::read(path)?;
+    let bytes = crate::read_capped(path, MAX_FILE, "3D model")?;
+    load_bytes(path, &bytes)
+}
+
+/// [`load`], from the file's bytes already in memory.
+fn load_bytes(path: &Path, bytes: &[u8]) -> Result<Mesh> {
     let format =
-        sniff(&bytes, path).ok_or_else(|| DocError::Unsupported(path.display().to_string()))?;
+        sniff(bytes, path).ok_or_else(|| DocError::Unsupported(path.display().to_string()))?;
     let mesh = match format {
-        ModelFormat::Stl => parse_stl(&bytes),
-        ModelFormat::Obj => parse_obj(&bytes),
-        ModelFormat::Ply => parse_ply(&bytes),
-        ModelFormat::ThreeMf => parse_3mf(&bytes),
+        ModelFormat::Stl => parse_stl(bytes),
+        ModelFormat::Obj => parse_obj(bytes),
+        ModelFormat::Ply => parse_ply(bytes),
+        ModelFormat::ThreeMf => parse_3mf(bytes),
     }?;
     if mesh.indices.is_empty() {
         return Err(DocError::Decode(format!(
@@ -330,6 +348,9 @@ fn parse_stl_binary(bytes: &[u8]) -> Result<Option<Mesh>> {
     if bytes.len() < expected {
         return Ok(None);
     }
+    if count > MAX_TRIANGLES {
+        return Err(too_many_triangles());
+    }
     let mut build = Builder::default();
     for i in 0..count {
         let at = 84 + i * 50;
@@ -349,7 +370,7 @@ fn parse_stl_binary(bytes: &[u8]) -> Result<Option<Mesh>> {
                 ]);
             }
         }
-        build.triangle(corners[0], corners[1], corners[2]);
+        build.triangle(corners[0], corners[1], corners[2])?;
     }
     Ok(Some(build.finish(Units::AssumedMm)))
 }
@@ -372,7 +393,7 @@ fn parse_stl_ascii(bytes: &[u8]) -> Result<Mesh> {
                 // thing the format allows, so a stray count is dropped rather
                 // than fanned.
                 if corners.len() == 3 {
-                    build.triangle(corners[0], corners[1], corners[2]);
+                    build.triangle(corners[0], corners[1], corners[2])?;
                 }
                 corners.clear();
             }
@@ -434,8 +455,8 @@ pub fn parse_obj(bytes: &[u8]) -> Result<Mesh> {
                     for &(v, n) in &[face[0], face[i], face[i + 1]] {
                         let p = positions.get(v).copied().unwrap_or([0.0; 3]);
                         match n.and_then(|n| normals.get(n).copied()) {
-                            Some(normal) => build.corner_with_normal(p, normal),
-                            None => build.corner(p),
+                            Some(normal) => build.corner_with_normal(p, normal)?,
+                            None => build.corner(p)?,
                         }
                     }
                 }
@@ -618,13 +639,17 @@ pub fn parse_ply(bytes: &[u8]) -> Result<Mesh> {
             continue;
         }
         for i in 1..face.len() - 1 {
-            for &v in &[face[0], face[i], face[i + 1]] {
-                let Some(p) = positions.get(v).copied() else {
-                    continue;
-                };
+            let corners = [face[0], face[i], face[i + 1]];
+            // A corner naming a vertex the file never wrote drops the whole
+            // triangle, so the ones after it stay three corners apiece.
+            if corners.iter().any(|&v| v >= positions.len()) {
+                continue;
+            }
+            for v in corners {
+                let p = positions[v];
                 match normals.get(v).copied() {
-                    Some(n) => build.corner_with_normal(p, n),
-                    None => build.corner(p),
+                    Some(n) => build.corner_with_normal(p, n)?,
+                    None => build.corner(p)?,
                 }
             }
         }
@@ -640,19 +665,30 @@ fn read_ply_ascii(body: &[u8], elements: &[PlyElement]) -> Result<PlyBody> {
     let mut positions = Vec::new();
     let mut normals = Vec::new();
     let mut faces = Vec::new();
+    let mut triangles = 0usize;
     for element in elements {
         for _ in 0..element.count {
             let Some(line) = lines.next() else { break };
-            let values: Vec<f64> = line
-                .split_ascii_whitespace()
-                .filter_map(|w| w.parse::<f64>().ok())
-                .collect();
+            let words: Vec<&str> = line.split_ascii_whitespace().collect();
+            let values: Vec<f64> = words.iter().filter_map(|w| w.parse::<f64>().ok()).collect();
             let mut at = 0usize;
             let mut named: Vec<(String, f64)> = Vec::new();
             let mut list: Vec<usize> = Vec::new();
             for prop in &element.props {
                 if prop.list.is_some() {
-                    let n = values.get(at).copied().unwrap_or(0.0) as usize;
+                    // A count is a whole number, and no larger than the words
+                    // left on its line: `1e30` would otherwise be a loop of
+                    // `usize::MAX` turns.
+                    let n = match words.get(at) {
+                        None => 0,
+                        Some(word) => word
+                            .parse::<usize>()
+                            .ok()
+                            .filter(|n| *n < words.len() - at)
+                            .ok_or_else(|| {
+                                DocError::Decode(format!("ply: bad list count '{word}'"))
+                            })?,
+                    };
                     at += 1;
                     for k in 0..n {
                         if let Some(v) = values.get(at + k) {
@@ -674,7 +710,8 @@ fn read_ply_ascii(body: &[u8], elements: &[PlyElement]) -> Result<PlyBody> {
                 &mut positions,
                 &mut normals,
                 &mut faces,
-            );
+                &mut triangles,
+            )?;
         }
     }
     Ok((positions, normals, faces))
@@ -685,7 +722,37 @@ fn read_ply_binary(body: &[u8], elements: &[PlyElement]) -> Result<PlyBody> {
     let mut positions = Vec::new();
     let mut normals = Vec::new();
     let mut faces = Vec::new();
+    let mut triangles = 0usize;
     for element in elements {
+        if element.count == 0 {
+            continue;
+        }
+        // The fewest bytes one row can take: every scalar, and every list's
+        // count with no items after it. A row of nothing would let the count
+        // run forever on no data; a count whose rows cannot fit in what is
+        // left is a lie about the file's length.
+        let row: usize = element
+            .props
+            .iter()
+            .map(|p| p.list.unwrap_or(p.scalar).size())
+            .sum();
+        if row == 0 {
+            return Err(DocError::Decode(format!(
+                "ply: element '{}' has {} rows and nothing in them",
+                element.name, element.count
+            )));
+        }
+        let left = body.len().saturating_sub(at);
+        if element
+            .count
+            .checked_mul(row)
+            .is_none_or(|need| need > left)
+        {
+            return Err(DocError::Decode(format!(
+                "ply: element '{}' claims {} rows, more than the file holds",
+                element.name, element.count
+            )));
+        }
         for _ in 0..element.count {
             let mut named: Vec<(String, f64)> = Vec::new();
             let mut list: Vec<usize> = Vec::new();
@@ -723,7 +790,8 @@ fn read_ply_binary(body: &[u8], elements: &[PlyElement]) -> Result<PlyBody> {
                 &mut positions,
                 &mut normals,
                 &mut faces,
-            );
+                &mut triangles,
+            )?;
         }
     }
     Ok((positions, normals, faces))
@@ -739,7 +807,8 @@ fn push_ply_row(
     positions: &mut Vec<[f32; 3]>,
     normals: &mut Vec<[f32; 3]>,
     faces: &mut Vec<Vec<usize>>,
-) {
+    triangles: &mut usize,
+) -> Result<()> {
     let get = |name: &str| {
         named
             .iter()
@@ -759,9 +828,19 @@ fn push_ply_row(
                 normals.push([nx, ny, nz]);
             }
         }
-        "face" => faces.push(list),
+        // A face of fewer than three corners draws nothing and is not kept.
+        // The faces kept are counted in triangles as they arrive, so a file
+        // past the cap stops here rather than after every face is in memory.
+        "face" if list.len() >= 3 => {
+            *triangles = triangles.saturating_add(list.len() - 2);
+            if *triangles > MAX_TRIANGLES {
+                return Err(too_many_triangles());
+            }
+            faces.push(list);
+        }
         _ => {}
     }
+    Ok(())
 }
 
 // ── 3MF ────────────────────────────────────────────────────────────────────
@@ -773,10 +852,16 @@ fn push_ply_row(
 /// XML is read with a tag scanner rather than a parser because the three
 /// elements that matter carry all of their information in attributes.
 pub fn parse_3mf(bytes: &[u8]) -> Result<Mesh> {
-    let part = zip_entry(bytes, "3D/3dmodel.model")
-        .or_else(|| zip_entry(bytes, "3d/3dmodel.model"))
-        .ok_or_else(|| DocError::Decode("3mf: no 3D/3dmodel.model part".into()))?;
-    let xml = String::from_utf8_lossy(&part).into_owned();
+    let part = match zip_entry(bytes, "3D/3dmodel.model")? {
+        Some(part) => part,
+        None => zip_entry(bytes, "3d/3dmodel.model")?
+            .ok_or_else(|| DocError::Decode("3mf: no 3D/3dmodel.model part".into()))?,
+    };
+    // Valid UTF-8 becomes the string in place; only a damaged part is copied.
+    let xml = match String::from_utf8(part) {
+        Ok(xml) => xml,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    };
     parse_3mf_xml(&xml)
 }
 
@@ -866,6 +951,14 @@ fn parse_3mf_xml(xml: &str) -> Result<Mesh> {
     } else {
         items
     };
+    // Every item places its object's triangles again, so the total is items
+    // times triangles: counted before any of it is built.
+    let total = placements.iter().fold(0usize, |sum, (id, _)| {
+        sum.saturating_add(objects.get(id).map_or(0, |(_, tris)| tris.len()))
+    });
+    if total > MAX_TRIANGLES {
+        return Err(too_many_triangles());
+    }
     for (id, transform) in placements {
         let Some((verts, tris)) = objects.get(&id) else {
             continue;
@@ -880,7 +973,7 @@ fn parse_3mf_xml(xml: &str) -> Result<Mesh> {
                 }
             }
             if ok {
-                build.triangle(corners[0], corners[1], corners[2]);
+                build.triangle(corners[0], corners[1], corners[2])?;
             }
         }
     }
@@ -997,65 +1090,111 @@ fn attr_usize(body: &str, name: &str) -> Option<usize> {
 /// entries and the local header's two variable lengths. What is genuinely
 /// impractical to rewrite is **deflate**, and that is the one thing this asks a
 /// dependency for.
-fn zip_entry(bytes: &[u8], name: &str) -> Option<Vec<u8>> {
+///
+/// `Ok(None)` when the entry is not there or the directory leading to it does
+/// not fit inside the file. Every field is read through a bounds check: the
+/// offsets and lengths are all the file's own numbers.
+fn zip_entry(bytes: &[u8], name: &str) -> Result<Option<Vec<u8>>> {
     // The EOCD is the last thing in the file, with a comment of up to 64 KiB
     // after it, so it is searched for backwards.
-    let eocd = (0..bytes.len().saturating_sub(21).min(66_000))
+    let Some(eocd) = (0..bytes.len().saturating_sub(21).min(66_000))
         .map(|back| bytes.len() - 22 - back)
-        .find(|&at| bytes.get(at..at + 4) == Some(b"PK\x05\x06"))?;
-    let count = u16::from_le_bytes([bytes[eocd + 10], bytes[eocd + 11]]) as usize;
-    let mut at = u32::from_le_bytes([
-        bytes[eocd + 16],
-        bytes[eocd + 17],
-        bytes[eocd + 18],
-        bytes[eocd + 19],
-    ]) as usize;
+        .find(|&at| bytes.get(at..at + 4) == Some(b"PK\x05\x06"))
+    else {
+        return Ok(None);
+    };
+    let (Some(count), Some(mut at)) = (le16(bytes, eocd + 10), le32(bytes, eocd + 16)) else {
+        return Ok(None);
+    };
 
     for _ in 0..count {
-        if bytes.get(at..at + 4)? != b"PK\x01\x02" {
-            return None;
-        }
-        let le16 = |o: usize| u16::from_le_bytes([bytes[at + o], bytes[at + o + 1]]) as usize;
-        let le32 = |o: usize| {
-            u32::from_le_bytes([
-                bytes[at + o],
-                bytes[at + o + 1],
-                bytes[at + o + 2],
-                bytes[at + o + 3],
-            ]) as usize
+        // The fixed 46 bytes of a central directory entry, all of them.
+        let Some(entry) = at.checked_add(46).and_then(|end| bytes.get(at..end)) else {
+            return Ok(None);
         };
-        let method = le16(10);
-        let compressed = le32(20);
-        let uncompressed = le32(24);
-        let name_len = le16(28);
-        let extra_len = le16(30);
-        let comment_len = le16(32);
-        let local = le32(42);
-        let entry_name = bytes.get(at + 46..at + 46 + name_len)?;
+        if &entry[..4] != b"PK\x01\x02" {
+            return Ok(None);
+        }
+        let (Some(method), Some(compressed), Some(uncompressed)) =
+            (le16(entry, 10), le32(entry, 20), le32(entry, 24))
+        else {
+            return Ok(None);
+        };
+        let (Some(name_len), Some(extra_len), Some(comment_len), Some(local)) = (
+            le16(entry, 28),
+            le16(entry, 30),
+            le16(entry, 32),
+            le32(entry, 42),
+        ) else {
+            return Ok(None);
+        };
+        let Some(entry_name) = bytes.get(at + 46..at + 46 + name_len) else {
+            return Ok(None);
+        };
         if entry_name.eq_ignore_ascii_case(name.as_bytes()) {
             // The local header repeats the name and extra lengths, and they are
             // the *only* trustworthy ones: writers routinely disagree with the
             // central directory about the extra field.
-            if bytes.get(local..local + 4)? != b"PK\x03\x04" {
-                return None;
+            let Some(header) = local.checked_add(30).and_then(|end| bytes.get(local..end)) else {
+                return Ok(None);
+            };
+            if &header[..4] != b"PK\x03\x04" {
+                return Ok(None);
             }
-            let ln = u16::from_le_bytes([bytes[local + 26], bytes[local + 27]]) as usize;
-            let le = u16::from_le_bytes([bytes[local + 28], bytes[local + 29]]) as usize;
+            let (Some(ln), Some(le)) = (le16(header, 26), le16(header, 28)) else {
+                return Ok(None);
+            };
             let start = local + 30 + ln + le;
-            let data = bytes.get(start..start + compressed)?;
+            let Some(data) = start
+                .checked_add(compressed)
+                .and_then(|end| bytes.get(start..end))
+            else {
+                return Ok(None);
+            };
             return match method {
-                0 => Some(data.to_vec()),
-                8 => miniz_oxide::inflate::decompress_to_vec_with_limit(
-                    data,
-                    uncompressed.max(1).saturating_mul(2).max(1 << 20),
-                )
-                .ok(),
-                _ => None,
+                0 => Ok(Some(data.to_vec())),
+                // The entry's own size claim sets the limit, and a const caps
+                // the claim: a few kilobytes of deflate can ask for gigabytes.
+                8 => {
+                    let limit = uncompressed.saturating_mul(2).clamp(1 << 20, MAX_3MF_PART);
+                    match miniz_oxide::inflate::decompress_to_vec_with_limit(data, limit) {
+                        Ok(part) => Ok(Some(part)),
+                        Err(e) if e.status == miniz_oxide::inflate::TINFLStatus::HasMoreOutput => {
+                            Err(DocError::Decode(format!(
+                                "3mf: the model part inflates past {} MiB",
+                                limit >> 20
+                            )))
+                        }
+                        Err(_) => Err(DocError::Decode(
+                            "3mf: the model part does not inflate".into(),
+                        )),
+                    }
+                }
+                _ => Ok(None),
             };
         }
         at += 46 + name_len + extra_len + comment_len;
     }
-    None
+    Ok(None)
+}
+
+/// A little-endian `u16` at `at`, if the bytes are there.
+fn le16(bytes: &[u8], at: usize) -> Option<usize> {
+    let b = bytes.get(at..at.checked_add(2)?)?;
+    Some(u16::from_le_bytes([b[0], b[1]]) as usize)
+}
+
+/// A little-endian `u32` at `at`, if the bytes are there.
+fn le32(bytes: &[u8], at: usize) -> Option<usize> {
+    let b = bytes.get(at..at.checked_add(4)?)?;
+    Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize)
+}
+
+/// The error for a model past [`MAX_TRIANGLES`].
+fn too_many_triangles() -> DocError {
+    DocError::Refused(format!(
+        "a model of more than {MAX_TRIANGLES} triangles, more than delightviewer opens"
+    ))
 }
 
 // ── Building an indexed mesh ───────────────────────────────────────────────
@@ -1104,12 +1243,23 @@ fn weld_key(v: f32) -> i64 {
 }
 
 impl Builder {
-    fn corner(&mut self, p: [f32; 3]) {
+    fn corner(&mut self, p: [f32; 3]) -> Result<()> {
+        self.room()?;
         let i = self.intern(p);
         self.indices.push(i);
+        Ok(())
     }
 
-    fn corner_with_normal(&mut self, p: [f32; 3], n: [f32; 3]) {
+    /// Is there room for one more corner under [`MAX_TRIANGLES`]?
+    fn room(&self) -> Result<()> {
+        if self.indices.len() >= MAX_TRIANGLES * 3 {
+            return Err(too_many_triangles());
+        }
+        Ok(())
+    }
+
+    fn corner_with_normal(&mut self, p: [f32; 3], n: [f32; 3]) -> Result<()> {
+        self.room()?;
         let i = self.intern(p);
         // First writer wins: a position shared by two vertices with different
         // normals is a crease the file drew, and this module has one normal per
@@ -1119,12 +1269,13 @@ impl Builder {
             self.given[i as usize] = Some(n);
         }
         self.indices.push(i);
+        Ok(())
     }
 
-    fn triangle(&mut self, a: [f32; 3], b: [f32; 3], c: [f32; 3]) {
-        self.corner(a);
-        self.corner(b);
-        self.corner(c);
+    fn triangle(&mut self, a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> Result<()> {
+        self.corner(a)?;
+        self.corner(b)?;
+        self.corner(c)
     }
 
     fn intern(&mut self, p: [f32; 3]) -> u32 {
@@ -1961,6 +2112,50 @@ pub(crate) mod tests {
         // An empty everything.
         assert_eq!(parse_obj(b"").expect("obj").triangle_count(), 0);
         assert_eq!(parse_stl(b"").expect("stl").triangle_count(), 0);
+    }
+
+    /// A central directory entry cut off after its signature, with an end
+    /// record pointing at it: 26 bytes that used to index past the end.
+    #[test]
+    fn a_26_byte_3mf_is_an_error() {
+        let mut bytes = b"PK\x01\x02".to_vec();
+        bytes.extend_from_slice(b"PK\x05\x06");
+        bytes.extend_from_slice(&[0, 0, 0, 0]); // disk numbers
+        bytes.extend_from_slice(&1u16.to_le_bytes()); // entries on this disk
+        bytes.extend_from_slice(&1u16.to_le_bytes()); // entries in all
+        bytes.extend_from_slice(&46u32.to_le_bytes()); // directory size
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // directory offset
+        bytes.extend_from_slice(&0u16.to_le_bytes()); // comment length
+        assert_eq!(bytes.len(), 26);
+        assert!(parse_3mf(&bytes).is_err());
+    }
+
+    /// An element with no properties takes no bytes per row, so a huge row
+    /// count used to loop for as long as it claimed.
+    #[test]
+    fn a_ply_element_of_empty_rows_is_an_error() {
+        let mut bytes = binary_ply(&tetrahedron());
+        let at = bytes
+            .windows(10)
+            .position(|w| w == b"end_header")
+            .expect("header");
+        bytes.splice(at..at, b"element nothing 4294967295\n".iter().copied());
+        let started = std::time::Instant::now();
+        let err = parse_ply(&bytes).expect_err("refused");
+        assert!(err.to_string().contains("nothing in them"), "{err}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    /// A list count is a whole number no larger than what is left of the
+    /// file; `1e30` used to be read as a float and cast.
+    #[test]
+    fn a_ply_list_count_of_1e30_is_an_error() {
+        let bytes = b"ply\nformat ascii 1.0\nelement vertex 3\n\
+            property float x\nproperty float y\nproperty float z\n\
+            element face 1\nproperty list uchar int vertex_indices\nend_header\n\
+            0 0 0\n1 0 0\n0 1 0\n1e30 0 1 2\n";
+        let err = parse_ply(bytes).expect_err("refused");
+        assert!(err.to_string().contains("bad list count"), "{err}");
     }
 
     /// The fixtures on disk (§8) are what the app opens, and they are the

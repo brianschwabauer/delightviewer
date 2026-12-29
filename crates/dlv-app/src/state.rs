@@ -988,12 +988,33 @@ pub(crate) fn wake(waker: &Arc<OnceLock<Waker>>) {
     }
 }
 
+/// What a file whose parser panicked shows in place of its picture.
+pub(crate) const CRASHED: &str = "the decoder crashed on this file";
+
+/// Run `work` on `path`, turning a panic into `Err(CRASHED)` and an error in
+/// the log, so the worker that called it lives on to serve the next file.
+///
+/// Every worker that parses file content goes through this: each file it
+/// opens is untrusted, and a panic would otherwise end the thread and every
+/// request queued behind it.
+pub(crate) fn contain<T>(path: &Path, work: impl FnOnce() -> T) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).map_err(|payload| {
+        let why = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("a panic with no message");
+        log::error!("{CRASHED}: {}: {why}", path.display());
+        CRASHED.to_string()
+    })
+}
+
 /// **T1** — yazi's preview cache. Strictly best-effort (§4.1): a miss, a
 /// stale entry, a different yazi, all just mean no placeholder.
 fn spawn_placeholder(path: PathBuf, tx: Sender<Msg>, waker: Arc<OnceLock<Waker>>) {
     std::thread::spawn(move || {
         let t = Instant::now();
-        let Some(frame) = yazi_thumb(&path) else {
+        let Some(frame) = contain(&path, || yazi_thumb(&path)).ok().flatten() else {
             log::debug!("yazi placeholder: miss ({:?})", t.elapsed());
             return;
         };
@@ -1147,135 +1168,159 @@ fn spawn_worker(
 ) {
     std::thread::spawn(move || {
         while let Some((path, preload)) = decode.take() {
-            let kind = match dlv_doc::classify(&path) {
-                Ok(k) => k,
+            // A panic in a parser is this file's failure, not the worker's.
+            match contain(&path, || {
+                serve_file(&path, preload, &decode, &tx, &vectors, &waker)
+            }) {
+                Ok(true) => {}
+                Ok(false) => return, // the app is gone
                 Err(e) => {
-                    let _ = tx.send(Msg::Failed(path, e.to_string()));
-                    wake(&waker);
-                    continue;
-                }
-            };
-            log::info!("t+{:>6.1}ms  classified  {kind:?}", crate::since_start_ms());
-
-            // Preload policy (§6 M2): only stills are *decoded* speculatively.
-            // Everything else gets the cheap pass and then says so — the
-            // `Deferred` is what stops the next arrow key warming it again.
-            if preload && !matches!(kind, DocKind::Still) {
-                warm_neighbor(&path, kind, &tx, &waker);
-                let _ = tx.send(Msg::Deferred(path, kind));
-                wake(&waker);
-                continue;
-            }
-
-            let msg = match kind {
-                DocKind::Still => match dlv_doc::decode_still(&path) {
-                    Ok(still) => {
-                        log::info!(
-                            "t+{:>6.1}ms  decoded  {}x{} {:?}  {}",
-                            crate::since_start_ms(),
-                            still.width,
-                            still.height,
-                            still.orientation,
-                            path.display()
-                        );
-                        let frame = from_still(still, kind);
-                        // The premultiply and the oversized-image shrink, here
-                        // rather than in the frame that draws it (§item 3). It
-                        // goes out *before* the `Loaded` it belongs to, so the
-                        // pixels are already parked when the app is told there
-                        // is a picture.
-                        if let Some(image) = prepare_texture(&frame, decode.max_side()) {
-                            if tx.send(Msg::Ready(path.clone(), image)).is_err() {
-                                return;
-                            }
-                        }
-                        Msg::Loaded(path.clone(), Doc::Still(Arc::new(frame)))
-                    }
-                    Err(e) => Msg::Failed(path.clone(), e.to_string()),
-                },
-                DocKind::AnimatedStill => match dlv_doc::decode_animation(&path) {
-                    Ok(anim) => {
-                        log::info!(
-                            "t+{:>6.1}ms  decoded  animation {}x{} {} frames  {}",
-                            crate::since_start_ms(),
-                            anim.width,
-                            anim.height,
-                            anim.frames.len(),
-                            path.display()
-                        );
-                        Msg::Loaded(path.clone(), Doc::Animated(Arc::new(anim)))
-                    }
-                    Err(e) => Msg::Failed(path.clone(), e.to_string()),
-                },
-                DocKind::Model => match dlv_doc::model::load_scene(&path) {
-                    Ok(scene) => {
-                        match &scene {
-                            dlv_doc::Scene::Mesh(mesh) => log::info!(
-                                "t+{:>6.1}ms  parsed  mesh {} triangles {} vertices  {}",
-                                crate::since_start_ms(),
-                                mesh.triangle_count(),
-                                mesh.positions.len(),
-                                path.display()
-                            ),
-                            dlv_doc::Scene::Path(toolpath) => log::info!(
-                                "t+{:>6.1}ms  parsed  toolpath {} extrusions {} layers  {}",
-                                crate::since_start_ms(),
-                                toolpath.extrusions.len(),
-                                toolpath.layer_count(),
-                                path.display()
-                            ),
-                        }
-                        Msg::Loaded(path.clone(), Doc::Model(Arc::new(scene)))
-                    }
-                    Err(e) => Msg::Failed(path.clone(), e.to_string()),
-                },
-                DocKind::Video | DocKind::Audio => match probe_temporal(&path, kind) {
-                    Ok(info) => Msg::Loaded(path.clone(), Doc::Temporal(info)),
-                    Err(e) => Msg::Failed(path.clone(), e),
-                },
-                // A vector document is opened by the *vector* worker, which
-                // then owns it for as long as it is on screen (§4.4). Nothing
-                // comes back on this thread; the `Loaded` for it is sent from
-                // there, which is also what clears `in_flight`.
-                DocKind::Pdf | DocKind::Svg | DocKind::Font => {
-                    if vectors.send(VecRequest::Open { path, kind }).is_err() {
+                    if tx.send(Msg::Failed(path, e)).is_err() {
                         return;
                     }
-                    continue;
+                    wake(&waker);
                 }
-            };
-            let wants_waveform =
-                matches!(kind, DocKind::Audio) && matches!(msg, Msg::Loaded(_, Doc::Temporal(_)));
-            // The probe already looked; nothing speculative opens a file to
-            // find out whether it has a sleeve.
-            let wants_cover = matches!(
-                &msg,
-                Msg::Loaded(_, Doc::Temporal(t)) if matches!(kind, DocKind::Audio) && t.has_cover_art
-            );
-            if tx.send(msg).is_err() {
-                return; // the app is gone
-            }
-            wake(&waker);
-
-            // The sleeve first, because it is the shorter of the two jobs and
-            // the one there is a hole on screen waiting for. They are separate
-            // threads, so this is an ordering of *starts*, not a queue.
-            if wants_cover {
-                spawn_cover(path.clone(), tx.clone(), waker.clone());
-            }
-
-            // The waveform is a full **second** decode pass over the whole
-            // file (§4.6), and it used to run right here, on the worker, with
-            // every later classify and decode queued behind it: opening one
-            // podcast made the next three arrow keys wait on peaks nobody had
-            // asked for. It gets a thread of its own instead. Spawned after the
-            // `Loaded` above has been sent, so the file is on screen and
-            // playable before its peaks are even started.
-            if wants_waveform {
-                spawn_waveform(path, tx.clone(), waker.clone());
             }
         }
     });
+}
+
+/// Classify and decode one file for [`spawn_worker`]. `false` means the app
+/// is gone and the worker should stop.
+fn serve_file(
+    path: &Path,
+    preload: bool,
+    decode: &Decode,
+    tx: &Sender<Msg>,
+    vectors: &Sender<VecRequest>,
+    waker: &Arc<OnceLock<Waker>>,
+) -> bool {
+    let path = path.to_path_buf();
+    let kind = match dlv_doc::classify(&path) {
+        Ok(k) => k,
+        Err(e) => {
+            let _ = tx.send(Msg::Failed(path, e.to_string()));
+            wake(waker);
+            return true;
+        }
+    };
+    log::info!("t+{:>6.1}ms  classified  {kind:?}", crate::since_start_ms());
+
+    // Preload policy (§6 M2): only stills are *decoded* speculatively.
+    // Everything else gets the cheap pass and then says so — the
+    // `Deferred` is what stops the next arrow key warming it again.
+    if preload && !matches!(kind, DocKind::Still) {
+        warm_neighbor(&path, kind, tx, waker);
+        let _ = tx.send(Msg::Deferred(path, kind));
+        wake(waker);
+        return true;
+    }
+
+    let msg = match kind {
+        DocKind::Still => match dlv_doc::decode_still(&path) {
+            Ok(still) => {
+                log::info!(
+                    "t+{:>6.1}ms  decoded  {}x{} {:?}  {}",
+                    crate::since_start_ms(),
+                    still.width,
+                    still.height,
+                    still.orientation,
+                    path.display()
+                );
+                let frame = from_still(still, kind);
+                // The premultiply and the oversized-image shrink, here
+                // rather than in the frame that draws it (§item 3). It
+                // goes out *before* the `Loaded` it belongs to, so the
+                // pixels are already parked when the app is told there
+                // is a picture.
+                if let Some(image) = prepare_texture(&frame, decode.max_side()) {
+                    if tx.send(Msg::Ready(path.clone(), image)).is_err() {
+                        return false;
+                    }
+                }
+                Msg::Loaded(path.clone(), Doc::Still(Arc::new(frame)))
+            }
+            Err(e) => Msg::Failed(path.clone(), e.to_string()),
+        },
+        DocKind::AnimatedStill => match dlv_doc::decode_animation(&path) {
+            Ok(anim) => {
+                log::info!(
+                    "t+{:>6.1}ms  decoded  animation {}x{} {} frames  {}",
+                    crate::since_start_ms(),
+                    anim.width,
+                    anim.height,
+                    anim.frames.len(),
+                    path.display()
+                );
+                Msg::Loaded(path.clone(), Doc::Animated(Arc::new(anim)))
+            }
+            Err(e) => Msg::Failed(path.clone(), e.to_string()),
+        },
+        DocKind::Model => match dlv_doc::model::load_scene(&path) {
+            Ok(scene) => {
+                match &scene {
+                    dlv_doc::Scene::Mesh(mesh) => log::info!(
+                        "t+{:>6.1}ms  parsed  mesh {} triangles {} vertices  {}",
+                        crate::since_start_ms(),
+                        mesh.triangle_count(),
+                        mesh.positions.len(),
+                        path.display()
+                    ),
+                    dlv_doc::Scene::Path(toolpath) => log::info!(
+                        "t+{:>6.1}ms  parsed  toolpath {} extrusions {} layers  {}",
+                        crate::since_start_ms(),
+                        toolpath.extrusions.len(),
+                        toolpath.layer_count(),
+                        path.display()
+                    ),
+                }
+                Msg::Loaded(path.clone(), Doc::Model(Arc::new(scene)))
+            }
+            Err(e) => Msg::Failed(path.clone(), e.to_string()),
+        },
+        DocKind::Video | DocKind::Audio => match probe_temporal(&path, kind) {
+            Ok(info) => Msg::Loaded(path.clone(), Doc::Temporal(info)),
+            Err(e) => Msg::Failed(path.clone(), e),
+        },
+        // A vector document is opened by the *vector* worker, which
+        // then owns it for as long as it is on screen (§4.4). Nothing
+        // comes back on this thread; the `Loaded` for it is sent from
+        // there, which is also what clears `in_flight`.
+        DocKind::Pdf | DocKind::Svg | DocKind::Font => {
+            return vectors.send(VecRequest::Open { path, kind }).is_ok();
+        }
+    };
+    let wants_waveform =
+        matches!(kind, DocKind::Audio) && matches!(msg, Msg::Loaded(_, Doc::Temporal(_)));
+    // The probe already looked; nothing speculative opens a file to
+    // find out whether it has a sleeve.
+    let wants_cover = matches!(
+        &msg,
+        Msg::Loaded(_, Doc::Temporal(t)) if matches!(kind, DocKind::Audio) && t.has_cover_art
+    );
+    if tx.send(msg).is_err() {
+        return false; // the app is gone
+    }
+    wake(waker);
+
+    // The sleeve first, because it is the shorter of the two jobs and
+    // the one there is a hole on screen waiting for. They are separate
+    // threads, so this is an ordering of *starts*, not a queue.
+    if wants_cover {
+        spawn_cover(path.clone(), tx.clone(), waker.clone());
+    }
+
+    // The waveform is a full **second** decode pass over the whole
+    // file (§4.6), and it used to run right here, on the worker, with
+    // every later classify and decode queued behind it: opening one
+    // podcast made the next three arrow keys wait on peaks nobody had
+    // asked for. It gets a thread of its own instead. Spawned after the
+    // `Loaded` above has been sent, so the file is on screen and
+    // playable before its peaks are even started.
+    if wants_waveform {
+        spawn_waveform(path, tx.clone(), waker.clone());
+    }
+    true
 }
 
 /// **The waveform thread** — one per audio file that reaches the screen.
@@ -1285,20 +1330,22 @@ fn spawn_worker(
 /// audio files someone opens, and a thread that exists for the length of one is
 /// cheaper to reason about than a queue nobody would ever fill.
 fn spawn_waveform(path: PathBuf, tx: Sender<Msg>, waker: Arc<OnceLock<Waker>>) {
-    std::thread::spawn(move || match load_waveform(&path) {
-        Ok(w) => {
-            log::info!(
-                "t+{:>6.1}ms  waveform  {} buckets  {}",
-                crate::since_start_ms(),
-                w.peaks.len(),
-                path.display()
-            );
-            if tx.send(Msg::Waveform(path, Arc::new(w))).is_ok() {
-                wake(&waker);
+    std::thread::spawn(
+        move || match contain(&path, || load_waveform(&path)).and_then(|r| r) {
+            Ok(w) => {
+                log::info!(
+                    "t+{:>6.1}ms  waveform  {} buckets  {}",
+                    crate::since_start_ms(),
+                    w.peaks.len(),
+                    path.display()
+                );
+                if tx.send(Msg::Waveform(path, Arc::new(w))).is_ok() {
+                    wake(&waker);
+                }
             }
-        }
-        Err(e) => log::warn!("waveform {}: {e}", path.display()),
-    });
+            Err(e) => log::warn!("waveform {}: {e}", path.display()),
+        },
+    );
 }
 
 /// How large a sleeve is worth keeping. A 3000×3000 cover is 36 MB of RGBA for
@@ -1316,8 +1363,11 @@ const COVER_MAX_SIDE: u32 = 2048;
 /// the whole point of the flag on `TemporalInfo` is that the layout can settle
 /// before any of this has run.
 fn spawn_cover(path: PathBuf, tx: Sender<Msg>, waker: Arc<OnceLock<Waker>>) {
-    std::thread::spawn(
-        move || match dv_media::cover_art(&path, Some(COVER_MAX_SIDE)) {
+    std::thread::spawn(move || {
+        let art = contain(&path, || {
+            dv_media::cover_art(&path, Some(COVER_MAX_SIDE)).map_err(|e| e.to_string())
+        });
+        match art.and_then(|r| r) {
             Ok(Some(art)) => {
                 log::info!(
                     "t+{:>6.1}ms  cover  {}×{}  {}",
@@ -1335,8 +1385,8 @@ fn spawn_cover(path: PathBuf, tx: Sender<Msg>, waker: Arc<OnceLock<Waker>>) {
             // slot; there is nothing to tell anyone.
             Ok(None) => log::debug!("cover {}: no decodable art", path.display()),
             Err(e) => log::warn!("cover {}: {e}", path.display()),
-        },
-    );
+        }
+    });
 }
 
 /// A file whose folder is to be listed, and the listing it was opened from.
@@ -1358,9 +1408,15 @@ fn spawn_scan_worker(requests: Receiver<Scan>, tx: Sender<Msg>, waker: Arc<OnceL
         for (path, rows) in requests {
             let t = Instant::now();
             let dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
-            let rows = rows.and_then(|file| dlv_doc::siblings::given_rows(&file, &path));
-            let given = rows.is_some();
-            let files = rows.unwrap_or_else(|| dlv_doc::siblings::list(&dir));
+            // A listing that crashes its reader leaves the app on the
+            // one-file list it started with.
+            let Ok((files, given)) = contain(&path, || {
+                let rows = rows.and_then(|file| dlv_doc::siblings::given_rows(&file, &path));
+                let given = rows.is_some();
+                (rows.unwrap_or_else(|| dlv_doc::siblings::list(&dir)), given)
+            }) else {
+                continue;
+            };
             log::info!(
                 "t+{:>6.1}ms  scanned  {} file(s) in {:.1}ms  {}",
                 crate::since_start_ms(),
@@ -1481,95 +1537,119 @@ fn spawn_vector_worker(
     waker: Arc<OnceLock<Waker>>,
 ) {
     std::thread::spawn(move || {
-        let mut open: Option<(PathBuf, DocKind, Box<dyn dlv_doc::VectorDoc>)> = None;
-
-        // Open `path` if it is not already the document in hand.
-        fn ensure<'a>(
-            open: &'a mut Option<(PathBuf, DocKind, Box<dyn dlv_doc::VectorDoc>)>,
-            path: &Path,
-            kind: DocKind,
-        ) -> Result<&'a dyn dlv_doc::VectorDoc, String> {
-            // **An `Open` request always re-reads the file**, even the one
-            // already in hand. The worker keeps one document open so that
-            // paging through it costs nothing, and that cache is exactly wrong
-            // for the one thing that asks for a document by name a second
-            // time: an **overwrite** (§6 M7), which rewrites the bytes under
-            // the same path. Serving the copy in memory would draw the pages
-            // as they were before they were saved, forever.
-            {
-                let t = Instant::now();
-                let doc = vector::open(path, kind).map_err(|e| e.to_string())?;
-                log::info!(
-                    "t+{:>6.1}ms  vector-opened  {} page(s) in {:.1}ms  {}",
-                    crate::since_start_ms(),
-                    doc.page_count(),
-                    t.elapsed().as_secs_f32() * 1e3,
-                    path.display()
-                );
-                *open = Some((path.to_path_buf(), kind, doc));
-            }
-            match open {
-                Some((_, _, doc)) => Ok(&**doc),
-                None => Err("vector document vanished".into()),
-            }
-        }
-
+        let mut open: OpenVector = None;
         for request in requests {
-            match request {
-                VecRequest::Open { path, kind } => {
-                    let info = match ensure(&mut open, &path, kind) {
-                        Ok(doc) => vector::info(doc, kind),
-                        Err(e) => {
-                            let _ = tx.send(Msg::Failed(path, e));
-                            wake(&waker);
-                            continue;
-                        }
-                    };
-                    let first = info.page_size(0);
-                    if tx
-                        .send(Msg::Loaded(path.clone(), Doc::Vector(Arc::new(info))))
-                        .is_err()
-                    {
+            let path = match &request {
+                VecRequest::Open { path, .. } | VecRequest::Render { path, .. } => path.clone(),
+            };
+            // A panic in a parser fails this request and drops the document,
+            // whose state it may have left half-made; the worker carries on.
+            match contain(&path, || serve_vector(request, &mut open, &tx, &waker)) {
+                Ok(true) => {}
+                Ok(false) => return, // the app is gone
+                Err(e) => {
+                    open = None;
+                    if tx.send(Msg::Failed(path, e)).is_err() {
                         return;
                     }
                     wake(&waker);
-                    // Page 1 immediately, at the default fit: the app has a
-                    // real picture to show as soon as there is a window.
-                    let (w, h) = vector::raster_size(first, DEFAULT_FIT, 1);
-                    if !render_page(&mut open, &path, kind, 0, w, h, &tx, &waker) {
-                        return;
-                    }
-                }
-                VecRequest::Render {
-                    path,
-                    page,
-                    width,
-                    height,
-                } => {
-                    let kind = match &open {
-                        Some((p, k, _)) if *p == path => *k,
-                        _ => match dlv_doc::classify(&path) {
-                            Ok(k) => k,
-                            Err(e) => {
-                                let _ = tx.send(Msg::Failed(path, e.to_string()));
-                                wake(&waker);
-                                continue;
-                            }
-                        },
-                    };
-                    if !render_page(&mut open, &path, kind, page, width, height, &tx, &waker) {
-                        return;
-                    }
                 }
             }
         }
     });
 }
 
+/// The document the vector worker holds: its path, kind, and the parse.
+type OpenVector = Option<(PathBuf, DocKind, Box<dyn dlv_doc::VectorDoc>)>;
+
+/// Open `path` if it is not already the document in hand.
+fn ensure<'a>(
+    open: &'a mut OpenVector,
+    path: &Path,
+    kind: DocKind,
+) -> Result<&'a dyn dlv_doc::VectorDoc, String> {
+    // **An `Open` request always re-reads the file**, even the one
+    // already in hand. The worker keeps one document open so that
+    // paging through it costs nothing, and that cache is exactly wrong
+    // for the one thing that asks for a document by name a second
+    // time: an **overwrite** (§6 M7), which rewrites the bytes under
+    // the same path. Serving the copy in memory would draw the pages
+    // as they were before they were saved, forever.
+    {
+        let t = Instant::now();
+        let doc = vector::open(path, kind).map_err(|e| e.to_string())?;
+        log::info!(
+            "t+{:>6.1}ms  vector-opened  {} page(s) in {:.1}ms  {}",
+            crate::since_start_ms(),
+            doc.page_count(),
+            t.elapsed().as_secs_f32() * 1e3,
+            path.display()
+        );
+        *open = Some((path.to_path_buf(), kind, doc));
+    }
+    match open {
+        Some((_, _, doc)) => Ok(&**doc),
+        None => Err("vector document vanished".into()),
+    }
+}
+
+/// Answer one request for [`spawn_vector_worker`]. `false` means the app is
+/// gone and the worker should stop.
+fn serve_vector(
+    request: VecRequest,
+    open: &mut OpenVector,
+    tx: &Sender<Msg>,
+    waker: &Arc<OnceLock<Waker>>,
+) -> bool {
+    match request {
+        VecRequest::Open { path, kind } => {
+            let info = match ensure(open, &path, kind) {
+                Ok(doc) => vector::info(doc, kind),
+                Err(e) => {
+                    let _ = tx.send(Msg::Failed(path, e));
+                    wake(waker);
+                    return true;
+                }
+            };
+            let first = info.page_size(0);
+            if tx
+                .send(Msg::Loaded(path.clone(), Doc::Vector(Arc::new(info))))
+                .is_err()
+            {
+                return false;
+            }
+            wake(waker);
+            // Page 1 immediately, at the default fit: the app has a
+            // real picture to show as soon as there is a window.
+            let (w, h) = vector::raster_size(first, DEFAULT_FIT, 1);
+            render_page(open, &path, kind, 0, w, h, tx, waker)
+        }
+        VecRequest::Render {
+            path,
+            page,
+            width,
+            height,
+        } => {
+            let kind = match &open {
+                Some((p, k, _)) if *p == path => *k,
+                _ => match dlv_doc::classify(&path) {
+                    Ok(k) => k,
+                    Err(e) => {
+                        let _ = tx.send(Msg::Failed(path, e.to_string()));
+                        wake(waker);
+                        return true;
+                    }
+                },
+            };
+            render_page(open, &path, kind, page, width, height, tx, waker)
+        }
+    }
+}
+
 /// Rasterize one page and post it. `false` means the app is gone.
 #[allow(clippy::too_many_arguments)]
 fn render_page(
-    open: &mut Option<(PathBuf, DocKind, Box<dyn dlv_doc::VectorDoc>)>,
+    open: &mut OpenVector,
     path: &Path,
     kind: DocKind,
     page: usize,

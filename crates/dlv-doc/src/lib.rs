@@ -58,6 +58,8 @@ pub mod animated;
 pub mod animsave;
 pub mod batch;
 pub mod classify;
+#[cfg(test)]
+mod corrupt;
 pub mod cr2;
 pub mod edit;
 pub mod exifcarry;
@@ -148,3 +150,39 @@ pub enum DocError {
 
 /// Result alias for this crate.
 pub type Result<T> = std::result::Result<T, DocError>;
+
+/// Read the regular file at `path` whole, refusing one over `cap` bytes
+/// before any of it is read. `what` names the kind of file in the refusal.
+///
+/// The size is asked before the open, because opening a FIFO blocks; and the
+/// read stops one byte past the cap, because a file can grow after the stat.
+pub(crate) fn read_capped(path: &std::path::Path, cap: u64, what: &str) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let meta = std::fs::metadata(path)?;
+    if !meta.is_file() {
+        return Err(DocError::Refused(format!(
+            "{}: not a regular file",
+            path.display()
+        )));
+    }
+    if meta.len() > cap {
+        return Err(too_large(path, what, cap));
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    std::fs::File::open(path)?
+        .take(cap + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > cap {
+        return Err(too_large(path, what, cap));
+    }
+    Ok(bytes)
+}
+
+/// The refusal for a file larger than delightviewer reads.
+pub(crate) fn too_large(path: &std::path::Path, what: &str, cap: u64) -> DocError {
+    DocError::Refused(format!(
+        "{}: a {what} larger than {} MiB, more than delightviewer reads",
+        path.display(),
+        cap >> 20
+    ))
+}

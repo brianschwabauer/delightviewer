@@ -328,6 +328,9 @@ fn decode_with_ffmpeg(path: &Path) -> Result<(u32, u32, Vec<u8>)> {
         .decoder()
         .video()
         .map_err(|e| DocError::Decode(e.to_string()))?;
+    // Asked of the stream's header first, so a picture past the cap is not
+    // decoded at all, and of the frame after, since that is what gets copied.
+    check_pixels(path, decoder.width(), decoder.height())?;
 
     let mut decoded = VideoFrame::empty();
     let mut got = false;
@@ -357,6 +360,7 @@ fn decode_with_ffmpeg(path: &Path) -> Result<(u32, u32, Vec<u8>)> {
     }
 
     let (w, h) = (decoded.width().max(1), decoded.height().max(1));
+    check_pixels(path, w, h)?;
 
     // The one fork in this function: a frame that came back as float carries
     // more range than a screen has, and swscale's answer to that is a clip
@@ -402,6 +406,23 @@ fn decode_with_ffmpeg(path: &Path) -> Result<(u32, u32, Vec<u8>)> {
         }
     }
     Ok((w, h, out))
+}
+
+/// The most pixels a still decoded through ffmpeg may have: 67.1 M, the
+/// sample cap `cr2.rs` holds a sensor to. Each one is four bytes of RGBA
+/// here and sixteen in a float frame's planes, so the cap is memory a crafted
+/// header could otherwise ask for.
+const MAX_PIXELS: u64 = 1 << 26;
+
+/// Refuse a `w × h` picture past [`MAX_PIXELS`].
+fn check_pixels(path: &Path, w: u32, h: u32) -> Result<()> {
+    if w as u64 * h as u64 > MAX_PIXELS {
+        return Err(DocError::Refused(format!(
+            "{}: {w}x{h} is more pixels than delightviewer decodes",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 /// How a float frame's planes are laid out. ffmpeg's exr and Radiance decoders

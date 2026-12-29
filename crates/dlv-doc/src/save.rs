@@ -198,7 +198,13 @@ pub fn bake_source(
     // negative pixel. A crop inside the grid rounds as `to_pixels` would.
     let turn = edit.straightening(w as f32, h as f32);
     if !turn.is_identity() {
-        let (x, y, cw, ch) = edit.crop_or_full(w, h).to_grid_pixels();
+        // Held to the corrected picture's bounds, as `to_pixels` holds a
+        // level crop to the grid: a crop from a damaged store entry must not
+        // ask for a buffer larger than the picture.
+        let (x, y, cw, ch) = edit
+            .crop_or_full(w, h)
+            .clamped_to(turn.outline().bounds())
+            .to_grid_pixels();
         let out = straighten_into(w, h, &pixels, &turn, (x, y, cw, ch));
         drop(pixels);
         let out = annotate_offset(cw, ch, out, x as f32, y as f32, &edit.ops_at(None))?;
@@ -754,7 +760,10 @@ fn rasterize(w: u32, h: u32, rgba: Vec<u8>, annots: &[&AnnotOp]) -> Result<Vec<u
         if op.is_degenerate() {
             continue;
         }
-        draw_op(&mut pixmap, op)?;
+        // A mark read back from a damaged edit store can hold numbers that
+        // reach an assertion inside tiny-skia (a stroke 10¹⁹ pixels wide).
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| draw_op(&mut pixmap, op)))
+            .map_err(|_| DocError::Decode("bake: the renderer crashed on a mark".into()))??;
     }
     Ok(from_pixmap(&pixmap))
 }
@@ -1020,8 +1029,21 @@ fn pixelate_turned(pixmap: &mut tiny_skia::Pixmap, rect: Rect, block: f32, angle
     let block = block.round().max(2.0);
     let cols = ((rect.width() / block).ceil() as usize).max(1);
     let rows = ((rect.height() / block).ceil() as usize).max(1);
+    let cell_x = |x: f32| (((x - rect.x0) / block) as usize).min(cols - 1);
+    let cell_y = |y: f32| (((y - rect.y0) / block) as usize).min(rows - 1);
+    // Only the cells the picture's pixels can land in are kept: the corners
+    // of the box being walked, taken into the upright frame, bound every
+    // pixel center inside it. A region far larger than the picture would
+    // otherwise ask for a cell per block of all of it.
+    let (mut cx0, mut cx1, mut cy0, mut cy1) = (usize::MAX, 0, usize::MAX, 0);
+    for (x, y) in [(bx, by), (bx + bw, by), (bx, by + bh), (bx + bw, by + bh)] {
+        let p = rotate_about(Point::new(x as f32, y as f32), pivot, -angle);
+        let (cx, cy) = (cell_x(p.x), cell_y(p.y));
+        (cx0, cx1, cy0, cy1) = (cx0.min(cx), cx1.max(cx), cy0.min(cy), cy1.max(cy));
+    }
+    let span = cx1 - cx0 + 1;
     // (r, g, b, a, n) per cell, summed in premultiplied space.
-    let mut sums = vec![[0u64; 5]; cols * rows];
+    let mut sums = vec![[0u64; 5]; span * (cy1 - cy0 + 1)];
 
     let cell_of = |x: u32, y: u32| -> Option<usize> {
         // The pixel's center, put back in the region's own upright frame.
@@ -1029,9 +1051,9 @@ fn pixelate_turned(pixmap: &mut tiny_skia::Pixmap, rect: Rect, block: f32, angle
         if !rect.contains(p) {
             return None;
         }
-        let cx = (((p.x - rect.x0) / block) as usize).min(cols - 1);
-        let cy = (((p.y - rect.y0) / block) as usize).min(rows - 1);
-        Some(cy * cols + cx)
+        let cx = cell_x(p.x).clamp(cx0, cx1);
+        let cy = cell_y(p.y).clamp(cy0, cy1);
+        Some((cy - cy0) * span + (cx - cx0))
     };
 
     let pixels = pixmap.pixels_mut();

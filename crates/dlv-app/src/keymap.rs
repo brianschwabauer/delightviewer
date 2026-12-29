@@ -383,8 +383,8 @@ impl Keymap {
         let mods = |e: &Entry| {
             e.seq
                 .iter()
-                .map(|c| c.mods.shift as u8 + 2 * c.mods.ctrl as u8 + 2 * c.mods.alt as u8)
-                .sum::<u8>()
+                .map(|c| c.mods.shift as u32 + 2 * c.mods.ctrl as u32 + 2 * c.mods.alt as u32)
+                .sum::<u32>()
         };
         self.entries
             .iter()
@@ -1615,6 +1615,61 @@ mod tests {
             km.lookup(&[Context::View, Context::Global], &[], Chord::plain(Key::I)),
             Lookup::Match(Command::Rename)
         );
+    }
+
+    /// The help's modifier weight is summed over every chord of a binding; a
+    /// user binding of sixty heavy chords used to overflow it.
+    #[test]
+    fn a_long_user_binding_still_gets_a_label() {
+        let mut km = Keymap::default_bindings();
+        let seq = vec!["ctrl+alt+shift+x"; 60].join(" ");
+        let warnings = km.apply_overrides(&format!("[view]\n\"{seq}\" = \"quit\"\n"));
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(km.binding_label(Command::Quit).is_some());
+    }
+
+    /// Whatever `keymap.toml` holds, reading it returns, and the keymap it
+    /// leaves can still be looked up and labeled.
+    #[test]
+    fn corrupt_keymaps() {
+        let seeds = vec![
+            "# mine\n[global]\n\"ctrl+q\" = \"quit\"\n\"?\" = \"toggle-help\"\n\
+             [view]\n\"g g\" = \"first-file\"\n\"shift+right\" = \"next-file\"\n\
+             \"f11\" = \"toggle-fullscreen\"\n[edit]\n\"ctrl++\" = \"zoom-in\"\n\
+             [pdf]\n\"{\" = \"prev-page\"\n[grade]\n\"\\\\\" = \"undo\"\n"
+                .as_bytes()
+                .to_vec(),
+            "[view]\n\"i\" = \"rename\" # why not\n\"ctrl+alt+shift+x y z\" = \"quit\"\n"
+                .as_bytes()
+                .to_vec(),
+        ];
+        crate::corrupt::fuzz("keymaps", 1500, seeds, true, |bytes| {
+            let text = String::from_utf8_lossy(bytes);
+            let mut km = Keymap::default_bindings();
+            let _ = km.apply_overrides(&text);
+            for cmd in Command::ALL {
+                let _ = km.binding_label(*cmd);
+            }
+            let contexts = [
+                Context::Grade,
+                Context::Edit,
+                Context::Pdf,
+                Context::View,
+                Context::Global,
+            ];
+            for line in text.lines() {
+                let Some((key, _)) = line.split_once('=') else {
+                    continue;
+                };
+                if let Ok(seq) = parse_sequence(&unquote(key)) {
+                    let (last, pending) = seq.split_last().expect("a sequence has a chord");
+                    let _ = km.lookup(&contexts, pending, *last);
+                    for chord in &seq {
+                        let _ = chord.label();
+                    }
+                }
+            }
+        });
     }
 
     #[test]

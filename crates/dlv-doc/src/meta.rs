@@ -247,6 +247,11 @@ impl RichMeta {
     /// because opening it probed it once already, and that answer rides in on
     /// [`Meta::with_doc`] instead.
     pub fn read(path: &Path, family: Family, probe_av: bool) -> RichMeta {
+        // A FIFO or a device has nothing to say, and opening one to find out
+        // would block. A stream URL has no metadata at all and goes on.
+        if std::fs::metadata(path).is_ok_and(|m| !m.is_file()) {
+            return RichMeta::default();
+        }
         RichMeta {
             // **Only the families that can carry it.** This used to run on
             // every file the viewer opened, including meshes, toolpaths, fonts

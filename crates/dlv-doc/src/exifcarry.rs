@@ -140,7 +140,11 @@ pub fn carry_from<R: BufRead + Seek>(reader: &mut R, width: u32, height: u32) ->
 }
 
 /// [`carry_from`] without the net under it, so a test can see a panic.
-fn carried<R: BufRead + Seek>(reader: &mut R, width: u32, height: u32) -> Option<Vec<u8>> {
+pub(crate) fn carried<R: BufRead + Seek>(
+    reader: &mut R,
+    width: u32,
+    height: u32,
+) -> Option<Vec<u8>> {
     block(&read(reader)?, width, height)
 }
 
