@@ -2230,7 +2230,7 @@ mod tests {
             frame.width as usize * frame.height as usize * 4
         );
         assert!(
-            frame.rgba.chunks_exact(4).all(|px| px[3] == 255),
+            frame.rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 255),
             "a page is paper: fully opaque, so unmultiplied and premultiplied \
              are the same bytes"
         );

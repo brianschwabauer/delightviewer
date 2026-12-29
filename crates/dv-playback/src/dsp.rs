@@ -152,7 +152,7 @@ impl Biquad {
 
     /// Filter a stereo interleaved buffer in place.
     pub fn process(&mut self, interleaved: &mut [f32]) {
-        for frame in interleaved.chunks_exact_mut(2) {
+        for frame in interleaved.as_chunks_mut::<2>().0 {
             frame[0] = self.tick(0, frame[0]);
             frame[1] = self.tick(1, frame[1]);
         }
@@ -247,7 +247,7 @@ impl Compressor {
     /// Compress a stereo interleaved buffer in place.
     pub fn process(&mut self, interleaved: &mut [f32]) {
         let mut max_gr = 0.0f64;
-        for frame in interleaved.chunks_exact_mut(2) {
+        for frame in interleaved.as_chunks_mut::<2>().0 {
             let l = frame[0] as f64;
             let r = frame[1] as f64;
             let peak = l.abs().max(r.abs());
@@ -310,11 +310,11 @@ impl Denoiser {
     pub fn process(&mut self, interleaved: &mut [f32]) {
         debug_assert_eq!(interleaved.len(), BLOCK_FRAMES * 2);
         for (ch, state) in self.states.iter_mut().enumerate() {
-            for (i, frame) in interleaved.chunks_exact(2).enumerate() {
+            for (i, frame) in interleaved.as_chunks::<2>().0.iter().enumerate() {
                 self.scratch_in[i] = frame[ch] * I16_SCALE;
             }
             state.process_frame(&mut self.scratch_out, &self.scratch_in);
-            for (i, frame) in interleaved.chunks_exact_mut(2).enumerate() {
+            for (i, frame) in interleaved.as_chunks_mut::<2>().0.iter_mut().enumerate() {
                 frame[ch] = self.scratch_out[i] / I16_SCALE;
             }
         }
@@ -496,7 +496,7 @@ impl StereoDelay {
     /// Feed `input` (the block's summed bus sends) and ADD the wet signal into
     /// `out`. `input.len() == out.len()`, any even length.
     pub fn process(&mut self, input: &[f32], out: &mut [f32]) {
-        for (inp, o) in input.chunks_exact(2).zip(out.chunks_exact_mut(2)) {
+        for (inp, o) in input.as_chunks::<2>().0.iter().zip(out.as_chunks_mut::<2>().0) {
             o[0] += self.left.tick(inp[0], self.feedback, self.damp);
             o[1] += self.right.tick(inp[1], self.feedback, self.damp);
         }
@@ -540,7 +540,7 @@ impl Ducker {
     /// filled) from this block's voice mix.
     pub fn gains(&mut self, voice_interleaved: &[f32], out: &mut Vec<f32>) {
         out.clear();
-        for frame in voice_interleaved.chunks_exact(2) {
+        for frame in voice_interleaved.as_chunks::<2>().0 {
             let level = 0.5 * (frame[0].abs() + frame[1].abs()) as f64;
             let level_db = lin_to_db(level);
             let t = ((level_db - DUCK_LOW_DB) / (DUCK_HIGH_DB - DUCK_LOW_DB)).clamp(0.0, 1.0);
@@ -601,7 +601,7 @@ impl Limiter {
     /// already attenuated before it exits the delay) and recovers with a slow
     /// release; the min-hold keeps the gain from rippling per audio cycle.
     pub fn process(&mut self, interleaved: &mut [f32]) {
-        for frame in interleaved.chunks_exact_mut(2) {
+        for frame in interleaved.as_chunks_mut::<2>().0 {
             // True-peak estimate of the incoming (future) frame via 4× linear
             // interpolation from the previous sample on each channel.
             let mut tp = 0.0f32;
@@ -671,7 +671,7 @@ mod tests {
     /// Peak absolute value of one channel (channel 0) of an interleaved buffer.
     fn peak(interleaved: &[f32]) -> f32 {
         interleaved
-            .chunks_exact(2)
+            .as_chunks::<2>().0.iter()
             .map(|f| f[0].abs())
             .fold(0.0, f32::max)
     }
@@ -910,7 +910,7 @@ mod tests {
         lim.process(&mut buf);
         // Estimate the true peak of the output with the same 4× oversampling.
         let mut tp = 0.0f32;
-        let ch: Vec<f32> = buf.chunks_exact(2).map(|f| f[0]).collect();
+        let ch: Vec<f32> = buf.as_chunks::<2>().0.iter().map(|f| f[0]).collect();
         for w in ch.windows(2) {
             for k in 0..4 {
                 let f = k as f32 / 4.0;
@@ -931,7 +931,7 @@ mod tests {
         lim.process(&mut buf);
 
         // True peak of the output, measured the way the limiter measures it.
-        let ch: Vec<f32> = buf.chunks_exact(2).map(|f| f[0]).collect();
+        let ch: Vec<f32> = buf.as_chunks::<2>().0.iter().map(|f| f[0]).collect();
         let mut tp = 0.0f32;
         for w in ch.windows(2) {
             for k in 0..LIMIT_OVERSAMPLE {

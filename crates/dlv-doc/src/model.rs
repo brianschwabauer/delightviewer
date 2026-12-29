@@ -109,7 +109,7 @@ impl Mesh {
             return false;
         }
         let mut edges: HashMap<(u32, u32), u32> = HashMap::new();
-        for tri in self.indices.chunks_exact(3) {
+        for tri in self.indices.as_chunks::<3>().0 {
             for (a, b) in [
                 (tri[0], tri[1]),
                 (tri[1], tri[2]),
@@ -129,7 +129,7 @@ impl Mesh {
     /// Positive for outward-facing winding; the caller takes the magnitude.
     pub fn signed_volume_mm3(&self) -> f64 {
         let mut sum = 0.0f64;
-        for tri in self.indices.chunks_exact(3) {
+        for tri in self.indices.as_chunks::<3>().0 {
             let a = self.positions[tri[0] as usize];
             let b = self.positions[tri[1] as usize];
             let c = self.positions[tri[2] as usize];
@@ -1141,7 +1141,7 @@ impl Builder {
     /// and plain averaging has both.
     fn finish(mut self, units: Units) -> Mesh {
         let mut normals = vec![[0.0f32; 3]; self.positions.len()];
-        for tri in self.indices.chunks_exact(3) {
+        for tri in self.indices.as_chunks::<3>().0 {
             let (ia, ib, ic) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
             let (a, b, c) = (
                 self.positions[ia],

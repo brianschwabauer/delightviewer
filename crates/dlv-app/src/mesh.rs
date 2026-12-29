@@ -1924,7 +1924,7 @@ const CREASE_COS: f32 = 0.906;
 /// `Mesh::is_watertight` and the volume are computed from.
 fn crease_normals(mesh: &Mesh) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::with_capacity(mesh.indices.len() * 24);
-    for tri in mesh.indices.chunks_exact(3) {
+    for tri in mesh.indices.as_chunks::<3>().0 {
         let p: Vec<[f32; 3]> = tri
             .iter()
             .map(|i| mesh.positions.get(*i as usize).copied().unwrap_or([0.0; 3]))
@@ -1962,7 +1962,7 @@ fn wire_vertices(mesh: &Mesh) -> Vec<u8> {
     let mut seen: std::collections::HashSet<(u32, u32)> =
         std::collections::HashSet::with_capacity(mesh.indices.len());
     let mut out: Vec<u8> = Vec::with_capacity(mesh.indices.len() * 32);
-    for tri in mesh.indices.chunks_exact(3) {
+    for tri in mesh.indices.as_chunks::<3>().0 {
         for (a, b) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
             if !seen.insert((a.min(b), a.max(b))) {
                 continue;

@@ -3200,9 +3200,9 @@ mod tests {
             Some(Target::Tab(Tab::Image))
         );
         let format = l.format.as_ref().expect("a format row");
-        for i in 0..3 {
+        for (i, cell) in format.cells.iter().enumerate().take(3) {
             assert_eq!(
-                hit2(area(), &mut d, format.cells[i].center()),
+                hit2(area(), &mut d, cell.center()),
                 Some(Target::Format(i))
             );
         }

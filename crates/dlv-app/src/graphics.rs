@@ -309,7 +309,7 @@ impl Gfx {
         let mut rgba = Vec::with_capacity(unpadded * h as usize);
         for row in 0..h as usize {
             let start = row * padded;
-            for px in data[start..start + unpadded].chunks_exact(4) {
+            for px in data[start..start + unpadded].as_chunks::<4>().0 {
                 if bgra {
                     rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
                 } else {

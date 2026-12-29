@@ -777,10 +777,10 @@ mod tests {
         assert_eq!((one.width, one.height), (w, h));
         // The sheet paints its own paper (§6 M12's handoff), so every pixel is
         // opaque even though resvg no longer composites onto white.
-        assert!(one.rgba.chunks_exact(4).all(|p| p[3] == 255), "the paper has holes");
+        assert!(one.rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 255), "the paper has holes");
         let inked = one
             .rgba
-            .chunks_exact(4)
+            .as_chunks::<4>().0.iter()
             .filter(|p| p[0] < 200 && p[1] < 200 && p[2] < 200)
             .count();
         assert!(
@@ -950,14 +950,14 @@ mod tests {
         let doc = FontDoc::open(&caveat()).expect("open");
         let (w, h) = crate::vector::raster_size(SHEET_PT, (464.0, 600.0), 1);
         let page = doc.render(0, w, h).expect("render");
-        assert!(page.rgba.chunks_exact(4).all(|p| p[3] == 255));
+        assert!(page.rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
         // The bottom third of the sheet is the waterfall, and it has to have
         // ink in it — an outline that came out empty would still be a valid
         // document and a blank specimen.
         let row_bytes = w as usize * 4;
         let lower = &page.rgba[row_bytes * (h as usize * 2 / 3)..];
         let inked = lower
-            .chunks_exact(4)
+            .as_chunks::<4>().0.iter()
             .filter(|p| p[0] < 200 && p[1] < 200 && p[2] < 200)
             .count();
         assert!(inked > 200, "the weight waterfall came out blank ({inked})");

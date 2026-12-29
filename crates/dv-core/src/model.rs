@@ -713,7 +713,7 @@ impl GradeParams {
         };
         let gain = exposure.exp2();
         let wb = [1.0 + 0.25 * temp, 1.0 - 0.10 * tint, 1.0 - 0.25 * temp];
-        for px in rgba.chunks_exact_mut(4) {
+        for px in rgba.as_chunks_mut::<4>().0 {
             let mut lin = [0f32; 3];
             for i in 0..3 {
                 lin[i] = (to_lin(px[i] as f32 / 255.0) * gain * wb[i]).max(0.0);

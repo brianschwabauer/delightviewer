@@ -263,14 +263,14 @@ mod tests {
     fn ink(img: &PageImage) -> f32 {
         let inked = img
             .rgba
-            .chunks_exact(4)
+            .as_chunks::<4>().0.iter()
             .filter(|p| p[0] < 240 || p[1] < 240 || p[2] < 240)
             .count();
         inked as f32 / (img.width * img.height).max(1) as f32
     }
 
     fn opaque(img: &PageImage) -> bool {
-        img.rgba.chunks_exact(4).all(|p| p[3] == 255)
+        img.rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 255)
     }
 
     /// **One** PDF test, deliberately: pdfium's bindings are a process-global

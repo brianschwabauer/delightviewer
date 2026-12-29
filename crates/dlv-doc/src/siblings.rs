@@ -420,6 +420,7 @@ impl Siblings {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
     use super::*;
 
     fn dir_with(names: &[&str]) -> tempfile::TempDir {

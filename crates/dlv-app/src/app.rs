@@ -6142,7 +6142,7 @@ impl App {
             }
         }
         let answer = match self.library.get(&path) {
-            Some(Doc::Still(frame)) => frame.rgba.chunks_exact(4).any(|p| p[3] < 255),
+            Some(Doc::Still(frame)) => frame.rgba.as_chunks::<4>().0.iter().any(|p| p[3] < 255),
             Some(Doc::Animated(anim)) => dlv_doc::animsave::has_transparency(anim),
             Some(Doc::Vector(info)) => info.kind == DocKind::Svg,
             _ => false,

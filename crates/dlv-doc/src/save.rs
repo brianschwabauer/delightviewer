@@ -525,7 +525,7 @@ fn flatten_on_white(baked: &Baked) -> Vec<u8> {
     let pixels = baked.rgba.len() / 4;
     let mut rgb = vec![0u8; pixels * 3];
     crate::par::for_bands(&mut rgb, 3, pixels, |start, band| {
-        for (i, out) in band.chunks_exact_mut(3).enumerate() {
+        for (i, out) in band.as_chunks_mut::<3>().0.iter_mut().enumerate() {
             let px = &baked.rgba[(start + i) * 4..(start + i) * 4 + 4];
             let a = px[3] as u32;
             for (c, o) in px[..3].iter().zip(out.iter_mut()) {
@@ -589,7 +589,7 @@ pub fn orient(w: u32, h: u32, rgba: &[u8], orientation: Orientation) -> (u32, u3
     crate::par::for_bands(&mut out, dwu * 4, dwu * dhu, |start, band| {
         for (row, line) in band.chunks_mut(dwu * 4).enumerate() {
             let dy = start + row;
-            for (dx, px) in line.chunks_exact_mut(4).enumerate() {
+            for (dx, px) in line.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 // Where display (dx, dy) came from — the inverse of the table
                 // in `dlv-app/fileops.rs::orient_pixels`, the clipboard's copy
                 // of this problem, and of `app.rs`'s UV permutation.
@@ -826,7 +826,7 @@ fn from_pixmap(pixmap: &tiny_skia::Pixmap) -> Vec<u8> {
     let src = pixmap.pixels();
     let mut out = vec![0u8; src.len() * 4];
     crate::par::for_bands(&mut out, 4, src.len(), |start, band| {
-        for (i, px) in band.chunks_exact_mut(4).enumerate() {
+        for (i, px) in band.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let c = src[start + i].demultiply();
             px.copy_from_slice(&[c.red(), c.green(), c.blue(), c.alpha()]);
         }
@@ -2412,7 +2412,7 @@ mod tests {
         let (wu, hu) = (w as usize, h as usize);
         let mut src = vec![0u8; wu * hu * 4];
         let mut s = 0x9E37_79B9_7F4A_7C15u64;
-        for px in src.chunks_exact_mut(4) {
+        for px in src.as_chunks_mut::<4>().0 {
             s ^= s << 13;
             s ^= s >> 7;
             s ^= s << 17;

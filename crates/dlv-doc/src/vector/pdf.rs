@@ -260,7 +260,7 @@ impl VectorDoc for PdfDoc {
         // result. The bands touch no pdfium state, so holding the library lock
         // across them is fine.
         crate::par::for_bands(&mut rgba, 4, (w as usize) * (h as usize), |_, band| {
-            for px in band.chunks_exact_mut(4) {
+            for px in band.as_chunks_mut::<4>().0 {
                 px[3] = 255;
             }
         });

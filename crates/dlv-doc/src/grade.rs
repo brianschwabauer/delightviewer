@@ -533,7 +533,7 @@ pub fn apply(rgba: &mut [u8], params: &GradeParams) {
     // bands below cannot change a byte of the answer, only the wall clock.
     let pixels = rgba.len() / 4;
     crate::par::for_bands(rgba, 4, pixels, |_, band| {
-        for px in band.chunks_exact_mut(4) {
+        for px in band.as_chunks_mut::<4>().0 {
             let out = g.grade_body(g.front_srgb(&lut, px));
             px[0] = encode(out[0]);
             px[1] = encode(out[1]);
@@ -2428,7 +2428,7 @@ mod tests {
         let mut rgba = noise(n);
 
         let sequential: Vec<u8> = rgba
-            .chunks_exact(4)
+            .as_chunks::<4>().0.iter()
             .flat_map(|px| {
                 let lin = [
                     srgb_to_linear(px[0] as f32 / 255.0),
@@ -4075,7 +4075,7 @@ mod tests {
         let mut rgba = vec![137u8; 50_000_000 * 4];
 
         let t = std::time::Instant::now();
-        for px in rgba.chunks_exact_mut(4) {
+        for px in rgba.as_chunks_mut::<4>().0 {
             let out = g.grade_body(g.front_srgb(&lut, px));
             px[0] = encode(out[0]);
             px[1] = encode(out[1]);

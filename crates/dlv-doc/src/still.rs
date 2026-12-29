@@ -522,7 +522,7 @@ fn tone_map_frame(
     // change a byte of the answer (§2.6, `par`).
     crate::par::for_bands(&mut out, wu * 4, pixels, |start, band| {
         for (y, row) in band.chunks_exact_mut(wu * 4).enumerate() {
-            for (x, px) in row.chunks_exact_mut(4).enumerate() {
+            for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 let src = planes.at(x, start + y);
                 let rgb = tone_map([src[0], src[1], src[2]], exposure, white);
                 for (byte, c) in px.iter_mut().zip(rgb) {
@@ -915,7 +915,7 @@ mod tests {
             // one flat value would pass every check above.
             let distinct = still
                 .rgba
-                .chunks_exact(4)
+                .as_chunks::<4>().0.iter()
                 .map(|p| (p[0], p[1], p[2]))
                 .collect::<std::collections::HashSet<_>>();
             assert!(distinct.len() > 8, "{name}: {} colours", distinct.len());
@@ -944,14 +944,14 @@ mod tests {
         assert_eq!(still.rgba.len(), w * h * 4);
         assert_eq!(still.orientation, Orientation::Normal);
 
-        let row: Vec<u8> = still.rgba[..w * 4].chunks_exact(4).map(|p| p[0]).collect();
+        let row: Vec<u8> = still.rgba[..w * 4].as_chunks::<4>().0.iter().map(|p| p[0]).collect();
         // A Radiance file has no alpha plane, so the picture is opaque.
-        assert!(still.rgba.chunks_exact(4).all(|p| p[3] == 255));
+        assert!(still.rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
         // Gray in, gray out: the map scales all three channels by one factor.
         assert!(
             still
                 .rgba
-                .chunks_exact(4)
+                .as_chunks::<4>().0.iter()
                 .all(|p| p[0] == p[1] && p[1] == p[2]),
             "the map skewed a hue that was never coloured"
         );

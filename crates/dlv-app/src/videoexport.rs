@@ -1650,7 +1650,7 @@ mod tests {
 
     fn mean_luma(rgb: &[u8]) -> f64 {
         let n = (rgb.len() / 3).max(1) as f64;
-        rgb.chunks_exact(3)
+        rgb.as_chunks::<3>().0.iter()
             .map(|p| 0.2126 * p[0] as f64 + 0.7152 * p[1] as f64 + 0.0722 * p[2] as f64)
             .sum::<f64>()
             / n
@@ -1776,7 +1776,7 @@ mod tests {
 
         let mean_red = |rgb: &[u8]| {
             let n = (rgb.len() / 3).max(1) as f64;
-            rgb.chunks_exact(3).map(|p| p[0] as f64).sum::<f64>() / n
+            rgb.as_chunks::<3>().0.iter().map(|p| p[0] as f64).sum::<f64>() / n
         };
         let early = mean_red(&frame_rgb(&dest, 0.2, dir.path()));
         let late = mean_red(&frame_rgb(&dest, 0.8, dir.path()));

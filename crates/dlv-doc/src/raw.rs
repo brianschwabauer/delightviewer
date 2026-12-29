@@ -357,7 +357,7 @@ fn read_ifd(file: &mut File, offset: u64, le: bool, len: u64) -> Result<Option<V
     let bytes = read_at(file, offset + 2, span)?;
     Ok(Some(
         bytes
-            .chunks_exact(12)
+            .as_chunks::<12>().0.iter()
             .map(|e| Entry {
                 tag: u16_at(&e[0..2], le),
                 kind: u16_at(&e[2..4], le),

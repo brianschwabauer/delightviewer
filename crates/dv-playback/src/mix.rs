@@ -194,17 +194,17 @@ pub fn apply_channel_mode(mode: ChannelMode, interleaved: &mut [f32]) {
     match mode {
         ChannelMode::Stereo => {}
         ChannelMode::Left => {
-            for f in interleaved.chunks_exact_mut(2) {
+            for f in interleaved.as_chunks_mut::<2>().0 {
                 f[1] = f[0];
             }
         }
         ChannelMode::Right => {
-            for f in interleaved.chunks_exact_mut(2) {
+            for f in interleaved.as_chunks_mut::<2>().0 {
                 f[0] = f[1];
             }
         }
         ChannelMode::Sum => {
-            for f in interleaved.chunks_exact_mut(2) {
+            for f in interleaved.as_chunks_mut::<2>().0 {
                 let m = (f[0] + f[1]) * 0.5;
                 f[0] = m;
                 f[1] = m;
@@ -560,7 +560,7 @@ impl MixRenderer {
             }
         }
         let (mut pk_l, mut pk_r) = (0.0f32, 0.0f32);
-        for f in self.master_buf.chunks_exact(2) {
+        for f in self.master_buf.as_chunks::<2>().0 {
             pk_l = pk_l.max(f[0].abs());
             pk_r = pk_r.max(f[1].abs());
         }

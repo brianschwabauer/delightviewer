@@ -389,7 +389,10 @@ fn bmff_brands(head: &[u8]) -> Option<impl Iterator<Item = &[u8]>> {
     }
     let size = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
     let end = size.clamp(16, head.len());
-    Some(std::iter::once(&head[8..12]).chain(head[16..end].chunks_exact(4)))
+    Some(
+        std::iter::once(&head[8..12])
+            .chain(head[16..end].as_chunks::<4>().0.iter().map(|b| b.as_slice())),
+    )
 }
 
 /// APNG: an `acTL` chunk, which the spec requires before the first `IDAT`.

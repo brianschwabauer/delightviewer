@@ -193,7 +193,7 @@ fn gcd(a: u64, b: u64) -> u64 {
 pub fn has_transparency(anim: &Animation) -> bool {
     anim.frames
         .iter()
-        .any(|f| f.rgba.chunks_exact(4).any(|p| p[3] != 255))
+        .any(|f| f.rgba.as_chunks::<4>().0.iter().any(|p| p[3] != 255))
 }
 
 /// The progress callback, which is also the way out.
@@ -528,7 +528,7 @@ fn write_ffmpeg(
 /// it).
 fn flatten_on_white(baked: &Baked) -> Vec<u8> {
     let mut out = Vec::with_capacity(baked.rgba.len());
-    for px in baked.rgba.chunks_exact(4) {
+    for px in baked.rgba.as_chunks::<4>().0 {
         let a = px[3] as u32;
         for c in &px[..3] {
             out.push(((*c as u32 * a + 255 * (255 - a)) / 255) as u8);
@@ -963,7 +963,7 @@ mod tests {
             let mean = |anim: &Animation, i: usize| -> f64 {
                 anim.frames[i]
                     .rgba
-                    .chunks_exact(4)
+                    .as_chunks::<4>().0.iter()
                     .map(|p| p[0] as f64)
                     .sum::<f64>()
                     / (anim.width * anim.height) as f64

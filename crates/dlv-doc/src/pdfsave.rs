@@ -419,7 +419,7 @@ fn write_pages(
         rgba.resize((bw as usize) * (bh as usize) * 4, 255);
         // A page is opaque paper, whatever the raster's alpha channel says —
         // and a jpeg has nowhere to put transparency anyway.
-        for px in rgba.chunks_exact_mut(4) {
+        for px in rgba.as_chunks_mut::<4>().0 {
             px[3] = 255;
         }
         let baked = crate::save::Baked {
@@ -590,7 +590,7 @@ fn render_page(page: &PdfPage, frame: Frame) -> Result<Option<Render>> {
     let mut rgba = bitmap.as_rgba_bytes();
     rgba.resize((width as usize) * (height as usize) * 4, 255);
     // A page is opaque paper, whatever the raster's alpha channel says.
-    for px in rgba.chunks_exact_mut(4) {
+    for px in rgba.as_chunks_mut::<4>().0 {
         px[3] = 255;
     }
     Ok(Some(Render {
