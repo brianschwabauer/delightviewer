@@ -1515,14 +1515,84 @@ pub fn draw(
         label.push_str("  ·  ");
         label.push_str(&crop.aspect.label());
     }
-    let at = egui::pos2(r.center().x, (r.top() - 10.0).max(outer.top() + 12.0));
-    painter.text(
-        at,
-        egui::Align2::CENTER_BOTTOM,
-        label,
-        egui::FontId::proportional(11.0),
-        LINE,
+    let galley = painter.layout_no_wrap(label, egui::FontId::proportional(11.0), LINE);
+    // The painter is already clipped to the picture and the window, so its
+    // clip is what can be seen.
+    let place = size_label_place(galley.size(), r, painter.clip_rect());
+    if place.inside {
+        // Over the picture, on the straightener's pill, so it reads on any
+        // image.
+        let drop = egui::vec2(0.0, 1.0);
+        let round = egui::CornerRadius::same((place.backing.height() / 2.0) as u8);
+        painter.rect_filled(
+            place.backing.translate(drop),
+            round,
+            egui::Color32::from_black_alpha(50),
+        );
+        painter.rect_filled(
+            place.backing,
+            round,
+            egui::Color32::from_rgba_unmultiplied(22, 22, 30, 225),
+        );
+    }
+    painter.galley(place.text, galley, LINE);
+}
+
+/// Where the size label goes, worked out from its text's size alone.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct LabelPlace {
+    /// The text's top-left corner.
+    text: egui::Pos2,
+    /// The pill behind it, used only when it is inside the frame.
+    backing: egui::Rect,
+    /// True when there was no room above the frame.
+    inside: bool,
+}
+
+/// How far the label sits above the frame's top edge.
+const LABEL_ABOVE: f32 = 10.0;
+/// The pill's padding round the text, as the straightener's pill has.
+const LABEL_PAD: egui::Vec2 = egui::vec2(8.0, 4.0);
+/// The least space kept between the label and the edge of what is visible.
+const LABEL_MARGIN: f32 = 4.0;
+
+/// The size label's place: above the frame when it fits there, otherwise
+/// just inside the frame's top edge, below the top handle. Either way it is
+/// centered on the frame and pushed sideways to stay within `visible`.
+fn size_label_place(text: egui::Vec2, frame: egui::Rect, visible: egui::Rect) -> LabelPlace {
+    let above_top = frame.top() - LABEL_ABOVE - text.y;
+    let inside = above_top < visible.top() + LABEL_MARGIN;
+    let size = text + LABEL_PAD * 2.0;
+    let half = if inside { size.x } else { text.x } / 2.0;
+    // Centered on the frame, then held inside what can be seen. A label wider
+    // than the window stays centered on it.
+    let (lo, hi) = (
+        visible.left() + LABEL_MARGIN + half,
+        visible.right() - LABEL_MARGIN - half,
     );
+    let x = if lo <= hi {
+        frame.center().x.clamp(lo, hi)
+    } else {
+        visible.center().x
+    };
+    if inside {
+        // Clear of the top handle and its casing. A frame whose top is off
+        // the window keeps the label at the window's top.
+        let top = frame.top().max(visible.top()) + HANDLE_THICK / 2.0 + HANDLE_CASING + 6.0;
+        let backing = egui::Rect::from_min_size(egui::pos2(x - size.x / 2.0, top), size);
+        LabelPlace {
+            text: backing.min + LABEL_PAD,
+            backing,
+            inside,
+        }
+    } else {
+        let min = egui::pos2(x - text.x / 2.0, above_top);
+        LabelPlace {
+            text: min,
+            backing: egui::Rect::from_min_size(min, text),
+            inside,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2643,5 +2713,36 @@ mod tests {
             y1: 200.0,
         };
         assert_eq!(hit(small, &m, egui::pos2(20.0, 20.0)), None);
+    }
+
+    #[test]
+    fn the_size_label_moves_inside_when_there_is_no_room_above() {
+        let window = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(875.0, 600.0));
+        let text = egui::vec2(120.0, 14.0);
+        let seen = |p: LabelPlace| window.contains_rect(p.backing.expand(0.5));
+
+        // A frame at the window's top: inside, below the handle, centered.
+        let full = egui::Rect::from_min_max(egui::pos2(40.0, 0.0), egui::pos2(835.0, 560.0));
+        let p = size_label_place(text, full, window);
+        assert!(p.inside);
+        assert!(seen(p), "{p:?}");
+        assert!(p.backing.top() > full.top() + HANDLE_THICK / 2.0 + HANDLE_CASING);
+        assert!((p.backing.center().x - full.center().x).abs() < 0.01);
+
+        // Room above: above the frame, with no pill.
+        let lower = full.with_min_y(150.0);
+        let p = size_label_place(text, lower, window);
+        assert!(!p.inside);
+        assert!(seen(p), "{p:?}");
+        assert!(p.backing.bottom() <= lower.top());
+
+        // A narrow frame against either side is pushed back onto the window.
+        for frame in [
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(30.0, 300.0)),
+            egui::Rect::from_min_max(egui::pos2(845.0, 0.0), egui::pos2(875.0, 300.0)),
+        ] {
+            let p = size_label_place(text, frame, window);
+            assert!(seen(p), "{p:?}");
+        }
     }
 }

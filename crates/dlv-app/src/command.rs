@@ -195,7 +195,7 @@ commands! {
     // the band's menu, or typed: a digit opens the band's field with it.
     CropLock,         "crop-lock",        "Crop: lock the aspect ratio (1–9 types one)", Edit;
     Redo,             "redo",             "Redo",                      Edit;
-    ResetEdits,       "reset-edits",      "Reset all edits (crop tool: the crop; twice, the straighten too)", Edit;
+    ResetEdits,       "reset-edits",      "Reset all edits (crop tool: crop; twice, straighten)", Edit;
     WidthUp,          "width-up",         "Thicker stroke",            Edit;
     WidthDown,        "width-down",       "Thinner stroke",            Edit;
     Confirm,          "confirm",          "Apply / commit",            Edit;

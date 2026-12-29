@@ -55,6 +55,8 @@ const FIELD_GAP: f32 = 12.0;
 /// Inside the field, from its edge to its text.
 const FIELD_PAD: f32 = 10.0;
 const FOOTER_H: f32 = 24.0;
+/// Everything on the sheet that is not the list.
+const CHROME: f32 = CARD_PADDING + FIELD_H + FIELD_GAP + FOOTER_H;
 /// Named because the card is measured against it as well as printed with it.
 const FOOTER: &str = "Esc or a click outside closes · type to filter · ⏶ ⏷ or the wheel scrolls";
 /// How much window is left showing around the sheet. Deliberately more than the
@@ -290,15 +292,23 @@ fn elide(painter: &Painter, text: &str, size: f32, max: f32) -> String {
     "…".to_string()
 }
 
-/// Draw the sheet. Returns the scroll offset it actually used, clamped to the
-/// content — the caller stores it back, so a list that shrank under the filter
-/// cannot leave the view parked past its own end.
-pub fn draw(painter: &Painter, area: Rect, keymap: &Keymap, help: &mut Help) -> f32 {
-    let sections = sections(keymap, &help.query);
+/// Where the sheet goes and how its rows are poured into columns.
+struct Layout {
+    columns: Vec<(Vec<Line>, f32)>,
+    /// The tallest column.
+    content_h: f32,
+    /// Each column's width, as drawn.
+    col_w: f32,
+    /// The sheet itself.
+    rect: Rect,
+}
 
+/// Lay the sheet out in `area`. Apart from drawing, so a test can check
+/// what the columns will hold.
+fn layout(painter: &Painter, area: Rect, sections: &[(Category, Vec<Row>)]) -> Layout {
     // ── How wide is a column, and how many of them fit? ──────────────────────
     let mut col_w: f32 = COL_MIN;
-    for (_, rows) in &sections {
+    for (_, rows) in sections {
         for (key, title, _) in rows {
             col_w = col_w.max(
                 text_width_in(painter, key, key_font(FONT - 1.0))
@@ -317,15 +327,14 @@ pub fn draw(painter: &Painter, area: Rect, keymap: &Keymap, help: &mut Help) -> 
     // still fitting in the columns we are going to draw: the first pass says
     // how many columns the list wants, the second evens them up. Only when the
     // list wants more columns than the window has does the sheet scroll.
-    let chrome = CARD_PADDING + FIELD_H + FIELD_GAP + FOOTER_H;
-    let view_h = (area.height() - OUTER_MARGIN * 2.0 - chrome).max(ROW);
+    let view_h = (area.height() - OUTER_MARGIN * 2.0 - CHROME).max(ROW);
     let total_h: f32 = sections
         .iter()
         .map(|(_, rows)| HEADING_ROW + rows.len() as f32 * ROW + SECTION_GAP)
         .sum();
-    let want = flow(&sections, view_h).len().min(max_cols);
-    let col_h = balanced_height(&sections, want, total_h.max(view_h));
-    let columns = flow(&sections, col_h);
+    let want = flow(sections, view_h).len().min(max_cols);
+    let col_h = balanced_height(sections, want, total_h.max(view_h));
+    let columns = flow(sections, col_h);
     let content_h = columns.iter().fold(0.0f32, |m, (_, h)| m.max(*h));
 
     let n = columns.len().max(1);
@@ -337,8 +346,27 @@ pub fn draw(painter: &Painter, area: Rect, keymap: &Keymap, help: &mut Help) -> 
         .max(text_width(painter, FOOTER, 11.0) + CARD_PADDING * 2.0)
         .min(area.width() - OUTER_MARGIN * 2.0);
     let col_w = ((width - CARD_PADDING * 2.0 - gaps) / n as f32).max(1.0);
-    let height = (content_h + chrome).min(area.height() - OUTER_MARGIN * 2.0);
+    let height = (content_h + CHROME).min(area.height() - OUTER_MARGIN * 2.0);
     let rect = Rect::from_center_size(area.center(), Vec2::new(width, height));
+    Layout {
+        columns,
+        content_h,
+        col_w,
+        rect,
+    }
+}
+
+/// Draw the sheet. Returns the scroll offset it actually used, clamped to the
+/// content — the caller stores it back, so a list that shrank under the filter
+/// cannot leave the view parked past its own end.
+pub fn draw(painter: &Painter, area: Rect, keymap: &Keymap, help: &mut Help) -> f32 {
+    let sections = sections(keymap, &help.query);
+    let Layout {
+        columns,
+        content_h,
+        col_w,
+        rect,
+    } = layout(painter, area, &sections);
     help.rect = Some(rect);
 
     // A scrim. This is modal — it takes the whole keyboard while it is up — and
@@ -752,6 +780,40 @@ mod tests {
                 narrow < help.rect.expect("drawn").width(),
                 "filtered sheet ({narrow}) should be narrower than the full one"
             );
+        });
+    }
+
+    /// Every title fits its column whole at the app's default window and at
+    /// a common larger one: a title the sheet has to trim says less than it
+    /// should, so a label too long for a column is reworded instead.
+    #[test]
+    fn no_title_is_trimmed_at_the_default_window() {
+        let ctx = egui::Context::default();
+        let km = Keymap::default_bindings();
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            let painter = ui.painter();
+            let s = sections(&km, "");
+            for size in [Vec2::new(875.0, 600.0), Vec2::new(1280.0, 800.0)] {
+                let area = Rect::from_min_size(egui::pos2(0.0, 0.0), size);
+                let l = layout(painter, area, &s);
+                let mut trimmed = Vec::new();
+                for (lines, _) in &l.columns {
+                    for line in lines {
+                        let Kind::Row(si, ri) = line.kind else {
+                            continue;
+                        };
+                        let (key, title, _) = &s[si].1[ri];
+                        // The same room `elide` is given when it is drawn.
+                        let room = l.col_w
+                            - text_width_in(painter, key, key_font(FONT - 1.0))
+                            - COLUMN_GAP;
+                        if text_width(painter, title, FONT) > room {
+                            trimmed.push(format!("{key}: {title}"));
+                        }
+                    }
+                }
+                assert!(trimmed.is_empty(), "trimmed at {size:?}: {trimmed:#?}");
+            }
         });
     }
 

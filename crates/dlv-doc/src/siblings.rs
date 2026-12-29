@@ -35,9 +35,10 @@ use std::path::{Path, PathBuf};
 /// [`crate::raw::RAW_EXTENSIONS`], which the classifier needs on its own, and a
 /// test below pins the two together rather than letting either drift.
 pub const OPENABLE_EXTENSIONS: &[&str] = &[
-    // stills
+    // stills. Farbfeld (`ff`) is absent: ffmpeg has no decoder for it.
+    // `classify::tests` holds a sample of every extension here to its kind.
     "png", "jpg", "jpeg", "jpe", "jfif", "webp", "gif", "bmp", "tif", "tiff", "avif", "heic",
-    "heif", "ico", "qoi", "tga", "pnm", "ppm", "pgm", "pbm", "dds", "ff", "jxl", "exr", "hdr",
+    "heif", "ico", "qoi", "tga", "pnm", "ppm", "pgm", "pbm", "dds", "jxl", "exr", "hdr",
     // vector / documents
     "svg", "svgz", "pdf", "ai", // video
     "mp4", "m4v", "mov", "mkv", "webm", "avi", "wmv", "flv", "mpg", "mpeg", "m2ts", "ts", "ogv",

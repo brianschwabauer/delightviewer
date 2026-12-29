@@ -114,8 +114,8 @@ pub fn scratch_dir() -> Result<PathBuf, String> {
         let dir = std::env::temp_dir().join("delightviewer-tests");
         let _ = std::fs::DirBuilder::new().mode(0o700).create(&dir);
         let ours = std::fs::metadata("/proc/self").map(|m| m.uid()).ok();
-        let kept = std::fs::symlink_metadata(&dir)
-            .is_ok_and(|m| m.is_dir() && Some(m.uid()) == ours);
+        let kept =
+            std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir() && Some(m.uid()) == ours);
         if kept {
             *slot = Some(dir.clone());
             return Ok(dir);

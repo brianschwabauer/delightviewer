@@ -50,6 +50,14 @@ pub enum Family {
     Avif,
     Bmp,
     Tiff,
+    /// Quite OK Image.
+    Qoi,
+    /// A Windows icon: one file holding several sizes of one picture.
+    Ico,
+    /// DirectDraw Surface, the texture format games ship.
+    Dds,
+    /// Netpbm's three binary and three plain spellings: PBM, PGM, PPM.
+    Pnm,
     /// JPEG XL, in either of its two spellings — a bare codestream or the
     /// ISO-BMFF container (§6 M10).
     Jxl,
@@ -83,6 +91,27 @@ pub enum Family {
     /// rather than claiming to be a PNG.
     #[default]
     Unknown,
+}
+
+impl Family {
+    /// The still families whose pixels come from ffmpeg rather than a parser
+    /// of our own. `still.rs` routes on this, and the corruption harness keeps
+    /// mutated files away from these decoders with it.
+    pub fn decoded_by_ffmpeg(self) -> bool {
+        matches!(
+            self,
+            Family::Avif
+                | Family::Jxl
+                | Family::Exr
+                | Family::Hdr
+                | Family::Bmp
+                | Family::Tiff
+                | Family::Qoi
+                | Family::Ico
+                | Family::Dds
+                | Family::Pnm
+        )
+    }
 }
 
 /// How much of the file the magic sniffers get to look at. 512 bytes decides
@@ -134,9 +163,18 @@ pub fn classify(path: &Path) -> Result<DocKind> {
         } else {
             DocKind::Still
         }),
-        Family::Jpeg | Family::Bmp | Family::Tiff | Family::Exr | Family::Hdr | Family::Raw => {
-            Ok(DocKind::Still)
-        }
+        // A multi-page TIFF or a many-sized icon is still one picture here:
+        // the decoder shows the first page, or the largest icon.
+        Family::Jpeg
+        | Family::Bmp
+        | Family::Tiff
+        | Family::Qoi
+        | Family::Ico
+        | Family::Dds
+        | Family::Pnm
+        | Family::Exr
+        | Family::Hdr
+        | Family::Raw => Ok(DocKind::Still),
         // A toolpath is a model as far as the app is concerned (§6 M14): the
         // same orbit camera, the same edit mode, the same picture export. What
         // it is *made of* is `model::Scene`'s question, not this one's.
@@ -162,15 +200,76 @@ pub fn classify(path: &Path) -> Result<DocKind> {
 
 /// The ffmpeg fallback: a real container with a decodable video stream is a
 /// Video, audio-only is an Audio, neither is a reject.
+///
+/// One picture is a Still, not a one-frame Video: a TGA has no magic, so it
+/// reaches the probe the way a clip does (see [`is_one_image`]).
 fn classify_av(path: &Path) -> Result<DocKind> {
     let info = dv_media::probe(path)?;
-    if info.video_codec.is_some() {
+    if is_one_image(&info, path) {
+        Ok(DocKind::Still)
+    } else if info.video_codec.is_some() {
         Ok(DocKind::Video)
     } else if info.audio_codec.is_some() {
         Ok(DocKind::Audio)
     } else {
         Err(DocError::Unsupported(path.display().to_string()))
     }
+}
+
+/// ffmpeg's decoders for single pictures, by the names the probe reports.
+/// `mjpeg` is left out on purpose: it is also a video codec, and a JPEG file
+/// is decided by its magic long before the probe.
+const IMAGE_CODECS: &[&str] = &[
+    "bmp", "dds", "exr", "hdr", "pam", "pbm", "pcx", "pfm", "pgm", "pgmyuv", "phm", "png", "ppm",
+    "qoi", "sgi", "sunrast", "targa", "tiff", "xbm", "xwd",
+];
+
+/// Did the probe find one picture rather than a clip? That is one video
+/// stream from an image codec, no audio, and at most one frame. The frame
+/// count comes from the duration and the rate; an image demuxer often reports
+/// no duration at all, which is one picture too.
+fn is_one_image(info: &dv_media::ProbeInfo, path: &Path) -> bool {
+    let Some(codec) = info.video_codec.as_deref() else {
+        return false;
+    };
+    if info.has_audio || !IMAGE_CODECS.contains(&codec) {
+        return false;
+    }
+    let frames = match (info.duration_us, info.fps_num, info.fps_den) {
+        (Some(us), Some(num), Some(den)) if den > 0 => {
+            (us as f64 * num as f64 / (den as f64 * 1e6)).round()
+        }
+        _ => 1.0,
+    };
+    frames <= 1.0 && video_streams(path) == 1
+}
+
+/// How many video streams `path` has, cover art aside. The probe reports only
+/// the best one, so this opens the file once more; it runs only for a file
+/// that already looks like one picture.
+fn video_streams(path: &Path) -> usize {
+    use dv_media::ffmpeg;
+    if ffmpeg::init().is_err() {
+        return 0;
+    }
+    let Ok(input) = ffmpeg::format::input(&path) else {
+        return 0;
+    };
+    let streams = input.streams();
+    streams
+        .filter(|s| {
+            s.parameters().medium() == ffmpeg::media::Type::Video
+                && !s
+                    .disposition()
+                    .contains(ffmpeg::format::stream::Disposition::ATTACHED_PIC)
+        })
+        .count()
+}
+
+/// The decoder's question for a file no magic named: is it the one picture
+/// [`classify`] called a Still?
+pub(crate) fn probe_says_one_image(path: &Path) -> bool {
+    dv_media::probe(path).is_ok_and(|info| is_one_image(&info, path))
 }
 
 /// The same head [`classify`] decides from, for a caller that only wants to
@@ -232,6 +331,13 @@ pub fn sniff(head: &[u8], path: &Path) -> Family {
     if head.starts_with(b"BM") {
         return Family::Bmp;
     }
+    if head.starts_with(b"qoif") {
+        return Family::Qoi;
+    }
+    // `DDS ` and the header's own size, which is always 124.
+    if head.starts_with(b"DDS \x7c\x00\x00\x00") {
+        return Family::Dds;
+    }
     if head.starts_with(JXL_CODESTREAM) || head.starts_with(JXL_CONTAINER) {
         return Family::Jxl;
     }
@@ -258,6 +364,12 @@ pub fn sniff(head: &[u8], path: &Path) -> Family {
     // wrappers that are rarely sat on disk.
     if crate::vector::font::is_font(head) {
         return Family::Font;
+    }
+    if is_ico(head) {
+        return Family::Ico;
+    }
+    if is_pnm(head) {
+        return Family::Pnm;
     }
     if is_svg(head, path) {
         return Family::Svg;
@@ -295,6 +407,23 @@ const EXR_MAGIC: &[u8] = &[0x76, 0x2f, 0x31, 0x01];
 /// are the same bytes after the line, and ffmpeg's decoder takes either.
 fn is_radiance(head: &[u8]) -> bool {
     head.starts_with(b"#?RADIANCE") || head.starts_with(b"#?RGBE")
+}
+
+/// A Windows icon: `00 00 01 00`, then a nonzero image count. Four bytes is a
+/// short magic, so the first directory entry is checked too: its reserved
+/// byte is zero and its plane count is 0 or 1.
+fn is_ico(head: &[u8]) -> bool {
+    head.len() >= 22
+        && head.starts_with(&[0, 0, 1, 0])
+        && u16::from_le_bytes([head[4], head[5]]) > 0
+        && head[9] == 0
+        && u16::from_le_bytes([head[10], head[11]]) <= 1
+}
+
+/// Netpbm: `P1` to `P6`, then whitespace. 1 and 4 are PBM, 2 and 5 PGM, 3 and
+/// 6 PPM; the low three are the plain-text spellings.
+fn is_pnm(head: &[u8]) -> bool {
+    matches!(head, [b'P', b'1'..=b'6', ws, ..] if ws.is_ascii_whitespace())
 }
 
 /// PostScript, in either of the two ways a file announces it. This is only
@@ -811,6 +940,377 @@ mod tests {
             sniff(b"solid state physics\n", Path::new("notes.txt")),
             Family::Unknown
         );
+    }
+
+    /// The magic of each raster family `still.rs` hands to ffmpeg, from bytes
+    /// the test writes, and the near misses that must not count.
+    #[test]
+    fn the_raster_magic_numbers_are_read_from_the_first_bytes() {
+        let named = |bytes: &[u8]| sniff(bytes, Path::new("a.bin"));
+        assert_eq!(named(b"BM6\x24\0\0"), Family::Bmp);
+        assert_eq!(named(b"II\x2a\0\x08\0\0\0"), Family::Tiff);
+        assert_eq!(named(b"MM\0\x2a\0\0\0\x08"), Family::Tiff);
+        assert_eq!(named(b"qoif\0\0\0\x40"), Family::Qoi);
+        assert_eq!(named(b"DDS \x7c\0\0\0\x0f\x10"), Family::Dds);
+        assert_eq!(named(b"DDS \x00\0\0\0"), Family::Unknown);
+        for magic in [b"P1\n", b"P2 ", b"P3\t", b"P4\n", b"P5\r", b"P6\n"] {
+            assert_eq!(named(magic), Family::Pnm, "{magic:?}");
+        }
+        assert_eq!(named(b"P7\n"), Family::Unknown);
+        assert_eq!(named(b"P6x"), Family::Unknown);
+
+        // An icon directory with one 16×16 entry, and the same bytes with a
+        // nonzero reserved byte, which is not an icon.
+        let mut ico = vec![0, 0, 1, 0, 1, 0, 16, 16, 0, 0, 1, 0, 32, 0];
+        ico.extend_from_slice(&[0; 8]);
+        assert_eq!(named(&ico), Family::Ico);
+        ico[9] = 7;
+        assert_eq!(named(&ico), Family::Unknown);
+    }
+
+    /// The probe's half of the rule: one picture is a Still, several frames
+    /// of the same image codec are a Video.
+    #[test]
+    fn the_probe_tells_one_picture_from_a_clip() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
+        assert_eq!(
+            classify(&dir.join("zj-still.tga")).expect("tga"),
+            DocKind::Still
+        );
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let clip = tmp.path().join("frames.mkv");
+        let made = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("testsrc=size=32x24:rate=10:duration=0.3")
+            .args(["-c:v", "png"])
+            .arg(&clip)
+            .status()
+            .expect("ffmpeg");
+        assert!(made.success());
+        assert_eq!(classify(&clip).expect("clip"), DocKind::Video);
+    }
+
+    /// Where a walk sample comes from.
+    enum Sample {
+        /// A file in `fixtures/`.
+        Fixture(&'static str),
+        /// Bytes the test builds.
+        Bytes(Vec<u8>),
+        /// Arguments to the ffmpeg CLI, before the output path.
+        Ffmpeg(Vec<&'static str>),
+    }
+
+    /// A minimal Monkey's Audio file (version 3.99): descriptor, header, one
+    /// seek entry and a frame of silence. ffmpeg reads APE but cannot write it.
+    fn ape() -> Vec<u8> {
+        let frame = [0u8; 64];
+        let (descriptor, header, seek) = (52u32, 24u32, 4u32);
+        let mut out = b"MAC ".to_vec();
+        out.extend_from_slice(&3990u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        for v in [descriptor, header, seek, 0, frame.len() as u32, 0, 0] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.extend_from_slice(&[0; 16]); // md5
+                                         // Compression level, flags, blocks per frame, final frame blocks,
+                                         // frame count, bits, channels, sample rate.
+        out.extend_from_slice(&2000u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        for v in [73_728u32, 16, 1] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&8000u32.to_le_bytes());
+        out.extend_from_slice(&(descriptor + header + seek).to_le_bytes());
+        out.extend_from_slice(&frame);
+        out
+    }
+
+    /// A minimal TAK file: the magic, a STREAMINFO block (8 kHz mono 16-bit,
+    /// 800 samples) and the end block. ffmpeg reads TAK but cannot write it.
+    fn tak() -> Vec<u8> {
+        // STREAMINFO is a little-endian bit stream of (value, width) fields:
+        // codec, profile, frame size, samples, data type, rate - 6000,
+        // bits - 8, channels - 1, no channel layout.
+        let fields: [(u64, u32); 9] = [
+            (0, 6),
+            (0, 4),
+            (0, 4),
+            (800, 35),
+            (0, 3),
+            (2000, 18),
+            (8, 5),
+            (0, 4),
+            (0, 1),
+        ];
+        let mut info = vec![0u8; 16];
+        let mut bit = 0usize;
+        for (value, width) in fields {
+            for i in 0..width {
+                if value >> i & 1 == 1 {
+                    info[bit / 8] |= 1 << (bit % 8);
+                }
+                bit += 1;
+            }
+        }
+        let mut out = b"tBaK".to_vec();
+        out.push(1);
+        out.extend_from_slice(&((info.len() + 3) as u32).to_le_bytes()[..3]);
+        out.extend_from_slice(&info);
+        out.extend_from_slice(&tak_crc(&info).to_le_bytes()[..3]);
+        out.extend_from_slice(&[0, 0, 0, 0]);
+        out
+    }
+
+    /// TAK's metadata checksum: CRC-24 with the OpenPGP polynomial. ffmpeg
+    /// seeds it with `0xCE04B7` in its byte-swapped table form, which is a
+    /// register of `0xB704CE`, and the result is stored low byte first.
+    fn tak_crc(data: &[u8]) -> u32 {
+        let mut crc = 0xb704ceu32;
+        for &b in data {
+            crc ^= (b as u32) << 16;
+            for _ in 0..8 {
+                crc <<= 1;
+                if crc & 0x100_0000 != 0 {
+                    crc ^= 0x864cfb;
+                }
+            }
+        }
+        crc & 0xff_ffff
+    }
+
+    /// **Every extension the viewer claims opens as the kind it is listed as.**
+    ///
+    /// One sample per entry in `OPENABLE_EXTENSIONS`, saved under that
+    /// extension and classified. The table must name exactly the list's
+    /// extensions, so a format added to the list without a decoder, or a
+    /// decoder change that turns a still into a video, fails here.
+    #[test]
+    fn every_openable_extension_classifies_as_its_kind() {
+        use crate::raw::tests::{cr3, jpeg, raf, tiff_raw};
+        use DocKind::*;
+        use Sample::*;
+
+        let encoded = |format: image::ImageFormat| {
+            let img = image::RgbaImage::from_pixel(8, 6, image::Rgba([200, 40, 40, 255]));
+            let mut out = std::io::Cursor::new(Vec::new());
+            img.write_to(&mut out, format).expect("encode");
+            out.into_inner()
+        };
+        let tiff_shaped_raw = || tiff_raw(1, &jpeg(64, 48), &jpeg(8, 6));
+        const V: &[&str] = &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=64x48:rate=25:duration=0.12",
+        ];
+        const A: &[&str] = &["-f", "lavfi", "-i", "sine=frequency=440:duration=0.3"];
+        let av = |source: &[&'static str], args: &[&'static str]| Ffmpeg([source, args].concat());
+
+        let table: Vec<(&str, DocKind, Sample)> = vec![
+            // stills
+            ("png", Still, Fixture("a-red-800x600.png")),
+            ("jpg", Still, Bytes(jpeg(16, 12))),
+            ("jpeg", Still, Bytes(jpeg(16, 12))),
+            ("jpe", Still, Bytes(jpeg(16, 12))),
+            ("jfif", Still, Bytes(jpeg(16, 12))),
+            ("webp", Still, Bytes(encoded(image::ImageFormat::WebP))),
+            ("gif", Still, Bytes(encoded(image::ImageFormat::Gif))),
+            ("bmp", Still, Fixture("zf-still.bmp")),
+            ("tif", Still, Fixture("zg-still.tiff")),
+            ("tiff", Still, Fixture("zg-still.tiff")),
+            ("avif", Still, Fixture("j-still.avif")),
+            ("heic", Still, Fixture("zn-still.heic")),
+            ("heif", Still, Fixture("zn-still.heic")),
+            ("ico", Still, Fixture("zi-icon-3i.ico")),
+            ("qoi", Still, Fixture("zh-still.qoi")),
+            ("tga", Still, Fixture("zj-still.tga")),
+            ("pnm", Still, Fixture("zk-still.ppm")),
+            ("ppm", Still, Fixture("zk-still.ppm")),
+            ("pgm", Still, Fixture("zl-still.pgm")),
+            ("pbm", Still, Fixture("zm-still.pbm")),
+            ("dds", Still, Bytes(crate::still::tests::dds(8, 6))),
+            ("jxl", Still, Fixture("t-still.jxl")),
+            ("exr", Still, Fixture("u-still.exr")),
+            ("hdr", Still, Fixture("v-still.hdr")),
+            // vector / documents. An `.svgz` is decided by its name.
+            ("svg", Svg, Fixture("o-detail.svg")),
+            ("svgz", Svg, Fixture("o-detail.svg")),
+            ("pdf", Pdf, Fixture("n-doc-3p.pdf")),
+            ("ai", Pdf, Fixture("w-art-1p.ai")),
+            // video
+            ("mp4", Video, av(V, &["-c:v", "mpeg4", "-f", "mp4"])),
+            ("m4v", Video, av(V, &["-c:v", "mpeg4", "-f", "mp4"])),
+            ("mov", Video, av(V, &["-c:v", "mpeg4", "-f", "mov"])),
+            ("mkv", Video, av(V, &["-c:v", "mpeg4", "-f", "matroska"])),
+            ("webm", Video, av(V, &["-c:v", "libvpx", "-f", "webm"])),
+            ("avi", Video, av(V, &["-c:v", "mpeg4", "-f", "avi"])),
+            ("wmv", Video, av(V, &["-c:v", "wmv2", "-f", "asf"])),
+            ("flv", Video, av(V, &["-c:v", "flv", "-f", "flv"])),
+            ("mpg", Video, av(V, &["-c:v", "mpeg2video", "-f", "mpeg"])),
+            ("mpeg", Video, av(V, &["-c:v", "mpeg2video", "-f", "mpeg"])),
+            (
+                "m2ts",
+                Video,
+                av(V, &["-c:v", "mpeg2video", "-f", "mpegts"]),
+            ),
+            ("ts", Video, av(V, &["-c:v", "mpeg2video", "-f", "mpegts"])),
+            ("ogv", Video, av(V, &["-c:v", "libtheora", "-f", "ogg"])),
+            ("3gp", Video, av(V, &["-c:v", "mpeg4", "-f", "3gp"])),
+            ("mts", Video, av(V, &["-c:v", "mpeg2video", "-f", "mpegts"])),
+            ("m2t", Video, av(V, &["-c:v", "mpeg2video", "-f", "mpegts"])),
+            ("mxf", Video, av(V, &["-c:v", "mpeg2video", "-f", "mxf"])),
+            ("vob", Video, av(V, &["-c:v", "mpeg2video", "-f", "vob"])),
+            ("asf", Video, av(V, &["-c:v", "wmv2", "-f", "asf"])),
+            ("rm", Video, av(V, &["-c:v", "rv10", "-f", "rm"])),
+            ("rmvb", Video, av(V, &["-c:v", "rv20", "-f", "rm"])),
+            ("3g2", Video, av(V, &["-c:v", "mpeg4", "-f", "3g2"])),
+            ("f4v", Video, av(V, &["-c:v", "libx264", "-f", "f4v"])),
+            (
+                "y4m",
+                Video,
+                av(V, &["-pix_fmt", "yuv420p", "-f", "yuv4mpegpipe"]),
+            ),
+            ("divx", Video, av(V, &["-c:v", "mpeg4", "-f", "avi"])),
+            // audio
+            ("mp3", Audio, av(A, &["-c:a", "libmp3lame", "-f", "mp3"])),
+            ("flac", Audio, av(A, &["-f", "flac"])),
+            ("wav", Audio, av(A, &["-f", "wav"])),
+            ("ogg", Audio, av(A, &["-c:a", "libvorbis", "-f", "ogg"])),
+            ("oga", Audio, av(A, &["-c:a", "flac", "-f", "oga"])),
+            ("opus", Audio, av(A, &["-c:a", "libopus", "-f", "opus"])),
+            ("m4a", Audio, av(A, &["-c:a", "aac", "-f", "ipod"])),
+            ("aac", Audio, av(A, &["-c:a", "aac", "-f", "adts"])),
+            ("wma", Audio, av(A, &["-c:a", "wmav2", "-f", "asf"])),
+            ("aiff", Audio, av(A, &["-f", "aiff"])),
+            ("aif", Audio, av(A, &["-f", "aiff"])),
+            ("ape", Audio, Bytes(ape())),
+            ("mka", Audio, av(A, &["-c:a", "flac", "-f", "matroska"])),
+            ("ac3", Audio, av(A, &["-c:a", "ac3", "-f", "ac3"])),
+            (
+                "dts",
+                Audio,
+                av(
+                    A,
+                    &[
+                        "-ar", "48000", "-ac", "2", "-c:a", "dca", "-strict", "-2", "-f", "dts",
+                    ],
+                ),
+            ),
+            (
+                "amr",
+                Audio,
+                av(
+                    A,
+                    &[
+                        "-ar",
+                        "8000",
+                        "-ac",
+                        "1",
+                        "-c:a",
+                        "libopencore_amrnb",
+                        "-f",
+                        "amr",
+                    ],
+                ),
+            ),
+            ("au", Audio, av(A, &["-f", "au"])),
+            (
+                "ra",
+                Audio,
+                av(
+                    A,
+                    &["-ar", "8000", "-ac", "1", "-c:a", "real_144", "-f", "rm"],
+                ),
+            ),
+            ("caf", Audio, av(A, &["-f", "caf"])),
+            ("w64", Audio, av(A, &["-f", "w64"])),
+            ("tak", Audio, Bytes(tak())),
+            // camera raw: the embedded preview is the picture
+            ("dng", Still, Bytes(tiff_shaped_raw())),
+            ("cr2", Still, Bytes(tiff_shaped_raw())),
+            ("cr3", Still, Bytes(cr3(&jpeg(64, 48), &jpeg(8, 6)))),
+            ("nef", Still, Bytes(tiff_shaped_raw())),
+            ("arw", Still, Bytes(tiff_shaped_raw())),
+            ("raf", Still, Bytes(raf(&jpeg(64, 48)))),
+            ("orf", Still, Bytes(tiff_shaped_raw())),
+            ("rw2", Still, Bytes(tiff_shaped_raw())),
+            ("pef", Still, Bytes(tiff_shaped_raw())),
+            ("srw", Still, Bytes(tiff_shaped_raw())),
+            // 3D models and sliced prints
+            ("stl", Model, Fixture("y-cube-20mm.stl")),
+            ("obj", Model, Fixture("z-tetra.obj")),
+            ("ply", Model, Fixture("za-pyramid.ply")),
+            ("3mf", Model, Fixture("zb-plate.3mf")),
+            ("gcode", Model, Fixture("zc-print-24l.gcode")),
+            ("gco", Model, Fixture("zc-print-24l.gcode")),
+            ("g", Model, Fixture("zc-print-24l.gcode")),
+            // fonts: decided from their first four bytes
+            (
+                "ttf",
+                Font,
+                Bytes(
+                    std::fs::read(
+                        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                            .join("assets/fonts/caveat/Caveat.ttf"),
+                    )
+                    .expect("caveat"),
+                ),
+            ),
+            ("otf", Font, Bytes(b"OTTO\0\x0a\0\x80".to_vec())),
+            ("ttc", Font, Bytes(b"ttcf\0\x01\0\0".to_vec())),
+        ];
+
+        // The table and the list name the same extensions, each once.
+        let mut listed: Vec<&str> = crate::siblings::OPENABLE_EXTENSIONS.to_vec();
+        let mut sampled: Vec<&str> = table.iter().map(|(ext, _, _)| *ext).collect();
+        listed.sort_unstable();
+        sampled.sort_unstable();
+        assert_eq!(sampled, listed, "the table and OPENABLE_EXTENSIONS differ");
+
+        let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Four at a time: each ffmpeg run is short, and there are forty-odd.
+        let failures: Vec<String> = std::thread::scope(|scope| {
+            let workers: Vec<_> = table
+                .chunks(table.len().div_ceil(4))
+                .map(|chunk| {
+                    let (fixtures, dir) = (&fixtures, dir.path());
+                    scope.spawn(move || {
+                        let mut failures = Vec::new();
+                        for (ext, want, sample) in chunk {
+                            let path = dir.join(format!("sample.{ext}"));
+                            match sample {
+                                Fixture(name) => {
+                                    std::fs::copy(fixtures.join(name), &path).expect(name);
+                                }
+                                Bytes(bytes) => std::fs::write(&path, bytes).expect("write"),
+                                Ffmpeg(args) => {
+                                    let made = std::process::Command::new("ffmpeg")
+                                        .args(["-v", "error", "-y"])
+                                        .args(args)
+                                        .arg(&path)
+                                        .status()
+                                        .expect("ffmpeg");
+                                    assert!(made.success(), "{ext}: ffmpeg could not write it");
+                                }
+                            }
+                            match classify(&path) {
+                                Ok(kind) if kind == *want => {}
+                                got => failures.push(format!("{ext}: {got:?}, want {want:?}")),
+                            }
+                        }
+                        failures
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .flat_map(|w| w.join().expect("worker"))
+                .collect()
+        });
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]

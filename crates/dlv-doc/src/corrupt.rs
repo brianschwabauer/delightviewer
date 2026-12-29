@@ -815,12 +815,13 @@ fn still_and_raw_preview() {
             seeds
         },
         |c| {
-            // The families decoded through ffmpeg are left out.
+            // The families decoded through ffmpeg are left out, and so is an
+            // unrecognized head, which goes to ffmpeg's probe.
             let _ = crate::raw::preview(c.path).map(|p| p.orientation());
-            !matches!(
-                family_of(c.path),
-                Family::Avif | Family::Jxl | Family::Exr | Family::Hdr | Family::Unknown
-            ) && crate::decode_still(c.path).is_ok()
+            let family = family_of(c.path);
+            !family.decoded_by_ffmpeg()
+                && family != Family::Unknown
+                && crate::decode_still(c.path).is_ok()
         },
     );
 }

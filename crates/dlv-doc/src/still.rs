@@ -1,6 +1,6 @@
-//! Still decode (§4.2): jpeg/png/webp/gif/bmp/tiff through the `image` crate,
-//! avif/heif through ffmpeg (dav1d — no libavif dependency), and EXIF
-//! orientation read with `kamadak-exif`.
+//! Still decode (§4.2): jpeg/png/webp/gif through the `image` crate,
+//! avif/heif through ffmpeg (dav1d — no libavif dependency), the other raster
+//! formats through ffmpeg too, and EXIF orientation read with `kamadak-exif`.
 //!
 //! The float formats — exr and hdr — get a **tone map** on the way down to
 //! 8-bit rather than a clip; `tone_map` below is the curve.
@@ -236,15 +236,35 @@ pub fn decode_still(path: &Path) -> Result<Still> {
     // in its place where `rawdev` can make one, and that happens above this
     // function, not in it.
     let (width, height, rgba, orientation) = match family {
-        Family::Png | Family::Jpeg | Family::Webp | Family::Gif | Family::Bmp | Family::Tiff => {
+        Family::Png | Family::Jpeg | Family::Webp | Family::Gif => {
             with(decode_with_image_crate(path)?, read_orientation(path))
         }
         // Everything ffmpeg decodes for us: avif/heif through dav1d, and
         // M10's three additions — jxl through libjxl, exr and hdr through
-        // ffmpeg's own decoders. One frame, swscaled to RGBA — or tone-mapped
-        // to it, for the two that decode to float.
-        Family::Avif | Family::Jxl | Family::Exr | Family::Hdr => {
-            with(decode_with_ffmpeg(path)?, read_orientation(path))
+        // ffmpeg's own decoders — and the plain raster formats (bmp, tiff,
+        // qoi, ico, dds, netpbm), which the `image` crate is built without.
+        // One frame, swscaled to RGBA — or tone-mapped to it, for the two that
+        // decode to float. An icon shows its largest size.
+        f @ (Family::Avif
+        | Family::Jxl
+        | Family::Exr
+        | Family::Hdr
+        | Family::Bmp
+        | Family::Tiff
+        | Family::Qoi
+        | Family::Ico
+        | Family::Dds
+        | Family::Pnm) => {
+            // The corruption harness keeps out what this method names.
+            debug_assert!(f.decoded_by_ffmpeg(), "{f:?}");
+            with(
+                decode_with_ffmpeg(path, f == Family::Ico)?,
+                read_orientation(path),
+            )
+        }
+        // No magic named it, but the probe found one picture (a TGA).
+        Family::Unknown if crate::classify::probe_says_one_image(path) => {
+            with(decode_with_ffmpeg(path, false)?, None)
         }
         Family::Raw => {
             let preview = crate::raw::preview(path)?;
@@ -307,7 +327,10 @@ fn decode_with_image_crate(path: &Path) -> Result<(u32, u32, Vec<u8>)> {
 /// AVIF/HEIF via ffmpeg: decode the first frame and swscale it to RGBA. Going
 /// through ffmpeg (and therefore dav1d) rather than adding libavif keeps the
 /// viewer's codec surface identical to delightvideo's (§4.2).
-fn decode_with_ffmpeg(path: &Path) -> Result<(u32, u32, Vec<u8>)> {
+///
+/// `largest` picks the stream with the most pixels instead of ffmpeg's best
+/// one. An icon is one stream per size, and ffmpeg's pick is the first.
+fn decode_with_ffmpeg(path: &Path, largest: bool) -> Result<(u32, u32, Vec<u8>)> {
     use dv_media::ffmpeg;
     use ffmpeg::software::scaling::{Context as Scaler, Flags as ScaleFlags};
     use ffmpeg::util::frame::video::Video as VideoFrame;
@@ -317,10 +340,19 @@ fn decode_with_ffmpeg(path: &Path) -> Result<(u32, u32, Vec<u8>)> {
 
     let mut ictx = ffmpeg::format::input(&path)
         .map_err(|e| DocError::Decode(format!("{}: {e}", path.display())))?;
-    let stream = ictx
-        .streams()
-        .best(ffmpeg::media::Type::Video)
-        .ok_or_else(|| DocError::Decode(format!("{}: no image stream", path.display())))?;
+    let stream = if largest {
+        ictx.streams()
+            .filter(|s| s.parameters().medium() == ffmpeg::media::Type::Video)
+            .max_by_key(|s| {
+                ffmpeg::codec::context::Context::from_parameters(s.parameters())
+                    .and_then(|c| c.decoder().video())
+                    .map(|d| d.width() as u64 * d.height() as u64)
+                    .unwrap_or(0)
+            })
+    } else {
+        ictx.streams().best(ffmpeg::media::Type::Video)
+    }
+    .ok_or_else(|| DocError::Decode(format!("{}: no image stream", path.display())))?;
     let vindex = stream.index();
     let ctx = ffmpeg::codec::context::Context::from_parameters(stream.parameters())
         .map_err(|e| DocError::Decode(e.to_string()))?;
@@ -699,7 +731,7 @@ fn read_head(path: &Path) -> Result<Vec<u8>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1182,5 +1214,240 @@ mod tests {
         // Spot-check a pixel round-tripped intact.
         let px = &still.rgba[(2 * 8 + 3) * 4..][..4];
         assert_eq!(px, &[90, 120, 200, 255]);
+    }
+
+    /// The `testsrc` colors at two points of the 64×48 fixtures: the blue
+    /// bar and the yellow bar.
+    const BLUE_AT: (u32, u32) = (28, 20);
+    const YELLOW_AT: (u32, u32) = (36, 20);
+
+    /// Classify and decode `path`, and check its size and the color at `at`.
+    /// The tolerance covers lossy formats and yuv round trips.
+    fn assert_still(path: &Path, size: (u32, u32), at: (u32, u32), rgb: [u8; 3]) -> Still {
+        let name = path.display();
+        assert_eq!(
+            crate::classify(path).unwrap_or_else(|e| panic!("{name}: {e}")),
+            crate::DocKind::Still,
+            "{name}"
+        );
+        let still = decode_still(path).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!((still.width, still.height), size, "{name}");
+        assert_eq!(still.rgba.len(), (size.0 * size.1 * 4) as usize, "{name}");
+        let i = ((at.1 * still.width + at.0) * 4) as usize;
+        let px = &still.rgba[i..i + 4];
+        for c in 0..3 {
+            assert!(
+                px[c].abs_diff(rgb[c]) <= 24,
+                "{name}: {px:?} at {at:?}, expected about {rgb:?}"
+            );
+        }
+        assert_eq!(px[3], 255, "{name}: alpha");
+        still
+    }
+
+    fn fixture(name: &str) -> std::path::PathBuf {
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures")
+            .join(name)
+    }
+
+    /// Write `bytes` to a temp dir as `name`. The dir must outlive the path.
+    fn written(name: &str, bytes: &[u8]) -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).expect("write");
+        (dir, path)
+    }
+
+    #[test]
+    fn a_bmp_decodes_through_ffmpeg() {
+        let path = fixture("zf-still.bmp");
+        assert_eq!(crate::meta::sniff_path(&path), Family::Bmp);
+        assert_still(&path, (64, 48), BLUE_AT, [0, 0, 255]);
+    }
+
+    #[test]
+    fn a_tiff_decodes_through_ffmpeg() {
+        let path = fixture("zg-still.tiff");
+        assert_eq!(crate::meta::sniff_path(&path), Family::Tiff);
+        assert_still(&path, (64, 48), YELLOW_AT, [255, 255, 0]);
+    }
+
+    #[test]
+    fn a_qoi_decodes_through_ffmpeg() {
+        let path = fixture("zh-still.qoi");
+        assert_eq!(crate::meta::sniff_path(&path), Family::Qoi);
+        assert_still(&path, (64, 48), BLUE_AT, [0, 0, 255]);
+    }
+
+    /// Three sizes in one icon, the largest in the middle: the largest is the
+    /// picture.
+    #[test]
+    fn an_ico_shows_its_largest_image() {
+        let path = fixture("zi-icon-3i.ico");
+        assert_eq!(crate::meta::sniff_path(&path), Family::Ico);
+        assert_still(&path, (64, 48), BLUE_AT, [0, 0, 255]);
+    }
+
+    /// No magic: the probe finds one picture from an image codec.
+    #[test]
+    fn a_tga_is_decided_by_the_probe_and_decodes() {
+        let path = fixture("zj-still.tga");
+        assert_eq!(crate::meta::sniff_path(&path), Family::Unknown);
+        assert_still(&path, (64, 48), BLUE_AT, [0, 0, 255]);
+    }
+
+    #[test]
+    fn a_ppm_decodes_through_ffmpeg() {
+        let path = fixture("zk-still.ppm");
+        assert_eq!(crate::meta::sniff_path(&path), Family::Pnm);
+        assert_still(&path, (64, 48), BLUE_AT, [0, 0, 255]);
+    }
+
+    /// Gray, so the blue bar is its luma.
+    #[test]
+    fn a_pgm_decodes_through_ffmpeg() {
+        let path = fixture("zl-still.pgm");
+        assert_eq!(crate::meta::sniff_path(&path), Family::Pnm);
+        assert_still(&path, (64, 48), BLUE_AT, [29, 29, 29]);
+    }
+
+    /// One bit per pixel: the dark blue bar is black, the yellow one white.
+    #[test]
+    fn a_pbm_decodes_through_ffmpeg() {
+        let path = fixture("zm-still.pbm");
+        assert_eq!(crate::meta::sniff_path(&path), Family::Pnm);
+        assert_still(&path, (64, 48), BLUE_AT, [0, 0, 0]);
+        assert_still(&path, (64, 48), YELLOW_AT, [255, 255, 255]);
+    }
+
+    /// The plain-text spellings, under the generic `.pnm` name.
+    #[test]
+    fn a_plain_pnm_decodes_through_ffmpeg() {
+        for (bytes, right) in [
+            (&b"P3\n2 1\n255\n0 0 255  255 255 0\n"[..], [255, 255, 0]),
+            (&b"P2\n# a comment\n2 1\n255\n29 226\n"[..], [226, 226, 226]),
+            (&b"P1\n2 1\n1 0\n"[..], [255, 255, 255]),
+        ] {
+            let (_dir, path) = written("plain.pnm", bytes);
+            assert_eq!(crate::meta::sniff_path(&path), Family::Pnm);
+            assert_still(&path, (2, 1), (1, 0), right);
+        }
+    }
+
+    #[test]
+    fn a_heic_decodes_through_ffmpeg() {
+        let path = fixture("zn-still.heic");
+        assert_eq!(crate::meta::sniff_path(&path), Family::Avif);
+        assert_still(&path, (64, 48), BLUE_AT, [0, 0, 255]);
+    }
+
+    /// An uncompressed 32-bit DDS, blue on the left half and yellow on the
+    /// right. ffmpeg reads DDS but cannot write one, so the test builds it.
+    pub(crate) fn dds(w: u32, h: u32) -> Vec<u8> {
+        let mut out = b"DDS ".to_vec();
+        let mut put = |v: u32| out.extend_from_slice(&v.to_le_bytes());
+        // Size, flags (caps, height, width, pitch, pixel format), height,
+        // width, pitch, depth, mip count, then eleven reserved words.
+        for v in [124, 0x100f, h, w, w * 4, 0, 0] {
+            put(v);
+        }
+        for _ in 0..11 {
+            put(0);
+        }
+        // The pixel format: RGB with alpha, 32 bits, BGRA masks.
+        for v in [
+            32,
+            0x41,
+            0,
+            32,
+            0x00ff_0000,
+            0x0000_ff00,
+            0x0000_00ff,
+            0xff00_0000,
+        ] {
+            put(v);
+        }
+        // Caps (a texture), three more caps words, one reserved.
+        for v in [0x1000, 0, 0, 0, 0] {
+            put(v);
+        }
+        for _ in 0..h {
+            for x in 0..w {
+                let bgra = if x < w / 2 {
+                    [255, 0, 0, 255]
+                } else {
+                    [0, 255, 255, 255]
+                };
+                out.extend_from_slice(&bgra);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_dds_decodes_through_ffmpeg() {
+        let (_dir, path) = written("texture.dds", &dds(8, 6));
+        assert_eq!(crate::meta::sniff_path(&path), Family::Dds);
+        assert_still(&path, (8, 6), (1, 1), [0, 0, 255]);
+        assert_still(&path, (8, 6), (6, 4), [255, 255, 0]);
+    }
+
+    /// A little-endian, uncompressed RGB TIFF with one page per entry:
+    /// `(width, height, color, orientation)`.
+    fn tiff_pages(pages: &[(u16, u16, [u8; 3], u16)]) -> Vec<u8> {
+        let mut out = b"II*\0\0\0\0\0".to_vec();
+        let mut ifds = Vec::new();
+        for &(w, h, rgb, orientation) in pages {
+            let strip = out.len() as u32;
+            let len = w as u32 * h as u32 * 3;
+            for _ in 0..w as u32 * h as u32 {
+                out.extend_from_slice(&rgb);
+            }
+            let bits = out.len() as u32;
+            out.extend_from_slice(&[8, 0, 8, 0, 8, 0]);
+            if out.len() % 2 == 1 {
+                out.push(0);
+            }
+            ifds.push(out.len());
+            // (tag, type, count, value); type 3 is SHORT, 4 is LONG.
+            let tags: [(u16, u16, u32, u32); 10] = [
+                (256, 3, 1, w as u32),
+                (257, 3, 1, h as u32),
+                (258, 3, 3, bits),
+                (259, 3, 1, 1),
+                (262, 3, 1, 2),
+                (273, 4, 1, strip),
+                (274, 3, 1, orientation as u32),
+                (277, 3, 1, 3),
+                (278, 3, 1, h as u32),
+                (279, 4, 1, len),
+            ];
+            out.extend_from_slice(&(tags.len() as u16).to_le_bytes());
+            for (tag, kind, count, value) in tags {
+                out.extend_from_slice(&tag.to_le_bytes());
+                out.extend_from_slice(&kind.to_le_bytes());
+                out.extend_from_slice(&count.to_le_bytes());
+                out.extend_from_slice(&value.to_le_bytes());
+            }
+            out.extend_from_slice(&0u32.to_le_bytes());
+        }
+        out[4..8].copy_from_slice(&(ifds[0] as u32).to_le_bytes());
+        for pair in ifds.windows(2) {
+            let next = pair[0] + 2 + 12 * 10;
+            out[next..next + 4].copy_from_slice(&(pair[1] as u32).to_le_bytes());
+        }
+        out
+    }
+
+    /// Two pages: the first one is shown, and its Orientation tag is reported
+    /// rather than baked in.
+    #[test]
+    fn a_multi_page_tiff_shows_its_first_page_upright() {
+        let bytes = tiff_pages(&[(6, 4, [255, 0, 0], 6), (3, 3, [0, 0, 255], 1)]);
+        let (_dir, path) = written("pages.tif", &bytes);
+        assert_eq!(crate::meta::sniff_path(&path), Family::Tiff);
+        let still = assert_still(&path, (6, 4), (5, 3), [255, 0, 0]);
+        assert_eq!(still.orientation, Orientation::Rotate90);
     }
 }

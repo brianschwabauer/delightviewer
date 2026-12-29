@@ -614,6 +614,15 @@ fn format_base(path: &Path, head: &[u8], family: Family) -> String {
         Family::Avif => "AVIF / HEIF",
         Family::Bmp => "BMP",
         Family::Tiff => "TIFF",
+        Family::Qoi => "QOI",
+        Family::Ico => "ICO",
+        Family::Dds => "DDS",
+        // Named by its magic: PBM, PGM or PPM, whatever the extension says.
+        Family::Pnm => match head.get(1) {
+            Some(b'1' | b'4') => "PBM",
+            Some(b'2' | b'5') => "PGM",
+            _ => "PPM",
+        },
         Family::Jxl => "JPEG XL",
         Family::Exr => "OpenEXR",
         Family::Hdr => "Radiance HDR",
